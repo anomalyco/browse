@@ -223,6 +223,11 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
                 bail!("Navigation to {url} failed: {}", nav_err.detail)
             }
         },
+        // Chrome refuses an extension's navigation to the Web Store with a bare "Not allowed"; say why, so it isn't
+        // read as a lost connection.
+        Err(DriverError::Protocol(message)) if is_web_store(url) => bail!(
+            "Navigation to {url} was refused ({message}): browsers don't let extensions open or control the Chrome Web Store, so browse can't use this page. The connection is fine; don't ask the user to reconnect or lend a tab. If the user needs this page, ask them to open it themselves."
+        ),
         Err(error) => return Err(crate::page::driver_error(error)),
     };
     let Some(navigation) = navigation else {
@@ -236,6 +241,18 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
     let ok = wait_for_state(page, wait, Some(&navigation), deadline).await;
     let committed = page.frame(&page.main_frame()).map(|f| f.navigation.as_ref() == Some(&navigation)).unwrap_or(false);
     Ok(NavResult { timed_out: !ok, pending: (!committed && !ok).then(|| url.to_string()) })
+}
+
+/// The Chrome Web Store, which Chrome never lets extensions script or debug (the toolbar notice matches the same URLs).
+fn is_web_store(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host = host.to_ascii_lowercase();
+    host == "chromewebstore.google.com"
+        || (host == "chrome.google.com" && path.strip_prefix("/webstore").is_some_and(|r| r.is_empty() || r.starts_with(['/', '?', '#'])))
 }
 
 pub async fn history(page: &Arc<TabPage>, delta: i64, wait: WaitUntil, timeout: Duration) -> Result<Option<NavResult>> {
@@ -494,6 +511,16 @@ mod tests {
         assert!(normalize_url("").is_err());
         assert!(normalize_url("  ").is_err());
         assert!(normalize_url("javascript:alert(1)").unwrap_err().to_string().contains("eval"));
+    }
+
+    #[test]
+    fn web_store_urls() {
+        assert!(is_web_store("https://chrome.google.com/webstore/devconsole/"));
+        assert!(is_web_store("https://chromewebstore.google.com/detail/x"));
+        assert!(is_web_store("https://CHROME.google.com/webstore"));
+        assert!(!is_web_store("https://chrome.google.com/webstorefront"));
+        assert!(!is_web_store("https://example.com/webstore"));
+        assert!(!is_web_store("https://chromewebstore.google.com.example.com/"));
     }
 
     #[test]
