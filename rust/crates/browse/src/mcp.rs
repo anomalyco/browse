@@ -204,7 +204,9 @@ fn capabilities(tools: Value, skills: bool) -> Value {
 
 /// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
 fn skill_file(client: &str) -> String {
-    format!("---\nname: browse\ndescription: {SKILL_DESCRIPTION}\n---\n\n{}\n", relay::instructions(client).trim_end())
+    // JSON quoting is valid YAML: the description has `: ` in it.
+    let description = serde_json::to_string(SKILL_DESCRIPTION).expect("a string serializes");
+    format!("---\nname: browse\ndescription: {description}\n---\n\n{}\n", relay::instructions(client).trim_end())
 }
 
 fn skill_entry(client: &str) -> Value {

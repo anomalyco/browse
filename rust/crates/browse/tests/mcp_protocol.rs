@@ -357,6 +357,9 @@ fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     let text = content["contents"][0]["text"].as_str().unwrap_or_default();
     assert!(text.starts_with("---\nname: browse\ndescription: "), "{text}");
     assert!(text.contains(full.trim_end()), "the skill carries the instructions: {text}");
+    let frontmatter = text.trim_start_matches("---\n").split("\n---\n").next().unwrap_or_default();
+    let frontmatter: serde_json::Value = serde_yaml::from_str(frontmatter).expect("the frontmatter is YAML");
+    assert_eq!(frontmatter, entry["frontmatter"], "the frontmatter matches the list entry: {text}");
     use sha2::{Digest, Sha256};
     let digest: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(entry["resources"][0]["digest"], format!("sha256:{digest}"), "the digest covers the served bytes");
