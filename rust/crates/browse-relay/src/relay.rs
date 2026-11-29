@@ -210,6 +210,7 @@ pub struct KnownOwner {
 /// be collected from its state.
 pub struct GoneTab {
     pub tab: i64,
+    pub chosen: Option<String>,
     pub why: String,
     pub state: Arc<TabState>,
 }
@@ -475,9 +476,9 @@ impl State {
     }
 
     /// Remembers a tab that went away, and why.
-    pub fn remember_gone(&mut self, tab: i64, why: String, state: Arc<TabState>) {
+    pub fn remember_gone(&mut self, tab: i64, chosen: Option<String>, why: String, state: Arc<TabState>) {
         self.gone.retain(|g| g.tab != tab);
-        self.gone.push_back(GoneTab { tab, why, state });
+        self.gone.push_back(GoneTab { tab, chosen, why, state });
         while self.gone.len() > GONE_KEPT {
             self.gone.pop_front();
         }
@@ -485,6 +486,11 @@ impl State {
 
     pub fn gone_tab(&self, tab: i64) -> Option<&GoneTab> {
         self.gone.iter().rev().find(|g| g.tab == tab)
+    }
+
+    /// The newest gone tab that had this caller-chosen id.
+    pub fn gone_tab_by_chosen(&self, chosen: &str) -> Option<&GoneTab> {
+        self.gone.iter().rev().find(|g| g.chosen.as_deref() == Some(chosen))
     }
 }
 
