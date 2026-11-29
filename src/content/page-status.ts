@@ -187,8 +187,8 @@ function raise() {
 }
 
 /**
- * Removes other extensions' frames and password-manager hosts (1Password's custom elements keep their UI in
- * closed shadow roots, so the host itself goes) from `root` and the open shadow roots inside it. A frame
+ * Removes other extensions' frames and password-manager hosts (1Password's custom elements and Dashlane's
+ * webcard keep their UI in closed shadow roots, so the host itself goes) from `root` and the open shadow roots inside it. A frame
  * from another extension makes Chrome refuse debugger commands or detach the debugger. Returns how many
  * elements it removed.
  */
@@ -200,7 +200,9 @@ function evictForeignFrames(root: Node): number {
       tag.startsWith("com-1password-") ||
       element.hasAttribute("data-onepassword-extension") ||
       element.hasAttribute("data-lastpass-root") ||
-      element.id.startsWith("bitwarden-")
+      element.id.startsWith("bitwarden-") ||
+      // Dashlane's webcard host keeps its extension frame in a (usually closed) shadow root.
+      (element.hasAttribute("data-dashlanecreated") && element.getAttribute("aria-label") === "dashlane webcard")
     )
       return true
     if (tag !== "iframe" && tag !== "frame" && tag !== "object" && tag !== "embed") return false
