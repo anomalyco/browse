@@ -355,7 +355,10 @@ fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     assert_eq!(&got["skill"], entry, "{got}");
     let content = modern.request("resources/read", json!({ "_meta": meta, "uri": "skill://browse/SKILL.md" }));
     let text = content["contents"][0]["text"].as_str().unwrap_or_default();
-    assert!(text.starts_with("---\nname: browse\ndescription: "), "{text}");
+    let yaml = text.strip_prefix("---\n").and_then(|text| text.split("\n---\n").next()).unwrap();
+    let frontmatter: serde_yaml::Value = serde_yaml::from_str(yaml).expect("valid skill frontmatter");
+    assert_eq!(frontmatter["name"].as_str(), Some("browse"));
+    assert!(frontmatter["description"].as_str().is_some_and(|description| description.contains("browse's tools")));
     assert!(text.contains(full.trim_end()), "the skill carries the instructions: {text}");
     use sha2::{Digest, Sha256};
     let digest: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
