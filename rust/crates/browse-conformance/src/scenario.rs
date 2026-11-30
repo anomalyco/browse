@@ -696,7 +696,9 @@ async fn emulation(r: &mut Run<'_>) -> anyhow::Result<()> {
 async fn policy(r: &mut Run<'_>) -> anyhow::Result<()> {
     let opened = r.ok("open-read-only", "navigate", json!({ "url": r.url("/policy"), "readOnly": true })).await?;
     let tab = opened["tab"].as_i64().unwrap_or(1);
-    r.viewport("viewport", tab).await?;
+    let (width, height) = VIEWPORT;
+    r.err("viewport-refused", "emulate", json!({ "tab": tab, "viewport": { "width": width, "height": height, "deviceScaleFactor": 1 } })).await?;
+    r.ok("media-allowed", "emulate", json!({ "tab": tab, "colorScheme": "dark" })).await?;
     r.err("click-refused", "click", json!({ "tab": tab, "selector": "#b" })).await?;
     r.err("navigate-refused", "navigate", json!({ "tab": tab, "url": r.url("/app") })).await?;
     r.text("snapshot-allowed", "snapshot", json!({ "tab": tab })).await?;

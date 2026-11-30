@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use browse_core::{
     Arg, BodyKind, Browser, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, DocumentId, DragOutcome,
-    DriverError, DriverInfo, DriverResult, Eval, Evaluated, Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, MouseButton, NavigationId,
+    DriverError, DriverInfo, DriverResult, Emulation, Eval, Evaluated, Frame, FrameId, Image, KeyEvent, LoadState, MediaOverride, Modifiers, MouseButton, NavigationId,
     NetworkEvent, NetworkOptions, PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screenshot, Subscription,
     TabDriver, TabOptions, TargetId, Viewport, World,
 };
@@ -351,6 +351,23 @@ async fn a_direct_browser_refuses_window_placement_and_never_keeps_it() {
     let kept = relay.create_tab_direct(entry, None, &TabOptions { new_window: true, window_of: Some("x".into()), ..TabOptions::default() }, None, None).await.unwrap();
     let options = relay.st().tabs[&kept].options.clone();
     assert!(!options.new_window && options.window_of.is_none(), "{options:?}");
+}
+
+/// Matches Chrome's read-only guard: media emulation is allowed, every other override is refused.
+#[tokio::test]
+async fn a_read_only_direct_tab_refuses_emulation_except_media() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let browser = h.handle.browser();
+    let info = browser.open_tab(None, &TabOptions { read_only: true, ..TabOptions::default() }).await.unwrap();
+    let driver = browser.tab_driver(info.tab).await.unwrap();
+    for change in [Emulation::Viewport(None), Emulation::UserAgent(Some("x".into())), Emulation::Geolocation(None), Emulation::Touch(Some(5)), Emulation::Offline(true)] {
+        assert!(matches!(driver.emulate(change).await, Err(DriverError::Refused(_))));
+    }
+    let media = Emulation::Media(MediaOverride { media: String::new(), features: Vec::new() });
+    assert!(matches!(driver.emulate(media).await, Err(DriverError::Unsupported(_))), "media reaches the driver");
 }
 
 #[tokio::test]
