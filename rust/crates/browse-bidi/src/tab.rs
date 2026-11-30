@@ -1218,7 +1218,7 @@ impl TabDriver for BiDiTabDriver {
             }
             Err(error) if error.code() == Some("no such alert") => {
                 self.shared.state.lock().unwrap().dialog = None;
-                Err(DriverError::Protocol("no dialog is open".into()))
+                Err(DriverError::NoDialog)
             }
             Err(error) => Err(self.shared.frame_error(error, &context)),
         }

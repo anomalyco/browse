@@ -330,7 +330,7 @@ pub fn map_error(error: BiDiError) -> DriverError {
         }
         "unknown command" => DriverError::Unsupported("this WebDriver BiDi command"),
         "invalid session id" => DriverError::Closed(CloseReason::BrowserDisconnected),
-        "no such alert" => DriverError::Protocol("no dialog is open".into()),
+        "no such alert" => DriverError::NoDialog,
         "unable to set file input" => DriverError::Refused(message),
         _ if message.is_empty() => DriverError::Protocol(code),
         _ => DriverError::Protocol(format!("{code}: {message}")),
@@ -365,10 +365,7 @@ mod tests {
         ));
         assert!(matches!(map_error(BiDiError::Closed), DriverError::Closed(CloseReason::BrowserDisconnected)));
         assert!(matches!(map_error(command("unable to set file input", "not a file input")), DriverError::Refused(m) if m == "not a file input"));
-        match map_error(command("no such alert", "")) {
-            DriverError::Protocol(message) => assert_eq!(message, "no dialog is open"),
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(map_error(command("no such alert", "")), DriverError::NoDialog));
         // The message text never decides the variant.
         assert!(matches!(map_error(command("invalid argument", "no such frame")), DriverError::Protocol(_)));
     }
