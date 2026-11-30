@@ -39,19 +39,20 @@ struct Active {
     ends_at: String,
     shared: Arc<Shared>,
     stop_tx: Option<oneshot::Sender<()>>,
-    events_task: Option<tokio::task::JoinHandle<()>>,
+    events_task: Option<tokio::task::JoinHandle<Option<Subscription<NetworkEvent>>>>,
     _expiry: TaskGuard,
     _busy: BusyGuard,
 }
 
 impl Active {
-    async fn stop_events(&mut self) {
+    /// Stops reading events and hands back the subscription, still running: bodies are fetched before it is stopped,
+    /// since `Network.disable` discards them.
+    async fn stop_events(&mut self) -> Option<Subscription<NetworkEvent>> {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(task) = self.events_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-        }
+        let task = self.events_task.take()?;
+        tokio::time::timeout(Duration::from_secs(2), task).await.ok()?.ok()?
     }
 }
 
@@ -482,8 +483,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             tokio::select! {
                 _ = &mut stopped => {
                     drain_after_flush(&listener, &mut sub);
-                    sub.stop().await;
-                    return;
+                    return Some(sub);
                 }
                 event = sub.recv() => match event {
                     Some(NetworkEvent::Closed(reason)) => break reason.to_string(),
@@ -493,6 +493,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             }
         };
         end_with_tab(weak, listener, reason).await;
+        None
     });
     let weak = Arc::downgrade(&capture);
     let expiry = tokio::spawn(async move {
@@ -575,8 +576,11 @@ async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             None => bail_user!("network capture is not active in this tab"),
         }
     };
-    active.stop_events().await;
+    let sub = active.stop_events().await;
     let entries = active.shared.drain("the capture stopped before the request completed").await;
+    if let Some(sub) = sub {
+        sub.stop().await;
+    }
     json_output(&stop_result(&active, &entries))
 }
 
@@ -694,6 +698,35 @@ mod tests {
         assert!(!error, "{stopped}");
         assert!(started.elapsed() < Duration::from_millis(100), "stop waited {}", started.elapsed().as_millis());
         assert_eq!(stopped["exchanges"][0]["request"]["url"], json!("http://a/hang"), "{stopped}");
+    }
+
+    /// Bodies still being fetched when stop arrives are fetched before `Network.disable`, which discards them.
+    #[tokio::test]
+    async fn stop_fetches_queued_bodies_before_disabling_network() {
+        let cdp = FakeCdp::new();
+        cdp.reply("Network.getResponseBody", json!({ "body": "{\"ok\":true}", "base64Encoded": false }));
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        let shared = state::get(&ctx, 1).await.unwrap().network.lock().await.active.as_ref().unwrap().shared.clone();
+        let busy = shared.finalizers.acquire_many(MAX_FINALIZERS as u32).await.unwrap();
+        sent(&cdp, "1", "http://a/api");
+        let api = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "application/json" } });
+        cdp.emit("Network.responseReceived", json!({ "requestId": "1", "response": api }), None);
+        cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+        settle().await;
+        let stopping = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { call(&ctx, network_tool().as_ref(), json!({ "action": "stop" })).await }
+        });
+        settle().await;
+        drop(busy);
+        let (error, stopped) = stopping.await.unwrap();
+        assert!(!error, "{stopped}");
+        assert_eq!(stopped["exchanges"][0]["response"]["body"]["text"], json!("{\"ok\":true}"), "{stopped}");
+        let sent = cdp.sent.lock().unwrap();
+        let position = |method: &str| sent.iter().position(|(m, _, _)| m == method).unwrap();
+        assert!(position("Network.getResponseBody") < position("Network.disable"), "{:?}", *sent);
     }
 
     /// A request that starts after the stop must not be part of the result.
