@@ -45,13 +45,20 @@ pub fn parse(args: &[String]) -> anyhow::Result<Options> {
             i += 1;
             Ok(value)
         };
+        let switch = |name: &str| -> anyhow::Result<bool> {
+            match inline.as_deref() {
+                None | Some("true") => Ok(true),
+                Some("false") => Ok(false),
+                Some(other) => bail!("{name} takes no value, or =true or =false; got {other:?}"),
+            }
+        };
         match flag.as_str() {
             "--app" => options.app = Some(value("--app")?),
             "--profile" => options.profile = Some(value("--profile")?),
             "--url" => options.url = Some(value("--url")?),
-            "--dedicated" => options.dedicated = true,
-            "--headless" => options.headless = true,
-            "--relaunch" => options.relaunch = true,
+            "--dedicated" => options.dedicated = switch("--dedicated")?,
+            "--headless" => options.headless = switch("--headless")?,
+            "--relaunch" => options.relaunch = switch("--relaunch")?,
             other => bail!("Unknown option {other} for firefox. Run `browse --help`."),
         }
     }
@@ -581,6 +588,9 @@ mod tests {
         assert!(parse(&args(&["--bogus"])).is_err());
         assert!(parse(&args(&["--dedicated", "--profile", "x"])).is_err());
         assert!(parse(&args(&["--headless", "--relaunch"])).is_err());
+        assert_eq!(parse(&args(&["--relaunch=false", "--headless=false", "--dedicated=false"])).unwrap(), Options::default());
+        assert!(parse(&args(&["--relaunch=true"])).unwrap().relaunch);
+        assert!(parse(&args(&["--relaunch=yes"])).is_err());
     }
 
     #[test]
