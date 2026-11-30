@@ -372,23 +372,27 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            let at = match (&spec, point) {
+            let (label, at) = match (&spec, point) {
                 (Some(spec), _) => {
                     let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
-                    out.insert("clicked".into(), target_label(spec, &resolved.label));
-                    at
+                    (Some(target_label(spec, &resolved.label)), at)
                 }
                 (None, Some(point)) => {
                     if let Some((width, height)) = input.viewport_size().await
                         && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height) {
                             bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or click a ref", point.x, point.y);
                         }
-                    point
+                    (None, point)
                 }
                 (None, None) => unreachable!(),
             };
             let held = actions::with_modifiers(input, &modifiers).await?;
-            input.click(at, &button, count).await?;
+            let clicked = input.click(at, &button, count).await;
+            // A dialog that opened before the press (on mouseenter, say) stopped the click.
+            if let Some(label) = label.filter(|_| input.pressed()) {
+                out.insert("clicked".into(), label);
+            }
+            clicked?;
             actions::release_modifiers(input, &held).await?;
             Ok(())
         })

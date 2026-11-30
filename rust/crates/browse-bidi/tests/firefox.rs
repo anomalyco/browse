@@ -297,6 +297,7 @@ async fn dialogs_pause_and_answer() {
 <button id="confirm" onclick="document.title = String(confirm('Sure?'))">Ask</button>
 <button id="prompt" onclick="document.title = 'name=' + prompt('Name?', 'Dax')">Name</button>
 <button id="alert" onclick="alert('Hello'); document.title = 'alerted'">Alert</button>
+<button id="hover-alert" onmouseenter="alert('Hovered')" onclick="this.textContent = 'hit'">Hover</button>
 <iframe title="Framed" src="{}"></iframe>"#,
             h.server.other_origin("/framed-alert")
         ),
@@ -319,6 +320,13 @@ async fn dialogs_pause_and_answer() {
     assert_eq!(status["dialog"]["defaultPrompt"], "Dax", "{status}");
     h.ok("dialog", json!({ "action": "accept", "promptText": "Zed" })).await;
     assert_eq!(h.eval("document.title").await, "name=Zed");
+
+    // A dialog the pointer's arrival opens stops the click before the press.
+    let stopped = h.json("click", json!({ "selector": "#hover-alert" })).await;
+    assert_eq!(stopped["dialog"]["message"], "Hovered", "{stopped}");
+    assert!(stopped.get("clicked").is_none(), "{stopped}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
+    assert_eq!(h.eval("document.getElementById('hover-alert').textContent").await, "Hover");
 
     // A dialog from a cross-origin iframe is answered in that frame's context.
     let clicked = h.json("click", json!({ "selector": "iframe[title=Framed] >> frame >> role=button" })).await;

@@ -197,6 +197,7 @@ pub struct Input<'a> {
     viewport: Option<(f64, f64)>,
     pub modifiers: Modifiers,
     bounded: bool,
+    pressed: bool,
 }
 
 const BOUNDED_REPLY: std::time::Duration = std::time::Duration::from_millis(800);
@@ -210,7 +211,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false }
+        Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false }
     }
 
     pub fn human(&self) -> bool {
@@ -223,6 +224,11 @@ impl<'a> Input<'a> {
 
     pub fn pointer(&self) -> Option<Point> {
         self.state.pointer
+    }
+
+    /// Whether a mouse button press was sent to the page.
+    pub fn pressed(&self) -> bool {
+        self.pressed
     }
 
     /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
@@ -357,6 +363,8 @@ impl<'a> Input<'a> {
             click_count: click_count.max(1) as u32,
             modifiers: self.modifiers,
         };
+        // dispatch sends nothing while a dialog is open.
+        self.pressed |= self.page.blocking_dialog().is_none();
         self.dispatch(move |d| async move { d.pointer(event).await }).await
     }
 
