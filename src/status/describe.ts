@@ -1,7 +1,7 @@
 // Plain-word lines both pages show: the connection's status (settings) and what a Connect to a relay led to. Text in
 // backticks shows as code.
 import { cliUpdateCommand, type AgentRelayState, type CliUpdateNotice, type ToStatusPage } from "../shared/protocol"
-import { unpackedReloadAdvice } from "../../cli/src/protocol"
+import { unpackedReloadAdvice } from "../agent-relay/protocol"
 import { installCommand } from "./install"
 
 export type RelayResult = Extract<ToStatusPage, { type: "relay.result" }>

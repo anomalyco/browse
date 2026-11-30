@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
@@ -133,9 +133,7 @@ fn set_mode_bits(_file: &Path, _mode: u32) {
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
+use browse_core::time::{iso, now_iso, now_ms};
 
 /// This install's rollout bucket: drawn once, 0–99, kept locally and never sent.
 fn rollout_bucket() -> u64 {
@@ -771,23 +769,6 @@ pub fn status_json() -> Value {
     status
 }
 
-/// Milliseconds since the epoch as ISO 8601 UTC.
-fn iso(ms: u64) -> String {
-    let (days, rest) = ((ms / 86_400_000) as i64, ms % 86_400_000);
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let (h, m, s, milli) = (rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60, rest % 1000);
-    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{milli:03}Z")
-}
-
 pub fn describe_mode(mode: Mode) -> &'static str {
     match mode {
         Mode::On => "automatic",
@@ -1048,7 +1029,7 @@ fn record_check(found: Option<&str>) -> anyhow::Result<()> {
 fn record_failure(version: &str, error: &anyhow::Error) {
     let state = state();
     let previous = (state.pointer("/lastError/version").and_then(Value::as_str) == Some(version)).then(|| state.pointer("/lastError/attempts").and_then(Value::as_u64)).flatten();
-    let at = iso(now_ms());
+    let at = now_iso();
     let _ = update_state(|s| s["lastError"] = json!({ "message": format!("{error:#}"), "version": version, "at": at, "attempts": previous.unwrap_or(0) + 1 }));
 }
 

@@ -30,7 +30,7 @@ pub fn relay_log(event: &str, fields: &[(&str, Value)]) {
         eprintln!("[browse relay] {line}");
     }
     let Some(path) = LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() else { return };
-    let entry = format!("{} {}\n", crate::util::now_iso(), line.chars().take(64_000).collect::<String>());
+    let entry = format!("{} {}\n", browse_core::time::now_iso(), line.chars().take(64_000).collect::<String>());
     let _ = (|| -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             crate::paths::ensure_private_dir(parent)?;

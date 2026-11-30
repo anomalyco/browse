@@ -30,7 +30,7 @@ use crate::port::{self, RelayState};
 use crate::protocol::{EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME};
 use crate::relay::{AutoUpdateStatus, InFlight, Relay, RelayConfig};
 use crate::rlog;
-use crate::util::secrets_equal;
+use crate::secrets::secrets_equal;
 
 pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
@@ -169,7 +169,7 @@ fn relay_host(paths: &Paths) -> IpAddr {
 /// Binds the relay and starts serving in the background.
 pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::Result<RelayHandle> {
     let paths = options.paths.clone();
-    crate::util::tune_allocator();
+    crate::host::tune_allocator();
     crate::log::set_path(paths.relay_log());
     crate::secrets::remove_stored_secrets(&paths);
     let configured = options.port.unwrap_or_else(port::configured_port);
@@ -805,7 +805,7 @@ fn release_memory_soon() {
     tokio::spawn(async {
         // After the response is written and its buffers are gone.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = tokio::task::spawn_blocking(crate::util::release_memory).await;
+        let _ = tokio::task::spawn_blocking(crate::host::release_memory).await;
         RELEASING.store(false, Ordering::SeqCst);
     });
 }
@@ -815,7 +815,7 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
     let dead: Vec<u32> = {
         let mut st = relay.st();
         let mut alive = HashMap::new();
-        let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| crate::util::process_alive(pid));
+        let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
         let mut dead: Vec<u32> = st.calls.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
@@ -923,7 +923,7 @@ async fn housekeeping(relay: Arc<Relay>) {
         if now - last_memory >= Duration::from_secs(60) {
             last_memory = now;
             release_memory_soon();
-            if let Some(bytes) = crate::util::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
+            if let Some(bytes) = crate::host::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
                 let tabs = relay.st().tabs.len();
                 rlog!("relay.memory", rssMb = bytes / (1024 * 1024), tabs = tabs);
             }

@@ -11,8 +11,11 @@ use browse_core::{Tool, ToolOutput};
 use serde::Serialize;
 use serde_json::Value;
 
+pub(crate) use browse_core::files;
+pub(crate) use browse_core::time::now_iso;
+pub(crate) use browse_core::{UserError, bail_user, tab_schema};
+
 mod console;
-mod files;
 mod labels;
 pub mod mkv;
 mod network;
@@ -39,23 +42,6 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(recording::RecordingTool),
     ]
 }
-
-/// A tool's failure the agent can act on, returned as an error result instead of a transport error.
-#[derive(Debug)]
-pub(crate) struct UserError(pub String);
-
-impl std::fmt::Display for UserError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UserError {}
-
-macro_rules! bail_user {
-    ($($arg:tt)*) => { return Err(anyhow::Error::new($crate::UserError(format!($($arg)*)))) };
-}
-pub(crate) use bail_user;
 
 /// Runs a tool body, turning `UserError`s and CDP errors into error results the agent sees.
 pub(crate) async fn respond(result: anyhow::Result<ToolOutput>) -> anyhow::Result<ToolOutput> {
@@ -117,45 +103,5 @@ pub(crate) fn target_tab(args: &Value) -> anyhow::Result<browse_core::TabId> {
     browse_core::require_tab(args).map_err(|error| anyhow::Error::new(UserError(error.to_string())))
 }
 
-pub(crate) fn tab_schema() -> Value {
-    browse_core::tab_schema()
-}
 
-pub(crate) fn now_iso() -> String {
-    iso_time(std::time::SystemTime::now())
-}
 
-/// RFC 3339 UTC with milliseconds, like `Date.prototype.toISOString`.
-pub(crate) fn iso_time(time: std::time::SystemTime) -> String {
-    let duration = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let millis = duration.as_millis() as i64;
-    let seconds = millis.div_euclid(1000);
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    // Civil-from-days (Howard Hinnant).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60,
-        millis.rem_euclid(1000)
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn iso_time_formats_like_javascript() {
-        let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_794_614_400_123);
-        assert_eq!(super::iso_time(time), "2026-11-14T00:00:00.123Z");
-    }
-}

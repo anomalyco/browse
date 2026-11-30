@@ -1,6 +1,18 @@
-//! The extension wire protocol's constants (cli/src/protocol.ts, src/agent-relay/protocol.ts).
+//! The extension wire protocol's constants (checked against src/agent-relay/protocol.ts by scripts/release-check.ts).
 
 use serde_json::Value;
+
+pub fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+/// Origin and path only: query strings and fragments can carry tokens.
+pub fn short_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(url) if url.has_host() => format!("{}{}", url.origin().ascii_serialization(), url.path()).chars().take(200).collect(),
+        _ => raw.chars().take(200).collect(),
+    }
+}
 
 pub const EXTENSION_PROTOCOL_VERSION: i64 = 3;
 pub const MIN_EXTENSION_PROTOCOL_VERSION: i64 = 3;
@@ -37,6 +49,7 @@ pub const FALLBACK_PORTS: [u16; 8] = [19990, 19991, 19992, 19993, 19994, 19995, 
 pub const BROWSER_UNRESPONSIVE: &str =
     "The browser isn't answering (asleep, frozen or very busy?). Wake it or wait a moment, then try again.";
 pub const BROWSER_RELOADING: &str = "browse stopped answering in this browser for over a minute, so the relay asked it to reload. Try again in a few seconds.";
+pub const UNPACKED_RELOAD_ADVICE: &str = "Reload browse on your browser's extensions page (↻).";
 pub const NOT_CONNECTED: &str = "browse extension is not connected";
 
 pub const EVENT_METHODS: &[&str] = &[
@@ -115,7 +128,7 @@ pub fn advice(version: Option<i64>, distribution: Option<&str>) -> String {
             "The browse extension is newer than this browse CLI ({versions}). Update the CLI: run `browse update`, then restart your agent."
         ),
         Some(_) => {
-            let unpacked = "Reload browse on your browser's extensions page (↻).";
+            let unpacked = UNPACKED_RELOAD_ADVICE;
             let store = "The Chrome Web Store updates it within a few hours (to update now, open chrome://extensions, turn on Developer mode and click Update).";
             let next = match distribution {
                 Some("unpacked") => unpacked.to_string(),

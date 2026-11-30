@@ -26,7 +26,9 @@ use crate::pairing::{self, Transcript};
 use crate::protocol::{self, EVENT_METHODS, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION};
 use crate::relay::Relay;
 use crate::rlog;
-use crate::util::{b64url, random_bytes, secrets_equal, str_field};
+use browse_core::rand::{b64url, random_bytes};
+use crate::protocol::str_field;
+use crate::secrets::secrets_equal;
 
 pub const MAX_PRE_AUTH_BYTES: usize = 64 * 1024;
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -424,10 +426,10 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 /// else the address, flagged as a fallback.
 async fn computer_name(peer: SocketAddr) -> (String, bool) {
     if crate::origins::is_local_peer(&peer) {
-        return (crate::util::short_hostname(), false);
+        return (crate::host::short_hostname(), false);
     }
     let ip = peer.ip().to_canonical();
-    let lookup = tokio::task::spawn_blocking(move || crate::util::reverse_lookup(ip));
+    let lookup = tokio::task::spawn_blocking(move || crate::host::reverse_lookup(ip));
     match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
         Ok(Ok(Some(host))) => match host.trim_end_matches('.').split('.').next().filter(|s| !s.is_empty()) {
             Some(short) => (short.to_string(), false),

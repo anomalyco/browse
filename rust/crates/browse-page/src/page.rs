@@ -59,7 +59,6 @@ struct WorldCache {
 pub struct Element {
     pub frame: String,
     pub handle: RemoteRef,
-    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,7 +537,7 @@ impl TabPage {
         }
     }
 
-    pub async fn call_driver(
+    pub(crate) async fn call_driver(
         &self,
         receiver: &Receiver,
         declaration: &str,
@@ -634,7 +633,6 @@ impl TabPage {
         match self.call(frame, method, args, false, injected).await? {
             Evaluated::Node(handle) => Ok(ElementOr::Element(Element {
                 frame: frame.to_string(),
-                generation: handle.document.0,
                 handle,
             })),
             Evaluated::Json(Value::String(status)) => Ok(ElementOr::Status(status)),
@@ -666,9 +664,53 @@ impl TabPage {
         self.track_transient(handle.clone());
         Ok(Element {
             frame: handle.frame.as_str().to_string(),
-            generation: handle.document.0,
             handle,
         })
+    }
+
+    /// Walks iframe owners between `element.frame` and the main frame, shifting `local` into main-frame viewport CSS
+    /// coordinates and returning each enclosing iframe element alongside its shifted coordinate.
+    pub(crate) async fn offset_to_page(&self, element: &Element, mut point: crate::human::Point) -> Result<(crate::human::Point, Vec<(Element, crate::human::Point)>)> {
+        let main = self.main_frame();
+        let mut chain = Vec::new();
+        let mut frame = element.frame.clone();
+        while frame != main {
+            let owner = self.frame_owner(&frame).await?;
+            let offset = self.call_element(&owner, "frameOffset", vec![], false).await?;
+            point.x += offset["x"].as_f64().unwrap_or(0.0);
+            point.y += offset["y"].as_f64().unwrap_or(0.0);
+            frame = owner.frame.clone();
+            chain.push((owner, point));
+            if chain.len() > 16 {
+                bail!("iframes nested too deeply");
+            }
+        }
+        Ok((point, chain))
+    }
+
+    /// Scrolls `element` into view using browse's isolated-world helper.
+    pub async fn scroll_element_into_view(&self, element: &Element) -> Result<()> {
+        self.call_element(element, "scrollIntoView", vec![], false).await?;
+        Ok(())
+    }
+
+    /// The element's bounding box in main-frame viewport CSS pixels, walking through any enclosing iframes.
+    pub async fn element_rect_in_page(&self, element: &Element) -> Result<(f64, f64, f64, f64)> {
+        if element.frame != self.main_frame() {
+            // Inside an iframe only what its own viewport shows is painted.
+            let _ = self.scroll_element_into_view(element).await;
+        }
+        let rect = self.call_element(element, "rect", vec![], false).await?;
+        let (Some(x), Some(y), Some(width), Some(height)) =
+            (rect["x"].as_f64(), rect["y"].as_f64(), rect["width"].as_f64(), rect["height"].as_f64())
+        else {
+            browse_core::bail_user!("the element has no box");
+        };
+        if width <= 0.0 || height <= 0.0 {
+            browse_core::bail_user!("the element has no visible size");
+        }
+        let (origin, _) = self.offset_to_page(element, crate::human::Point { x, y }).await?;
+        Ok((origin.x, origin.y, width, height))
     }
 
     pub async fn adopt_main_world(&self, element: &Element) -> Result<RemoteRef> {

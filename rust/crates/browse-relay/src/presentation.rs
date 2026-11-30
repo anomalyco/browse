@@ -297,7 +297,7 @@ impl Relay {
             return self.run_direct_handoff(tab, message, timeout).await;
         }
         let (done, outcome) = oneshot::channel();
-        let id = crate::util::random_hex(16);
+        let id = browse_core::rand::random_hex(16);
         let status = {
             let mut st = self.st();
             let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} isn't attached") };
@@ -312,7 +312,7 @@ impl Relay {
                     tab,
                     target_id,
                     message: message.to_string(),
-                    started_at: crate::util::now_iso(),
+                    started_at: browse_core::time::now_iso(),
                     pid: crate::serve::CLIENT.try_with(|pid| *pid).ok().flatten(),
                     done: Some(done),
                 },
@@ -348,7 +348,7 @@ impl Relay {
     /// extension's, so listing, cancelling and holding back agent input work alike.
     async fn run_direct_handoff(self: &Arc<Self>, tab: i64, message: &str, timeout: Duration) -> anyhow::Result<HandoffResult> {
         let (done, outcome) = oneshot::channel();
-        let id = crate::util::random_hex(16);
+        let id = browse_core::rand::random_hex(16);
         let raw = {
             let mut st = self.st();
             let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} isn't attached") };
@@ -364,7 +364,7 @@ impl Relay {
                     tab,
                     target_id,
                     message: message.to_string(),
-                    started_at: crate::util::now_iso(),
+                    started_at: browse_core::time::now_iso(),
                     pid: crate::serve::CLIENT.try_with(|pid| *pid).ok().flatten(),
                     done: Some(done),
                 },
@@ -374,7 +374,7 @@ impl Relay {
         rlog!("handoff.started", tabId = tab, direct = true);
         let mut pending = PendingHandoff { relay: self.clone(), id: id.clone(), tab, armed: true };
         let _card = CardGuard { driver: raw.clone(), id: id.clone() };
-        let deadline = crate::util::now_ms() + timeout.as_millis() as u64;
+        let deadline = browse_core::time::now_ms() + timeout.as_millis() as u64;
         let shown = tokio::select! {
             outcome = outcome => Ok(outcome.unwrap_or("cancelled")),
             clicked = crate::handoff_card::run(raw.clone(), &id, message, deadline) => clicked,
@@ -499,7 +499,6 @@ impl Relay {
     pub fn send_relay_settings(self: &Arc<Self>, only: Option<&Arc<Link>>) {
         let links: Vec<Arc<Link>> = self.st().links.iter().filter(|l| l.connected() && only.is_none_or(|o| Arc::ptr_eq(o, l))).cloned().collect();
         for link in links {
-            link.pending_relay_settings.store(false, std::sync::atomic::Ordering::SeqCst);
             let params = json!({
                 "overrides": crate::settings::extension_overrides(),
                 "autoUpdate": self.auto_update_status(),
@@ -554,8 +553,6 @@ impl Relay {
         rlog!("extension.settings", browser = link.id.clone(), humanInput = if self.human_input_for_link(link) { "on" } else { "off" });
         if link.connected() {
             self.send_relay_settings(None);
-        } else {
-            link.pending_relay_settings.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 

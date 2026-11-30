@@ -1,15 +1,11 @@
-//! `files` in execute code: paths, reads and writes inside the file roots, with browse-capture's rules (the same
-//! source file, so screenshots, recordings and execute files can't drift apart).
+//! `files` in execute code: paths, reads and writes inside the file roots, using `browse_core::files`.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use browse_core::files as rules;
 use serde_json::{Value, json};
-
-#[allow(dead_code)]
-#[path = "../../browse-capture/src/files.rs"]
-mod rules;
 
 const MAX_READ: usize = 25 * 1024 * 1024;
 

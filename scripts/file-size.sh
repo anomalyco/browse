@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Checks TypeScript file sizes across tracked sources and tests.
+# Checks TypeScript and Rust file sizes across tracked sources and tests.
 #   warn  > 800 non-test lines
 #   error > 1500 non-test lines unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
 #   error > 1000 lines in a test file unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
+# Rust source files exclude top-level #[cfg(test)] items from their non-test line count.
 # Ceilings in scripts/file-size-exceptions.txt only go down.
 # Usage: scripts/file-size.sh [--warn-only] [--update-exceptions [--allow-raise]]
 set -euo pipefail
@@ -15,10 +16,10 @@ const SOFT = 800
 const HARD = 1500
 const TESTCAP = 1000
 const EXC = "scripts/file-size-exceptions.txt"
-const SOURCE = /\.(tsx?)$/
+const SOURCE = /\.(tsx?|rs)$/
 const SKIPPED =
-  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.tsx?$/
-const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.tsx?$/
+  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.(tsx?|rs)$/
+const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.tsx?$|_tests\.rs$|(^|\/)tests\.rs$|(^|\/)testing\.rs$/
 
 const args = process.argv.slice(2)
 const warnOnly = args.includes("--warn-only")
@@ -31,11 +32,52 @@ for (const arg of args) {
   }
 }
 
-function countLines(file) {
+function countLines(file, isTest) {
   const content = fs.readFileSync(file, "utf8")
   if (content.length === 0) return 0
-  const parts = content.split("\n")
-  return content.endsWith("\n") ? parts.length - 1 : parts.length
+  if (isTest || !file.endsWith(".rs")) {
+    const lines = content.split("\n")
+    return content.endsWith("\n") ? lines.length - 1 : lines.length
+  }
+  // Blank out comments, raw strings, normal strings and char literals (preserving newlines) so braces and #[cfg(test)]
+  // inside literals or comments are never misread.
+  const stripped = content.replace(
+    /\/\/.*|\/\*[\s\S]*?\*\/|[bc]?r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'/g,
+    (match) => match.replace(/[^\n]/g, " "),
+  )
+  const lines = stripped.split("\n")
+  if (content.endsWith("\n")) lines.pop()
+
+  let count = 0
+  let outerDepth = 0
+  let inTest = false
+  let sawBrace = false
+  let testDepth = 0
+  for (let line of lines) {
+    if (!inTest && outerDepth === 0 && /^\s*#\[cfg\(test\)\]/.test(line)) {
+      inTest = true
+      sawBrace = false
+      testDepth = 0
+      line = line.replace(/^\s*#\[cfg\(test\)\]/, "")
+    }
+    let opens = 0
+    let closes = 0
+    for (const ch of line) {
+      if (ch === "{") opens++
+      else if (ch === "}") closes++
+    }
+    if (inTest) {
+      if (opens > 0) sawBrace = true
+      testDepth += opens - closes
+      if ((sawBrace && testDepth <= 0) || (!sawBrace && /;\s*$/.test(line))) {
+        inTest = false
+      }
+      continue
+    }
+    outerDepth = Math.max(0, outerDepth + opens - closes)
+    count++
+  }
+  return count
 }
 
 function loadExceptions() {
@@ -54,11 +96,14 @@ const tracked = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
   .split("\0")
   .filter((file) => file && SOURCE.test(file) && !SKIPPED.test(file) && fs.existsSync(file))
 
-const measured = tracked.map((file) => ({
-  file,
-  lines: countLines(file),
-  isTest: TEST.test(file),
-}))
+const measured = tracked.map((file) => {
+  const isTest = TEST.test(file)
+  return {
+    file,
+    lines: countLines(file, isTest),
+    isTest,
+  }
+})
 
 const exceptions = loadExceptions()
 

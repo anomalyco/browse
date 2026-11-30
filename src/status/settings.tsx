@@ -39,7 +39,7 @@ import {
   type AutoUpdateMode,
   type RelayOverrides,
 } from "../shared/protocol"
-import { unpackedExtensionId } from "../../cli/src/protocol"
+import { unpackedExtensionId } from "../agent-relay/protocol"
 import { cliUpdateText, describeStatus } from "./describe"
 import { RelayForm } from "./relay-form"
 import { applyColorScheme, Brand, CopyBox, createRelay, createStored, Note, Rich } from "./ui"

@@ -13,6 +13,7 @@ import { existsSync } from "node:fs"
 import { readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
+import * as extensionProtocol from "../src/agent-relay/protocol.ts"
 import { checkPackageInstall, checkPackageTarball, checkStoreZip } from "./check-artifacts.ts"
 import { packMain } from "./npm-package.ts"
 import { cargoLockMemberVersions, cargoWorkspaceVersion, manifestVersionFields, parseReleaseVersion } from "./version.ts"
@@ -45,6 +46,50 @@ export async function versionProblems(options: { tag?: string; requireChangelog?
   return { version: cli, problems }
 }
 
+const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
+  ["extensionProtocolVersion", extensionProtocol.extensionProtocolVersion, "EXTENSION_PROTOCOL_VERSION"],
+  ["extensionCapabilityTabRelease", extensionProtocol.extensionCapabilityTabRelease, "CAPABILITY_TAB_RELEASE"],
+  ["extensionCapabilityTabWindows", extensionProtocol.extensionCapabilityTabWindows, "CAPABILITY_TAB_WINDOWS"],
+  ["extensionCapabilityKeepOpen", extensionProtocol.extensionCapabilityKeepOpen, "CAPABILITY_KEEP_OPEN"],
+  ["unpackedExtensionId", extensionProtocol.unpackedExtensionId, "UNPACKED_EXTENSION_ID"],
+  ["unpackedReloadAdvice", extensionProtocol.unpackedReloadAdvice, "UNPACKED_RELOAD_ADVICE"],
+  ["defaultRelayPort", extensionProtocol.defaultRelayPort, "DEFAULT_PORT"],
+  ["relayFallbackPorts", extensionProtocol.relayFallbackPorts, "FALLBACK_PORTS"],
+]
+
+/** Verifies the extension's TypeScript protocol matches the Rust relay and never imports legacy `cli/` sources. */
+export async function protocolParityProblems(): Promise<string[]> {
+  const problems: string[] = []
+  const rs = await readFile(path.join(root, "rust", "crates", "browse-relay", "src", "protocol.rs"), "utf8")
+
+  for (const [tsName, tsValue, rsName] of PROTOCOL_PARITY) {
+    const match = new RegExp(`pub const ${rsName}\\s*:[^=]+=\\s*([\\s\\S]*?);`).exec(rs)
+    if (!match) {
+      problems.push(`protocol constant missing in Rust: ${rsName}`)
+      continue
+    }
+    let rsValue: unknown
+    try {
+      rsValue = JSON.parse(match[1]!)
+    } catch {
+      problems.push(`protocol constant ${rsName} is not a plain literal: ${match[1]!.trim()}`)
+      continue
+    }
+    if (JSON.stringify(tsValue) !== JSON.stringify(rsValue)) {
+      problems.push(`protocol mismatch: ${tsName}=${JSON.stringify(tsValue)} vs ${rsName}=${JSON.stringify(rsValue)}`)
+    }
+  }
+
+  const srcDir = path.join(root, "src")
+  for await (const rel of new Bun.Glob("**/*.{ts,tsx}").scan(srcDir)) {
+    const text = await readFile(path.join(srcDir, rel), "utf8")
+    if (/(?:from\s+|import\s*\(?)\s*["'](?:\.\.\/)+cli(?:\/|["'])/.test(text)) {
+      problems.push(`src/${rel} imports from legacy cli/; share extension protocol constants in src/agent-relay/protocol.ts instead`)
+    }
+  }
+  return problems
+}
+
 async function sha256(file: string) {
   return createHash("sha256").update(await readFile(file)).digest("hex")
 }
@@ -56,7 +101,8 @@ if (import.meta.main) {
     process.exit(1)
   }
   const { version, problems } = await versionProblems({ ...(values.tag ? { tag: values.tag } : {}), requireChangelog: values["require-changelog"] ?? false })
-  if (problems.length) fail(problems)
+  const parityProblems = await protocolParityProblems()
+  if (problems.length || parityProblems.length) fail([...problems, ...parityProblems])
   console.log(`✓ version ${version} agrees across cli/package.json, package.json, public/manifest.json and the Rust workspace${values.tag ? ` and ${values.tag}` : ""}`)
   if (values["versions-only"]) process.exit(0)
   const dev = parseReleaseVersion(version).channel === "dev"

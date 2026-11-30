@@ -27,27 +27,12 @@ pub fn tools(others: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
 
 pub const NAME: &str = "execute";
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
-const STATE_KEY: &str = "browse-script/state";
 const MAX_STATE: usize = 1024 * 1024;
 const MAX_RESULT_CHARS: usize = 100_000;
 const MAX_IMAGES: usize = 20;
 
-/// A tool's failure the agent can act on (used by the shared files rules).
-#[derive(Debug)]
-pub(crate) struct UserError(pub String);
-
-impl std::fmt::Display for UserError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UserError {}
-
-macro_rules! bail_user {
-    ($($arg:tt)*) => { return Err(anyhow::Error::new($crate::UserError(format!($($arg)*)))) };
-}
-pub(crate) use bail_user;
+#[derive(Clone)]
+struct ScriptState(Arc<tokio::sync::Mutex<String>>);
 
 struct ExecuteTool {
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
@@ -159,7 +144,7 @@ impl Tool for ExecuteTool {
 
 /// The tab's execute slot: its `state` as JSON, locked while an execute runs in the tab.
 async fn state_slot(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Arc<tokio::sync::Mutex<String>>> {
-    Ok(ctx.state(tab).await?.get_or_insert(STATE_KEY, || Arc::new(tokio::sync::Mutex::new("{}".to_string()))).await)
+    Ok(ctx.state(tab).await?.get_or_insert(|| ScriptState(Arc::new(tokio::sync::Mutex::new("{}".to_string())))).await.0)
 }
 
 fn clip(text: &str, limit: usize) -> String {

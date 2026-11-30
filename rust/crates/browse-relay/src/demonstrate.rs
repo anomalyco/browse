@@ -203,7 +203,7 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
     let started_url = relay.st().tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_default();
     let recorder = Arc::new(Recorder {
         driver: driver.clone(),
-        id: format!("demo-{}", crate::util::random_hex(6)),
+        id: format!("demo-{}", browse_core::rand::random_hex(6)),
         steps: Arc::new(Mutex::new(Vec::new())),
         frames: Mutex::new(HashSet::new()),
         pumps: Mutex::new(Vec::new()),

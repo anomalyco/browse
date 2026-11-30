@@ -3,9 +3,9 @@
 
 use async_trait::async_trait;
 use base64::Engine;
+use browse_core::image::image_size;
 use browse_core::{
-    CallOptions, Content, Evaluated, ImageFormat, Receiver, Rect, Returns, Screenshot, ScreenshotArea, TabDriver,
-    TabId, Tool, ToolContext, ToolOutput, ToolSpec,
+    Content, ImageFormat, Rect, Screenshot, ScreenshotArea, TabDriver, TabId, Tool, ToolContext, ToolOutput, ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -13,8 +13,6 @@ use crate::page;
 use crate::pixeldiff::{self, decode_png, encode_png};
 use std::sync::Arc;
 use std::time::Duration;
-
-use browse_page::{Element, TabPage};
 
 use crate::{arg_bool, arg_f64, arg_int, arg_str, bail_user, files, labels, respond, tab_schema, target_tab};
 
@@ -47,8 +45,6 @@ const MAX_INLINE_SIDE: f64 = 8_000.0;
 const MAX_SAVED_SIDE: f64 = 16_384.0;
 
 
-pub(crate) use browse_core::image::image_size;
-
 fn region(args: &Value) -> anyhow::Result<Region> {
     let full_page = arg_bool(args, "fullPage")?.unwrap_or(false);
     let reference = arg_str(args, "ref")?;
@@ -74,47 +70,6 @@ fn region(args: &Value) -> anyhow::Result<Region> {
         (false, false, Some((x, y, w, h))) => Ok(Region::Clip(x, y, w, h)),
         _ => bail_user!("use only one of fullPage, ref/selector and clip"),
     }
-}
-
-/// The element's box in main-frame viewport CSS pixels, through any iframes, the way the page tools compute points.
-async fn element_rect(page: &Arc<TabPage>, element: &Element) -> anyhow::Result<(f64, f64, f64, f64)> {
-    let main = page.main_frame();
-    if element.frame != main {
-        // Inside an iframe only what its own viewport shows is painted.
-        let _ = page.call_element(element, "scrollIntoView", vec![], true).await;
-    }
-    let rect_value = match page
-        .call_driver(
-            &Receiver::Ref(element.handle.clone()),
-            "function () { const r = this.getBoundingClientRect(); return [r.left, r.top, r.width, r.height] }",
-            &[],
-            CallOptions { returns: Returns::Json, await_promise: false, user_activation: false },
-        )
-        .await?
-    {
-        Ok(Evaluated::Json(value)) => value,
-        Ok(_) => Value::Null,
-        Err(details) => anyhow::bail!("{}", details.message),
-    };
-    let rect: Vec<f64> = serde_json::from_value(rect_value).unwrap_or_default();
-    let [mut x, mut y, width, height] = rect[..] else { bail_user!("the element has no box") };
-    if width <= 0.0 || height <= 0.0 {
-        bail_user!("the element has no visible size");
-    }
-    let mut frame = element.frame.clone();
-    let mut depth = 0;
-    while frame != main {
-        let owner = page.frame_owner(&frame).await?;
-        let offset = page.call_element(&owner, "frameOffset", vec![], false).await?;
-        x += offset["x"].as_f64().unwrap_or(0.0);
-        y += offset["y"].as_f64().unwrap_or(0.0);
-        frame = owner.frame.clone();
-        depth += 1;
-        if depth > 16 {
-            bail_user!("iframes nested too deeply");
-        }
-    }
-    Ok((x, y, width, height))
 }
 
 fn outside(viewport: &page::Viewport, (x, y, width, height): (f64, f64, f64, f64)) -> bool {
@@ -147,14 +102,14 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
             let timeout = Duration::from_millis(arg_int(args, "timeoutMs", 0, 60_000)?.unwrap_or(5_000) as u64);
             let (page, element, _) =
                 browse_page::resolve_element(ctx, target_tab(args)?, reference.as_deref(), selector.as_deref(), timeout).await?;
-            let mut rect = element_rect(&page, &element).await?;
+            let mut rect = page.element_rect_in_page(&element).await?;
             let viewport = page::viewport(page.driver().as_ref()).await?;
             if outside(&viewport, rect)
                 && rect.2 <= viewport.width
                 && rect.3 <= viewport.height
-                && page.call_element(&element, "scrollIntoView", vec![], false).await.is_ok()
+                && page.scroll_element_into_view(&element).await.is_ok()
             {
-                rect = element_rect(&page, &element).await?;
+                rect = page.element_rect_in_page(&element).await?;
             }
             let (x, y, w, h) = rect;
             Ok((page.tab(), page.driver().clone(), Region::Clip(x, y, w, h)))

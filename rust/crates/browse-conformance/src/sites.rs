@@ -286,17 +286,11 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 /// A 4×2 opaque PNG (red, green, blue, white on top; black below).
 pub fn fixture_png() -> Vec<u8> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, 4, 2);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().expect("png header");
-        let mut pixels = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
-        pixels.extend_from_slice(&[0; 12]);
-        writer.write_image_data(&pixels).expect("png data");
+    let mut data = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    for _ in 0..4 {
+        data.extend_from_slice(&[0, 0, 0, 255]);
     }
-    out
+    browse_core::image::encode_png(&browse_core::image::Rgba { width: 4, height: 2, data }).expect("png encode")
 }
 
 const GZIP_JSON: &str = r#"{"compressed":true,"items":[1,2,3]}"#;

@@ -11,13 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use base64::Engine;
 use browse_bidi::BiDiBrowserDriver;
-use browse_core::{
-    Browser, BrowserDriver, Content, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState, TargetId, Tool,
-    ToolContext, ToolOutput,
-};
+use browse_core::{BrowserDriver, Content, TabDriver, TabOptions, TabState, TargetId, Tool, ToolContext, ToolOutput};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -155,59 +151,7 @@ pub async fn launch_with_prefs(extra: &str) -> Option<Firefox> {
     Some(Firefox { child, ws, _profile: profile, _slot: slot })
 }
 
-/// One Firefox tab as the browser: tab 1.
-pub struct FakeBrowser {
-    pub driver: Arc<dyn TabDriver>,
-    pub human: bool,
-    pub connected_locally: bool,
-    pub state: Arc<TabState>,
-    pub busy: Arc<Mutex<HashMap<String, bool>>>,
-}
 
-#[async_trait]
-impl Browser for FakeBrowser {
-    async fn open_tab(&self, _url: Option<&str>, _options: &TabOptions) -> anyhow::Result<TabInfo> {
-        anyhow::bail!("not in tests")
-    }
-    async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
-        Ok(vec![TabInfo {
-            tab: 1,
-            url: String::new(),
-            title: String::new(),
-            lent: false,
-            opener: None,
-            chosen: None,
-            last_used: None,
-            busy: false,
-            handoff: None,
-            options: TabOptions::default(),
-        }])
-    }
-    async fn close_tab(&self, _tab: TabId) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn tab_driver(&self, _tab: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
-        Ok(self.driver.clone())
-    }
-    async fn state(&self, _tab: TabId) -> anyhow::Result<Arc<TabState>> {
-        Ok(self.state.clone())
-    }
-    async fn handoff(&self, _tab: TabId, _message: &str) -> anyhow::Result<HandoffResult> {
-        anyhow::bail!("not in tests")
-    }
-    async fn human_input(&self, _tab: TabId) -> bool {
-        self.human
-    }
-    async fn connected_locally(&self, _tab: TabId) -> bool {
-        self.connected_locally
-    }
-    async fn read_only(&self, _tab: TabId) -> bool {
-        false
-    }
-    fn set_busy(&self, _tab: TabId, key: &str, busy: bool) {
-        self.busy.lock().unwrap().insert(key.to_string(), busy);
-    }
-}
 
 pub struct Harness {
     pub server: Server,
@@ -243,7 +187,11 @@ impl Harness {
         let state = Arc::new(TabState::default());
         let busy: Arc<Mutex<HashMap<String, bool>>> = Arc::default();
         let files = TempDir::new("files");
-        let browser = FakeBrowser { driver: tab.clone(), human, connected_locally, state: state.clone(), busy: busy.clone() };
+        let browser = browse_core::testing::SingleTabBrowser::new(tab.clone())
+            .with_human(human)
+            .with_connected_locally(connected_locally)
+            .with_state(state.clone())
+            .with_busy(busy.clone());
         let ctx = ToolContext { browser: Arc::new(browser), file_roots: vec![files.0.clone()] };
         let mut tools = browse_page::tools();
         tools.extend(browse_capture::tools());

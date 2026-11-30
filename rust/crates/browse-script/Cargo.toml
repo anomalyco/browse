@@ -15,9 +15,6 @@ tokio.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 browse-capture.workspace = true
 browse-cdp.workspace = true
