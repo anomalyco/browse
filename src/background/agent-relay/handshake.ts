@@ -1,10 +1,13 @@
 import {
+  defaultRelayPort,
   extensionCapabilityKeepOpen,
   extensionCapabilityTabRelease,
   extensionCapabilityTabWindows,
   extensionProtocolVersion,
-} from "../../../cli/src/protocol"
-import { defaultRelayPort, isJsonObject, relayPortHint, relayPorts } from "../../agent-relay/protocol"
+  isJsonObject,
+  relayPortHint,
+  relayPorts,
+} from "../../agent-relay/protocol"
 import {
   BROWSER_NAME_KEY,
   RELAY_ADDRESS_KEY,

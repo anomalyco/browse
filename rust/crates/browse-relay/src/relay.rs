@@ -152,7 +152,6 @@ pub struct Tab {
     pub last_used_at: String,
     pub focused: bool,
     pub fresh_popup: bool,
-    pub blanking: u32,
     /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
     /// it (cli/src/cdp/protected-frames.ts).
     pub protected_ui: bool,
@@ -187,7 +186,7 @@ impl Tab {
     /// An agent command used the tab: idle cleanup and the `tabs` list both read this.
     pub fn touch(&mut self) {
         self.last_used = Instant::now();
-        self.last_used_at = crate::util::now_iso();
+        self.last_used_at = browse_core::time::now_iso();
     }
 }
 
@@ -641,8 +640,8 @@ impl Relay {
             configured_port: config.configured_port,
             port: config.port,
             host: config.host,
-            instance_id: crate::util::random_hex(16),
-            started_at: crate::util::now_iso(),
+            instance_id: browse_core::rand::random_hex(16),
+            started_at: browse_core::time::now_iso(),
             started: Instant::now(),
             #[cfg(test)]
             started_ago: AtomicU64::new(0),
@@ -658,7 +657,7 @@ impl Relay {
                 links: Vec::new(),
                 drivers: Vec::new(),
                 connecting: HashSet::new(),
-                next_direct_id: DIRECT_TAB_BASE + (crate::util::now_ms() / 1000) as i64 * 8,
+                next_direct_id: DIRECT_TAB_BASE + (browse_core::time::now_ms() / 1000) as i64 * 8,
                 generation: 0,
                 to_relay: HashMap::new(),
                 from_relay: HashMap::new(),
@@ -819,7 +818,7 @@ impl Relay {
                     let mut st = self.st();
                     let Some(entry) = st.tabs.get_mut(&tab) else { return result };
                     if !std::mem::replace(&mut entry.unattachable, true) {
-                        crate::rlog!("tab.unattachable", tabId = tab, method = method, url = crate::util::short_url(&entry.url));
+                        crate::rlog!("tab.unattachable", tabId = tab, method = method, url = crate::protocol::short_url(&entry.url));
                     }
                     entry.url.clone()
                 };
@@ -953,7 +952,7 @@ pub fn unattachable_error(message: &str) -> bool {
 }
 
 pub fn unattachable_message(tab: i64, url: &str) -> String {
-    let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::util::short_url(url)) };
+    let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
     format!(
         "Tab {tab} is stuck on a Chrome error page{page}: its last load failed (blocked by the browser or another extension), and Chrome doesn't let browse into that page. Close it with the tabs tool and open another with navigate (without tab). A tab the user lent has to be navigated by the user."
     )
@@ -964,7 +963,7 @@ pub fn unattachable_message(tab: i64, url: &str) -> String {
 pub const NAVIGATE_DETACHED: &str = "Navigation detached the debugger; the tab is at ";
 
 pub fn navigate_detached_message(url: &str) -> String {
-    let page = if url.is_empty() { String::new() } else { format!(", leaving it at {}", crate::util::short_url(url)) };
+    let page = if url.is_empty() { String::new() } else { format!(", leaving it at {}", crate::protocol::short_url(url)) };
     format!(
         "Chrome detached browse from the tab while it navigated{page}: another extension or Chrome itself probably blocked the page (an extension's block page or a Chrome error page). Try another URL, or ask the user what blocks this one."
     )

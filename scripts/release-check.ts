@@ -10,7 +10,7 @@
 import { $ } from "bun"
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { readFile, rm, writeFile } from "node:fs/promises"
+import { readdir, readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
 import { checkPackageInstall, checkPackageTarball, checkStoreZip } from "./check-artifacts.ts"
@@ -45,6 +45,70 @@ export async function versionProblems(options: { tag?: string; requireChangelog?
   return { version: cli, problems }
 }
 
+async function walkFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true })
+  const out: string[] = []
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...(await walkFiles(full)))
+    else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) out.push(full)
+  }
+  return out
+}
+
+/** Verifies the extension's TypeScript protocol matches the Rust relay and never imports legacy `cli/` sources. */
+export async function protocolParityProblems(repoRoot = root): Promise<string[]> {
+  const problems: string[] = []
+  const tsPath = path.join(repoRoot, "src", "agent-relay", "protocol.ts")
+  const rsPath = path.join(repoRoot, "rust", "crates", "browse-relay", "src", "protocol.rs")
+  const [ts, rs] = await Promise.all([readFile(tsPath, "utf8"), readFile(rsPath, "utf8")])
+
+  const checkString = (tsName: string, rsName: string) => {
+    const tsVal = new RegExp(`export const ${tsName} = "([^"]*)"`).exec(ts)?.[1]
+    const rsVal = new RegExp(`pub const ${rsName}: &str = "([^"]*)"`).exec(rs)?.[1]
+    if (tsVal === undefined || rsVal === undefined) {
+      problems.push(`protocol constant missing: ${tsName} (${String(tsVal)}) vs ${rsName} (${String(rsVal)})`)
+    } else if (tsVal !== rsVal) {
+      problems.push(`protocol mismatch: ${tsName}=${JSON.stringify(tsVal)} vs ${rsName}=${JSON.stringify(rsVal)}`)
+    }
+  }
+  const checkNumber = (tsName: string, rsName: string) => {
+    const tsVal = new RegExp(`export const ${tsName} = (\\d+)`).exec(ts)?.[1]
+    const rsVal = new RegExp(`pub const ${rsName}: [iu]\\d+ = (\\d+)`).exec(rs)?.[1]
+    if (tsVal === undefined || rsVal === undefined) {
+      problems.push(`protocol constant missing: ${tsName} (${String(tsVal)}) vs ${rsName} (${String(rsVal)})`)
+    } else if (tsVal !== rsVal) {
+      problems.push(`protocol mismatch: ${tsName}=${tsVal} vs ${rsName}=${rsVal}`)
+    }
+  }
+  const checkPortList = (tsName: string, rsName: string) => {
+    const tsList = new RegExp(`export const ${tsName} = \\[([^\\]]+)\\]`).exec(ts)?.[1]?.replace(/\s+/g, "")
+    const rsList = new RegExp(`pub const ${rsName}: \\[u16; \\d+\\] = \\[([^\\]]+)\\]`).exec(rs)?.[1]?.replace(/\s+/g, "")
+    if (!tsList || !rsList) {
+      problems.push(`protocol port list missing: ${tsName} (${String(tsList)}) vs ${rsName} (${String(rsList)})`)
+    } else if (tsList !== rsList) {
+      problems.push(`protocol mismatch: ${tsName}=[${tsList}] vs ${rsName}=[${rsList}]`)
+    }
+  }
+
+  checkNumber("extensionProtocolVersion", "EXTENSION_PROTOCOL_VERSION")
+  checkString("extensionCapabilityTabRelease", "CAPABILITY_TAB_RELEASE")
+  checkString("extensionCapabilityTabWindows", "CAPABILITY_TAB_WINDOWS")
+  checkString("extensionCapabilityKeepOpen", "CAPABILITY_KEEP_OPEN")
+  checkString("unpackedExtensionId", "UNPACKED_EXTENSION_ID")
+  checkString("unpackedReloadAdvice", "UNPACKED_RELOAD_ADVICE")
+  checkNumber("defaultRelayPort", "DEFAULT_PORT")
+  checkPortList("relayFallbackPorts", "FALLBACK_PORTS")
+
+  for (const file of await walkFiles(path.join(repoRoot, "src"))) {
+    const text = await readFile(file, "utf8")
+    if (/from\s+["'][^"']*\/cli\//.test(text)) {
+      problems.push(`${path.relative(repoRoot, file)} imports from legacy cli/; share extension protocol constants in src/agent-relay/protocol.ts instead`)
+    }
+  }
+  return problems
+}
+
 async function sha256(file: string) {
   return createHash("sha256").update(await readFile(file)).digest("hex")
 }
@@ -56,7 +120,8 @@ if (import.meta.main) {
     process.exit(1)
   }
   const { version, problems } = await versionProblems({ ...(values.tag ? { tag: values.tag } : {}), requireChangelog: values["require-changelog"] ?? false })
-  if (problems.length) fail(problems)
+  const parityProblems = await protocolParityProblems()
+  if (problems.length || parityProblems.length) fail([...problems, ...parityProblems])
   console.log(`✓ version ${version} agrees across cli/package.json, package.json, public/manifest.json and the Rust workspace${values.tag ? ` and ${values.tag}` : ""}`)
   if (values["versions-only"]) process.exit(0)
   const dev = parseReleaseVersion(version).channel === "dev"

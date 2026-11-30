@@ -259,71 +259,12 @@ fn replace_strings(value: Value, from: &str, to: &str) -> Value {
     }
 }
 
-/// Width and height of a PNG, JPEG or WebP.
-pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
-        let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
-        let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-        return Some((w, h));
-    }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut i = 2;
-        while i + 9 < bytes.len() {
-            if bytes[i] != 0xff {
-                i += 1;
-                continue;
-            }
-            let marker = bytes[i + 1];
-            let length = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-            if (0xc0..=0xcf).contains(&marker) && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
-                let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-                let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
-                return Some((w, h));
-            }
-            i += 2 + length;
-        }
-        return None;
-    }
-    if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        match &bytes[12..16] {
-            b"VP8 " => {
-                let w = u16::from_le_bytes([bytes[26], bytes[27]]) as u32 & 0x3fff;
-                let h = u16::from_le_bytes([bytes[28], bytes[29]]) as u32 & 0x3fff;
-                return Some((w, h));
-            }
-            b"VP8L" => {
-                let b = &bytes[21..25];
-                let w = 1 + (((b[1] as u32 & 0x3f) << 8) | b[0] as u32);
-                let h = 1 + (((b[3] as u32 & 0xf) << 10) | ((b[2] as u32) << 2) | ((b[1] as u32 & 0xc0) >> 6));
-                return Some((w, h));
-            }
-            b"VP8X" => {
-                let w = 1 + (bytes[24] as u32 | (bytes[25] as u32) << 8 | (bytes[26] as u32) << 16);
-                let h = 1 + (bytes[27] as u32 | (bytes[28] as u32) << 8 | (bytes[29] as u32) << 16);
-                return Some((w, h));
-            }
-            _ => {}
-        }
-    }
-    None
-}
+pub use browse_core::image::image_size;
 
 /// The RGBA pixels of a PNG.
 pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    let data = &buffer[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => data.to_vec(),
-        png::ColorType::Rgb => data.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => data.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        png::ColorType::Grayscale => data.iter().flat_map(|g| [*g, *g, *g, 255]).collect(),
-        png::ColorType::Indexed => return None,
-    };
-    Some((info.width, info.height, rgba))
+    let image = browse_core::image::decode_png(bytes).ok()?;
+    Some((image.width, image.height, image.data))
 }
 
 fn image_summary(bytes: &[u8], mime: &str, probes: &[(u32, u32)], problems: &mut Vec<String>) -> Value {

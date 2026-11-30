@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
-import { extensionProtocolVersion } from "../../cli/src/protocol"
+import { extensionProtocolVersion } from "../../src/agent-relay/protocol"
 import { installChrome, settle, type StubEvent } from "../chrome-stub"
 import { installFakeRelaySocket, type RelayWireMessage } from "../relay-stub"
 

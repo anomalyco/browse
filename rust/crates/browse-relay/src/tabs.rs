@@ -21,7 +21,7 @@ use crate::protocol::{CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS};
 const DIRECT_WINDOWS: &str = "newWindow and windowOf work in browsers browse reaches through its extension, not in a directly driven one (Firefox); open the tab without them.";
 use crate::relay::{KnownOwner, Owner, Relay, Tab};
 use crate::rlog;
-use crate::util::short_url;
+use crate::protocol::short_url;
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -198,7 +198,7 @@ impl Relay {
             options: attach.options.clone(),
             opener: attach.opener,
             state: attach.state.clone(),
-            created_at: attach.created_at.clone().unwrap_or_else(crate::util::now_iso),
+            created_at: attach.created_at.clone().unwrap_or_else(browse_core::time::now_iso),
             chosen: None,
         });
         if reclaimed && owner == Owner::Relay && !url_allowed(&options, &url) {
@@ -247,10 +247,9 @@ impl Relay {
                     crashed: false,
                     main_frame: Some(target_id.clone()),
                     last_used: Instant::now(),
-                    last_used_at: crate::util::now_iso(),
+                    last_used_at: browse_core::time::now_iso(),
                     focused: false,
                     fresh_popup: attach.fresh_popup,
-                    blanking: 0,
                     protected_ui: false,
                     unattachable: false,
                     closing: false,
@@ -1129,7 +1128,7 @@ impl Relay {
 
     /// The tab's allowlist on its own navigations (cli/src/session-manager/navigation-guard.ts).
     fn observe_navigation(self: &Arc<Self>, tab: i64, method: &str, params: &Value, committed: Option<String>) {
-        if !matches!(method, "Page.frameNavigated" | "Page.frameRequestedNavigation" | "Page.frameStartedNavigating" | "Network.responseReceived") {
+        if !matches!(method, "Page.frameNavigated" | "Page.frameRequestedNavigation" | "Page.frameStartedNavigating") {
             return;
         }
         let Some((rules, main_frame)) = self.enforced(tab) else { return };
@@ -1137,16 +1136,6 @@ impl Relay {
             "Page.frameNavigated" => {
                 if let Some(url) = committed {
                     self.check_committed_url(tab, &url);
-                }
-            }
-            "Network.responseReceived" => {
-                if params.get("type").and_then(Value::as_str) != Some("Document") || params.get("frameId").and_then(Value::as_str) != Some(main_frame.as_str()) {
-                    return;
-                }
-                let response = &params["response"];
-                let (Some(address), Some(url)) = (response.get("remoteIPAddress").and_then(Value::as_str), response.get("url").and_then(Value::as_str)) else { return };
-                if domain::is_private_address(address) && !domain::explicitly_allows_host(&rules, url) {
-                    self.allowlist_violation(tab, url, &format!("its document came from the private address {address} (name it exactly in the allowlist to allow it)"));
                 }
             }
             _ => {

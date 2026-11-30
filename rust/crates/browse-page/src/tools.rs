@@ -1169,13 +1169,12 @@ async fn upload_through_file_chooser(
                 if frame.as_str() != resolved.element.frame {
                     bail!("the file chooser opened in a different frame than {name}");
                 }
-                if handle.document.0 != resolved.element.generation {
+                if handle.document != resolved.element.handle.document {
                     bail!("the frame navigated before the file chooser opened");
                 }
                 c.page.track_transient(handle.clone());
                 Ok(crate::page::Element {
                     frame: handle.frame.as_str().to_string(),
-                    generation: handle.document.0,
                     handle,
                 })
             }
@@ -1334,8 +1333,8 @@ impl Sentinel {
     /// None when a private folder or file can't be made or written; the upload then copies instead.
     fn create() -> Option<Sentinel> {
         for _ in 0..4 {
-            let suffix = random_hex(8)?;
-            let nonce = random_hex(32)?;
+            let suffix = browse_core::rand::try_random_hex(8)?;
+            let nonce = browse_core::rand::try_random_hex(32)?;
             let dir = std::env::temp_dir().join(format!("browse-upload-probe-{}-{suffix}", std::process::id()));
             match create_private_dir(&dir) {
                 Ok(()) => {}
@@ -1383,18 +1382,6 @@ fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Hex from the system random source (the same getrandom browse-relay uses); None when it isn't available.
-fn random_hex(bytes: usize) -> Option<String> {
-    let mut buffer = vec![0u8; bytes];
-    getrandom::fill(&mut buffer).ok()?;
-    let digits = b"0123456789abcdef";
-    let mut hex = String::with_capacity(bytes * 2);
-    for byte in buffer {
-        hex.push(digits[(byte >> 4) as usize] as char);
-        hex.push(digits[(byte & 0xf) as usize] as char);
-    }
-    Some(hex)
-}
 
 /// Puts files into a file input as in-memory File objects: browse reads them where it runs and sends the bytes.
 async fn set_files_by_copy(page: &Arc<TabPage>, input: &crate::page::Element, files: &[UploadFile]) -> Result<()> {

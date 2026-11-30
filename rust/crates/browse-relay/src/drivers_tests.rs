@@ -725,7 +725,7 @@ async fn drivers_connect_refuses_bad_and_remote_endpoints() {
 
 /// A relay that looks for Firefox-family apps where `discovery` says.
 async fn harness_with_firefox(discovery: crate::firefox::Discovery) -> super::Harness {
-    let paths = crate::paths::Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", crate::util::random_hex(6))));
+    let paths = crate::paths::Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", browse_core::rand::random_hex(6))));
     let options = crate::serve::ServeOptions { port: Some(0), paths: paths.clone(), version: "0.0.0-test".into(), firefox: Some(discovery), ..crate::serve::ServeOptions::default() };
     let handle = crate::serve::start(options, crate::tools()).await.unwrap();
     super::Harness { handle, paths }

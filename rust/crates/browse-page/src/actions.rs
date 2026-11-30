@@ -176,22 +176,11 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
 
 /// The iframe owners between an element's frame and the page, innermost first, with each frame's offset in its parent.
 async fn to_page(page: &Arc<TabPage>, element: &Element, local: Point) -> Result<(Point, Vec<(Element, Point)>)> {
-    let main = page.main_frame();
-    let mut chain = Vec::new();
-    let mut frame = element.frame.clone();
-    let mut point = local;
-    while frame != main {
-        let owner = page.frame_owner(&frame).await?;
-        let offset = page.call_element(&owner, "frameOffset", vec![], false).await?;
-        let offset = Point { x: offset["x"].as_f64().unwrap_or(0.0), y: offset["y"].as_f64().unwrap_or(0.0) };
-        point = Point { x: point.x + offset.x, y: point.y + offset.y };
-        frame = owner.frame.clone();
-        chain.push((owner, point));
-        if chain.len() > 16 {
-            bail!("iframes nested too deeply");
-        }
-    }
-    Ok((point, chain))
+    let ((x, y), chain) = page.offset_to_page(element, (local.x, local.y)).await?;
+    Ok((
+        Point { x, y },
+        chain.into_iter().map(|(owner, (px, py))| (owner, Point { x: px, y: py })).collect(),
+    ))
 }
 
 async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {

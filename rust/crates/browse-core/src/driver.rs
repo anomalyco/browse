@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::{HandoffResult, TabOptions};
+use crate::TabOptions;
 
 // ---------------------------------------------------------------------------
 // Opaque identifiers
@@ -179,14 +179,6 @@ pub enum BrowserEvent {
     Disconnected,
 }
 
-/// Optional browser-chrome UX available when an extension runs inside the user's visible browser.
-#[async_trait]
-pub trait UserPresence: Send + Sync {
-    async fn handoff(&self, target: &TargetId, message: &str, timeout: Duration) -> anyhow::Result<HandoffResult>;
-    async fn set_group(&self, target: &TargetId, group: Option<&str>) -> anyhow::Result<()>;
-    async fn set_keep_open(&self, target: &TargetId, keep_open: bool) -> anyhow::Result<()>;
-}
-
 /// Browser-level control driver (`cdp+extension`, `cdp+ws`, `bidi+ws`, ...).
 #[async_trait]
 pub trait BrowserDriver: Send + Sync {
@@ -196,9 +188,6 @@ pub trait BrowserDriver: Send + Sync {
     async fn close(&self, target: &TargetId) -> DriverResult<()>;
     /// Attach to `target` and return a ready-to-use `TabDriver` (no separate init step).
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>>;
-    fn presence(&self) -> Option<&dyn UserPresence> {
-        None
-    }
     /// Ends the protocol session and closes the transport, leaving the browser's tabs alone. Idempotent and
     /// infallible: a browser that already went away has nothing left to end.
     async fn shutdown(&self) {}

@@ -28,12 +28,23 @@ pub fn decode_png(bytes: &[u8]) -> DriverResult<Rgba> {
 }
 
 pub fn encode_png(image: &Rgba) -> DriverResult<Vec<u8>> {
+    encode_png_with(image, None)
+}
+
+pub fn encode_png_fast(image: &Rgba) -> DriverResult<Vec<u8>> {
+    encode_png_with(image, Some(png::Compression::Fast))
+}
+
+fn encode_png_with(image: &Rgba, compression: Option<png::Compression>) -> DriverResult<Vec<u8>> {
     let failed = |error: png::EncodingError| DriverError::Protocol(format!("PNG encoding failed: {error}"));
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        if let Some(level) = compression {
+            encoder.set_compression(level);
+        }
         let mut writer = encoder.write_header().map_err(failed)?;
         writer.write_image_data(&image.data).map_err(failed)?;
     }

@@ -133,12 +133,7 @@ pub fn with_extension() -> Vec<String> {
     names
 }
 
-pub fn on_path(name: &str) -> Option<PathBuf> {
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ""] } else { &[""] };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .flat_map(|dir| exts.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
-        .find(|file| file.is_file())
-}
+pub use browse_core::sys::on_path;
 
 fn spawn(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> bool {
     Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()

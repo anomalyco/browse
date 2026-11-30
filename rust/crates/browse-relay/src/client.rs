@@ -1,16 +1,11 @@
-//! Finding and calling the running relay from another process (the MCP proxy, the CLI): where it listens, its
-//! token, a health check, and the tool API. A small HTTP/1.1 client over loopback, so callers need no HTTP stack.
+//! Small loopback HTTP/1.1 client used by the relay's port probe and live integration tests.
 
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use browse_core::{ToolCallRequest, ToolOutput, ToolSpec};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-use crate::paths::Paths;
-use crate::port;
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -83,63 +78,4 @@ pub async fn version(port: u16, timeout: Duration) -> Option<Value> {
     let response = request(port, "GET", "/version", &[], None, timeout).await.ok()?;
     let body = response.json()?;
     (response.status == 200 && crate::protocol::is_browse_version(&body)).then_some(body)
-}
-
-/// Where the running relay is and how to authenticate with it.
-#[derive(Debug, Clone)]
-pub struct Endpoint {
-    pub port: u16,
-    pub token: String,
-    pub instance_id: String,
-    pub version: String,
-}
-
-impl Endpoint {
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
-    }
-}
-
-/// The running relay, proven by its /version (and relay.json when it moved to a fallback port), with this install's
-/// relay token. None when no relay answers.
-pub async fn resolve(paths: &Paths) -> Option<Endpoint> {
-    let configured = port::configured_port();
-    let live = port::read_relay_state(paths, configured).filter(|s| crate::util::process_alive(s.pid));
-    let port = port::env_port().or(live.as_ref().map(|s| s.port)).unwrap_or(crate::protocol::DEFAULT_PORT);
-    let answer = version(port, Duration::from_secs(3)).await?;
-    let instance_id = answer["instanceId"].as_str()?.to_string();
-    if let Some(live) = live.filter(|s| s.port == port)
-        && live.instance_id != instance_id {
-            return None;
-        }
-    Some(Endpoint { port, token: crate::secrets::relay_token(paths).ok()?, instance_id, version: answer["version"].as_str()?.to_string() })
-}
-
-/// Whether a relay answers and accepts this install's token.
-pub async fn health(endpoint: &Endpoint) -> bool {
-    let auth = format!("Bearer {}", endpoint.token);
-    matches!(request(endpoint.port, "GET", "/tools", &[("Authorization", &auth)], None, Duration::from_secs(3)).await, Ok(r) if r.status == 200)
-}
-
-pub async fn list_tools(endpoint: &Endpoint) -> anyhow::Result<Vec<ToolSpec>> {
-    let auth = format!("Bearer {}", endpoint.token);
-    let response = request(endpoint.port, "GET", "/tools", &[("Authorization", &auth)], None, Duration::from_secs(10)).await?;
-    if response.status != 200 {
-        bail!("the relay answered {} for /tools: {}", response.status, String::from_utf8_lossy(&response.body));
-    }
-    Ok(serde_json::from_slice(&response.body)?)
-}
-
-/// Calls a tool. Long calls (handoffs wait for the user) get no deadline.
-pub async fn call_tool(endpoint: &Endpoint, name: &str, arguments: Value) -> anyhow::Result<ToolOutput> {
-    let auth = format!("Bearer {}", endpoint.token);
-    let pid = std::process::id().to_string();
-    let body = serde_json::to_vec(&ToolCallRequest { name: name.into(), arguments })?;
-    let headers = [("Authorization", auth.as_str()), ("OpenCode-Browser-Client-Pid", pid.as_str())];
-    let response = request(endpoint.port, "POST", "/tools/call", &headers, Some(&body), Duration::from_secs(24 * 3600)).await?;
-    if response.status != 200 {
-        let message = response.json().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| String::from_utf8_lossy(&response.body).into());
-        bail!("{message}");
-    }
-    Ok(serde_json::from_slice(&response.body)?)
 }

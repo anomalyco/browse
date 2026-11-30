@@ -109,7 +109,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), crate::util::random_hex(6)));
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), browse_core::rand::random_hex(6)));
     let result = (|| {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);

@@ -5,8 +5,6 @@ use tokio::sync::Mutex;
 
 use crate::{console, network, recording};
 
-const KEY: &str = "browse-capture";
-
 /// Everything browse-capture keeps for one tab. Dropping it (the tab is long gone) stops its background tasks.
 #[derive(Default)]
 pub(crate) struct CaptureState {
@@ -17,7 +15,7 @@ pub(crate) struct CaptureState {
 
 /// browse-capture's state of the tab.
 pub(crate) async fn get(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Arc<CaptureState>> {
-    Ok(ctx.state(tab).await?.get_or_insert(KEY, || Arc::new(CaptureState::default())).await)
+    Ok(ctx.state(tab).await?.get_or_insert(|| Arc::new(CaptureState::default())).await)
 }
 
 /// Aborts a background task when dropped, so a tab's state that goes away takes its captures with it.

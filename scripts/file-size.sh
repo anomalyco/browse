@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Checks TypeScript file sizes across tracked sources and tests.
+# Checks TypeScript and Rust file sizes across tracked sources and tests.
 #   warn  > 800 non-test lines
 #   error > 1500 non-test lines unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
 #   error > 1000 lines in a test file unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
+# Rust source files exclude top-level #[cfg(test)] blocks from their non-test line count.
 # Ceilings in scripts/file-size-exceptions.txt only go down.
 # Usage: scripts/file-size.sh [--warn-only] [--update-exceptions [--allow-raise]]
 set -euo pipefail
@@ -15,10 +16,10 @@ const SOFT = 800
 const HARD = 1500
 const TESTCAP = 1000
 const EXC = "scripts/file-size-exceptions.txt"
-const SOURCE = /\.(tsx?)$/
+const SOURCE = /\.(tsx?|rs)$/
 const SKIPPED =
-  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.tsx?$/
-const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.tsx?$/
+  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.(tsx?|rs)$/
+const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.tsx?$|_tests\.rs$|(^|\/)tests\.rs$|(^|\/)testing\.rs$/
 
 const args = process.argv.slice(2)
 const warnOnly = args.includes("--warn-only")
@@ -31,11 +32,88 @@ for (const arg of args) {
   }
 }
 
-function countLines(file) {
+/** Counts braces in one Rust line outside comments, strings and char literals. */
+function braceDelta(line, state) {
+  let opens = 0
+  let closes = 0
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    const next = line[i + 1]
+    if (state.blockComment > 0) {
+      if (ch === "/" && next === "*") { state.blockComment++; i++ }
+      else if (ch === "*" && next === "/") { state.blockComment--; i++ }
+      continue
+    }
+    if (state.rawHashes !== null) {
+      if (ch === '"') {
+        let hashes = 0
+        while (hashes < state.rawHashes && line[i + 1 + hashes] === "#") hashes++
+        if (hashes === state.rawHashes) {
+          i += hashes
+          state.rawHashes = null
+        }
+      }
+      continue
+    }
+    if (state.inString) {
+      if (ch === "\\") i++
+      else if (ch === '"') state.inString = false
+      continue
+    }
+    if (ch === "/" && next === "/") break
+    if (ch === "/" && next === "*") { state.blockComment++; i++; continue }
+    if (ch === "r" || (ch === "b" && next === "r")) {
+      let j = ch === "b" ? i + 2 : i + 1
+      let hashes = 0
+      while (line[j] === "#") { hashes++; j++ }
+      if (line[j] === '"') {
+        state.rawHashes = hashes
+        i = j
+        continue
+      }
+    }
+    if (ch === '"') { state.inString = true; continue }
+    if (ch === "'" && i + 2 < line.length) {
+      if (line[i + 1] === "\\" && line[i + 3] === "'") { i += 3; continue }
+      if (line[i + 1] !== "'" && line[i + 2] === "'") { i += 2; continue }
+    }
+    if (ch === "{") opens++
+    else if (ch === "}") closes++
+  }
+  return { opens, closes }
+}
+
+function countLines(file, isTest) {
   const content = fs.readFileSync(file, "utf8")
   if (content.length === 0) return 0
-  const parts = content.split("\n")
-  return content.endsWith("\n") ? parts.length - 1 : parts.length
+  const lines = content.split("\n")
+  if (content.endsWith("\n")) lines.pop()
+  if (isTest || !file.endsWith(".rs")) return lines.length
+
+  let count = 0
+  let inTest = false
+  let sawBrace = false
+  let depth = 0
+  const lex = { blockComment: 0, inString: false, rawHashes: null }
+  for (const line of lines) {
+    if (!inTest && lex.blockComment === 0 && !lex.inString && lex.rawHashes === null && /^#\[cfg\(test\)\]/.test(line)) {
+      inTest = true
+      sawBrace = false
+      depth = 0
+      continue
+    }
+    const { opens, closes } = braceDelta(line, lex)
+    if (inTest) {
+      if (opens > 0) sawBrace = true
+      depth += opens - closes
+      if ((sawBrace && depth <= 0) || (!sawBrace && /;\s*(\/\/.*)?$/.test(line))) {
+        inTest = false
+      }
+      continue
+    }
+    count++
+  }
+  return count
 }
 
 function loadExceptions() {
@@ -54,11 +132,14 @@ const tracked = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
   .split("\0")
   .filter((file) => file && SOURCE.test(file) && !SKIPPED.test(file) && fs.existsSync(file))
 
-const measured = tracked.map((file) => ({
-  file,
-  lines: countLines(file),
-  isTest: TEST.test(file),
-}))
+const measured = tracked.map((file) => {
+  const isTest = TEST.test(file)
+  return {
+    file,
+    lines: countLines(file, isTest),
+    isTest,
+  }
+})
 
 const exceptions = loadExceptions()
 

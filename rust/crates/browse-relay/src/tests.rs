@@ -21,7 +21,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::pairing;
 use crate::paths::Paths;
 use crate::serve::{RelayHandle, ServeOptions, start};
-use crate::util::{b64url, from_b64url, random_bytes};
+use browse_core::rand::{b64url, from_b64url, random_bytes};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -41,7 +41,7 @@ impl Drop for Harness {
 }
 
 async fn harness() -> Harness {
-    harness_at(Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", crate::util::random_hex(6))))).await
+    harness_at(Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", browse_core::rand::random_hex(6))))).await
 }
 
 async fn harness_at(paths: Paths) -> Harness {
@@ -719,7 +719,7 @@ async fn agents_in_parallel_never_touch_each_others_tabs() {
 #[test]
 #[should_panic(expected = "already held")]
 fn retaking_the_state_lock_panics_instead_of_deadlocking() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", browse_core::rand::random_hex(6))));
     let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
         paths,
         configured_port: 0,
@@ -741,7 +741,7 @@ fn retaking_the_state_lock_panics_instead_of_deadlocking() {
 
 #[test]
 fn the_state_lock_can_be_taken_again_once_released() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", browse_core::rand::random_hex(6))));
     let config = |paths: Paths| crate::relay::RelayConfig {
         paths,
         configured_port: 0,
@@ -769,7 +769,7 @@ fn the_state_lock_can_be_taken_again_once_released() {
 
 #[test]
 fn an_address_never_replaces_a_known_browser_name() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-names-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-names-{}", browse_core::rand::random_hex(6))));
     let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
         paths: paths.clone(),
         configured_port: 0,
@@ -905,7 +905,7 @@ async fn an_announced_body_over_the_limit_is_refused_unread() {
 
 #[tokio::test]
 async fn version_reports_every_relay_as_managed() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", browse_core::rand::random_hex(6))));
     let options = ServeOptions { port: Some(0), paths: paths.clone(), ..ServeOptions::default() };
     let handle = start(options, crate::tools()).await.unwrap();
     let (_, version) = http(handle.port(), "GET", "/version", None, None).await;
@@ -941,7 +941,7 @@ async fn a_playwriter_relay_on_a_candidate_port_is_skipped() {
         }
     });
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-playwriter-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-playwriter-{}", browse_core::rand::random_hex(6))));
     let host = std::net::IpAddr::from([127, 0, 0, 1]);
     assert_eq!(crate::port::probe(held, Duration::from_secs(2)).await, crate::port::PortOwner::Other);
     let chosen = crate::port::choose_port(&paths, held, false, host, Some(vec![held, free])).await.unwrap();
@@ -953,7 +953,7 @@ async fn a_playwriter_relay_on_a_candidate_port_is_skipped() {
 /// outliving the aborted persister) must not recreate the registry after relay.json goes.
 #[test]
 fn a_persist_queued_after_the_final_one_does_nothing() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-final-persist-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-final-persist-{}", browse_core::rand::random_hex(6))));
     let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
         paths: paths.clone(),
         configured_port: 0,
@@ -1441,7 +1441,7 @@ async fn page_close_closes_an_agent_tab_and_refuses_child_sessions() {
 /// Agent tabs, with their ids, options and group, survive a relay restart; the old session catalog is removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_tabs_survive_a_relay_restart() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-restart-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-restart-{}", browse_core::rand::random_hex(6))));
     let first = harness_at(paths.clone()).await;
     let socket = pair_with_token(first.handle.port(), &paths, "profile-restart").await;
     let (_seen, events) = fake_extension(socket, 150);
@@ -1596,7 +1596,7 @@ async fn a_lost_tab_is_reported_instead_of_replaced_by_a_blank_one() {
 }
 
 fn rss_mb() -> f64 {
-    crate::util::release_memory();
+    crate::host::release_memory();
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     status.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|kb| kb.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0
 }
@@ -1943,7 +1943,7 @@ async fn a_numeric_tab_id_sent_as_a_string_is_the_tab() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chosen_id_survives_a_relay_restart() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-stable-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-stable-{}", browse_core::rand::random_hex(6))));
     let first = harness_at(paths.clone()).await;
     let socket = pair_with_token(first.handle.port(), &paths, "profile-stable").await;
     let (_seen, events) = fake_extension(socket, 300);
@@ -1977,7 +1977,7 @@ async fn a_chosen_id_survives_a_relay_restart() {
 
 #[tokio::test]
 async fn a_lent_tab_survives_a_relay_restart() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lent-stable-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lent-stable-{}", browse_core::rand::random_hex(6))));
     let first = harness_at(paths.clone()).await;
     let socket = pair_with_token(first.handle.port(), &paths, "profile-lent-stable").await;
     let (_seen, events) = fake_extension(socket, 700);
@@ -2454,7 +2454,7 @@ async fn only_a_local_unnamed_chrome_hello_is_looked_up() {
         })
         .unwrap()
     };
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-brand-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-brand-{}", browse_core::rand::random_hex(6))));
     let relay = relay_with(&paths, Arc::new(|| vec!["Helium".to_string()]));
     let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
     let remote: std::net::SocketAddr = "192.0.2.1:1".parse().unwrap();

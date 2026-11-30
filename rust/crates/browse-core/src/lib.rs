@@ -4,7 +4,13 @@
 //! of them; and the binary wires everything together.
 
 pub mod driver;
+pub mod files;
 pub mod image;
+pub mod rand;
+pub mod sys;
+#[cfg(feature = "testing")]
+pub mod testing;
+pub mod time;
 
 pub use driver::{
     Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent,
@@ -14,12 +20,31 @@ pub use driver::{
     NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,
     RequestId,
     ResponseHead, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription,
-    TabDriver, TabPolicy, TargetId, UserPresence, Viewport, ViewportOverride, World,
+    TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, World,
 };
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// A tool's failure the agent can act on, returned as a tool error result instead of a transport error.
+#[derive(Debug)]
+pub struct UserError(pub String);
+
+impl std::fmt::Display for UserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UserError {}
+
+#[macro_export]
+macro_rules! bail_user {
+    ($($arg:tt)*) => {
+        return Err(::anyhow::Error::new($crate::UserError(format!($($arg)*))))
+    };
+}
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -154,6 +179,24 @@ pub struct TabInfo {
     pub options: TabOptions,
 }
 
+impl TabInfo {
+    /// A minimal `TabInfo` for tests and synthetic single-tab fixtures.
+    pub fn simple(tab: TabId) -> Self {
+        Self {
+            tab,
+            url: String::new(),
+            title: String::new(),
+            lent: false,
+            chosen: None,
+            opener: None,
+            last_used: None,
+            busy: false,
+            handoff: None,
+            options: TabOptions::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffInfo {
     pub message: String,
@@ -266,22 +309,19 @@ pub trait Browser: Send + Sync {
     }
 }
 
-/// Per-tab state tools keep between calls (snapshot refs, network capture, ...), keyed by a crate-chosen string.
+/// Per-tab state tools keep between calls (snapshot refs, network capture, execute state, ...), keyed by type.
 #[derive(Default)]
-pub struct TabState(Mutex<HashMap<String, Box<dyn Any + Send>>>);
+pub struct TabState(Mutex<HashMap<TypeId, Box<dyn Any + Send>>>);
 
 impl TabState {
-    pub fn inner(&self) -> &Mutex<HashMap<String, Box<dyn Any + Send>>> {
-        &self.0
-    }
-
-    pub async fn get_or_insert<T: Clone + Send + 'static>(&self, key: &str, make: impl FnOnce() -> T) -> T {
+    pub async fn get_or_insert<T: Clone + Send + 'static>(&self, make: impl FnOnce() -> T) -> T {
         let mut map = self.0.lock().await;
-        if let Some(value) = map.get(key).and_then(|v| v.downcast_ref::<T>()) {
+        let key = TypeId::of::<T>();
+        if let Some(value) = map.get(&key).and_then(|v| v.downcast_ref::<T>()) {
             return value.clone();
         }
         let value = make();
-        map.insert(key.to_string(), Box::new(value.clone()));
+        map.insert(key, Box::new(value.clone()));
         value
     }
 }

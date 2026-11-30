@@ -8,7 +8,7 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     pub(crate) fn new(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("browse-firefox-{name}-{}", crate::util::random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("browse-firefox-{name}-{}", browse_core::rand::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(std::fs::canonicalize(&dir).unwrap())
     }

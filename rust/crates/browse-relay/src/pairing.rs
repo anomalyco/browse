@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::paths::{self, Paths};
-use crate::util::{b64url, from_b64url, now_ms, random_bytes};
+use browse_core::rand::{b64url, from_b64url, random_bytes};
+use browse_core::time::now_ms;
 
 pub const CONTEXT: &str = "opencode-browser-pairing-v3";
 const LEGACY_CONTEXT: &str = "opencode-browser-pairing-v2";
@@ -322,7 +323,7 @@ mod tests {
     use super::*;
 
     fn temp_paths() -> Paths {
-        Paths::rooted(std::env::temp_dir().join(format!("browse-relay-pairing-{}", crate::util::random_hex(6))))
+        Paths::rooted(std::env::temp_dir().join(format!("browse-relay-pairing-{}", browse_core::rand::random_hex(6))))
     }
 
     #[test]

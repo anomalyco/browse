@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent};
-use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState, ToolContext, ToolOutput};
+use browse_core::{TabDriver, TabState, ToolContext, ToolOutput};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -264,57 +264,7 @@ impl Cdp for TabCdp {
     }
 }
 
-/// One Chromium tab as the browser: tab 1.
-pub struct FakeBrowser {
-    pub tab: Arc<TabCdp>,
-    pub driver: Arc<dyn TabDriver>,
-    pub human: bool,
-    pub read_only: bool,
-    pub connected_locally: bool,
-    pub state: Arc<TabState>,
-}
 
-#[async_trait]
-impl Browser for FakeBrowser {
-    async fn open_tab(&self, _url: Option<&str>, _options: &TabOptions) -> anyhow::Result<TabInfo> {
-        anyhow::bail!("not in tests")
-    }
-    async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
-        Ok(vec![TabInfo {
-            tab: 1,
-            url: String::new(),
-            title: String::new(),
-            lent: false,
-            opener: None,
-            chosen: None,
-            last_used: None,
-            busy: false,
-            handoff: None,
-            options: TabOptions { read_only: self.read_only, ..TabOptions::default() },
-        }])
-    }
-    async fn close_tab(&self, _tab: TabId) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn tab_driver(&self, _tab: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
-        Ok(self.driver.clone())
-    }
-    async fn state(&self, _tab: TabId) -> anyhow::Result<Arc<TabState>> {
-        Ok(self.state.clone())
-    }
-    async fn handoff(&self, _tab: TabId, _message: &str) -> anyhow::Result<HandoffResult> {
-        anyhow::bail!("not in tests")
-    }
-    async fn human_input(&self, _tab: TabId) -> bool {
-        self.human
-    }
-    async fn connected_locally(&self, _tab: TabId) -> bool {
-        self.connected_locally
-    }
-    async fn read_only(&self, _tab: TabId) -> bool {
-        self.read_only
-    }
-}
 
 pub struct Harness {
     pub chrome: Chrome,
@@ -352,7 +302,12 @@ impl Harness {
         let files = TempDir::new("files");
         let state = Arc::new(TabState::default());
         let driver: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(tab.clone());
-        let ctx = ToolContext { browser: Arc::new(FakeBrowser { tab: tab.clone(), driver, human, read_only, connected_locally, state: state.clone() }), file_roots: vec![files.0.clone()] };
+        let browser = browse_core::testing::SingleTabBrowser::new(driver)
+            .with_human(human)
+            .with_read_only(read_only)
+            .with_connected_locally(connected_locally)
+            .with_state(state.clone());
+        let ctx = ToolContext { browser: Arc::new(browser), file_roots: vec![files.0.clone()] };
         let server = Server::start().await;
         Some(Harness { chrome, tab, ctx, tools: browse_page::tools(), state, server, files })
     }

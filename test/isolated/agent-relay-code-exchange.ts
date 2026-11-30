@@ -18,7 +18,7 @@ import {
 } from "../../cli/src/relay/browser-pairing.ts"
 // Its globals (paths.ts reads one), for this project's typecheck.
 import type {} from "../../cli/src/version.ts"
-import { checkoutReloadPrefix, unpackedExtensionId } from "../../cli/src/protocol.ts"
+import { checkoutReloadPrefix, unpackedExtensionId } from "../../src/agent-relay/protocol.ts"
 import { installChrome, settle } from "../chrome-stub"
 
 // The extension's side of pairing (agent-relay.ts, pairing.ts) against a scripted relay built from the relay's own

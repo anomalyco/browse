@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Checks folder shape for tracked TypeScript sources.
-#   prefix family  x.ts or x/ plus 2+ x-*.ts siblings, or 3+ x-*.ts alone: error, "move into x/"
+# Checks folder shape for tracked TypeScript and Rust sources.
+#   prefix family  x.ts/x.rs or x/ plus 2+ x-*.ts/x_*.rs siblings, or 3+ alone: error, "move into x/"
 #   folder breadth > 40 non-test source files in one folder: warn; > 60: error
-# Test files (test/, cli/test/, *.test.ts, *.spec.ts), generated and vendored files are excluded.
+# Test files (test/, tests/, *.test.ts, *.spec.ts, *_tests.rs, tests.rs, testing.rs), generated and vendored files are excluded.
 # Existing violations are listed in scripts/folder-shape-exceptions.txt ("<key> [ceiling]", where key is
 # "<dir>/<prefix>-*" or "<dir>/"); ceilings only go down.
 # Usage: scripts/folder-shape.sh [--warn-only] [--update-exceptions [--allow-raise]]
@@ -16,10 +16,10 @@ import path from "node:path"
 const WARN = 40
 const HARD = 60
 const EXC = "scripts/folder-shape-exceptions.txt"
-const SOURCE = /\.(tsx?)$/
+const SOURCE = /\.(tsx?|rs)$/
 const SKIPPED =
-  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.tsx?$/
-const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.tsx?$/
+  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.(tsx?|rs)$/
+const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.tsx?$|_tests\.rs$|(^|\/)tests\.rs$|(^|\/)testing\.rs$/
 
 const args = process.argv.slice(2)
 const warnOnly = args.includes("--warn-only")
@@ -59,7 +59,7 @@ for (const [folder, paths] of byFolder.entries()) {
   if (paths.length > WARN) {
     found.set(`${folder}/`, { count: paths.length, hint: "group into capability subfolders" })
   }
-  const stems = paths.map((file) => path.posix.basename(file).replace(/\.tsx?$/, ""))
+  const stems = paths.map((file) => path.posix.basename(file).replace(/\.(tsx?|rs)$/, ""))
   const members = new Map()
   for (const stem of stems) {
     const at = stem.search(/[_-]/)

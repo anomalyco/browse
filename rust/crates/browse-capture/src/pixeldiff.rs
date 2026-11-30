@@ -3,14 +3,10 @@
 
 use crate::bail_user;
 
+pub use browse_core::image::Rgba;
+
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
-
-pub struct Rgba {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<u8>,
-}
 
 pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Rgba> {
     if bytes.len() > MAX_IMAGE_BYTES || bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
@@ -21,37 +17,15 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Rgba> {
     if width == 0 || height == 0 || width as u64 * height as u64 > MAX_IMAGE_PIXELS {
         bail_user!("the image exceeds the 16 megapixel limit");
     }
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info()?;
-    let mut buffer = vec![0; reader.output_buffer_size().ok_or_else(|| anyhow::anyhow!("PNG too large"))?];
-    let info = reader.next_frame(&mut buffer)?;
-    buffer.truncate(info.buffer_size());
-    let pixels = (info.width * info.height) as usize;
-    let data = match info.color_type {
-        png::ColorType::Rgba => buffer,
-        png::ColorType::Rgb => buffer.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => buffer.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        png::ColorType::Grayscale => buffer.iter().flat_map(|g| [*g, *g, *g, 255]).collect(),
-        png::ColorType::Indexed => bail_user!("unsupported PNG color type"),
-    };
-    if data.len() != pixels * 4 {
+    let image = browse_core::image::decode_png(bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
+    if image.data.len() != (image.width * image.height) as usize * 4 {
         bail_user!("the PNG could not be decoded");
     }
-    Ok(Rgba { width: info.width, height: info.height, data })
+    Ok(image)
 }
 
 pub fn encode_png(image: &Rgba) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&image.data)?;
-    }
-    Ok(out)
+    browse_core::image::encode_png_fast(image).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 fn blend(color: f64, alpha: f64) -> f64 {

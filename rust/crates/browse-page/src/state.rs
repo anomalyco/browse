@@ -9,8 +9,6 @@ use browse_core::{TabId, ToolContext};
 use crate::page::TabPage;
 use crate::snapshot::RenderedEntry;
 
-const STATE_KEY: &str = "browse-page";
-
 /// Where a snapshot ref lives.
 #[derive(Debug, Clone)]
 pub struct RefTarget {
@@ -53,14 +51,6 @@ pub struct RefRegistry {
 }
 
 impl RefRegistry {
-    pub fn invalidate(&mut self) {
-        self.selectors.clear();
-        self.tab = None;
-        self.document = None;
-        self.latest = None;
-        self.baseline = None;
-    }
-
     pub fn frame_key(&mut self, frame: &str) -> String {
         if let Some(key) = self.frame_keys.get(frame) {
             return key.clone();
@@ -87,7 +77,7 @@ pub struct PageTab {
 pub async fn tab(ctx: &ToolContext, tab: TabId) -> Result<Arc<PageTab>> {
     let state = ctx.state(tab).await?;
     Ok(state
-        .get_or_insert(STATE_KEY, || {
+        .get_or_insert(|| {
             Arc::new(PageTab { tab, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) })
         })
         .await)

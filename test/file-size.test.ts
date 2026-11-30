@@ -105,4 +105,31 @@ describe("repository file-size and folder-shape checks", () => {
     expect(broad.status).toBe(1)
     expect(broad.stdout).toContain("ERROR  src/ (group into capability subfolders)")
   })
+
+  test("checks Rust files and excludes top-level #[cfg(test)] blocks from non-test line counts", () => {
+    const repo = createTempGitRepo()
+    const rustFile = path.join(repo, "rust/crates/demo/src/lib.rs")
+    fs.mkdirSync(path.dirname(rustFile), { recursive: true })
+    const nonTest = "pub fn f() -> u32 { 1 }\n".repeat(700)
+    const testTail = `#[cfg(test)]\nmod tests {\n${'    const S: &str = "unbalanced {";\n'.repeat(900)}}\n`
+    fs.writeFileSync(rustFile, nonTest + testTail)
+    spawnSync("git", ["add", "rust/crates/demo/src/lib.rs"], { cwd: repo })
+
+    const ok = runScript(path.join(repo, "scripts", "file-size.sh"), repo)
+    expect(ok.status, ok.stdout).toBe(0)
+    expect(ok.stdout).not.toContain("rust/crates/demo/src/lib.rs")
+
+    // Growing non-test lines past 1500 fails, and anchored Rust prefix families fail folder-shape.
+    writeTrackedLines(repo, "rust/crates/demo/src/big.rs", 1505)
+    const big = runScript(path.join(repo, "scripts", "file-size.sh"), repo)
+    expect(big.status).toBe(1)
+    expect(big.stdout).toContain("ERROR  rust/crates/demo/src/big.rs (limit 1500)")
+
+    writeTrackedLines(repo, "rust/crates/demo/src/foo.rs", 5)
+    writeTrackedLines(repo, "rust/crates/demo/src/foo_a.rs", 5)
+    writeTrackedLines(repo, "rust/crates/demo/src/foo_b.rs", 5)
+    const shape = runScript(path.join(repo, "scripts", "folder-shape.sh"), repo)
+    expect(shape.status).toBe(1)
+    expect(shape.stdout).toContain("ERROR  rust/crates/demo/src/foo-* (move into foo/)")
+  })
 })

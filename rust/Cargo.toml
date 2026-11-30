@@ -15,7 +15,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
 browse-core = { path = "crates/browse-core" }
 browse-cdp = { path = "crates/browse-cdp" }
 browse-bidi = { path = "crates/browse-bidi" }
