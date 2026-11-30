@@ -148,6 +148,24 @@ fn place(params: &mut Value, new_window: bool, beside: Option<i64>, follow: Vec<
     }
 }
 
+/// Clears a tab's `closing` mark unless its close went through: on an error, and when a caller's own timeout
+/// drops the close before it finishes.
+struct Closing<'a> {
+    relay: &'a Relay,
+    tab: i64,
+    done: bool,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(entry) = self.relay.st().tabs.get_mut(&self.tab)
+        {
+            entry.closing = false;
+        }
+    }
+}
+
 impl Relay {
     /// Attaches the debugger (unless it already is), sets the tab up and publishes it.
     pub async fn setup_tab(self: &Arc<Self>, attach: Attach) -> anyhow::Result<i64> {
@@ -542,47 +560,30 @@ impl Relay {
             entry.closing = true;
             (entry.owner, entry.backend.clone(), entry.target_id.clone())
         };
+        let mut closing = Closing { relay: self, tab, done: false };
         if let crate::relay::Backend::Direct(entry) = backend {
             let target = browse_core::TargetId::from(target_id);
             let closed = tokio::time::timeout(Duration::from_secs(10), entry.driver.close(&target)).await;
             match closed {
                 Ok(Ok(())) | Ok(Err(browse_core::DriverError::Closed(_) | browse_core::DriverError::Stale)) => {}
-                Ok(Err(error)) => {
-                    if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                        entry.closing = false;
-                    }
-                    bail!("Couldn't close tab {tab}: {error}");
-                }
-                Err(_) => {
-                    if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                        entry.closing = false;
-                    }
-                    bail!("The browser didn't close tab {tab} within 10 s");
-                }
+                Ok(Err(error)) => bail!("Couldn't close tab {tab}: {error}"),
+                Err(_) => bail!("The browser didn't close tab {tab} within 10 s"),
             }
+            closing.done = true;
             self.remove_tab(tab, Release { gone: true, ..Release::default() }, reason);
             return Ok("closed");
         }
-        let failed = |relay: &Self| {
-            if let Some(entry) = relay.st().tabs.get_mut(&tab) {
-                entry.closing = false;
-            }
-        };
         if owner == Owner::User {
-            if let Err(error) = self.detach_tab(tab, "released").await {
-                failed(self);
-                return Err(error);
-            }
+            self.detach_tab(tab, "released").await?;
+            closing.done = true;
             return Ok("released");
         }
         match self.ext_tab(tab, "tabs.remove", json!({})).await {
             Ok(_) => {}
             Err(RpcError::Remote(message)) if crate::relay::missing_tab(&message) => {}
-            Err(error) => {
-                failed(self);
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         }
+        closing.done = true;
         self.remove_tab(tab, Release { gone: true, ..Release::default() }, reason);
         Ok("closed")
     }
