@@ -6,6 +6,6 @@ browse controls the user's real browser (Chrome-family through the browse extens
 - Use the most specific tool: `navigate` for URLs, `press` for keys, `scroll`, `wait_for`. Use `eval` only when nothing else fits.
 - Verify each step with a fresh `snapshot`, `screenshot` or `eval`. A click that returned is not proof.
 - In code mode, run navigate, snapshot, act and snapshot in one script.
-- Logins, 2FA, passkeys, captchas and payment confirmations are for the user: call `handoff` with the `tab` and what to do, and wait. Never solve a captcha. Never retry a blocked site in a loop.
+- Logins, 2FA, passkeys and payment confirmations are for the user: call `handoff` with the `tab` and what to do, and wait. Try solving a captcha first; hand it off if it doesn't clear. Never retry a blocked site in a loop.
 - When finished, close the tabs you opened: `tabs` with action `close` and the `tab`, or a `group`.
 - If no browser is connected, `status` explains why in `nextStep`. Tell the user and wait.
