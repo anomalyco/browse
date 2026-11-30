@@ -256,3 +256,29 @@ async fn pdf_refuses_while_its_lab_is_off_and_saves_when_on() {
     assert_eq!(cdp.calls("Page.printToPDF")[0].0["paperWidth"], 8.5);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A request that finished while its extra info was still due is reported as finished when the tab closes.
+#[tokio::test]
+async fn a_finished_request_stays_finished_when_the_tab_closes_during_its_grace() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    let network = tool("network");
+    assert!(!call(&ctx, network.as_ref(), json!({ "action": "start", "bodies": false })).await.0);
+    cdp.emit(
+        "Network.requestWillBeSent",
+        json!({ "requestId": "1", "type": "Fetch", "request": { "url": "http://a/api", "method": "GET", "headers": {} } }),
+        None,
+    );
+    let api = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "application/json" } });
+    cdp.emit("Network.responseReceived", json!({ "requestId": "1", "hasExtraInfo": true, "response": api }), None);
+    cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+    settle().await;
+    cdp.close();
+    settle().await;
+    let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+    assert!(!error, "{stopped}");
+    assert!(stopped["endedBecause"].is_string(), "{stopped}");
+    let exchange = &stopped["exchanges"][0];
+    assert_eq!(exchange["response"]["status"], json!(200), "{stopped}");
+    assert!(exchange.get("failure").is_none(), "{stopped}");
+}
