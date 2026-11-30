@@ -609,6 +609,28 @@ async fn fill_uploads_keys_scroll_and_waits() {
     assert_eq!(h.ok("eval", json!({ "expression": fetch })).await, "\"online\"");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actions_scroll_only_when_the_element_is_out_of_view() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/scroll",
+        r#"<!doctype html><div style="height:400px"></div><button id="near" onclick="this.textContent = 'clicked'">Near</button>
+<div id="box" style="height:100px; overflow:auto"><div style="height:500px"></div><button id="inner" onclick="this.textContent = 'clicked'">Inner</button></div>
+<div style="height:3000px"></div>"#,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    h.ok("eval", json!({ "expression": "window.scrollTo(0, 300)" })).await;
+    h.ok("click", json!({ "selector": "#near" })).await;
+    h.ok("hover", json!({ "selector": "#near" })).await;
+    let after = h.ok("eval", json!({ "expression": "[scrollY, document.getElementById('near').textContent]" })).await;
+    assert_eq!(after, "[300,\"clicked\"]", "a visible element stays where it is");
+
+    // Clipped by its scroll container, even with the container on screen: still scrolled to.
+    h.ok("click", json!({ "selector": "#inner" })).await;
+    let inner = h.ok("eval", json!({ "expression": "[document.getElementById('box').scrollTop > 0, document.getElementById('inner').textContent]" })).await;
+    assert_eq!(inner, "[true,\"clicked\"]");
+}
+
 /// The session and value of every `Page.setInterceptFileChooserDialog`, in order.
 fn chooser_calls(calls: &[(String, String, Value)]) -> Vec<(String, bool)> {
     calls
