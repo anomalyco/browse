@@ -161,6 +161,12 @@ fn rule_matches(rule: &OriginRule, url: &Url, host: &str, https_only_without_sch
     if rule.wildcard { host == rule.host || host.ends_with(&format!(".{}", rule.host)) } else { host == rule.host }
 }
 
+pub fn explicitly_allows_host(rules: &[OriginRule], raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else { return false };
+    let host = unbracket(url.host_str().unwrap_or("")).to_lowercase();
+    rules.iter().any(|rule| !rule.wildcard && rule_matches(rule, &url, &host, false))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UrlDecision {
     Allowed { host: Option<String>, explicit: bool },

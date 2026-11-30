@@ -111,8 +111,8 @@ describe("repository file-size and folder-shape checks", () => {
     const rustFile = path.join(repo, "rust/crates/demo/src/lib.rs")
     fs.mkdirSync(path.dirname(rustFile), { recursive: true })
     const nonTest = "pub fn f() -> u32 { 1 }\n".repeat(700)
-    const testTail = `#[cfg(test)]\nmod tests {\n${'    const S: &str = "unbalanced {";\n'.repeat(900)}}\n`
-    fs.writeFileSync(rustFile, nonTest + testTail)
+    const testTail = `#[cfg(test)] mod tests {\n    const C: char = '\\u{7b}';\n${'    const S: &str = "unbalanced {";\n'.repeat(900)}}\n`
+    fs.writeFileSync(rustFile, "#[cfg(test)] mod unit;\n" + nonTest + testTail)
     spawnSync("git", ["add", "rust/crates/demo/src/lib.rs"], { cwd: repo })
 
     const ok = runScript(path.join(repo, "scripts", "file-size.sh"), repo)

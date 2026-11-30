@@ -9,10 +9,6 @@ pub(super) fn shared(meta: &Metadata) -> bool {
     meta.uid() != uid() || meta.mode() & 0o022 != 0
 }
 
-pub(super) fn is_owned_private(meta: &Metadata) -> bool {
-    meta.uid() == uid() && meta.mode() & 0o022 == 0
-}
-
 pub(super) fn is_private_dir_mode(meta: &Metadata) -> bool {
     meta.mode() & 0o777 == 0o700 && !shared(meta)
 }
@@ -33,7 +29,8 @@ pub(super) fn check_root_sticky(root: &Path, operation: &str) -> anyhow::Result<
     Ok(())
 }
 
-pub(super) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+/// Creates a directory readable/writable only by this user (0700 on Unix).
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
@@ -46,10 +43,6 @@ pub(super) fn open_options(write: bool) -> OpenOptions {
     }
     options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     options
-}
-
-pub(super) fn set_file_private(file: &File) -> std::io::Result<()> {
-    file.set_permissions(Permissions::from_mode(0o600))
 }
 
 pub(super) fn pin_private_directory(directory: &Path, error_message: impl Fn() -> String) -> anyhow::Result<()> {
@@ -75,21 +68,25 @@ pub(super) fn pin_private_directory(directory: &Path, error_message: impl Fn() -
     Ok(())
 }
 
-pub(super) fn check_open_identity(
-    file: &File,
-    opened: &Metadata,
-    current: &Metadata,
-    operation: &str,
-) -> anyhow::Result<Option<PathBuf>> {
+/// Checks an open file against `path` (same inode/dev, regular single-link file owned by this user), tightening it
+/// to 0600 when `chmod_private` is set or verifying it isn't group/world-writable otherwise. Returns `/proc/self/fd`
+/// on Linux for an additional real-path check.
+pub(super) fn verify_open(file: &File, path: &Path, chmod_private: bool, operation: &str) -> anyhow::Result<Option<PathBuf>> {
+    let opened = file.metadata()?;
+    let current = std::fs::symlink_metadata(path)?;
     if !opened.is_file()
         || opened.nlink() != 1
-        || opened.mode() & 0o022 != 0
+        || (!chmod_private && opened.mode() & 0o022 != 0)
         || current.file_type().is_symlink()
         || opened.ino() != current.ino()
         || opened.dev() != current.dev()
         || opened.uid() != uid()
     {
         bail_user!("{operation}: file changed while opening it");
+    }
+    if chmod_private {
+        // Default ACLs or an external writer (ffmpeg) can leave a wider mode; tighten through the verified fd.
+        file.set_permissions(Permissions::from_mode(0o600))?;
     }
     #[cfg(target_os = "linux")]
     {
@@ -99,26 +96,8 @@ pub(super) fn check_open_identity(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = file;
         Ok(None)
     }
-}
-
-pub(super) fn secure_opened(path: &Path, operation: &str) -> anyhow::Result<File> {
-    let file = open_options(false).open(path)?;
-    let opened = file.metadata()?;
-    let current = std::fs::symlink_metadata(path)?;
-    if !opened.is_file()
-        || opened.nlink() != 1
-        || opened.uid() != uid()
-        || current.file_type().is_symlink()
-        || current.ino() != opened.ino()
-        || current.dev() != opened.dev()
-    {
-        bail_user!("{operation}: file changed while opening it");
-    }
-    set_file_private(&file)?;
-    Ok(file)
 }
 
 pub(super) fn sync_parent(path: &Path) {
@@ -148,9 +127,4 @@ pub(super) fn prune_stale(base: &Path, prefix: &str) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
-}
-
-pub(super) fn private_for_paths(path: &str) -> bool {
-    let Some(parent) = Path::new(path).parent() else { return false };
-    std::fs::symlink_metadata(parent).map(|meta| meta.is_dir() && is_owned_private(&meta)).unwrap_or(false)
 }

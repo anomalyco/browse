@@ -135,7 +135,7 @@ pub fn stop() -> anyhow::Result<bool> {
         // writing the tab registry and shutdown log. Without one, only its process going tells us it's done. A pid
         // reused by another process can hold the wait up, but only until the deadline below.
         let writing = recorded && browse_relay::port::read_relay_state(&paths, configured).is_some_and(|state| state.instance_id == instance);
-        let alive = pid.is_some_and(browse_relay::process_alive);
+        let alive = pid.is_some_and(browse_core::sys::process_alive);
         let waiting = if recorded { writing && (pid.is_none() || alive) } else { alive };
         if !answering && !waiting {
             return Ok(true);

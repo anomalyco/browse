@@ -133,7 +133,7 @@ fn set_mode_bits(_file: &Path, _mode: u32) {
     }
 }
 
-use browse_core::time::{iso, now_ms};
+use browse_core::time::{iso, now_iso, now_ms};
 
 /// This install's rollout bucket: drawn once, 0–99, kept locally and never sent.
 fn rollout_bucket() -> u64 {
@@ -1029,7 +1029,7 @@ fn record_check(found: Option<&str>) -> anyhow::Result<()> {
 fn record_failure(version: &str, error: &anyhow::Error) {
     let state = state();
     let previous = (state.pointer("/lastError/version").and_then(Value::as_str) == Some(version)).then(|| state.pointer("/lastError/attempts").and_then(Value::as_u64)).flatten();
-    let at = iso(now_ms());
+    let at = now_iso();
     let _ = update_state(|s| s["lastError"] = json!({ "message": format!("{error:#}"), "version": version, "at": at, "attempts": previous.unwrap_or(0) + 1 }));
 }
 

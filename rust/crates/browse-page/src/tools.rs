@@ -1336,7 +1336,7 @@ impl Sentinel {
             let suffix = browse_core::rand::try_random_hex(8)?;
             let nonce = browse_core::rand::try_random_hex(32)?;
             let dir = std::env::temp_dir().join(format!("browse-upload-probe-{}-{suffix}", std::process::id()));
-            match create_private_dir(&dir) {
+            match browse_core::files::create_private_dir(&dir) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return None,
@@ -1365,20 +1365,6 @@ impl Sentinel {
 impl Drop for Sentinel {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(dir)
     }
 }
 

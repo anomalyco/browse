@@ -242,6 +242,6 @@ are the signing switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`) and the Azure ids 
 
 The store extension and the CLI update independently, so either can be ahead for an hour or so; a dev install's
 extension moves with its CLI. The relay accepts extension protocols from `minExtensionProtocolVersion` to
-`extensionProtocolVersion` (`cli/src/protocol.ts`). Bump `extensionProtocolVersion` only for a change an older relay
+`extensionProtocolVersion` (`src/agent-relay/protocol.ts` and `rust/crates/browse-relay/src/protocol.rs`). Bump `extensionProtocolVersion` only for a change an older relay
 can't handle, and raise the minimum only when dropping older extensions. When they don't match, the status page,
 `status` and tool errors name the side that's behind.

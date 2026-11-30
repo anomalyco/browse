@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub(crate) use browse_core::files;
-pub(crate) use browse_core::time::{iso_time, now_iso};
-pub(crate) use browse_core::{UserError, bail_user};
+pub(crate) use browse_core::time::now_iso;
+pub(crate) use browse_core::{UserError, bail_user, tab_schema};
 
 mod console;
 mod labels;
@@ -42,8 +42,6 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(recording::RecordingTool),
     ]
 }
-
-
 
 /// Runs a tool body, turning `UserError`s and CDP errors into error results the agent sees.
 pub(crate) async fn respond(result: anyhow::Result<ToolOutput>) -> anyhow::Result<ToolOutput> {
@@ -105,8 +103,5 @@ pub(crate) fn target_tab(args: &Value) -> anyhow::Result<browse_core::TabId> {
     browse_core::require_tab(args).map_err(|error| anyhow::Error::new(UserError(error.to_string())))
 }
 
-pub(crate) fn tab_schema() -> Value {
-    browse_core::tab_schema()
-}
 
 

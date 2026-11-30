@@ -7,10 +7,6 @@ pub(super) fn shared(_meta: &Metadata) -> bool {
     false
 }
 
-pub(super) fn is_owned_private(_meta: &Metadata) -> bool {
-    true
-}
-
 pub(super) fn is_private_dir_mode(_meta: &Metadata) -> bool {
     true
 }
@@ -27,7 +23,8 @@ pub(super) fn check_root_sticky(_root: &Path, _operation: &str) -> anyhow::Resul
     Ok(())
 }
 
-pub(super) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+/// Creates a directory (0700 on Unix; standard directory on Windows).
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     DirBuilder::new().create(path)
 }
 
@@ -41,20 +38,13 @@ pub(super) fn open_options(write: bool) -> OpenOptions {
     options
 }
 
-pub(super) fn set_file_private(_file: &File) -> std::io::Result<()> {
-    Ok(())
-}
-
 pub(super) fn pin_private_directory(_directory: &Path, _error_message: impl Fn() -> String) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn check_open_identity(
-    _file: &File,
-    opened: &Metadata,
-    current: &Metadata,
-    operation: &str,
-) -> anyhow::Result<Option<PathBuf>> {
+pub(super) fn verify_open(file: &File, path: &Path, _chmod_private: bool, operation: &str) -> anyhow::Result<Option<PathBuf>> {
+    let opened = file.metadata()?;
+    let current = std::fs::symlink_metadata(path)?;
     if !opened.is_file() || current.file_type().is_symlink() {
         bail_user!("{operation}: file changed while opening it");
     }
@@ -64,7 +54,3 @@ pub(super) fn check_open_identity(
 pub(super) fn sync_parent(_path: &Path) {}
 
 pub(super) fn prune_stale(_base: &Path, _prefix: &str) {}
-
-pub(super) fn private_for_paths(_path: &str) -> bool {
-    true
-}

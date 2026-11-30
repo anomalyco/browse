@@ -2477,3 +2477,32 @@ async fn only_a_local_unnamed_chrome_hello_is_looked_up() {
     drop(st);
     let _ = std::fs::remove_dir_all(&paths.data);
 }
+
+#[tokio::test]
+async fn wildcard_allowlist_blanks_document_from_private_ip_on_network_response() {
+    let (h, seen, events) = connected("profile-rebinding", 530).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let options = TabOptions { allowed_origins: Some(vec!["*.example.com".into()]), ..TabOptions::default() };
+    let tab = browser.open_tab(None, &options).await.unwrap().tab;
+    let main_frame = relay.st().tabs[&tab].main_frame.clone().unwrap();
+    events
+        .send(json!({
+            "method": "debugger.event",
+            "params": {
+                "tabId": tab,
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": main_frame,
+                    "response": { "url": "https://rebind.example.com/", "remoteIPAddress": "127.0.0.1" }
+                }
+            }
+        }))
+        .unwrap();
+    eventually("private-ip blanking", || {
+        seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")
+    })
+    .await;
+    assert!(relay.st().tabs[&tab].warnings.iter().any(|w| w.contains("private address 127.0.0.1")));
+}

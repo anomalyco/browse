@@ -3,7 +3,7 @@
 #   warn  > 800 non-test lines
 #   error > 1500 non-test lines unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
 #   error > 1000 lines in a test file unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
-# Rust source files exclude top-level #[cfg(test)] blocks from their non-test line count.
+# Rust source files exclude top-level #[cfg(test)] items from their non-test line count.
 # Ceilings in scripts/file-size-exceptions.txt only go down.
 # Usage: scripts/file-size.sh [--warn-only] [--update-exceptions [--allow-raise]]
 set -euo pipefail
@@ -32,85 +32,49 @@ for (const arg of args) {
   }
 }
 
-/** Counts braces in one Rust line outside comments, strings and char literals. */
-function braceDelta(line, state) {
-  let opens = 0
-  let closes = 0
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]
-    const next = line[i + 1]
-    if (state.blockComment > 0) {
-      if (ch === "/" && next === "*") { state.blockComment++; i++ }
-      else if (ch === "*" && next === "/") { state.blockComment--; i++ }
-      continue
-    }
-    if (state.rawHashes !== null) {
-      if (ch === '"') {
-        let hashes = 0
-        while (hashes < state.rawHashes && line[i + 1 + hashes] === "#") hashes++
-        if (hashes === state.rawHashes) {
-          i += hashes
-          state.rawHashes = null
-        }
-      }
-      continue
-    }
-    if (state.inString) {
-      if (ch === "\\") i++
-      else if (ch === '"') state.inString = false
-      continue
-    }
-    if (ch === "/" && next === "/") break
-    if (ch === "/" && next === "*") { state.blockComment++; i++; continue }
-    if (ch === "r" || (ch === "b" && next === "r")) {
-      let j = ch === "b" ? i + 2 : i + 1
-      let hashes = 0
-      while (line[j] === "#") { hashes++; j++ }
-      if (line[j] === '"') {
-        state.rawHashes = hashes
-        i = j
-        continue
-      }
-    }
-    if (ch === '"') { state.inString = true; continue }
-    if (ch === "'" && i + 2 < line.length) {
-      if (line[i + 1] === "\\" && line[i + 3] === "'") { i += 3; continue }
-      if (line[i + 1] !== "'" && line[i + 2] === "'") { i += 2; continue }
-    }
-    if (ch === "{") opens++
-    else if (ch === "}") closes++
-  }
-  return { opens, closes }
-}
-
 function countLines(file, isTest) {
   const content = fs.readFileSync(file, "utf8")
   if (content.length === 0) return 0
-  const lines = content.split("\n")
+  if (isTest || !file.endsWith(".rs")) {
+    const lines = content.split("\n")
+    return content.endsWith("\n") ? lines.length - 1 : lines.length
+  }
+  // Blank out comments, raw strings, normal strings and char literals (preserving newlines) so braces and #[cfg(test)]
+  // inside literals or comments are never misread.
+  const stripped = content.replace(
+    /\/\/.*|\/\*[\s\S]*?\*\/|[bc]?r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'/g,
+    (match) => match.replace(/[^\n]/g, " "),
+  )
+  const lines = stripped.split("\n")
   if (content.endsWith("\n")) lines.pop()
-  if (isTest || !file.endsWith(".rs")) return lines.length
 
   let count = 0
+  let outerDepth = 0
   let inTest = false
   let sawBrace = false
-  let depth = 0
-  const lex = { blockComment: 0, inString: false, rawHashes: null }
-  for (const line of lines) {
-    if (!inTest && lex.blockComment === 0 && !lex.inString && lex.rawHashes === null && /^#\[cfg\(test\)\]/.test(line)) {
+  let testDepth = 0
+  for (let line of lines) {
+    if (!inTest && outerDepth === 0 && /^\s*#\[cfg\(test\)\]/.test(line)) {
       inTest = true
       sawBrace = false
-      depth = 0
-      continue
+      testDepth = 0
+      line = line.replace(/^\s*#\[cfg\(test\)\]/, "")
     }
-    const { opens, closes } = braceDelta(line, lex)
+    let opens = 0
+    let closes = 0
+    for (const ch of line) {
+      if (ch === "{") opens++
+      else if (ch === "}") closes++
+    }
     if (inTest) {
       if (opens > 0) sawBrace = true
-      depth += opens - closes
-      if ((sawBrace && depth <= 0) || (!sawBrace && /;\s*(\/\/.*)?$/.test(line))) {
+      testDepth += opens - closes
+      if ((sawBrace && testDepth <= 0) || (!sawBrace && /;\s*$/.test(line))) {
         inTest = false
       }
       continue
     }
+    outerDepth = Math.max(0, outerDepth + opens - closes)
     count++
   }
   return count

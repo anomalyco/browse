@@ -537,7 +537,7 @@ impl TabPage {
         }
     }
 
-    pub async fn call_driver(
+    pub(crate) async fn call_driver(
         &self,
         receiver: &Receiver,
         declaration: &str,
@@ -670,23 +670,22 @@ impl TabPage {
 
     /// Walks iframe owners between `element.frame` and the main frame, shifting `local` into main-frame viewport CSS
     /// coordinates and returning each enclosing iframe element alongside its shifted coordinate.
-    pub async fn offset_to_page(&self, element: &Element, local: (f64, f64)) -> Result<((f64, f64), Vec<(Element, (f64, f64))>)> {
+    pub(crate) async fn offset_to_page(&self, element: &Element, mut point: crate::human::Point) -> Result<(crate::human::Point, Vec<(Element, crate::human::Point)>)> {
         let main = self.main_frame();
         let mut chain = Vec::new();
         let mut frame = element.frame.clone();
-        let (mut x, mut y) = local;
         while frame != main {
             let owner = self.frame_owner(&frame).await?;
             let offset = self.call_element(&owner, "frameOffset", vec![], false).await?;
-            x += offset["x"].as_f64().unwrap_or(0.0);
-            y += offset["y"].as_f64().unwrap_or(0.0);
+            point.x += offset["x"].as_f64().unwrap_or(0.0);
+            point.y += offset["y"].as_f64().unwrap_or(0.0);
             frame = owner.frame.clone();
-            chain.push((owner, (x, y)));
+            chain.push((owner, point));
             if chain.len() > 16 {
                 bail!("iframes nested too deeply");
             }
         }
-        Ok(((x, y), chain))
+        Ok((point, chain))
     }
 
     /// Scrolls `element` into view using browse's isolated-world helper.
@@ -701,28 +700,17 @@ impl TabPage {
             // Inside an iframe only what its own viewport shows is painted.
             let _ = self.scroll_element_into_view(element).await;
         }
-        let rect_value = match self
-            .call_driver(
-                &Receiver::Ref(element.handle.clone()),
-                "function () { const r = this.getBoundingClientRect(); return [r.left, r.top, r.width, r.height] }",
-                &[],
-                CallOptions { returns: Returns::Json, await_promise: false, user_activation: false },
-            )
-            .await?
-        {
-            Ok(Evaluated::Json(value)) => value,
-            Ok(_) => Value::Null,
-            Err(details) => bail!("{}", details.message),
-        };
-        let rect: Vec<f64> = serde_json::from_value(rect_value).unwrap_or_default();
-        let [x, y, width, height] = rect[..] else {
-            return Err(anyhow::Error::new(browse_core::UserError("the element has no box".into())));
+        let rect = self.call_element(element, "rect", vec![], false).await?;
+        let (Some(x), Some(y), Some(width), Some(height)) =
+            (rect["x"].as_f64(), rect["y"].as_f64(), rect["width"].as_f64(), rect["height"].as_f64())
+        else {
+            browse_core::bail_user!("the element has no box");
         };
         if width <= 0.0 || height <= 0.0 {
-            return Err(anyhow::Error::new(browse_core::UserError("the element has no visible size".into())));
+            browse_core::bail_user!("the element has no visible size");
         }
-        let ((x, y), _) = self.offset_to_page(element, (x, y)).await?;
-        Ok((x, y, width, height))
+        let (origin, _) = self.offset_to_page(element, crate::human::Point { x, y }).await?;
+        Ok((origin.x, origin.y, width, height))
     }
 
     pub async fn adopt_main_world(&self, element: &Element) -> Result<RemoteRef> {

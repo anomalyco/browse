@@ -259,13 +259,7 @@ fn replace_strings(value: Value, from: &str, to: &str) -> Value {
     }
 }
 
-pub use browse_core::image::image_size;
-
-/// The RGBA pixels of a PNG.
-pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let image = browse_core::image::decode_png(bytes).ok()?;
-    Some((image.width, image.height, image.data))
-}
+use browse_core::image::image_size;
 
 fn image_summary(bytes: &[u8], mime: &str, probes: &[(u32, u32)], problems: &mut Vec<String>) -> Value {
     if bytes.is_empty() {
@@ -278,18 +272,19 @@ fn image_summary(bytes: &[u8], mime: &str, probes: &[(u32, u32)], problems: &mut
     let (width, height) = size.unwrap_or((0, 0));
     let mut colors = Map::new();
     if !probes.is_empty() {
-        match decode_png(bytes) {
-            Some((w, _, rgba)) => {
+        match browse_core::image::decode_png(bytes) {
+            Ok(image) => {
                 for (x, y) in probes {
-                    let at = ((*y as usize) * (w as usize) + (*x as usize)) * 4;
-                    let color = rgba
+                    let at = ((*y as usize) * (image.width as usize) + (*x as usize)) * 4;
+                    let color = image
+                        .data
                         .get(at..at + 4)
                         .map(|p| format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2]))
                         .unwrap_or_else(|| "outside".into());
                     colors.insert(format!("{x},{y}"), json!(color));
                 }
             }
-            None => problems.push("probes need a PNG".into()),
+            Err(_) => problems.push("probes need a PNG".into()),
         }
     }
     json!({ "mime": mime, "width": width, "height": height, "probes": colors })

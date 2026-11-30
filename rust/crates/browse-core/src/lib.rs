@@ -28,16 +28,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A tool's failure the agent can act on, returned as a tool error result instead of a transport error.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct UserError(pub String);
-
-impl std::fmt::Display for UserError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UserError {}
 
 #[macro_export]
 macro_rules! bail_user {
@@ -158,7 +151,7 @@ impl TabOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TabInfo {
     pub tab: TabId,
     pub url: String,
@@ -182,18 +175,7 @@ pub struct TabInfo {
 impl TabInfo {
     /// A minimal `TabInfo` for tests and synthetic single-tab fixtures.
     pub fn simple(tab: TabId) -> Self {
-        Self {
-            tab,
-            url: String::new(),
-            title: String::new(),
-            lent: false,
-            chosen: None,
-            opener: None,
-            last_used: None,
-            busy: false,
-            handoff: None,
-            options: TabOptions::default(),
-        }
+        Self { tab, ..Self::default() }
     }
 }
 
@@ -211,7 +193,6 @@ pub struct HandoffResult {
     pub note: Option<String>,
 }
 
-/// Why an action is refused on a tab opened with `readOnly`.
 /// An MCP outputSchema for a tool's JSON object result. Kept loose on purpose: it tells agents what comes back, while
 /// results may carry more keys than it lists.
 pub fn output_schema(properties: Value, required: &[&str]) -> Value {
@@ -273,6 +254,7 @@ fn mismatch_at(schema: &Value, value: &Value, path: &str) -> Option<String> {
     None
 }
 
+/// Why an action is refused on a tab opened with `readOnly`.
 pub fn read_only_refusal(command: &str) -> String {
     format!(
         "browse blocked {command}: this tab is read-only. Read-only tabs can take snapshots and screenshots, read page information and subscribe to events. Open a tab without readOnly to interact with pages."

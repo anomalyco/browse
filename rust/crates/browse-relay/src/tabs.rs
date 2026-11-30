@@ -1128,7 +1128,7 @@ impl Relay {
 
     /// The tab's allowlist on its own navigations (cli/src/session-manager/navigation-guard.ts).
     fn observe_navigation(self: &Arc<Self>, tab: i64, method: &str, params: &Value, committed: Option<String>) {
-        if !matches!(method, "Page.frameNavigated" | "Page.frameRequestedNavigation" | "Page.frameStartedNavigating") {
+        if !matches!(method, "Page.frameNavigated" | "Page.frameRequestedNavigation" | "Page.frameStartedNavigating" | "Network.responseReceived") {
             return;
         }
         let Some((rules, main_frame)) = self.enforced(tab) else { return };
@@ -1136,6 +1136,16 @@ impl Relay {
             "Page.frameNavigated" => {
                 if let Some(url) = committed {
                     self.check_committed_url(tab, &url);
+                }
+            }
+            "Network.responseReceived" => {
+                if params.get("type").and_then(Value::as_str) != Some("Document") || params.get("frameId").and_then(Value::as_str) != Some(main_frame.as_str()) {
+                    return;
+                }
+                let response = &params["response"];
+                let (Some(address), Some(url)) = (response.get("remoteIPAddress").and_then(Value::as_str), response.get("url").and_then(Value::as_str)) else { return };
+                if domain::is_private_address(address) && !domain::explicitly_allows_host(&rules, url) {
+                    self.allowlist_violation(tab, url, &format!("its document came from the private address {address} (name it exactly in the allowlist to allow it)"));
                 }
             }
             _ => {

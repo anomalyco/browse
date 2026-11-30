@@ -1,4 +1,4 @@
-//! The extension wire protocol's constants (cli/src/protocol.ts, src/agent-relay/protocol.ts).
+//! The extension wire protocol's constants (checked against src/agent-relay/protocol.ts by scripts/release-check.ts).
 
 use serde_json::Value;
 

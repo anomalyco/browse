@@ -151,9 +151,9 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
         }
         let local = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
         if !point["inViewport"].as_bool().unwrap_or(true) {
-            let _ = page.call_element(element, "scrollIntoView", vec![], true).await;
+            let _ = page.scroll_element_into_view(element).await;
         }
-        let (page_point, chain) = to_page(page, element, local).await?;
+        let (page_point, chain) = page.offset_to_page(element, local).await?;
         if !options.hit_test || options.force {
             return Ok(Some(page_point));
         }
@@ -172,15 +172,6 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             }
         }
     }
-}
-
-/// The iframe owners between an element's frame and the page, innermost first, with each frame's offset in its parent.
-async fn to_page(page: &Arc<TabPage>, element: &Element, local: Point) -> Result<(Point, Vec<(Element, Point)>)> {
-    let ((x, y), chain) = page.offset_to_page(element, (local.x, local.y)).await?;
-    Ok((
-        Point { x, y },
-        chain.into_iter().map(|(owner, (px, py))| (owner, Point { x: px, y: py })).collect(),
-    ))
 }
 
 async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
@@ -206,8 +197,7 @@ pub async fn scroll_into_view(page: &Arc<TabPage>, input: &mut Input<'_>, elemen
     if input.human() && element.frame == page.main_frame() {
         human_scroll(page, input, element).await?;
     }
-    page.call_element(element, "scrollIntoView", vec![], false).await?;
-    Ok(())
+    page.scroll_element_into_view(element).await
 }
 
 async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Element) -> Result<()> {

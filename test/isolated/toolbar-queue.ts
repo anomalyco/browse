@@ -207,7 +207,7 @@ describe("toolbar clicks that wait for the relay", () => {
     await until(async () => (await queued()).length === 1)
 
     const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
-    // The relay answers with a protocol range this extension is newer than (cli/src/protocol): update-cli.
+    // The relay answers with a protocol range this extension is newer than (src/agent-relay/protocol): update-cli.
     const Fake = globalThis.WebSocket as unknown as { prototype: { deliver(message: RelayWireMessage): void } }
     const deliver = Fake.prototype.deliver as (this: unknown, message: RelayWireMessage) => void
     Fake.prototype.deliver = function (this: unknown, message: RelayWireMessage) {

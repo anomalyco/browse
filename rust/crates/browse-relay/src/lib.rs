@@ -35,7 +35,6 @@ mod tools;
 mod watchdog;
 
 pub use browser::RelayBrowser;
-pub use browse_core::sys::process_alive;
 pub use relay::{AutoUpdateStatus, InstalledBrowsers, Relay};
 pub use serve::{RelayHandle, ServeOptions, call_tool, serve, serve_until, start};
 pub use tools::tools;

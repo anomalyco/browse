@@ -29,25 +29,18 @@ pub fn iso(ms: u64) -> String {
     )
 }
 
-pub fn iso_time(time: SystemTime) -> String {
-    let ms = time.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    iso(ms)
-}
-
 pub fn now_iso() -> String {
     iso(now_ms())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
     use super::*;
 
     #[test]
     fn iso_matches_javascript() {
         assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso(1_763_136_000_123), "2025-11-14T16:00:00.123Z");
-        assert_eq!(iso_time(UNIX_EPOCH + Duration::from_millis(1_794_614_400_123)), "2026-11-14T00:00:00.123Z");
+        assert_eq!(iso(1_794_614_400_123), "2026-11-14T00:00:00.123Z");
     }
 }

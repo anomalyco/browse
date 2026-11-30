@@ -10,9 +10,10 @@
 import { $ } from "bun"
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
+import * as extensionProtocol from "../src/agent-relay/protocol.ts"
 import { checkPackageInstall, checkPackageTarball, checkStoreZip } from "./check-artifacts.ts"
 import { packMain } from "./npm-package.ts"
 import { cargoLockMemberVersions, cargoWorkspaceVersion, manifestVersionFields, parseReleaseVersion } from "./version.ts"
@@ -45,65 +46,45 @@ export async function versionProblems(options: { tag?: string; requireChangelog?
   return { version: cli, problems }
 }
 
-async function walkFiles(dir: string): Promise<string[]> {
-  const entries = await readdir(dir, { withFileTypes: true })
-  const out: string[] = []
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name)
-    if (entry.isDirectory()) out.push(...(await walkFiles(full)))
-    else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) out.push(full)
-  }
-  return out
-}
+const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
+  ["extensionProtocolVersion", extensionProtocol.extensionProtocolVersion, "EXTENSION_PROTOCOL_VERSION"],
+  ["extensionCapabilityTabRelease", extensionProtocol.extensionCapabilityTabRelease, "CAPABILITY_TAB_RELEASE"],
+  ["extensionCapabilityTabWindows", extensionProtocol.extensionCapabilityTabWindows, "CAPABILITY_TAB_WINDOWS"],
+  ["extensionCapabilityKeepOpen", extensionProtocol.extensionCapabilityKeepOpen, "CAPABILITY_KEEP_OPEN"],
+  ["unpackedExtensionId", extensionProtocol.unpackedExtensionId, "UNPACKED_EXTENSION_ID"],
+  ["unpackedReloadAdvice", extensionProtocol.unpackedReloadAdvice, "UNPACKED_RELOAD_ADVICE"],
+  ["defaultRelayPort", extensionProtocol.defaultRelayPort, "DEFAULT_PORT"],
+  ["relayFallbackPorts", extensionProtocol.relayFallbackPorts, "FALLBACK_PORTS"],
+]
 
 /** Verifies the extension's TypeScript protocol matches the Rust relay and never imports legacy `cli/` sources. */
-export async function protocolParityProblems(repoRoot = root): Promise<string[]> {
+export async function protocolParityProblems(): Promise<string[]> {
   const problems: string[] = []
-  const tsPath = path.join(repoRoot, "src", "agent-relay", "protocol.ts")
-  const rsPath = path.join(repoRoot, "rust", "crates", "browse-relay", "src", "protocol.rs")
-  const [ts, rs] = await Promise.all([readFile(tsPath, "utf8"), readFile(rsPath, "utf8")])
+  const rs = await readFile(path.join(root, "rust", "crates", "browse-relay", "src", "protocol.rs"), "utf8")
 
-  const checkString = (tsName: string, rsName: string) => {
-    const tsVal = new RegExp(`export const ${tsName} = "([^"]*)"`).exec(ts)?.[1]
-    const rsVal = new RegExp(`pub const ${rsName}: &str = "([^"]*)"`).exec(rs)?.[1]
-    if (tsVal === undefined || rsVal === undefined) {
-      problems.push(`protocol constant missing: ${tsName} (${String(tsVal)}) vs ${rsName} (${String(rsVal)})`)
-    } else if (tsVal !== rsVal) {
-      problems.push(`protocol mismatch: ${tsName}=${JSON.stringify(tsVal)} vs ${rsName}=${JSON.stringify(rsVal)}`)
+  for (const [tsName, tsValue, rsName] of PROTOCOL_PARITY) {
+    const match = new RegExp(`pub const ${rsName}\\s*:[^=]+=\\s*([\\s\\S]*?);`).exec(rs)
+    if (!match) {
+      problems.push(`protocol constant missing in Rust: ${rsName}`)
+      continue
     }
-  }
-  const checkNumber = (tsName: string, rsName: string) => {
-    const tsVal = new RegExp(`export const ${tsName} = (\\d+)`).exec(ts)?.[1]
-    const rsVal = new RegExp(`pub const ${rsName}: [iu]\\d+ = (\\d+)`).exec(rs)?.[1]
-    if (tsVal === undefined || rsVal === undefined) {
-      problems.push(`protocol constant missing: ${tsName} (${String(tsVal)}) vs ${rsName} (${String(rsVal)})`)
-    } else if (tsVal !== rsVal) {
-      problems.push(`protocol mismatch: ${tsName}=${tsVal} vs ${rsName}=${rsVal}`)
+    let rsValue: unknown
+    try {
+      rsValue = JSON.parse(match[1]!)
+    } catch {
+      problems.push(`protocol constant ${rsName} is not a plain literal: ${match[1]!.trim()}`)
+      continue
     }
-  }
-  const checkPortList = (tsName: string, rsName: string) => {
-    const tsList = new RegExp(`export const ${tsName} = \\[([^\\]]+)\\]`).exec(ts)?.[1]?.replace(/\s+/g, "")
-    const rsList = new RegExp(`pub const ${rsName}: \\[u16; \\d+\\] = \\[([^\\]]+)\\]`).exec(rs)?.[1]?.replace(/\s+/g, "")
-    if (!tsList || !rsList) {
-      problems.push(`protocol port list missing: ${tsName} (${String(tsList)}) vs ${rsName} (${String(rsList)})`)
-    } else if (tsList !== rsList) {
-      problems.push(`protocol mismatch: ${tsName}=[${tsList}] vs ${rsName}=[${rsList}]`)
+    if (JSON.stringify(tsValue) !== JSON.stringify(rsValue)) {
+      problems.push(`protocol mismatch: ${tsName}=${JSON.stringify(tsValue)} vs ${rsName}=${JSON.stringify(rsValue)}`)
     }
   }
 
-  checkNumber("extensionProtocolVersion", "EXTENSION_PROTOCOL_VERSION")
-  checkString("extensionCapabilityTabRelease", "CAPABILITY_TAB_RELEASE")
-  checkString("extensionCapabilityTabWindows", "CAPABILITY_TAB_WINDOWS")
-  checkString("extensionCapabilityKeepOpen", "CAPABILITY_KEEP_OPEN")
-  checkString("unpackedExtensionId", "UNPACKED_EXTENSION_ID")
-  checkString("unpackedReloadAdvice", "UNPACKED_RELOAD_ADVICE")
-  checkNumber("defaultRelayPort", "DEFAULT_PORT")
-  checkPortList("relayFallbackPorts", "FALLBACK_PORTS")
-
-  for (const file of await walkFiles(path.join(repoRoot, "src"))) {
-    const text = await readFile(file, "utf8")
-    if (/from\s+["'][^"']*\/cli\//.test(text)) {
-      problems.push(`${path.relative(repoRoot, file)} imports from legacy cli/; share extension protocol constants in src/agent-relay/protocol.ts instead`)
+  const srcDir = path.join(root, "src")
+  for await (const rel of new Bun.Glob("**/*.{ts,tsx}").scan(srcDir)) {
+    const text = await readFile(path.join(srcDir, rel), "utf8")
+    if (/(?:from\s+|import\s*\(?)\s*["'](?:\.\.\/)+cli(?:\/|["'])/.test(text)) {
+      problems.push(`src/${rel} imports from legacy cli/; share extension protocol constants in src/agent-relay/protocol.ts instead`)
     }
   }
   return problems

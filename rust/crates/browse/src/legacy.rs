@@ -71,7 +71,7 @@ pub fn stop(endpoint: &str, version: &Value, force: bool) -> anyhow::Result<()> 
     // browse's folders under a relay that is still writing them.
     loop {
         let writing = recorded && browse_relay::port::read_relay_state(&paths, configured).is_some_and(|state| state.instance_id == instance);
-        let alive = pid.is_some_and(browse_relay::process_alive);
+        let alive = pid.is_some_and(browse_core::sys::process_alive);
         let waiting = if recorded { writing && (pid.is_none() || alive) } else { alive };
         if !waiting {
             break;

@@ -23,7 +23,7 @@ impl SingleTabBrowser {
         Self {
             driver,
             state: Arc::new(TabState::default()),
-            human: false,
+            human: true,
             read_only: false,
             connected_locally: false,
             labs: false,

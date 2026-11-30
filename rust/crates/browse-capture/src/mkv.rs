@@ -76,7 +76,7 @@ fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
     parts.concat()
 }
 
-pub use browse_core::image::jpeg_size;
+pub(crate) use browse_core::image::jpeg_size;
 
 pub struct MjpegWriter<W: Write + Seek> {
     out: W,

@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use base64::Engine;
+use browse_core::image::image_size;
 use browse_core::{
     Content, ImageFormat, Rect, Screenshot, ScreenshotArea, TabDriver, TabId, Tool, ToolContext, ToolOutput, ToolSpec,
 };
@@ -12,8 +13,6 @@ use crate::page;
 use crate::pixeldiff::{self, decode_png, encode_png};
 use std::sync::Arc;
 use std::time::Duration;
-
-
 
 use crate::{arg_bool, arg_f64, arg_int, arg_str, bail_user, files, labels, respond, tab_schema, target_tab};
 
@@ -45,8 +44,6 @@ const MAX_INLINE_SIDE: f64 = 8_000.0;
 /// Longest side of a saved image; Chrome can't capture larger surfaces.
 const MAX_SAVED_SIDE: f64 = 16_384.0;
 
-
-pub(crate) use browse_core::image::image_size;
 
 fn region(args: &Value) -> anyhow::Result<Region> {
     let full_page = arg_bool(args, "fullPage")?.unwrap_or(false);

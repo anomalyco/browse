@@ -12,12 +12,13 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Rgba> {
     if bytes.len() > MAX_IMAGE_BYTES || bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         bail_user!("the image must be a PNG no larger than 32 MiB");
     }
-    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    let Some((width, height)) = browse_core::image::image_size(bytes) else {
+        bail_user!("the image must be a PNG no larger than 32 MiB");
+    };
     if width == 0 || height == 0 || width as u64 * height as u64 > MAX_IMAGE_PIXELS {
         bail_user!("the image exceeds the 16 megapixel limit");
     }
-    let image = browse_core::image::decode_png(bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let image = browse_core::image::decode_png(bytes)?;
     if image.data.len() != (image.width * image.height) as usize * 4 {
         bail_user!("the PNG could not be decoded");
     }
@@ -25,7 +26,7 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Rgba> {
 }
 
 pub fn encode_png(image: &Rgba) -> anyhow::Result<Vec<u8>> {
-    browse_core::image::encode_png_fast(image).map_err(|error| anyhow::anyhow!("{error}"))
+    Ok(browse_core::image::encode_png_fast(image)?)
 }
 
 fn blend(color: f64, alpha: f64) -> f64 {

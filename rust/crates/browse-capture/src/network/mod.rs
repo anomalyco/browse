@@ -509,12 +509,13 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             ));
         }
     });
-    let ends_at = crate::iso_time(std::time::SystemTime::now() + Duration::from_millis(max_duration as u64));
+    let now = browse_core::time::now_ms();
+    let ends_at = browse_core::time::iso(now.saturating_add(max_duration as u64));
     network.ended = None;
     network.ended_result = None;
     network.active = Some(Active {
         tab,
-        started_at: crate::now_iso(),
+        started_at: browse_core::time::iso(now),
         ends_at,
         shared,
         stop_tx: Some(stop_tx),
