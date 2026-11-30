@@ -71,7 +71,7 @@ fn asked_for_help(command: &str, args: &[String]) -> bool {
 }
 
 const HELP: &str = "browse lets your AI agents use your real browser: Chrome-family browsers through the browse extension, and
-Firefox-family browsers through WebDriver BiDi.
+Firefox-family browsers through WebDriver BiDi (beta).
 
 SETUP
   install                     Install browse, add it to your agents and connect the extension
@@ -84,9 +84,9 @@ SETUP
     --no-wait                 Don't wait for the extension to connect
     --wait-seconds <seconds>  How long to wait (default 180 in a terminal, 90 otherwise)
     --no-modify-path          Don't add browse to PATH
-    --firefox                 Connect a Firefox-family browser instead of the Chrome extension
+    --firefox                 (Beta) Connect a Firefox-family browser instead of the Chrome extension
   extension                   Where to get the extension
-  firefox                     Connect a Firefox-family browser directly, starting it with remote control when needed
+  firefox                     (Beta) Connect a Firefox-family browser directly, starting it with remote control when needed
     --app <firefox|dev|nightly|zen|path>
                               Which app (default: the one connected before, else the first installed)
     --profile <name|dir>      Which profile (default: the one connected before, else the running or default one)
