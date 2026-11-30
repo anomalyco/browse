@@ -49,12 +49,21 @@ pub enum RpcError {
     Timeout(String),
     Remote(String),
     Closed(String),
+    /// Chrome refuses commands while another extension's frame (e.g. password manager popup) is open in the tab.
+    ProtectedUi(String),
+    /// Chrome refuses to attach the debugger to this target (e.g. a Chrome error page).
+    Unattachable(String),
 }
 
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RpcError::NotConnected(m) | RpcError::Timeout(m) | RpcError::Remote(m) | RpcError::Closed(m) => f.write_str(m),
+            RpcError::NotConnected(m)
+            | RpcError::Timeout(m)
+            | RpcError::Remote(m)
+            | RpcError::Closed(m)
+            | RpcError::ProtectedUi(m)
+            | RpcError::Unattachable(m) => f.write_str(m),
         }
     }
 }

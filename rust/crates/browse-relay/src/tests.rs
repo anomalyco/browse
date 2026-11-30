@@ -149,6 +149,8 @@ struct TargetAnswers {
     held: HashMap<i64, Arc<Notify>>,
     /// What `Page.enable` answers instead of succeeding, until the test clears it.
     refuse: Option<String>,
+    /// Prefix for synthetic targetIds (defaults to "T").
+    target_prefix: Option<String>,
 }
 
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
@@ -228,7 +230,8 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                             let _ = replies.send(json!({ "id": id, "error": "Target.getTargetInfo failed" }));
                             continue;
                         }
-                        json!({ "targetInfo": { "targetId": format!("T{tab}"), "type": "page", "url": url, "title": "", "attached": true } })
+                        let prefix = urls.lock().unwrap().target_prefix.clone().unwrap_or_else(|| "T".into());
+                        json!({ "targetInfo": { "targetId": format!("{prefix}{tab}"), "type": "page", "url": url, "title": "", "attached": true } })
                     }
                     "Page.enable" => {
                         let refusal = urls.lock().unwrap().refuse.clone();
@@ -458,7 +461,7 @@ async fn reclaims_tabs_and_releases_orphans_after_reconnect() {
     let h = harness().await;
     let port = h.handle.port();
     let relay = h.handle.relay.clone();
-    let held = crate::registry::PersistedTab { tab: 21, target_id: "T21".into(), browser_key: "profile-d".into(), opener: None, options: grouped("keeper"), created_at: String::new(), chosen: None, lent: false };
+    let held = crate::registry::PersistedTab { tab: 21, local_tab: Some(21), target_id: "T21".into(), browser_key: "profile-d".into(), opener: None, options: grouped("keeper"), created_at: String::new(), chosen: None, lent: false };
     relay.st().restorable.insert("T21".into(), held);
     let socket = pair_with_token(port, &h.paths, "profile-d").await;
     let (seen, events) = fake_extension(socket, 30);
@@ -1775,7 +1778,7 @@ async fn closing_a_tab_yourself_warns_nothing() {
 async fn a_call_naming_a_tab_waits_for_the_reconnecting_browser() {
     let h = harness().await;
     let relay = h.handle.relay.clone();
-    let held = crate::registry::PersistedTab { tab: 41, target_id: "T41".into(), browser_key: "profile-restart".into(), opener: None, options: TabOptions::default(), created_at: String::new(), chosen: None, lent: false };
+    let held = crate::registry::PersistedTab { tab: 41, local_tab: Some(41), target_id: "T41".into(), browser_key: "profile-restart".into(), opener: None, options: TabOptions::default(), created_at: String::new(), chosen: None, lent: false };
     relay.st().restorable.insert("T41".into(), held);
     let browser = h.handle.browser();
     let call = {
@@ -2191,16 +2194,14 @@ async fn an_older_extension_is_warned_about_keep_open_only_once() {
     assert!(relay.st().tabs[&kept].warnings.is_empty(), "the call that opened it took the warning");
 
     // A renewed debugger: the same page attaches again with the tab's options.
-    let mut again = crate::tabs::Attach::new(kept, crate::relay::Owner::Relay);
-    again.options = relay.st().tabs[&kept].options.clone();
-    again.already_attached = true;
-    again.reattached = true;
+    let again = crate::tabs::Attach::again(&relay.st().tabs[&kept], true, None);
     relay.setup_tab(again).await.unwrap();
     assert!(relay.st().tabs[&kept].warnings.is_empty(), "a re-attach must not warn again");
 
     // A relay restart reclaiming an agent tab the registry says was keepOpen.
     let held = crate::registry::PersistedTab {
         tab: 481,
+        local_tab: Some(481),
         target_id: "T481".into(),
         browser_key: "profile-keep-open-once".into(),
         opener: None,
@@ -2272,6 +2273,7 @@ async fn a_reclaimed_tab_with_default_options_clears_a_stale_keep_open() {
     let relay = h.handle.relay.clone();
     let held = crate::registry::PersistedTab {
         tab: 451,
+        local_tab: Some(451),
         target_id: "T451".into(),
         browser_key: "profile-keep-open-reclaim".into(),
         opener: None,
@@ -2377,7 +2379,7 @@ async fn a_read_only_tab_away_from_its_browser_still_refuses_input() {
     assert!(output.is_error && refused.contains("browse blocked select") && refused.contains("read-only"), "{refused}");
 
     // A tab held across a relay restart keeps its options too, before its browser reconnects.
-    let held = crate::registry::PersistedTab { tab: 91, target_id: "T91".into(), browser_key: "profile-held".into(), opener: None, options, created_at: String::new(), chosen: None, lent: false };
+    let held = crate::registry::PersistedTab { tab: 91, local_tab: Some(91), target_id: "T91".into(), browser_key: "profile-held".into(), opener: None, options, created_at: String::new(), chosen: None, lent: false };
     relay.st().restorable.insert("T91".into(), held);
     assert!(h.handle.browser().read_only(91).await, "a held tab keeps its read-only options");
 }
@@ -2508,4 +2510,120 @@ async fn wildcard_allowlist_blanks_document_from_private_ip_on_network_response(
     })
     .await;
     assert!(relay.st().tabs[&tab].warnings.iter().any(|w| w.contains("private address 127.0.0.1")));
+}
+
+#[tokio::test]
+async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
+    let (h, seen, events) = connected("profile-handoff-guard", 510).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+    let driver = browser.tab_driver(tab).await.unwrap();
+
+    // Start a handoff on the extension tab and wait until it is registered.
+    let handoff_relay = relay.clone();
+    let handoff_task = tokio::spawn(async move {
+        handoff_relay.run_handoff(tab, "Sign in", Duration::from_secs(30)).await
+    });
+    eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
+
+    // Input actions through the guarded TabDriver are refused before any CDP reaches Chrome.
+    let key = || browse_core::KeyEvent { down: true, key: "a".into(), code: "KeyA".into(), text: "a".into(), modifiers: browse_core::Modifiers::default(), mac: false };
+    let key_err = driver.key(key()).await.unwrap_err();
+    assert!(key_err.to_string().contains("handoff is waiting"), "{key_err}");
+    assert!(seen.cdp("Input.dispatchKeyEvent").is_empty());
+
+    // focus_for_call also stands down while the handoff waits on the user.
+    relay.focus_for_call(tab).await;
+    assert!(!relay.st().tabs[&tab].focused);
+
+    // Completing the handoff lifts the input block.
+    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
+    let res = handoff_task.await.unwrap().unwrap();
+    assert_eq!(res.outcome, "continued");
+    driver.key(key()).await.unwrap();
+    assert_eq!(seen.cdp("Input.dispatchKeyEvent").len(), 1);
+}
+
+#[tokio::test]
+async fn recording_busy_publishes_recording_flag_on_page_status() {
+    let (h, seen, _events) = connected("profile-recording-status", 520).await;
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    // Even when the tab is already busy from another key (or a running tool call), toggling "recording" refreshes
+    // pageStatus.set so the extension suppresses in-page cards during recordings.
+    browser.set_busy(tab, "network", true);
+    browser.set_busy(tab, "recording", true);
+    eventually("recording status sent", || {
+        seen.commands("pageStatus.set").iter().any(|c| c["params"]["status"]["recording"] == json!(true))
+    })
+    .await;
+
+    browser.set_busy(tab, "recording", false);
+    eventually("recording cleared", || {
+        seen.commands("pageStatus.set")
+            .last()
+            .is_some_and(|c| c["params"]["status"].get("recording").is_none())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn multi_browser_restart_preserves_colliding_tab_ids_in_reverse_reconnect_order() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let relay = h.handle.relay.clone();
+
+    // Before restart: browser A owned local tab 42 as relay tab 42; browser B owned local tab 42 as relay tab 1_000_000_000.
+    relay.st().load_restorable(vec![
+        crate::registry::PersistedTab {
+            tab: 42,
+            local_tab: None,
+            target_id: "T_A_42".into(),
+            browser_key: "profile-a".into(),
+            opener: None,
+            options: grouped("from-a"),
+            created_at: String::new(),
+            chosen: Some("tab-a".into()),
+            lent: false,
+        },
+        crate::registry::PersistedTab {
+            tab: 1_000_000_000,
+            local_tab: Some(42),
+            target_id: "T_B_42".into(),
+            browser_key: "profile-b".into(),
+            opener: None,
+            options: grouped("from-b"),
+            created_at: String::new(),
+            chosen: Some("tab-b".into()),
+            lent: false,
+        },
+    ]);
+
+    // Browser B reconnects FIRST and announces its local tab 42. It must keep relay tab 1_000_000_000, NOT steal 42.
+    let sock_b = pair_with_token(port, &h.paths, "profile-b").await;
+    let urls_b = TargetUrls::default();
+    urls_b.lock().unwrap().target_prefix = Some("T_B_".into());
+    let (_seen_b, events_b) = fake_extension_with_urls(sock_b, 42, urls_b);
+    events_b.send(json!({ "method": "debugger.attached", "params": { "tabId": 42, "agent": true } })).unwrap();
+    events_b.send(json!({ "method": "ready" })).unwrap();
+    eventually("browser B restored on 1_000_000_000", || {
+        relay.st().tabs.get(&1_000_000_000).is_some_and(|t| t.chosen.as_deref() == Some("tab-b"))
+    })
+    .await;
+    assert!(!relay.st().tabs.contains_key(&42), "browser B must not take browser A's relay tab id 42");
+
+    // Browser A reconnects SECOND and announces its local tab 42. It gets its original relay tab id 42 back.
+    let sock_a = pair_with_token(port, &h.paths, "profile-a").await;
+    let urls_a = TargetUrls::default();
+    urls_a.lock().unwrap().target_prefix = Some("T_A_".into());
+    let (_seen_a, events_a) = fake_extension_with_urls(sock_a, 42, urls_a);
+    events_a.send(json!({ "method": "debugger.attached", "params": { "tabId": 42, "agent": true } })).unwrap();
+    events_a.send(json!({ "method": "ready" })).unwrap();
+    eventually("browser A restored on 42", || {
+        relay.st().tabs.get(&42).is_some_and(|t| t.chosen.as_deref() == Some("tab-a"))
+    })
+    .await;
 }

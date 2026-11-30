@@ -44,6 +44,9 @@ fn desired(st: &State, tab: i64) -> Option<(Value, Value, Value)> {
     if read_only {
         status["readOnly"] = true.into();
     }
+    if entry.busy_keys.contains("recording") {
+        status["recording"] = true.into();
+    }
     if let Some(handoff) = handoff {
         status["message"] = handoff.message.clone().into();
         status["handoffId"] = handoff.id.clone().into();
@@ -143,24 +146,45 @@ impl Relay {
                         presented.busy = false;
                         return;
                     };
+                    let epoch = presented.epoch;
                     let status = (presented.status.as_ref() != Some(&status)).then(|| status.clone());
                     let badge = (presented.badge.as_ref() != Some(&badge)).then(|| badge.clone());
                     let group = (presented.group.as_ref() != Some(&group)).then(|| group.clone());
-                    (status, badge, group)
+                    (epoch, status, badge, group)
                 };
-                let (status, badge, group) = work;
+                let (epoch, status, badge, group) = work;
                 if let Some(badge) = badge
-                    && relay.ext_tab(tab, "action.setBadge", badge.clone()).await.is_ok() {
-                        relay.st().presented.entry(tab).or_default().badge = Some(badge);
+                    && relay.ext_tab(tab, "action.setBadge", badge.clone()).await.is_ok()
+                {
+                    let mut st = relay.st();
+                    if st.tabs.contains_key(&tab)
+                        && let Some(presented) = st.presented.get_mut(&tab)
+                        && presented.epoch == epoch
+                    {
+                        presented.badge = Some(badge);
                     }
+                }
                 if let Some(status) = status
-                    && relay.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await.is_ok() {
-                        relay.st().presented.entry(tab).or_default().status = Some(status);
+                    && relay.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await.is_ok()
+                {
+                    let mut st = relay.st();
+                    if st.tabs.contains_key(&tab)
+                        && let Some(presented) = st.presented.get_mut(&tab)
+                        && presented.epoch == epoch
+                    {
+                        presented.status = Some(status);
                     }
+                }
                 if let Some(group) = group {
                     let method = if group["method"] == "tabs.group" { "tabs.group" } else { "tabs.ungroup" };
                     if relay.ext_tab(tab, method, group["params"].clone()).await.is_ok() {
-                        relay.st().presented.entry(tab).or_default().group = Some(group);
+                        let mut st = relay.st();
+                        if st.tabs.contains_key(&tab)
+                            && let Some(presented) = st.presented.get_mut(&tab)
+                            && presented.epoch == epoch
+                        {
+                            presented.group = Some(group);
+                        }
                     }
                 }
             }
@@ -257,8 +281,9 @@ impl Relay {
         let needed = {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
+            let waiting = st.handoffs.contains_key(&tab);
             match st.tabs.get_mut(&tab) {
-                Some(entry) if busy && !entry.focused && !entry.backend.is_direct() => {
+                Some(entry) if busy && !waiting && !entry.focused && !entry.backend.is_direct() => {
                     entry.focused = true;
                     true
                 }
@@ -319,6 +344,7 @@ impl Relay {
             );
             let (status, badge, _) = desired(&st, tab).expect("the tab is attached");
             let presented = st.presented.entry(tab).or_default();
+            presented.epoch = presented.epoch.wrapping_add(1);
             presented.status = Some(status.clone());
             presented.badge = Some(badge.clone());
             self.ext_best_effort(tab, "action.setBadge", badge);

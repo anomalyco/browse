@@ -209,6 +209,7 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
     }
     let mut content = vec![Content::Text { text: parts.join("\n\n") }];
     let mut attached = 0;
+    let mut dropped_returned = 0;
     for id in images {
         if attached >= MAX_IMAGES {
             break;
@@ -216,7 +217,14 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
         if let Some(image) = outcome.images.get(id) {
             content.push(Content::Image { data: image.data.clone(), mime_type: image.mime_type.clone() });
             attached += 1;
+        } else if outcome.images.was_evicted(id) {
+            dropped_returned += 1;
         }
+    }
+    if dropped_returned > 0 {
+        content.push(Content::Text {
+            text: format!("Warning: {dropped_returned} earlier returned image(s) were evicted from memory after exceeding the per-execute image buffer."),
+        });
     }
     ToolOutput { content, is_error, structured_content: None }
 }

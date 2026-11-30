@@ -3,7 +3,33 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
+
+/// Distinguishes fatal resolution errors (bad selector, ambiguous match, unknown/wrong-tab/stale ref) from a target
+/// simply not matching right now (`wait_for` treats only `Missing` as detached/hidden).
+#[derive(Debug)]
+pub(crate) enum ResolveError {
+    Invalid(String),
+    Missing(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResolveError::Invalid(message) | ResolveError::Missing(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+fn invalid(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ResolveError::Invalid(message.into()))
+}
+
+fn missing(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ResolveError::Missing(message.into()))
+}
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -145,10 +171,10 @@ fn selector_error(selector: &str, status: &str) -> Option<anyhow::Error> {
     let rest = status.strip_prefix("multiple:")?;
     let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
     let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-    Some(anyhow!(
+    Some(invalid(format!(
         "Selector {selector:?} matches {count} elements; it must match one. Make it more specific (a role and name, an id, or `>> nth=0` for the first):\n{}",
         shown.join("\n")
-    ))
+    )))
 }
 
 /// Resolves a ref or selector, waiting for it to appear.
@@ -167,26 +193,26 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
         return resolve_aria_ref(page, tab_state, &normalized, seq, &playwright_ref, options).await;
     }
     if !is_compact_ref(&normalized) {
-        bail!("Unknown snapshot ref: {id}; refs look like e12 (snapshot) or a12 / f1a3 (aria snapshot). Pass CSS or Playwright selectors as `selector`.");
+        return Err(invalid(format!("Unknown snapshot ref: {id}; refs look like e12 (snapshot) or a12 / f1a3 (aria snapshot). Pass CSS or Playwright selectors as `selector`.")));
     }
     let target = {
         let refs = tab_state.refs.lock().unwrap();
         if refs.tab != Some(page.tab()) {
             if let Some(tab) = refs.tab {
-                bail!("Snapshot ref {id} belongs to tab {tab}; call snapshot on this tab, or pass tab: {tab}");
+                return Err(invalid(format!("Snapshot ref {id} belongs to tab {tab}; call snapshot on this tab, or pass tab: {tab}")));
             }
-            bail!("Unknown snapshot ref: {id}; call snapshot to get current refs");
+            return Err(invalid(format!("Unknown snapshot ref: {id}; call snapshot to get current refs")));
         }
         if refs.document != page.frame(&page.main_frame()).map(|f| f.generation) {
-            bail!("Snapshot refs are stale after a page change; call snapshot again");
+            return Err(invalid("Snapshot refs are stale after a page change; call snapshot again"));
         }
-        refs.selectors.get(&normalized).cloned().ok_or_else(|| anyhow!("Unknown snapshot ref: {id}; call snapshot to get current refs"))?
+        refs.selectors.get(&normalized).cloned().ok_or_else(|| invalid(format!("Unknown snapshot ref: {id}; call snapshot to get current refs")))?
     };
     let frame = match &target.frame {
         Some((frame, generation)) => {
             let current = page.frame(frame).map(|f| f.generation);
             if current != Some(*generation) {
-                bail!("Snapshot ref {id} was captured in an iframe that has navigated or detached; call snapshot again");
+                return Err(invalid(format!("Snapshot ref {id} was captured in an iframe that has navigated or detached; call snapshot again")));
             }
             frame.clone()
         }
@@ -209,12 +235,12 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 let rest = &status["multiple:".len()..];
                 let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
                 let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-                bail!(
+                return Err(invalid(format!(
                     "Ref {id} ({} {:?}) now matches {count} elements, so browse can't tell which one it was; call snapshot again for fresh refs, or use a more specific selector:\n{}",
                     target.role,
                     target.name.clone().unwrap_or_default(),
                     shown.join("\n")
-                );
+                )));
             }
             ElementOr::Status(status) if status == "hidden" => {
                 hidden = true;
@@ -227,18 +253,18 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                     let message = page
                         .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
                         .await?;
-                    bail!("{}", message.as_str().unwrap_or("the ref is stale; call snapshot again"));
+                    return Err(missing(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
                 }
             }
         }
         if started.elapsed() >= options.timeout {
             if hidden {
-                bail!("Ref {id} ({} {:?}) is hidden (waited {} ms for it to become visible)", target.role, target.name.clone().unwrap_or_default(), options.timeout.as_millis());
+                return Err(missing(format!("Ref {id} ({} {:?}) is hidden (waited {} ms for it to become visible)", target.role, target.name.clone().unwrap_or_default(), options.timeout.as_millis())));
             }
             let message = page
                 .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
                 .await?;
-            bail!("{}", message.as_str().unwrap_or("the ref is stale; call snapshot again"));
+            return Err(missing(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -247,19 +273,19 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
 async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, seq: u32, playwright_ref: &str, options: ResolveOptions) -> Result<Element> {
     {
         let refs = tab_state.refs.lock().unwrap();
-        let aria = refs.aria.as_ref().ok_or_else(|| anyhow!("Unknown aria snapshot ref: {id}; call snapshot with mode \"aria\" first"))?;
+        let aria = refs.aria.as_ref().ok_or_else(|| invalid(format!("Unknown aria snapshot ref: {id}; call snapshot with mode \"aria\" first")))?;
         if aria.tab != page.tab() {
-            bail!("Aria ref {id} belongs to tab {}; call snapshot on this tab", aria.tab);
+            return Err(invalid(format!("Aria ref {id} belongs to tab {}; call snapshot on this tab", aria.tab)));
         }
         let main_generation = page.frame(&page.main_frame()).map(|f| f.generation).unwrap_or(0);
         if aria.main_generation != main_generation {
-            bail!("Aria snapshot refs are stale after a page change; call snapshot again");
+            return Err(invalid("Aria snapshot refs are stale after a page change; call snapshot again"));
         }
         if !aria.ids.contains(id) {
-            bail!("Unknown aria snapshot ref: {id}; the last aria snapshot has no such ref. Call snapshot with mode \"aria\" again for current refs");
+            return Err(invalid(format!("Unknown aria snapshot ref: {id}; the last aria snapshot has no such ref. Call snapshot with mode \"aria\" again for current refs")));
         }
     }
-    let frame = page.frame_by_seq(seq).ok_or_else(|| anyhow!("Aria ref {id} was captured in an iframe that is gone; call snapshot again"))?;
+    let frame = page.frame_by_seq(seq).ok_or_else(|| invalid(format!("Aria ref {id} was captured in an iframe that is gone; call snapshot again")))?;
     let deadline = Instant::now() + options.timeout.min(if options.act { STALE_GRACE } else { options.timeout });
     loop {
         page.ensure_no_dialog()?;
@@ -268,7 +294,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
             ElementOr::Status(_) => {}
         }
         if Instant::now() >= deadline {
-            bail!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again");
+            return Err(missing(format!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again")));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -320,7 +346,7 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
                 if message.contains("navigated or re-rendered") {
                     // Keep waiting through a navigation.
                 } else if is_selector_error(&message) {
-                    bail!("Invalid selector {full:?}: {message}");
+                    return Err(invalid(format!("Invalid selector {full:?}: {message}")));
                 } else {
                     return Err(error);
                 }
@@ -328,7 +354,7 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
         }
         if Instant::now() >= deadline {
             let hint = near_misses(page, frame, part, tab_state).await;
-            bail!("No element matches selector {full:?} (waited {} ms){hint}", timeout.as_millis());
+            return Err(missing(format!("No element matches selector {full:?} (waited {} ms){hint}", timeout.as_millis())));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -421,5 +447,13 @@ mod tests {
         assert_eq!(frame_parts("button"), vec!["button"]);
         assert_eq!(frame_parts("iframe[title=Pay] >> internal:control=enter-frame >> role=button"), vec!["iframe[title=Pay]", "role=button"]);
         assert_eq!(frame_parts("#a >> frame >> #b >> frame >> text=Hi"), vec!["#a", "#b", "text=Hi"]);
+    }
+
+    #[test]
+    fn resolve_error_distinguishes_invalid_and_missing() {
+        let err = selector_error("button", "multiple:2:a\nb").unwrap();
+        assert!(matches!(err.downcast_ref::<ResolveError>(), Some(ResolveError::Invalid(_))));
+        let miss = missing("No element matches");
+        assert!(matches!(miss.downcast_ref::<ResolveError>(), Some(ResolveError::Missing(_))));
     }
 }

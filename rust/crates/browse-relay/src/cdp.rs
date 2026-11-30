@@ -30,7 +30,7 @@ fn cdp_error(error: RpcError) -> CdpError {
             }
         }
         RpcError::Remote(message) if crate::relay::missing_tab(&message) || message.contains("Debugger is not attached") => CdpError::TargetClosed,
-        RpcError::Remote(message) => CdpError::Protocol(message),
+        RpcError::Remote(message) | RpcError::ProtectedUi(message) | RpcError::Unattachable(message) => CdpError::Protocol(message),
         RpcError::Closed(message) if message.contains("Target closed") || message.contains("crashed") => CdpError::TargetClosed,
         RpcError::Closed(_) => CdpError::Disconnected,
     }

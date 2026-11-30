@@ -367,13 +367,10 @@ async fn element_state(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, st
     let resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: Duration::ZERO, act: false }).await;
     let resolved = match resolved {
         Ok(resolved) => resolved,
-        Err(error) => {
-            let message = error.to_string();
-            if message.contains("matches") && message.contains("elements") || message.contains("Invalid selector") || message.contains("Unknown snapshot ref") || message.contains("belongs to tab") || message.contains("stale after a page change") {
-                return Err(error);
-            }
-            return Ok(matches!(state, "hidden" | "detached"));
-        }
+        Err(error) => match error.downcast_ref::<target::ResolveError>() {
+            Some(target::ResolveError::Missing(_)) => return Ok(matches!(state, "hidden" | "detached")),
+            _ => return Err(error),
+        },
     };
     if state == "attached" {
         return Ok(true);

@@ -468,5 +468,39 @@ describe("tracked tabs the relay doesn't have after a worker restart", () => {
     for (let i = 0; i < 20; i++) await settle()
     expect(stub.state.tabs.get(pinned)!.muted).toBe(false)
   })
+
+  test("spares released agent tabs and keeps a tab tracked when closing fails", async () => {
+    const released = await agentTab(0)
+    await TabCleanup.setReleased(released, true)
+    const retry = await agentTab(0)
+    const remove = stub.chrome.tabs.remove
+    let failed = false
+    stub.chrome.tabs.remove = async (ids) => {
+      const list = Array.isArray(ids) ? ids : [ids]
+      if (!failed && list.includes(retry)) {
+        failed = true
+        throw new Error("Tabs cannot be edited right now")
+      }
+      return remove(ids)
+    }
+    try {
+      const closed = await TabCleanup.closeUnattached(() => false)
+      expect(closed).toEqual([])
+      expect(open(released)).toBe(true)
+      expect(await TabCleanup.isTracked(released)).toBe(true)
+      expect(open(retry)).toBe(true)
+      expect(await TabCleanup.isTracked(retry)).toBe(true)
+    } finally {
+      stub.chrome.tabs.remove = remove
+    }
+    // Retry succeeds on the next pass, while the released tab stays until idle cleanup.
+    const retried = await TabCleanup.closeUnattached(() => false)
+    expect(retried.map((tab) => tab.tabId)).toEqual([retry])
+    expect(open(released)).toBe(true)
+    // Normal idle cleanup still closes the released tab when its threshold elapses.
+    const idleClosed = await TabCleanup.cleanup({ minutes: 0 })
+    expect(idleClosed.map((tab) => tab.tabId)).toEqual([released])
+    expect(open(released)).toBe(false)
+  })
 })
 

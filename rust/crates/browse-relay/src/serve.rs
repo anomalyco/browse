@@ -200,9 +200,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
     let _ = port::write_last_port(&paths, configured, addr.port());
     // Sessions are gone: tabs are the handle, and their registry replaces the session catalog.
     let _ = std::fs::remove_file(paths.legacy_session_catalog(configured));
-    for entry in crate::registry::load(&paths.tab_registry(configured)) {
-        relay.st().restorable.insert(entry.target_id.clone(), entry);
-    }
+    relay.st().load_restorable(crate::registry::load(&paths.tab_registry(configured)));
     relay.ready.store(true, Ordering::SeqCst);
     rlog!(
         "relay.ready",
@@ -705,8 +703,13 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let started = Instant::now();
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab, since: started });
     let declares_output = tool.spec().output_schema.is_some();
-    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move { tool.call(context, arguments).await })))));
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
+        let _ = start_rx.await;
+        tool.call(context, arguments).await
+    })))));
     relay.call_started(id, task.abort_handle(), client_pid, key);
+    let _ = start_tx.send(());
     let outcome = task.await;
     let stopped = relay.st().stopped.remove(&id);
     let used = relay.call_finished(id);

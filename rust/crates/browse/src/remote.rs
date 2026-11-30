@@ -34,6 +34,21 @@ fn tailnet(ip: &Ipv4Addr) -> bool {
     a == 100 && (64..=127).contains(&b)
 }
 
+/// Whether an interface + IPv4 address is reachable from another computer.
+///
+/// Tailscale binds its 100.64.0.0/10 CGNAT address to a `utunN` interface on macOS (and `tailscale0` on Linux), so
+/// tailnet addresses on `utun`/`tailscale` are kept while non-tailnet tunnels and VM/container bridges stay excluded.
+fn include_interface(name: &str, ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_link_local() {
+        return false;
+    }
+    if tailnet(&ip) && (name.starts_with("utun") || name.starts_with("tailscale")) {
+        return true;
+    }
+    const VIRTUAL: &[&str] = &["lo", "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "cni", "flannel", "podman", "utun", "awdl", "llw", "bridge"];
+    !VIRTUAL.iter().any(|p| name.starts_with(p))
+}
+
 /// This computer's IPv4 addresses another computer can reach, by interface name, without loopback, link-local and
 /// container or VM bridges.
 #[cfg(unix)]
@@ -53,13 +68,9 @@ fn interfaces() -> Vec<Ipv4Addr> {
                 continue;
             }
             let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy();
-            let virtual_ = ["lo", "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "cni", "flannel", "podman", "utun", "awdl", "llw", "bridge"];
-            if virtual_.iter().any(|p| name.starts_with(p)) {
-                continue;
-            }
             let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
             let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
-            if !ip.is_loopback() && !ip.is_link_local() && !found.contains(&ip) {
+            if include_interface(&name, ip) && !found.contains(&ip) {
                 found.push(ip);
             }
         }
@@ -158,4 +169,20 @@ pub fn command(args: &[String]) -> anyhow::Result<i32> {
         print_pairing(false)?;
     }
     Ok(i32::from(!restarted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn includes_tailnet_utun_on_macos_and_excludes_other_tunnels() {
+        assert!(include_interface("utun4", Ipv4Addr::new(100, 88, 12, 34)));
+        assert!(include_interface("tailscale0", Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!include_interface("utun4", Ipv4Addr::new(10, 0, 0, 2)));
+        assert!(!include_interface("utun3", Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(include_interface("en0", Ipv4Addr::new(192, 168, 1, 42)));
+        assert!(!include_interface("lo0", Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!include_interface("docker0", Ipv4Addr::new(172, 17, 0, 1)));
+    }
 }

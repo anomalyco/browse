@@ -78,6 +78,12 @@ impl Tool for Fake {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
                 ToolOutput::text(json!({ "outcome": "continued" }).to_string())
             }
+            "tabs" => {
+                if let Some(ms) = args["ms"].as_u64() {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                ToolOutput::text(json!({ "tabs": [] }).to_string())
+            }
             _ => ToolOutput::text(""),
         })
     }
@@ -181,6 +187,38 @@ async fn navigation_and_images() {
     let (_, output) = run_in(&context(), json!({ "code": "await browse.picture(); return 1" })).await;
     assert_eq!(output.content.len(), 1);
     assert_eq!(ok("(await browse.picture()).toString('base64')").await, "iVBORw0KGgo=");
+
+    // Producing more than 32 images evicts the oldest so memory stays bounded while newest images stay valid.
+    let (evicted, output) = run_in(
+        &context(),
+        json!({ "code": "const shots = []; for (let i = 0; i < 40; i++) shots.push(await browse.picture()); let oldErr = ''; try { shots[0].toString('base64') } catch (e) { oldErr = e.message } return { oldErr, latest: shots[39].toString('base64') }" }),
+    )
+    .await;
+    assert!(!output.is_error, "{evicted}");
+    assert!(evicted.contains("evicted") && evicted.contains("iVBORw0KGgo="), "{evicted}");
+}
+
+#[tokio::test]
+async fn sync_host_ops_respect_overall_timeout() {
+    struct SlowTabs;
+    #[async_trait]
+    impl Tool for SlowTabs {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "tabs".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(ToolOutput::text(json!({ "tabs": [] }).to_string()))
+        }
+    }
+    let others: Vec<Arc<dyn Tool>> = vec![Arc::new(SlowTabs)];
+    let tool = crate::tools(&others).pop().unwrap();
+    let started = Instant::now();
+    // context.pages() invokes hostSync("tool", { name: "tabs", ... }).
+    let output = tool.call(context(), json!({ "code": "return context.pages().length", "timeoutMs": 150 })).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(output.is_error, "expected timeout error");
+    assert!(elapsed < Duration::from_secs(2), "sync op bypassed execute timeout: took {elapsed:?}");
 }
 
 #[tokio::test]
