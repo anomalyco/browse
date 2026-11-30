@@ -159,6 +159,22 @@ async fn dialogs_are_answered_in_the_frame_that_opened_them() {
 }
 
 #[tokio::test]
+async fn a_dialog_closes_after_its_frame_is_destroyed() {
+    let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+    let tab = attach(&fake).await;
+    let mut events = tab.events();
+    fake.emit("browsingContext.userPromptOpened", json!({ "context": "child", "type": "alert", "message": "hi", "handler": "ignore" }));
+    assert!(matches!(next(&mut events).await, PageEvent::DialogOpened(_)));
+    // Firefox's order when a script removes the frame while its prompt is open.
+    fake.emit("browsingContext.contextDestroyed", json!({ "context": "child", "parent": "top" }));
+    assert!(matches!(next(&mut events).await, PageEvent::FrameDetached(f) if f.as_str() == "child"));
+    fake.emit("browsingContext.userPromptClosed", json!({ "context": "child", "accepted": true }));
+    assert!(matches!(next(&mut events).await, PageEvent::DialogClosed { accepted: true }));
+    fake.emit("browsingContext.userPromptOpened", json!({ "context": "top", "type": "alert", "message": "next", "handler": "ignore" }));
+    assert!(matches!(next(&mut events).await, PageEvent::DialogOpened(dialog) if dialog.message == "next"), "the next prompt is reported");
+}
+
+#[tokio::test]
 async fn awaited_scripts_end_when_their_document_goes_away() {
     // Firefox never answers a call awaiting a promise once its document navigated away.
     let fake = Fake::new(|method, _| match method {
