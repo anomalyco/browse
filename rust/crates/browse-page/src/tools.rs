@@ -383,7 +383,6 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                         && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height) {
                             bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or click a ref", point.x, point.y);
                         }
-                    out.insert("clicked".into(), json!({ "x": point.x, "y": point.y }));
                     point
                 }
                 (None, None) => unreachable!(),
@@ -1982,7 +1981,7 @@ fn output_schema(name: &str) -> Option<Value> {
             "url": string(),
             "title": string(),
             "navigated": { "type": "boolean" },
-            "urlChanged": { "type": "boolean" },
+            "urlChanged": { "type": "object", "properties": { "from": string() } },
             "from": string(),
             "status": { "type": "integer" },
             "redirects": { "type": "integer" },
@@ -2004,9 +2003,9 @@ fn output_schema(name: &str) -> Option<Value> {
         "eval" => return Some(eval_output_schema()),
         "navigate" => browse_core::output_schema(with(json!({ "tab": tab, "note": string() })), &["tab", "url"]),
         "click" => browse_core::output_schema(with(json!({ "clicked": string() })), &[]),
-        "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &["filled"]),
+        "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &[]),
         "type" => browse_core::output_schema(with(json!({ "target": string(), "typed": { "type": "integer" } })), &[]),
-        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string() })), &["pressed"]),
+        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string() })), &[]),
         "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &["selected"]),
         "hover" => browse_core::output_schema(with(json!({ "hovered": string() })), &[]),
         "drag" => browse_core::output_schema(with(json!({ "from": {}, "to": {}, "html5": { "type": "boolean" } })), &[]),

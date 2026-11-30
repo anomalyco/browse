@@ -365,6 +365,31 @@ async fn covered_elements_fail_fast_and_dialogs_pause() {
     assert_eq!(title, "\"false\"");
 }
 
+/// Results that took shapes the output schema once rejected: a same-document URL change, a coordinate click, and a
+/// fill or press that a dialog stopped. The harness checks every result against its tool's output schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_match_their_output_schemas() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/s",
+        r##"<!doctype html><a id="jump" href="#below" style="position:fixed;top:0;left:0;width:40px;height:20px">Jump</a>
+<input id="field" style="position:fixed;top:40px" oninput="alert('typed')"><div id="below" style="height:3000px"></div>"##,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    let hashed = h.json("click", json!({ "selector": "#jump" })).await;
+    assert_eq!(hashed["urlChanged"]["from"], url, "{hashed}");
+
+    let at = h.json("click", json!({ "x": 10, "y": 10 })).await;
+    assert!(at.get("clicked").is_none(), "{at}");
+
+    let filled = h.json("fill", json!({ "selector": "#field", "value": "hi" })).await;
+    assert_eq!(filled["dialog"]["message"], "typed", "{filled}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
+    let pressed = h.json("press", json!({ "selector": "#field", "key": "a" })).await;
+    assert_eq!(pressed["dialog"]["message"], "typed", "{pressed}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
+}
+
 /// A dialog browse answers itself doesn't stop the rest of an input action: the keys after the one that opened
 /// it are still typed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

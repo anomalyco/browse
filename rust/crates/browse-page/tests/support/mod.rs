@@ -371,7 +371,14 @@ impl Harness {
                 Some(_) => {}
             }
         }
-        tool.call(self.ctx.clone(), args).await.unwrap()
+        let output = tool.call(self.ctx.clone(), args).await.unwrap();
+        if let (false, Some(schema)) = (output.is_error, tool.spec().output_schema)
+            && let Some(value @ Value::Object(_)) = output.structured_content.clone().or_else(|| serde_json::from_str(&text_of(&output)).ok())
+            && let Some(problem) = browse_core::schema_mismatch(&schema, &value)
+        {
+            panic!("{name}'s result doesn't match its output schema: {problem}\n{value}");
+        }
+        output
     }
 
     pub async fn ok(&self, name: &str, args: Value) -> String {

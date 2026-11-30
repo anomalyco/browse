@@ -179,6 +179,57 @@ pub fn output_schema(properties: Value, required: &[&str]) -> Value {
     schema
 }
 
+/// Where `value` breaks `schema`, for the subset output schemas use (`type`, `properties`, `required`, `items`), or
+/// None when it conforms. Clients that validate structured content against the output schema reject such results.
+pub fn schema_mismatch(schema: &Value, value: &Value) -> Option<String> {
+    mismatch_at(schema, value, "")
+}
+
+fn mismatch_at(schema: &Value, value: &Value, path: &str) -> Option<String> {
+    if let Some(expected) = schema.get("type") {
+        let types: Vec<&str> = match expected {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        let matches = |t: &str| match t {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            _ => true,
+        };
+        if !types.is_empty() && !types.iter().any(|t| matches(t)) {
+            return Some(format!("{} must be {}, got {value}", if path.is_empty() { "the result" } else { path }, types.join(" or ")));
+        }
+    }
+    if let Value::Object(object) = value {
+        for key in schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !object.contains_key(key) {
+                return Some(format!("{path}/{key} is required but missing"));
+            }
+        }
+        if let Some(Value::Object(properties)) = schema.get("properties") {
+            for (key, inner) in object {
+                if let Some(problem) = properties.get(key).and_then(|s| mismatch_at(s, inner, &format!("{path}/{key}"))) {
+                    return Some(problem);
+                }
+            }
+        }
+    }
+    if let (Value::Array(items), Some(item_schema)) = (value, schema.get("items")) {
+        for (i, item) in items.iter().enumerate() {
+            if let Some(problem) = mismatch_at(item_schema, item, &format!("{path}/{i}")) {
+                return Some(problem);
+            }
+        }
+    }
+    None
+}
+
 pub fn read_only_refusal(command: &str) -> String {
     format!(
         "browse blocked {command}: this tab is read-only. Read-only tabs can take snapshots and screenshots, read page information and subscribe to events. Open a tab without readOnly to interact with pages."
@@ -376,6 +427,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn schema_mismatch_finds_wrong_types_and_missing_keys() {
+        let schema = output_schema(
+            json!({ "clicked": { "type": "string" }, "urlChanged": { "type": "object" }, "filled": { "type": "array", "items": { "type": "object" } } }),
+            &["filled"],
+        );
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [{}], "clicked": "a", "extra": 1 })), None);
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [], "clicked": { "x": 1 } })).as_deref(), Some(r#"/clicked must be string, got {"x":1}"#));
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [], "urlChanged": true })).as_deref(), Some("/urlChanged must be object, got true"));
+        assert_eq!(schema_mismatch(&schema, &json!({ "clicked": "a" })).as_deref(), Some("/filled is required but missing"));
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [1] })).as_deref(), Some("/filled/0 must be object, got 1"));
+        assert_eq!(schema_mismatch(&json!({ "type": "integer" }), &json!(1.5)).as_deref(), Some("the result must be integer, got 1.5"));
+    }
 
     #[test]
     fn a_digit_only_string_is_the_number_it_spells() {
