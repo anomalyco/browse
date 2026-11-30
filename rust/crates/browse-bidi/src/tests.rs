@@ -254,7 +254,7 @@ async fn commands_map_errors_by_code() {
     assert_eq!(tab.capture().body(&browse_core::RequestId::from("r"), browse_core::BodyKind::Response).await.unwrap(), None);
     let input = browse_core::RemoteRef::new(FrameId::from("top"), World::Isolated, tab.frames().await.unwrap()[0].document, "n:s");
     assert!(matches!(tab.set_files(&input, &["/nope".into()]).await, Err(DriverError::Refused(_))));
-    assert!(matches!(tab.answer_dialog(true, None).await, Err(DriverError::Protocol(m)) if m == "no dialog is open"));
+    assert!(matches!(tab.answer_dialog(true, None).await, Err(DriverError::NoDialog)));
     let media = browse_core::MediaOverride {
         media: String::new(),
         features: vec![browse_core::MediaFeature { name: "prefers-reduced-motion".into(), value: "reduce".into() }],

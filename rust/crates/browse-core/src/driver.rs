@@ -142,6 +142,9 @@ pub enum DriverError {
     Unsupported(&'static str),
     #[error("timed out after {} ms", .0.as_millis())]
     Timeout(Duration),
+    /// The browser has no dialog open to answer.
+    #[error("no dialog is open")]
+    NoDialog,
     #[error("{0}")]
     Protocol(String),
 }
