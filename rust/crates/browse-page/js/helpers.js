@@ -71,6 +71,18 @@
     }
     return Math.min(...previous) + Math.abs(have.length - want.length) / 100
   }
+  // How much of the element shows in the top-level viewport, or null when the observer doesn't answer in time.
+  const viewportRatio = (element) => new Promise((resolve) => {
+    const observer = new IntersectionObserver((entries) => {
+      observer.disconnect()
+      resolve(entries[0].intersectionRatio)
+    })
+    observer.observe(element)
+    setTimeout(() => {
+      observer.disconnect()
+      resolve(null)
+    }, 120)
+  })
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
@@ -435,7 +447,9 @@
       }
       return "ok"
     },
-    scrollIntoView(element) {
+    // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
+    async scrollIntoView(element) {
+      if (document.visibilityState === "visible" && (await viewportRatio(element)) === 1) return
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.

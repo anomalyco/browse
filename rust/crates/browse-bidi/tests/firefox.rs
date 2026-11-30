@@ -397,6 +397,24 @@ async fn keys_scroll_waits_hover_select_and_drag() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actions_scroll_only_when_the_element_is_out_of_view() {
+    let h = harness!();
+    let url = h.server.page(
+        "/scroll",
+        r#"<!doctype html><div style="height:400px"></div><button id="near" onclick="this.textContent = 'clicked'">Near</button>
+<div id="box" style="height:100px; overflow:auto"><div style="height:500px"></div><button id="inner" onclick="this.textContent = 'clicked'">Inner</button></div>
+<div style="height:3000px"></div>"#,
+    );
+    h.json("navigate", json!({ "url": url })).await;
+    h.eval("window.scrollTo(0, 300)").await;
+    h.ok("click", json!({ "selector": "#near" })).await;
+    assert_eq!(h.eval("[scrollY, document.getElementById('near').textContent]").await, json!([300, "clicked"]), "a visible element stays where it is");
+    h.ok("click", json!({ "selector": "#inner" })).await;
+    assert_eq!(h.eval("[document.getElementById('box').scrollTop > 0, document.getElementById('inner').textContent]").await, json!([true, "clicked"]));
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uploads_by_path_and_by_copy() {
     let h = harness!();
     let url = h.server.page("/upload", r#"<!doctype html><input id="file" type="file" multiple><button id="b">Not a file input</button>"#);
