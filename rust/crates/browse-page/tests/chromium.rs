@@ -341,7 +341,8 @@ async fn covered_elements_fail_fast_and_dialogs_pause() {
         "/c",
         r#"<!doctype html><button id="under" onclick="this.textContent='hit'">Under</button>
 <div id="overlay" style="position:fixed;inset:0;background:rgba(0,0,0,.3)"></div>
-<button id="alert" style="position:fixed;bottom:10px;z-index:2" onclick="document.title = String(confirm('Sure?'))">Ask</button>"#,
+<button id="alert" style="position:fixed;bottom:10px;z-index:2" onclick="document.title = String(confirm('Sure?'))">Ask</button>
+<button id="hover-alert" style="position:fixed;bottom:10px;left:100px;z-index:2" onmouseenter="alert('Hovered')" onclick="this.textContent = 'hit'">Hover</button>"#,
     );
     h.ok("navigate", json!({ "url": url })).await;
     let started = std::time::Instant::now();
@@ -359,6 +360,14 @@ async fn covered_elements_fail_fast_and_dialogs_pause() {
     h.ok("dialog", json!({ "action": "accept" })).await;
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
     assert_eq!(title, "\"true\"");
+
+    // A dialog the pointer's arrival opens stops the click before the press: the result doesn't claim it clicked.
+    let stopped = h.json("click", json!({ "selector": "#hover-alert" })).await;
+    assert_eq!(stopped["dialog"]["message"], "Hovered", "{stopped}");
+    assert!(stopped.get("clicked").is_none(), "{stopped}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
+    let text = h.ok("eval", json!({ "expression": "document.getElementById('hover-alert').textContent" })).await;
+    assert_eq!(text, "\"Hover\"");
     h.ok("dialog", json!({ "auto": "dismiss" })).await;
     h.ok("click", json!({ "selector": "#alert" })).await;
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
