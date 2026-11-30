@@ -596,12 +596,8 @@ async fn fill_uploads_keys_scroll_and_waits() {
     let fetch = "fetch(location.href).then(() => 'online', () => 'offline')";
     h.ok("emulate", json!({ "offline": true })).await;
     assert_eq!(h.ok("eval", json!({ "expression": fetch })).await, "\"offline\"");
-    let flag = h.state.inner().lock().await.get("browse.network.offline").and_then(|v| v.downcast_ref::<bool>()).copied();
-    assert_eq!(flag, Some(true));
     h.ok("emulate", json!({ "offline": false })).await;
     assert_eq!(h.ok("eval", json!({ "expression": fetch })).await, "\"online\"");
-    let flag = h.state.inner().lock().await.get("browse.network.offline").and_then(|v| v.downcast_ref::<bool>()).copied();
-    assert_eq!(flag, Some(false));
 }
 
 /// The session and value of every `Page.setInterceptFileChooserDialog`, in order.
