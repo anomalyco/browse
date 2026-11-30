@@ -393,6 +393,21 @@ pub fn specs(client: Option<&str>) -> Vec<ToolSpec> {
     }
 }
 
+/// [specs] for the CLI, with the Labs tools a tool list leaves out while they're off: a CLI call still reaches the
+/// tool, which says how to turn its feature on.
+pub fn cli_specs() -> Vec<ToolSpec> {
+    with_labs(specs(None), local_specs())
+}
+
+fn with_labs(mut specs: Vec<ToolSpec>, local: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    for spec in local {
+        if browse_relay::settings::LABS.contains(&spec.name.as_str()) && !specs.iter().any(|s| s.name == spec.name) {
+            specs.push(spec);
+        }
+    }
+    specs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +419,16 @@ mod tests {
 
     fn browse(body: &[u8]) -> bool {
         matches!(answer(200, body), Answer::Browse(_))
+    }
+
+    #[test]
+    fn the_cli_still_finds_a_labs_tool_a_tool_list_leaves_out() {
+        let listed = browse_relay::surface::labs(local_specs(), |_| false);
+        assert!(!listed.iter().any(|s| s.name == "pdf"), "a tool list hides a Labs tool that's off");
+        let cli = with_labs(listed, local_specs());
+        assert_eq!(cli.iter().filter(|s| s.name == "pdf").count(), 1);
+        let all = with_labs(local_specs(), local_specs());
+        assert_eq!(all.len(), local_specs().len(), "a listed Labs tool isn't added twice");
     }
 
     #[test]
