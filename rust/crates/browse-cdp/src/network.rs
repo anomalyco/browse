@@ -521,6 +521,14 @@ pub(crate) async fn start(
                 Err(broadcast::error::RecvError::Closed) => break CloseReason::Closed,
             }
         };
+        // Extra info can no longer arrive: report the requests waiting for it as they are.
+        {
+            let mut st = task_state.lock().unwrap();
+            let parked: Vec<String> = st.finishing.keys().cloned().collect();
+            for event_id in parked {
+                flush_finishing(&mut st, &task_tx, &event_id, true);
+            }
+        }
         let _ = task_tx.send(NetworkEvent::Closed(reason));
     });
 
