@@ -209,11 +209,12 @@ impl Shared {
                     .await
                     .map_err(map_cdp_error)?;
                 self.merge_frame_tree(&tree["frameTree"], None, true, None);
+                let wait_for_debugger = self.network_domain.lock().unwrap().capture;
                 let _ = self
                     .cdp
                     .send(
                         "Target.setAutoAttach",
-                        json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                        json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
                         None,
                     )
                     .await;
@@ -1903,7 +1904,8 @@ impl TabDriver for CdpTabDriver {
 #[async_trait]
 impl CaptureDriver for CdpTabDriver {
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
-        console::start(self.shared.cdp.clone()).await
+        let wait_for_debugger = self.shared.network_domain.lock().unwrap().capture;
+        console::start(self.shared.cdp.clone(), wait_for_debugger).await
     }
 
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {

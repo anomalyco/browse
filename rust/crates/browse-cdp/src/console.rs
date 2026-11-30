@@ -68,14 +68,15 @@ impl Tracker {
     }
 }
 
-pub(crate) async fn start(cdp: Arc<dyn Cdp>) -> DriverResult<Subscription<ConsoleEvent>> {
+/// `wait_for_debugger` keeps new child targets paused while a network capture needs to enable itself in them first.
+pub(crate) async fn start(cdp: Arc<dyn Cdp>, wait_for_debugger: bool) -> DriverResult<Subscription<ConsoleEvent>> {
     let mut events = cdp.events();
     let mut tracker = Tracker::default();
     enable(cdp.as_ref(), None).await?;
     let _ = cdp
         .send(
             "Target.setAutoAttach",
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
             None,
         )
         .await;

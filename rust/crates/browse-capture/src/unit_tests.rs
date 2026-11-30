@@ -282,3 +282,15 @@ async fn a_finished_request_stays_finished_when_the_tab_closes_during_its_grace(
     assert_eq!(exchange["response"]["status"], json!(200), "{stopped}");
     assert!(exchange.get("failure").is_none(), "{stopped}");
 }
+
+/// Starting console capture during a network capture keeps new child targets paused until Network is enabled in them.
+#[tokio::test]
+async fn console_start_keeps_the_network_capture_pause_on_new_targets() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    assert!(!call(&ctx, tool("network").as_ref(), json!({ "action": "start" })).await.0);
+    assert!(!call(&ctx, tool("console").as_ref(), json!({ "action": "start" })).await.0);
+    let auto_attach = cdp.calls("Target.setAutoAttach");
+    let (last, _) = auto_attach.iter().rfind(|(_, session)| session.is_none()).unwrap();
+    assert_eq!(last["waitForDebuggerOnStart"], json!(true), "{auto_attach:?}");
+}
