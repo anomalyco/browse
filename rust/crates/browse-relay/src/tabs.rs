@@ -326,7 +326,7 @@ impl Relay {
             if let Some(removed) = &removed
                 && !st.reconnect_owners.contains_key(&removed.target_id)
             {
-                st.remember_gone(tab, lost_reason(reason).to_string(), removed.state.clone());
+                st.remember_gone(tab, removed.chosen.clone(), lost_reason(reason).to_string(), removed.state.clone());
             }
             removed
         };

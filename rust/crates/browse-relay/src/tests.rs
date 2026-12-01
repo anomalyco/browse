@@ -2333,9 +2333,12 @@ async fn closing_a_chosen_tab_frees_its_id() {
     let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await).unwrap());
     assert_eq!(closed["closed"], json!([first]), "{closed}");
     assert!(!relay.st().tabs.contains_key(&first));
+    let gone = relay.resolve_chosen_tab("work-mail").unwrap_err().to_string();
+    assert!(gone.starts_with("`work-mail` is gone (it was closed with the tabs tool)."), "{gone}");
     let reopened = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap());
     assert_ne!(reopened["tab"], first, "the id is freed and opens a new tab");
     assert_eq!(reopened["id"], "work-mail");
+    assert_eq!(relay.resolve_chosen_tab("work-mail").unwrap(), reopened["tab"].as_i64().unwrap(), "the live tab wins over the gone one");
     assert_eq!(seen.commands("tabs.create").len(), 2);
 }
 
