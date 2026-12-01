@@ -502,5 +502,16 @@ describe("tracked tabs the relay doesn't have after a worker restart", () => {
     expect(idleClosed.map((tab) => tab.tabId)).toEqual([released])
     expect(open(released)).toBe(false)
   })
+
+  test("preserves released state in chrome.storage.local across a real worker restart", async () => {
+    const released = await agentTab(0)
+    await TabCleanup.setReleased(released, true)
+    // Re-importing with a cache-busting query simulates a fresh MV3 service worker restoring from chrome.storage.
+    const restarted = (await import(`../src/background/tab-cleanup?restart=${Date.now()}`)).TabCleanup
+    const closed = await restarted.closeUnattached(() => false)
+    expect(closed).toEqual([])
+    expect(open(released)).toBe(true)
+    expect(await restarted.isTracked(released)).toBe(true)
+  })
 })
 

@@ -134,7 +134,7 @@ export function createRelayCommands(deps: {
           throw error
         }
         if (clicked) void ToolbarNotice.clear(tabId)
-        void TabCleanup.setReleased(tabId, false)
+        await TabCleanup.setReleased(tabId, false)
         deps.relayTabs.add(tabId)
         deps.notify()
         return {}

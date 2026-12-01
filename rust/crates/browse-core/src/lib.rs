@@ -285,6 +285,10 @@ pub trait Browser: Send + Sync {
         false
     }
     async fn read_only(&self, tab: TabId) -> bool;
+    /// Whether agent input on `tab` should be refused right now (for example, while a handoff waits on the user).
+    async fn check_input(&self, _tab: TabId, _action: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn set_busy(&self, _tab: TabId, _key: &str, _busy: bool) {}
     fn resolve_tab(&self, value: &Value) -> anyhow::Result<TabId> {
         tab_arg(value)
@@ -317,6 +321,14 @@ pub struct ToolContext {
 impl ToolContext {
     pub async fn state(&self, tab: TabId) -> anyhow::Result<Arc<TabState>> {
         self.browser.state(tab).await
+    }
+
+    /// Refuses input actions on a read-only tab (unless `allow_read_only`) or while a handoff waits on the user.
+    pub async fn check_input(&self, tab: TabId, action: &str, allow_read_only: bool) -> anyhow::Result<()> {
+        if !allow_read_only && self.browser.read_only(tab).await {
+            anyhow::bail!("{}", read_only_refusal(action));
+        }
+        self.browser.check_input(tab, action).await.map_err(anyhow::Error::msg)
     }
 }
 

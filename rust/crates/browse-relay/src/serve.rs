@@ -705,7 +705,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let declares_output = tool.spec().output_schema.is_some();
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
-        let _ = start_rx.await;
+        let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
         tool.call(context, arguments).await
     })))));
     relay.call_started(id, task.abort_handle(), client_pid, key);

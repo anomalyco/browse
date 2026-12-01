@@ -38,6 +38,7 @@ fn tailnet(ip: &Ipv4Addr) -> bool {
 ///
 /// Tailscale binds its 100.64.0.0/10 CGNAT address to a `utunN` interface on macOS (and `tailscale0` on Linux), so
 /// tailnet addresses on `utun`/`tailscale` are kept while non-tailnet tunnels and VM/container bridges stay excluded.
+#[cfg(any(unix, test))]
 fn include_interface(name: &str, ip: Ipv4Addr) -> bool {
     if ip.is_loopback() || ip.is_link_local() {
         return false;

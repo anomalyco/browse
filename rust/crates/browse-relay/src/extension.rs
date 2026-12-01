@@ -66,8 +66,13 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "pageStatus.requested" => {
             if let Some(tab) = tab {
-                if let Some(presented) = relay.st().presented.get_mut(&tab) {
-                    presented.status = None;
+                {
+                    let mut st = relay.st();
+                    let epoch = st.next_epoch();
+                    if let Some(presented) = st.presented.get_mut(&tab) {
+                        presented.epoch = epoch;
+                        presented.status = None;
+                    }
                 }
                 relay.refresh_presentation(tab, false);
             }

@@ -1056,8 +1056,8 @@ impl TabDriver for GuardedTabDriver {
 
     /// Media emulation only changes how the page renders for reading, so read-only tabs may still use it.
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {
-        if self.policy.is_read_only() && !matches!(change, Emulation::Media(_)) {
-            return Err(DriverError::Refused(crate::read_only_refusal("emulate")));
+        if !matches!(change, Emulation::Media(_)) {
+            self.check_write("emulate")?;
         }
         self.inner.emulate(change).await
     }

@@ -66,9 +66,12 @@ export async function setReleased(tabId: number, released: boolean) {
   await restore()
   const entry = tracked.get(tabId)
   if (!entry) return
-  entry.released = released || undefined
+  const next = released || undefined
+  if (entry.released === next && !released) return
+  entry.released = next
   if (released) entry.touched = Date.now()
   save()
+  await flushed()
 }
 
 export function touch(tabId: number) {
@@ -454,11 +457,10 @@ export async function reconcileCreates(attached: (tabId: number) => boolean): Pr
 export async function closeUnattached(attached: (tabId: number) => boolean): Promise<Closed[]> {
   await restore()
   const closed: Closed[] = []
-  for (const tabId of Array.from(tracked.keys())) {
+  for (const [tabId, entry] of Array.from(tracked)) {
     if (attached(tabId)) continue
-    const entry = tracked.get(tabId)
     // A keepOpen tab, or one intentionally detached to idle cleanup (released / canceled_by_user), stays open.
-    if (entry?.keepOpen || entry?.released) continue
+    if (entry.keepOpen || entry.released) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     if (!tab) {
       tracked.delete(tabId)

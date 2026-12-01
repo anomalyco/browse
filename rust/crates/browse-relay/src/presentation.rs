@@ -113,30 +113,42 @@ impl Drop for CardGuard {
 impl Relay {
     /// Brings what the extension shows for the tab up to date; `regroup` resends its group even when unchanged.
     pub fn refresh_presentation(self: &Arc<Self>, tab: i64, regroup: bool) {
-        let start = {
+        let worker = {
             let mut st = self.st();
             // A direct tab has no extension to show a status, badge or group.
             if st.tabs.get(&tab).is_none_or(|t| t.backend.is_direct()) {
                 return;
             }
-            let presented = st.presented.entry(tab).or_default();
+            if !st.presented.contains_key(&tab) {
+                let epoch = st.next_epoch();
+                st.presented.insert(tab, crate::relay::Presented { epoch, ..Default::default() });
+            }
+            let regroup_epoch = if regroup { Some(st.next_epoch()) } else { None };
+            let next_worker = if st.presented[&tab].busy { None } else { Some(st.next_epoch()) };
+            let presented = st.presented.get_mut(&tab).unwrap();
             presented.dirty = true;
-            if regroup {
+            if let Some(epoch) = regroup_epoch {
+                presented.epoch = epoch;
                 presented.group = None;
                 presented.status = None;
             }
-            !std::mem::replace(&mut presented.busy, true)
+            if let Some(worker) = next_worker {
+                presented.busy = true;
+                presented.worker = worker;
+            }
+            next_worker
         };
-        if !start {
-            return;
-        }
+        let Some(worker) = worker else { return };
         let relay = self.clone();
         tokio::spawn(async move {
             loop {
-                let work = {
+                let (epoch, status, badge, group) = {
                     let mut st = relay.st();
                     let wanted = desired(&st, tab);
                     let Some(presented) = st.presented.get_mut(&tab) else { return };
+                    if presented.worker != worker {
+                        return;
+                    }
                     if !presented.dirty {
                         presented.busy = false;
                         return;
@@ -152,39 +164,37 @@ impl Relay {
                     let group = (presented.group.as_ref() != Some(&group)).then(|| group.clone());
                     (epoch, status, badge, group)
                 };
-                let (epoch, status, badge, group) = work;
+                let is_current = || {
+                    let st = relay.st();
+                    st.tabs.contains_key(&tab) && st.presented.get(&tab).is_some_and(|p| p.epoch == epoch)
+                };
+                let record = |apply: fn(&mut crate::relay::Presented, Value), value: Value| {
+                    let mut st = relay.st();
+                    if st.tabs.contains_key(&tab)
+                        && let Some(presented) = st.presented.get_mut(&tab)
+                        && presented.epoch == epoch
+                    {
+                        apply(presented, value);
+                    }
+                };
                 if let Some(badge) = badge
+                    && is_current()
                     && relay.ext_tab(tab, "action.setBadge", badge.clone()).await.is_ok()
                 {
-                    let mut st = relay.st();
-                    if st.tabs.contains_key(&tab)
-                        && let Some(presented) = st.presented.get_mut(&tab)
-                        && presented.epoch == epoch
-                    {
-                        presented.badge = Some(badge);
-                    }
+                    record(|p, v| p.badge = Some(v), badge);
                 }
                 if let Some(status) = status
+                    && is_current()
                     && relay.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await.is_ok()
                 {
-                    let mut st = relay.st();
-                    if st.tabs.contains_key(&tab)
-                        && let Some(presented) = st.presented.get_mut(&tab)
-                        && presented.epoch == epoch
-                    {
-                        presented.status = Some(status);
-                    }
+                    record(|p, v| p.status = Some(v), status);
                 }
-                if let Some(group) = group {
+                if let Some(group) = group
+                    && is_current()
+                {
                     let method = if group["method"] == "tabs.group" { "tabs.group" } else { "tabs.ungroup" };
                     if relay.ext_tab(tab, method, group["params"].clone()).await.is_ok() {
-                        let mut st = relay.st();
-                        if st.tabs.contains_key(&tab)
-                            && let Some(presented) = st.presented.get_mut(&tab)
-                            && presented.epoch == epoch
-                        {
-                            presented.group = Some(group);
-                        }
+                        record(|p, v| p.group = Some(v), group);
                     }
                 }
             }
@@ -343,13 +353,16 @@ impl Relay {
                 },
             );
             let (status, badge, _) = desired(&st, tab).expect("the tab is attached");
+            let epoch = st.next_epoch();
             let presented = st.presented.entry(tab).or_default();
-            presented.epoch = presented.epoch.wrapping_add(1);
+            presented.epoch = epoch;
             presented.status = Some(status.clone());
             presented.badge = Some(badge.clone());
             self.ext_best_effort(tab, "action.setBadge", badge);
             status
         };
+        // Release any focus emulation already held by a prior call or keepVisible tab so the user controls real focus.
+        self.release_focus(tab, true);
         rlog!("handoff.started", tabId = tab);
         // A call stopped while it waits (its client went away, the toolbar button) takes its card down with it.
         let mut pending = PendingHandoff { relay: self.clone(), id: id.clone(), tab, armed: true };

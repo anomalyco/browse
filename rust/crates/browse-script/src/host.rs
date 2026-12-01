@@ -27,40 +27,34 @@ pub struct Image {
     pub data: String,
 }
 
-/// Monotonic-id buffer of images produced during one execute run, evicting the oldest once count or bytes exceed cap.
+/// Sliding-window buffer of images produced during one execute run, evicting the oldest once count or bytes exceed cap.
 #[derive(Default)]
 pub struct ImageStore {
-    next_id: usize,
-    order: VecDeque<usize>,
-    items: HashMap<usize, Image>,
+    base: usize,
+    items: VecDeque<Image>,
     bytes: usize,
-    pub evicted: usize,
 }
 
 impl ImageStore {
     pub fn push(&mut self, image: Image) -> usize {
-        let id = self.next_id;
-        self.next_id += 1;
-        let len = image.data.len();
-        self.bytes += len;
-        self.order.push_back(id);
-        self.items.insert(id, image);
+        let id = self.base + self.items.len();
+        self.bytes += image.data.len();
+        self.items.push_back(image);
         while self.items.len() > MAX_RETAINED_IMAGES || (self.bytes > MAX_RETAINED_IMAGE_BYTES && self.items.len() > 1) {
-            let Some(oldest) = self.order.pop_front() else { break };
-            if let Some(removed) = self.items.remove(&oldest) {
+            if let Some(removed) = self.items.pop_front() {
                 self.bytes = self.bytes.saturating_sub(removed.data.len());
-                self.evicted += 1;
+                self.base += 1;
             }
         }
         id
     }
 
     pub fn get(&self, id: usize) -> Option<&Image> {
-        self.items.get(&id)
+        self.items.get(id.checked_sub(self.base)?)
     }
 
     pub fn was_evicted(&self, id: usize) -> bool {
-        id < self.next_id && !self.items.contains_key(&id)
+        id < self.base
     }
 }
 
