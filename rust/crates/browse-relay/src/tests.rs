@@ -1745,10 +1745,7 @@ async fn close_takes_idle_tabs_and_whole_groups() {
     // idleMinutes alone picks no tabs: closing needs explicit ids or a group.
     let (_, refused) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "tabs", "arguments": { "action": "close", "idleMinutes": 0 } }))).await;
     assert_eq!(refused["isError"], true, "{refused}");
-    assert!(
-        refused["content"][0]["text"].as_str().is_some_and(|t| t.contains("Say which tabs to close")),
-        "{refused}"
-    );
+    assert!(refused["content"][0]["text"].as_str().is_some_and(|t| t.contains("Say which tabs to close")), "{refused}");
     // Tabs used just now aren't idle for a minute.
     let fresh = browser.open_tab(None, &grouped("tidy")).await.unwrap().tab;
     let (_, kept) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "tabs", "arguments": { "action": "close", "group": "tidy", "idleMinutes": 1 } }))).await;
