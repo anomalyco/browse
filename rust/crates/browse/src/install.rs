@@ -418,7 +418,7 @@ pub fn install(args: &[String]) -> anyhow::Result<i32> {
     if let Some(opencode) = opencode {
         saved["opencode"] = json!(opencode);
     }
-    update::write_private(&setup::settings_path(), format!("{saved:#}\n").as_bytes())?;
+    browse_core::files::write_private_json(&setup::settings_path(), &saved)?;
 
     let agent = !std::io::stdout().is_terminal();
     if agent && let Some(caller) = caller {

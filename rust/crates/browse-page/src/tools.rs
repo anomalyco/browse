@@ -1336,23 +1336,10 @@ impl Sentinel {
                 Err(_) => return None,
             }
             let sentinel = Sentinel { path: dir.join("sentinel"), dir, nonce };
-            sentinel.write().ok()?;
+            browse_core::files::write_private(&sentinel.path, sentinel.nonce.as_bytes()).ok()?;
             return Some(sentinel);
         }
         None
-    }
-
-    fn write(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&self.path)?;
-        file.write_all(self.nonce.as_bytes())
     }
 }
 

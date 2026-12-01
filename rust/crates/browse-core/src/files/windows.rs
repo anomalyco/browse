@@ -28,6 +28,11 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     DirBuilder::new().create(path)
 }
 
+/// Creates `dir` (and missing parents).
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
 pub(super) fn open_options(write: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
     if write {

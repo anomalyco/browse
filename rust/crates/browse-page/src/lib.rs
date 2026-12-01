@@ -2,8 +2,8 @@
 //! frame with Playwright's InjectedScript, snapshot refs, actionability, human-like input, navigation, dialogs,
 //! uploads, emulation, challenge detection and WebMCP.
 //!
-//! Programs strictly against `browse_core::TabDriver` and its typed optional sub-interfaces (`FileUploadDriver`,
-//! `EmulationDriver`), with no direct protocol dependencies.
+//! Programs strictly against `browse_core::TabDriver` and `browse_core::Browser`, with no direct protocol
+//! dependencies.
 
 mod actions;
 mod aftermath;

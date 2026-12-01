@@ -116,7 +116,7 @@ impl Relay {
         let worker = {
             let mut st = self.st();
             // A direct tab has no extension to show a status, badge or group.
-            if st.tabs.get(&tab).is_none_or(|t| t.backend.is_direct()) {
+            if st.tabs.get(&tab).is_none_or(|t| t.is_direct()) {
                 return;
             }
             if !st.presented.contains_key(&tab) {
@@ -228,8 +228,10 @@ impl Relay {
             for tab in quiet {
                 if let Some(entry) = st.tabs.get_mut(&tab) {
                     entry.touch();
-                    entry.idle_epoch += 1;
-                    idle.push((tab, entry.idle_epoch));
+                    if let Some(ext) = entry.extension_mut() {
+                        ext.idle_epoch += 1;
+                        idle.push((tab, ext.idle_epoch));
+                    }
                 }
             }
             (tabs, idle)
@@ -241,7 +243,7 @@ impl Relay {
                 for (tab, epoch) in idle {
                     let still = {
                         let st = relay.st();
-                        st.tabs.get(&tab).is_some_and(|t| t.idle_epoch == epoch) && !st.tab_busy(tab)
+                        st.tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.idle_epoch == epoch) && !st.tab_busy(tab)
                     };
                     if still {
                         relay.release_focus(tab, false);
@@ -292,9 +294,9 @@ impl Relay {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
             let waiting = st.handoffs.contains_key(&tab);
-            match st.tabs.get_mut(&tab) {
-                Some(entry) if busy && !waiting && !entry.focused && !entry.backend.is_direct() => {
-                    entry.focused = true;
+            match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
+                Some(ext) if busy && !waiting && !ext.focused => {
+                    ext.focused = true;
                     true
                 }
                 _ => false,
@@ -310,10 +312,14 @@ impl Relay {
         let release = {
             let mut st = self.st();
             match st.tabs.get_mut(&tab) {
-                Some(t) if t.focused && (all || !(t.options.keep_visible && t.owner == Owner::Relay)) => {
-                    t.focused = false;
-                    t.touch();
-                    true
+                Some(t) if all || !(t.options.keep_visible && t.owner == Owner::Relay) => {
+                    if let Some(ext) = t.extension_mut().filter(|e| e.focused) {
+                        ext.focused = false;
+                        t.touch();
+                        true
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             }
@@ -391,7 +397,7 @@ impl Relay {
         let raw = {
             let mut st = self.st();
             let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} isn't attached") };
-            let Some(raw) = entry.raw_driver.clone() else { bail!("Tab {tab} lost its browser driver") };
+            let Some(raw) = entry.direct().map(|d| d.raw_driver.clone()) else { bail!("Tab {tab} lost its browser driver") };
             let target_id = entry.target_id.clone();
             if let Some(mut previous) = st.handoffs.remove(&tab) {
                 previous.done.take().map(|d| d.send("cancelled"));

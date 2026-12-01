@@ -22,7 +22,6 @@ pub use wire::{Cdp, CdpError, CdpEvent};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,11 +44,6 @@ use crate::wire::map_cdp_error;
 const TILE_SIDE: f64 = 4_096.0;
 const MAX_TILED_PIXELS: u64 = 16 * 1024 * 1024;
 
-fn next_document_id() -> DocumentId {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    DocumentId(NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
 fn world_name() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -60,12 +54,6 @@ fn world_name() -> String {
 
 fn str_of(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
-}
-
-fn is_fragment_change(current: &str, next: &str) -> bool {
-    let cur_base = current.split('#').next().unwrap_or("");
-    let next_base = next.split('#').next().unwrap_or("");
-    next.contains('#') && !current.is_empty() && cur_base == next_base
 }
 
 /// The frame a chooser event belongs to, but only when the event came from that frame's own session.
@@ -280,7 +268,7 @@ impl Shared {
                 parent: parent.clone(),
                 url: String::new(),
                 name: String::new(),
-                document: next_document_id(),
+                document: DocumentId::next(),
             },
             loader_id: String::new(),
             session: session.map(str::to_string),
@@ -291,7 +279,7 @@ impl Shared {
         }
         if entry.loader_id != loader {
             entry.loader_id = loader;
-            entry.frame.document = next_document_id();
+            entry.frame.document = DocumentId::next();
         }
         entry.frame.url = url;
         entry.frame.name = name;
@@ -309,27 +297,7 @@ impl Shared {
         let Some(main) = st.main_frame.clone() else {
             return st.frames.values().map(|e| e.frame.clone()).collect();
         };
-        let mut out = Vec::new();
-        let mut queue = vec![main];
-        let mut seen = HashSet::new();
-        while let Some(id) = queue.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(entry) = st.frames.get(&id) {
-                out.push(entry.frame.clone());
-                let mut children: Vec<FrameId> = st
-                    .frames
-                    .values()
-                    .filter(|e| e.frame.parent.as_ref() == Some(&id))
-                    .map(|e| e.frame.id.clone())
-                    .collect();
-                children.sort();
-                children.reverse();
-                queue.extend(children);
-            }
-        }
-        out
+        browse_core::order_frames(&st.frames, main, |e| e.frame.parent.as_ref(), |e| e.frame.clone())
     }
 
     fn remove_frame_tree(st: &mut DriverState, id: &FrameId) {
@@ -488,7 +456,7 @@ impl Shared {
                             parent: parent.clone(),
                             url: String::new(),
                             name: String::new(),
-                            document: next_document_id(),
+                            document: DocumentId::next(),
                         },
                         loader_id: String::new(),
                         session: session.clone(),
@@ -526,7 +494,7 @@ impl Shared {
                             parent: parent.clone(),
                             url: String::new(),
                             name: String::new(),
-                            document: next_document_id(),
+                            document: DocumentId::next(),
                         },
                         loader_id: String::new(),
                         session: session.clone(),
@@ -539,7 +507,7 @@ impl Shared {
                     }
                     if entry.loader_id != loader {
                         entry.loader_id = loader.clone();
-                        entry.frame.document = next_document_id();
+                        entry.frame.document = DocumentId::next();
                     }
                     let document = entry.frame.document;
                     st.isolated_worlds.retain(|(f, _), _| f != &id);
@@ -586,7 +554,7 @@ impl Shared {
                     let current = st.frames.get(&id).map(|e| e.frame.url.clone()).unwrap_or_default();
                     let same_doc = kind == "sameDocument"
                         || kind == "historySameDocument"
-                        || (kind.is_empty() && is_fragment_change(&current, &url));
+                        || (kind.is_empty() && browse_core::is_fragment_change(&current, &url));
                     main_matches && !same_doc
                 };
                 if is_main {
@@ -623,7 +591,7 @@ impl Shared {
                         let changed = name == "init" && !loader.is_empty() && entry.loader_id != loader;
                         if changed {
                             entry.loader_id = loader;
-                            entry.frame.document = next_document_id();
+                            entry.frame.document = DocumentId::next();
                         }
                         (entry.frame.document, changed)
                     };
@@ -971,7 +939,7 @@ impl CdpTabDriver {
             params["quality"] = json!(quality.unwrap_or(80));
         }
         // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny JPEG
-        // screenshots nudge Chromium to paint one (same mechanism as browse-relay's TabCdp::screenshot).
+        // screenshots nudge Chromium to paint one.
         let mut nudge = params.clone();
         nudge["format"] = json!("jpeg");
         nudge["quality"] = json!(1);

@@ -2,14 +2,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use browse_core::{
     Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragOutcome, DriverError,
-    DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
+    DriverResult, Emulation, Eval, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
     NavigationError, NavigationErrorKind, NavigationId, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
     RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId, Viewport, World,
 };
@@ -37,11 +36,6 @@ const IDLE_MAX_ACTIVE: usize = 2;
 const IDLE_STALE_REQUEST: Duration = Duration::from_secs(30);
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(400);
 const CACHE_RESTORE: Duration = Duration::from_secs(10);
-
-fn next_document() -> DocumentId {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    DocumentId(NEXT.fetch_add(1, Ordering::Relaxed))
-}
 
 pub(crate) fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
@@ -80,11 +74,6 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_fragment_change(current: &str, next: &str) -> bool {
-    let base = |url: &str| url.split('#').next().unwrap_or("").to_string();
-    next.contains('#') && !current.is_empty() && base(current) == base(next)
-}
-
 /// A bounded set of recently seen navigation ids.
 #[derive(Default)]
 pub(crate) struct Recent(VecDeque<String>);
@@ -118,7 +107,7 @@ pub(crate) struct FrameEntry {
 impl FrameEntry {
     fn new(id: FrameId, parent: Option<FrameId>, url: String) -> Self {
         FrameEntry {
-            frame: Frame { id, parent, url, name: String::new(), document: next_document() },
+            frame: Frame { id, parent, url, name: String::new(), document: DocumentId::next() },
             realm_epoch: 0,
             pending: None,
             navigation: None,
@@ -308,21 +297,7 @@ impl Shared {
 
     fn ordered_frames(&self) -> Vec<Frame> {
         let state = self.state.lock().unwrap();
-        let mut out = Vec::new();
-        let mut queue = vec![self.top.clone()];
-        let mut seen = HashSet::new();
-        while let Some(id) = queue.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(entry) = state.frames.get(&id) {
-                out.push(entry.frame.clone());
-                let mut children = state.children(&id);
-                children.reverse();
-                queue.extend(children);
-            }
-        }
-        out
+        browse_core::order_frames(&state.frames, self.top.clone(), |e| e.frame.parent.as_ref(), |e| e.frame.clone())
     }
 
     fn close(&self, reason: CloseReason) {
@@ -430,7 +405,7 @@ impl Shared {
                     }
                     let children = state.children(&context);
                     let Some(entry) = state.frames.get_mut(&context) else { return };
-                    entry.frame.document = next_document();
+                    entry.frame.document = DocumentId::next();
                     entry.frame.url = url.clone();
                     entry.navigation = navigation.clone();
                     entry.pending = None;
@@ -619,7 +594,7 @@ impl Shared {
             if entry.pending.as_ref().map(|(pending, _)| pending) != Some(&navigation) {
                 return;
             }
-            entry.frame.document = next_document();
+            entry.frame.document = DocumentId::next();
             entry.frame.url = href.clone();
             entry.navigation = Some(navigation.clone());
             entry.pending = None;
@@ -874,7 +849,7 @@ impl TabDriver for BiDiTabDriver {
         if url.trim_start().get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:")) {
             return Err(DriverError::Refused("browse blocked navigate to a javascript: URL: run script with the evaluate tool instead".into()));
         }
-        let fragment = is_fragment_change(&self.shared.top_url(), url);
+        let fragment = browse_core::is_fragment_change(&self.shared.top_url(), url);
         let mut events = self.shared.transport.events();
         let result = self
             .shared
@@ -1149,20 +1124,6 @@ impl TabDriver for BiDiTabDriver {
         Ok(window.pointer("/value/context").and_then(Value::as_str).map(FrameId::from))
     }
 
-    fn prepare_file_chooser_interception(&self) -> FileChooserArm {
-        FileChooserArm(0)
-    }
-
-    async fn arm_file_chooser_interception(&self, _arm: FileChooserArm) -> DriverResult<()> {
-        Err(DriverError::Unsupported("file chooser interception"))
-    }
-
-    async fn disarm_file_chooser_interception(&self, _arm: FileChooserArm) {}
-
-    async fn take_file_chooser(&self, _timeout: Duration) -> DriverResult<Option<FileChooser>> {
-        Err(DriverError::Unsupported("file chooser interception"))
-    }
-
     async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()> {
         let (document, _) = self.shared.document_of(&input.frame)?;
         let element = value::checked_token(input, &input.frame, document)?.reference();
@@ -1363,9 +1324,9 @@ mod tests {
 
     #[test]
     fn fragment_changes() {
-        assert!(is_fragment_change("http://a/x", "http://a/x#top"));
-        assert!(!is_fragment_change("http://a/x", "http://a/y#top"));
-        assert!(!is_fragment_change("", "http://a/x#top"));
+        assert!(browse_core::is_fragment_change("http://a/x", "http://a/x#top"));
+        assert!(!browse_core::is_fragment_change("http://a/x", "http://a/y#top"));
+        assert!(!browse_core::is_fragment_change("", "http://a/x#top"));
     }
 
     #[test]

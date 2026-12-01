@@ -8,7 +8,7 @@ use std::process::Command;
 use anyhow::Context;
 use serde_json::{Value, json};
 
-use crate::{browsers, relay, relay_api, update};
+use crate::{browsers, relay, relay_api};
 use browse_relay::pairing;
 
 fn config_file() -> PathBuf {
@@ -25,7 +25,7 @@ fn set(hostname: &str) -> anyhow::Result<bool> {
     let file = config_file();
     let mut config = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     config["hostname"] = json!(hostname);
-    update::write_private(&file, format!("{config:#}\n").as_bytes())?;
+    browse_core::files::write_private_json(&file, &config)?;
     relay::restart()
 }
 

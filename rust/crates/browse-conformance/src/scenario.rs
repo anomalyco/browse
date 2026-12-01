@@ -424,9 +424,8 @@ async fn spa(r: &mut Run<'_>) -> anyhow::Result<()> {
     r.eval("not-found-timing", tab, "(() => { const e = performance.getEntriesByType('navigation')[0]; return [e.responseStatus, e.name, document.title] })()").await?;
     r.ok("server-error", "navigate", json!({ "tab": tab, "url": r.url("/status/500") })).await?;
     r.ok("spa-again", "navigate", json!({ "tab": tab, "url": r.url("/spa") })).await?;
-    let home_downloads = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join("Downloads").join("conformance.bin"));
+    let home_downloads = browse_core::files::home_dir()
+        .map(|h| h.join("Downloads").join("conformance.bin"));
     let existed = home_downloads.as_ref().is_some_and(|p| p.exists());
     r.ok("download-link", "click", json!({ "tab": tab, "selector": "text=Download file" })).await?;
     let target = r.downloads().join("conformance.bin");
