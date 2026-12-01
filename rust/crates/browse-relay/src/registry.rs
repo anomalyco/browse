@@ -22,6 +22,9 @@ pub struct RunningCall {
 pub struct PersistedTab {
     /// The relay's id for the tab, which agents hold.
     pub tab: i64,
+    /// The browser's own Chrome tab id, so colliding ids across multiple browsers restore to their original relay id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_tab: Option<i64>,
     pub target_id: String,
     pub browser_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +81,7 @@ mod tests {
         let path = dir.join("tabs.json");
         let entry = PersistedTab {
             tab: 7,
+            local_tab: Some(7),
             target_id: "T7".into(),
             browser_key: "k1".into(),
             opener: Some(3),

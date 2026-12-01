@@ -44,6 +44,9 @@ fn desired(st: &State, tab: i64) -> Option<(Value, Value, Value)> {
     if read_only {
         status["readOnly"] = true.into();
     }
+    if entry.busy_keys.contains("recording") {
+        status["recording"] = true.into();
+    }
     if let Some(handoff) = handoff {
         status["message"] = handoff.message.clone().into();
         status["handoffId"] = handoff.id.clone().into();
@@ -110,30 +113,42 @@ impl Drop for CardGuard {
 impl Relay {
     /// Brings what the extension shows for the tab up to date; `regroup` resends its group even when unchanged.
     pub fn refresh_presentation(self: &Arc<Self>, tab: i64, regroup: bool) {
-        let start = {
+        let worker = {
             let mut st = self.st();
             // A direct tab has no extension to show a status, badge or group.
             if st.tabs.get(&tab).is_none_or(|t| t.backend.is_direct()) {
                 return;
             }
-            let presented = st.presented.entry(tab).or_default();
+            if !st.presented.contains_key(&tab) {
+                let epoch = st.next_epoch();
+                st.presented.insert(tab, crate::relay::Presented { epoch, ..Default::default() });
+            }
+            let regroup_epoch = if regroup { Some(st.next_epoch()) } else { None };
+            let next_worker = if st.presented[&tab].busy { None } else { Some(st.next_epoch()) };
+            let presented = st.presented.get_mut(&tab).unwrap();
             presented.dirty = true;
-            if regroup {
+            if let Some(epoch) = regroup_epoch {
+                presented.epoch = epoch;
                 presented.group = None;
                 presented.status = None;
             }
-            !std::mem::replace(&mut presented.busy, true)
+            if let Some(worker) = next_worker {
+                presented.busy = true;
+                presented.worker = worker;
+            }
+            next_worker
         };
-        if !start {
-            return;
-        }
+        let Some(worker) = worker else { return };
         let relay = self.clone();
         tokio::spawn(async move {
             loop {
-                let work = {
+                let (epoch, status, badge, group) = {
                     let mut st = relay.st();
                     let wanted = desired(&st, tab);
                     let Some(presented) = st.presented.get_mut(&tab) else { return };
+                    if presented.worker != worker {
+                        return;
+                    }
                     if !presented.dirty {
                         presented.busy = false;
                         return;
@@ -143,24 +158,43 @@ impl Relay {
                         presented.busy = false;
                         return;
                     };
+                    let epoch = presented.epoch;
                     let status = (presented.status.as_ref() != Some(&status)).then(|| status.clone());
                     let badge = (presented.badge.as_ref() != Some(&badge)).then(|| badge.clone());
                     let group = (presented.group.as_ref() != Some(&group)).then(|| group.clone());
-                    (status, badge, group)
+                    (epoch, status, badge, group)
                 };
-                let (status, badge, group) = work;
+                let is_current = || {
+                    let st = relay.st();
+                    st.tabs.contains_key(&tab) && st.presented.get(&tab).is_some_and(|p| p.epoch == epoch)
+                };
+                let record = |apply: fn(&mut crate::relay::Presented, Value), value: Value| {
+                    let mut st = relay.st();
+                    if st.tabs.contains_key(&tab)
+                        && let Some(presented) = st.presented.get_mut(&tab)
+                        && presented.epoch == epoch
+                    {
+                        apply(presented, value);
+                    }
+                };
                 if let Some(badge) = badge
-                    && relay.ext_tab(tab, "action.setBadge", badge.clone()).await.is_ok() {
-                        relay.st().presented.entry(tab).or_default().badge = Some(badge);
-                    }
+                    && is_current()
+                    && relay.ext_tab(tab, "action.setBadge", badge.clone()).await.is_ok()
+                {
+                    record(|p, v| p.badge = Some(v), badge);
+                }
                 if let Some(status) = status
-                    && relay.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await.is_ok() {
-                        relay.st().presented.entry(tab).or_default().status = Some(status);
-                    }
-                if let Some(group) = group {
+                    && is_current()
+                    && relay.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await.is_ok()
+                {
+                    record(|p, v| p.status = Some(v), status);
+                }
+                if let Some(group) = group
+                    && is_current()
+                {
                     let method = if group["method"] == "tabs.group" { "tabs.group" } else { "tabs.ungroup" };
                     if relay.ext_tab(tab, method, group["params"].clone()).await.is_ok() {
-                        relay.st().presented.entry(tab).or_default().group = Some(group);
+                        record(|p, v| p.group = Some(v), group);
                     }
                 }
             }
@@ -257,8 +291,9 @@ impl Relay {
         let needed = {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
+            let waiting = st.handoffs.contains_key(&tab);
             match st.tabs.get_mut(&tab) {
-                Some(entry) if busy && !entry.focused && !entry.backend.is_direct() => {
+                Some(entry) if busy && !waiting && !entry.focused && !entry.backend.is_direct() => {
                     entry.focused = true;
                     true
                 }
@@ -318,12 +353,16 @@ impl Relay {
                 },
             );
             let (status, badge, _) = desired(&st, tab).expect("the tab is attached");
+            let epoch = st.next_epoch();
             let presented = st.presented.entry(tab).or_default();
+            presented.epoch = epoch;
             presented.status = Some(status.clone());
             presented.badge = Some(badge.clone());
             self.ext_best_effort(tab, "action.setBadge", badge);
             status
         };
+        // Release any focus emulation already held by a prior call or keepVisible tab so the user controls real focus.
+        self.release_focus(tab, true);
         rlog!("handoff.started", tabId = tab);
         // A call stopped while it waits (its client went away, the toolbar button) takes its card down with it.
         let mut pending = PendingHandoff { relay: self.clone(), id: id.clone(), tab, armed: true };

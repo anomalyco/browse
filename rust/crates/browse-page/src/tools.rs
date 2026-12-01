@@ -55,12 +55,10 @@ impl Tool for PageTool {
         match tokio::time::timeout(limit, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
             // or being restored, so its wait is inside the same timeout as the call.
-            if INPUT_TOOLS.contains(&self.name)
-                && let Some(tab) = args.get("tab")
-                && let Ok(tab) = ctx.browser.resolve_tab(tab)
-                && ctx.browser.read_only(tab).await
+            if (INPUT_TOOLS.contains(&self.name) || self.name == "scroll")
+                && let Some(tab) = args.get("tab").and_then(|t| ctx.browser.resolve_tab(t).ok())
             {
-                return Ok(ToolOutput::error(browse_core::read_only_refusal(self.name)));
+                ctx.check_input(tab, self.name, self.name == "scroll").await?;
             }
             (self.handler)(ctx, args).await
         })
@@ -147,14 +145,10 @@ async fn open(ctx: &ToolContext, args: &Value) -> Result<Ctx> {
     open_tab(ctx, browse_core::require_tab(args)?).await
 }
 
-/// [open] for an input tool, refused when the tab turns out to be read-only. The check in [PageTool::call] can't
-/// know a tab that is still reconnecting or being restored; by the time the page is attached its options are known,
-/// so checking again here means no input tool runs page JavaScript on a read-only tab.
+/// [open] for an input tool, re-checked once the tab is attached so no JS helper runs on a read-only or handoff tab.
 async fn open_input(ctx: &ToolContext, args: &Value, name: &str) -> Result<Ctx> {
     let c = open(ctx, args).await?;
-    if ctx.browser.read_only(c.page.tab()).await {
-        return Err(anyhow!(browse_core::read_only_refusal(name)));
-    }
+    ctx.check_input(c.page.tab(), name, name == "scroll").await?;
     Ok(c)
 }
 
@@ -759,7 +753,7 @@ async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
 // scroll
 
 async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
-    let c = open(&ctx, &args).await?;
+    let c = open_input(&ctx, &args, "scroll").await?;
     let spec = Spec::from_args(&args);
     let dx = args.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
     let dy = args.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);

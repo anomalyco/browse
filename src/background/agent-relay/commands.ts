@@ -134,6 +134,7 @@ export function createRelayCommands(deps: {
           throw error
         }
         if (clicked) void ToolbarNotice.clear(tabId)
+        await TabCleanup.setReleased(tabId, false)
         deps.relayTabs.add(tabId)
         deps.notify()
         return {}
@@ -144,7 +145,8 @@ export function createRelayCommands(deps: {
         await DebuggerHub.detach(tabId)
         // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
         // number of minutes) decides when it closes. Any other detach finishes with the tab.
-        if (params?.release !== true) await deps.ungroup(tabId, { finished: true })
+        if (params?.release === true) await TabCleanup.setReleased(tabId, true)
+        else await deps.ungroup(tabId, { finished: true })
         return {}
       }
       case "debugger.sendCommand":

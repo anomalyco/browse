@@ -40,6 +40,8 @@ impl Owner {
     }
 }
 
+/// Collision-remapped relay tab ids start here, above Chrome's `i32` tab ids and below `DIRECT_TAB_BASE`.
+pub const SYNTHETIC_TAB_BASE: i64 = 1_000_000_000;
 /// Tab ids of direct-driver tabs start here, above Chrome's `i32` tab ids and the relay's own collision range.
 pub const DIRECT_TAB_BASE: i64 = 3_000_000_000;
 
@@ -239,6 +241,8 @@ impl Handoff {
 pub struct Presented {
     pub dirty: bool,
     pub busy: bool,
+    pub epoch: u64,
+    pub worker: u64,
     pub status: Option<Value>,
     pub badge: Option<Value>,
     pub group: Option<Value>,
@@ -268,7 +272,10 @@ pub struct State {
     pub generation: u64,
     to_relay: HashMap<(String, i64), i64>,
     from_relay: HashMap<i64, (String, i64)>,
+    /// Relay tab ids whose `from_relay`/`to_relay` entry was pre-seeded from `tabs.json` at startup.
+    seeded_mappings: HashSet<i64>,
     next_tab_id: i64,
+    next_presentation_epoch: u64,
     pub known: BTreeMap<String, KnownBrowser>,
     pub tabs: HashMap<i64, Tab>,
     /// Tool calls running, by call id.
@@ -390,6 +397,72 @@ impl State {
 
     pub fn owner_key(&self, tab: i64) -> Option<&str> {
         self.from_relay.get(&tab).map(|(key, _)| key.as_str())
+    }
+
+    pub fn local_tab_id(&self, tab: i64) -> Option<i64> {
+        self.from_relay.get(&tab).map(|(_, local)| *local)
+    }
+
+    /// Allocates a strictly fresh non-zero epoch for tab presentation writes and workers.
+    pub fn next_epoch(&mut self) -> u64 {
+        let epoch = self.next_presentation_epoch;
+        self.next_presentation_epoch = self.next_presentation_epoch.wrapping_add(1).max(1);
+        epoch
+    }
+
+    /// The Chrome-local tab id for a persisted tab: explicit `local_tab` when remapped, else `tab` itself when unremapped.
+    fn persisted_local_tab(entry: &PersistedTab) -> Option<i64> {
+        entry.local_tab.or_else(|| (entry.tab < SYNTHETIC_TAB_BASE).then_some(entry.tab))
+    }
+
+    /// Loads tabs saved by a previous relay, pre-seeding `(browser_key, local_tab) <-> relay_tab` mappings so
+    /// multiple browsers with colliding Chrome tab ids keep their original relay ids regardless of reconnect order.
+    pub fn load_restorable(&mut self, entries: Vec<PersistedTab>) {
+        for entry in entries {
+            if entry.tab >= self.next_tab_id && entry.tab < DIRECT_TAB_BASE {
+                self.next_tab_id = entry.tab + 1;
+            }
+            if let Some(local) = Self::persisted_local_tab(&entry) {
+                let pair = (entry.browser_key.clone(), local);
+                if !self.from_relay.contains_key(&entry.tab) && !self.to_relay.contains_key(&pair) {
+                    self.to_relay.insert(pair.clone(), entry.tab);
+                    self.from_relay.insert(entry.tab, pair);
+                    self.seeded_mappings.insert(entry.tab);
+                }
+            }
+            self.restorable.insert(entry.target_id.clone(), entry);
+        }
+    }
+
+    /// Drops `restorable` entries for `browser_key` (except `keep_tabs`) and releases any pre-seeded id mappings for
+    /// `browser_key` that are not backed by a live tab, reconnect record, or `keep_tabs`.
+    pub fn drop_unrestored(&mut self, browser_key: &str, keep_tabs: &HashSet<i64>) {
+        self.restorable.retain(|_, held| held.browser_key != browser_key || keep_tabs.contains(&held.tab));
+        let stale: Vec<i64> = self
+            .seeded_mappings
+            .iter()
+            .copied()
+            .filter(|tab| {
+                !self.tabs.contains_key(tab)
+                    && !keep_tabs.contains(tab)
+                    && !self.reconnect_owners.values().any(|k| k.tab == *tab)
+                    && self.from_relay.get(tab).is_some_and(|(key, _)| key == browser_key)
+            })
+            .collect();
+        for tab in stale {
+            self.release_seeded_tab(tab);
+        }
+    }
+
+    /// Releases a single pre-seeded id mapping (and any `restorable` entry) for a tab that failed inventory setup.
+    pub fn release_seeded_tab(&mut self, tab: i64) {
+        self.restorable.retain(|_, held| held.tab != tab);
+        if self.seeded_mappings.remove(&tab)
+            && !self.tabs.contains_key(&tab)
+            && let Some(pair) = self.from_relay.remove(&tab)
+        {
+            self.to_relay.remove(&pair);
+        }
     }
 
     /// The attached tab with this caller-chosen id.
@@ -667,7 +740,9 @@ impl Relay {
                 generation: 0,
                 to_relay: HashMap::new(),
                 from_relay: HashMap::new(),
-                next_tab_id: 1_000_000_000,
+                seeded_mappings: HashSet::new(),
+                next_tab_id: SYNTHETIC_TAB_BASE,
+                next_presentation_epoch: 1,
                 known,
                 tabs: HashMap::new(),
                 calls: HashMap::new(),
@@ -817,7 +892,7 @@ impl Relay {
                     && !std::mem::replace(&mut entry.protected_ui, true) {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
                     }
-                return Err(RpcError::Remote(protected_ui_message(tab)));
+                return Err(RpcError::ProtectedUi(protected_ui_message(tab)));
             }
             Err(RpcError::Remote(message)) if unattachable_error(message) || (message.contains("not attached") && self.st().tabs.get(&tab).is_some_and(|t| t.unattachable)) => {
                 let url = {
@@ -828,7 +903,7 @@ impl Relay {
                     }
                     entry.url.clone()
                 };
-                return Err(RpcError::Remote(unattachable_message(tab, &url)));
+                return Err(RpcError::Unattachable(unattachable_message(tab, &url)));
             }
             Ok(_) if session.is_none() => {
                 if let Some(entry) = self.st().tabs.get_mut(&tab) {
@@ -902,6 +977,7 @@ impl Relay {
                 .filter(|t| !t.closing && !t.backend.is_direct())
                 .map(|t| PersistedTab {
                     tab: t.id,
+                    local_tab: st.local_tab_id(t.id).filter(|&local| local != t.id || t.id >= SYNTHETIC_TAB_BASE),
                     target_id: t.target_id.clone(),
                     browser_key: t.link_key.clone(),
                     opener: t.opener,
@@ -913,6 +989,7 @@ impl Relay {
                 .collect();
             entries.extend(st.reconnect_owners.iter().map(|(target, k)| PersistedTab {
                 tab: k.tab,
+                local_tab: st.local_tab_id(k.tab).filter(|&local| local != k.tab || k.tab >= SYNTHETIC_TAB_BASE),
                 target_id: target.clone(),
                 browser_key: k.browser.clone(),
                 opener: k.opener,

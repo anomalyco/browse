@@ -521,6 +521,13 @@ impl TabPolicy for RelayTabPolicy {
         }
         Ok(())
     }
+
+    fn check_input(&self, action: &str) -> Result<(), String> {
+        if self.relay.st().handoffs.contains_key(&self.tab) {
+            return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
+        }
+        Ok(())
+    }
 }
 
 /// The relay as `browse_core::Browser`, handed to every tool.
@@ -632,13 +639,9 @@ impl Browser for RelayBrowser {
             st.last_activity = Instant::now();
             let was = st.tab_busy(tab);
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            if busy {
-                entry.busy_keys.insert(key.to_string());
-            } else {
-                entry.busy_keys.remove(key);
-            }
+            let key_changed = if busy { entry.busy_keys.insert(key.to_string()) } else { entry.busy_keys.remove(key) };
             entry.touch();
-            was != st.tab_busy(tab)
+            was != st.tab_busy(tab) || (key == "recording" && key_changed)
         };
         if changed {
             self.0.refresh_presentation(tab, false);
@@ -674,6 +677,13 @@ impl Browser for RelayBrowser {
             self.0.await_tab(tab).await;
         }
         tab_read_only(&self.0.st(), tab).unwrap_or(false)
+    }
+
+    async fn check_input(&self, tab: TabId, action: &str) -> Result<(), String> {
+        if self.0.st().handoffs.contains_key(&tab) {
+            return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
+        }
+        Ok(())
     }
 
     /// A numeric tab id, or a caller-chosen id like `work-mail`.

@@ -10,7 +10,7 @@ import { serialQueue } from "./serial"
 // forgotten; an ungroup the relay starts itself keeps it tracked. `cleanup()` runs every few minutes from an alarm
 // and on demand (relay `tabs.cleanup`).
 
-type Tracked = { touched: number; keepOpen?: boolean }
+type Tracked = { touched: number; keepOpen?: boolean; released?: boolean }
 
 const STORAGE_KEY = "tabCleanup"
 const SESSION_KEY = "tabCleanupSession"
@@ -42,6 +42,7 @@ export function track(tabId: number, options: { keepOpen?: boolean } = {}) {
   const entry = tracked.get(tabId)
   if (entry) {
     entry.touched = Date.now()
+    entry.released = undefined
     if (options.keepOpen !== undefined) entry.keepOpen = options.keepOpen || undefined
   } else {
     tracked.set(tabId, { touched: Date.now(), ...(options.keepOpen ? { keepOpen: true } : {}) })
@@ -55,6 +56,22 @@ export function keepOpen(tabId: number, keep: boolean) {
   if (!entry) return
   entry.keepOpen = keep || undefined
   save()
+}
+
+/**
+ * Marks a tracked agent tab as intentionally detached (released by the relay, or detached when the user dismissed the
+ * debugging bar) so `closeUnattached` leaves it on the normal idle-cleanup timer instead of closing it on worker wake.
+ */
+export async function setReleased(tabId: number, released: boolean) {
+  await restore()
+  const entry = tracked.get(tabId)
+  if (!entry) return
+  const next = released || undefined
+  if (entry.released === next && !released) return
+  entry.released = next
+  if (released) entry.touched = Date.now()
+  save()
+  await flushed()
 }
 
 export function touch(tabId: number) {
@@ -440,18 +457,28 @@ export async function reconcileCreates(attached: (tabId: number) => boolean): Pr
 export async function closeUnattached(attached: (tabId: number) => boolean): Promise<Closed[]> {
   await restore()
   const closed: Closed[] = []
-  for (const tabId of Array.from(tracked.keys())) {
+  for (const [tabId, entry] of Array.from(tracked)) {
     if (attached(tabId)) continue
-    // A keepOpen tab is kept whatever happened to the worker that opened it.
-    if (tracked.get(tabId)?.keepOpen) continue
+    // A keepOpen tab, or one intentionally detached to idle cleanup (released / canceled_by_user), stays open.
+    if (entry.keepOpen || entry.released) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-    tracked.delete(tabId)
-    if (tab && !tab.pinned && (await closeAgentTab(tabId).then(() => true, () => false))) {
-      closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
+    if (!tab) {
+      tracked.delete(tabId)
       continue
     }
-    // A tab that stays open (pinned, or its close failed) comes back with its sound.
-    if (tab) void unmuteIfOurs(tabId)
+    if (tab.pinned) {
+      tracked.delete(tabId)
+      void unmuteIfOurs(tabId)
+      continue
+    }
+    const removed = await closeAgentTab(tabId).then(
+      () => true,
+      () => false,
+    )
+    // Keep a tab that failed to close, so a later cleanup retries it.
+    if (!removed) continue
+    tracked.delete(tabId)
+    closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
   }
   save()
   return closed

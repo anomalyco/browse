@@ -276,6 +276,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     forget(tabId)
     if (badges.delete(tabId)) input.badgesChanged()
     if (agentOpened) {
+      await TabCleanup.setReleased(tabId, true)
       canceledAgentTabs.add(tabId)
       setTimeout(() => canceledAgentTabs.delete(tabId), canceledAgentTabTtlMs)
     } else {
