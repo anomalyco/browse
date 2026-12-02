@@ -4,8 +4,8 @@
 </picture>
 
 Let your AI agents use your real browser: your tabs, your logins, your extensions. A small native MCP server, with a
-Chromium extension and direct WebDriver BiDi support for Firefox-family browsers, for [OpenCode](https://opencode.ai),
-Claude Code, Codex, Cursor and any other MCP client.
+Chromium extension and direct WebDriver BiDi support for Firefox-family browsers (beta), for
+[OpenCode](https://opencode.ai), Claude Code, Codex, Cursor and any other MCP client.
 
 ---
 
@@ -14,7 +14,7 @@ capture network traffic and record the screen, in tabs grouped out of your way. 
 prompt, a payment), they hand the tab back to you and continue once you click **Continue**.
 
 It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium (via the extension), and in Firefox, Firefox
-Developer Edition, Firefox Nightly and Zen (directly over WebDriver BiDi, no extension needed).
+Developer Edition and Firefox Nightly (beta, directly over WebDriver BiDi, no extension needed).
 
 ## Install
 
@@ -133,17 +133,17 @@ prints a one-time code (`XXXX-XXXX`, good for 10 minutes) and waits. Open **Exte
 **advanced** (or click **Pair with a code**), enter the code under **Pairing code** and click **Connect**. `browse pair
 --list` shows paired browsers; `browse pair --revoke <browser>` unpairs one.
 
-### Firefox
+### Firefox (beta)
 
-Firefox-family browsers (Firefox, Firefox Developer Edition, Firefox Nightly and Zen) don't need an extension — browse
-connects directly over WebDriver BiDi:
+Firefox support is in beta: browse connects directly over WebDriver BiDi (no extension needed), so it may still have
+rough edges. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
 
 ```sh
 browse firefox                    # connect your real Firefox profile (starts it with remote control if closed)
 browse firefox --relaunch         # restart an already-open Firefox with remote control (tabs restore; private windows don't)
 browse firefox --dedicated        # open a separate clean browse profile instead of touching your running Firefox
 browse firefox --headless         # dedicated headless profile (browse disconnect quits it)
-browse firefox --app zen          # pick a specific app (firefox, dev, nightly, zen, or a path)
+browse firefox --app nightly      # pick a specific app (firefox, dev, nightly, or a path)
 browse disconnect                 # disconnect a directly driven browser
 ```
 
