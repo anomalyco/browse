@@ -143,7 +143,7 @@ impl Relay {
             if let Some(entry) = st.tabs.get_mut(&tab) {
                 entry.touch();
             }
-            match st.calls.get_mut(&id) {
+            match st.calls.running.get_mut(&id) {
                 Some(call) => call.tabs.insert(tab) && !was,
                 None => false,
             }
@@ -226,13 +226,7 @@ impl Relay {
                 None
             } else {
                 let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
-                if paired && self.age() < COLD_START_WAIT {
-                    Some(self.cold_start_wait())
-                } else if !st.links.is_empty() || st.last_connected.is_some_and(|at| at.elapsed() < RECENT_CONNECTION) {
-                    Some(RECONNECT_WAIT)
-                } else {
-                    Some(Duration::ZERO)
-                }
+                Some(self.extension_wait_window(&st, paired, Duration::ZERO))
             }
         };
         let Some(wait) = wait else { return self.link_for(None).await.map(BrowserRef::Extension) };
@@ -291,17 +285,22 @@ impl Relay {
         let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
         let wait = {
             let st = self.st();
-            if paired && !st.connected() && self.age() < COLD_START_WAIT {
-                self.cold_start_wait()
-            } else if !st.links.is_empty() || st.last_connected.is_some_and(|at| at.elapsed() < RECENT_CONNECTION) {
-                RECONNECT_WAIT
-            } else {
-                FIRST_CONNECTION_WAIT
-            }
+            self.extension_wait_window(&st, paired, FIRST_CONNECTION_WAIT)
         };
         self.wait_until(wait, State::connected).await;
         let link = self.st().links.iter().find(|l| l.connected()).cloned();
         link.ok_or_else(|| anyhow!("{}", self.not_connected_advice()))
+    }
+
+    /// How long to wait for a paired/recently connected extension to come back, or `unpaired_wait` if none was seen.
+    fn extension_wait_window(&self, st: &State, paired: bool, unpaired_wait: Duration) -> Duration {
+        if paired && !st.connected() && self.age() < COLD_START_WAIT {
+            self.cold_start_wait()
+        } else if !st.links.is_empty() || st.last_connected.is_some_and(|at| at.elapsed() < RECENT_CONNECTION) {
+            RECONNECT_WAIT
+        } else {
+            unpaired_wait
+        }
     }
 
     pub fn not_connected_advice(&self) -> String {

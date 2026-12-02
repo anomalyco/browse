@@ -314,40 +314,151 @@ pub struct HandshakeStats {
     pub mismatch: Option<(Option<i64>, Option<String>)>,
 }
 
+/// Bidirectional `(browser_key, local_tab_id) <-> relay_tab_id` registry, including startup-seeded persistence
+/// mappings and monotonically growing direct-driver tab ids.
+pub struct TabIdMap {
+    to_relay: HashMap<(String, i64), i64>,
+    from_relay: HashMap<i64, (String, i64)>,
+    /// Relay tab ids whose `from_relay`/`to_relay` entry was pre-seeded from `tabs.json` at startup.
+    seeded_mappings: HashSet<i64>,
+    next_tab_id: i64,
+    next_direct_id: i64,
+}
+
+impl TabIdMap {
+    pub fn new() -> Self {
+        Self {
+            to_relay: HashMap::new(),
+            from_relay: HashMap::new(),
+            seeded_mappings: HashSet::new(),
+            next_tab_id: SYNTHETIC_TAB_BASE,
+            next_direct_id: DIRECT_TAB_BASE + (browse_core::time::now_ms() / 1000) as i64 * 8,
+        }
+    }
+
+    pub fn alloc_direct(&mut self, key: &str, live_tabs: &HashMap<i64, Tab>) -> i64 {
+        let mut id = self.next_direct_id.max(DIRECT_TAB_BASE);
+        while self.from_relay.contains_key(&id) || live_tabs.contains_key(&id) {
+            id += 1;
+        }
+        self.next_direct_id = id + 1;
+        self.from_relay.insert(id, (key.to_string(), id));
+        id
+    }
+
+    pub fn release_direct(&mut self, id: i64) {
+        if id >= DIRECT_TAB_BASE {
+            self.from_relay.remove(&id);
+        }
+    }
+
+    pub fn relay_tab_id(&mut self, key: &str, tab: i64) -> i64 {
+        if let Some(id) = self.to_relay.get(&(key.to_string(), tab)) {
+            return *id;
+        }
+        let mut id = tab;
+        while self.from_relay.contains_key(&id) {
+            id = self.next_tab_id;
+            self.next_tab_id += 1;
+        }
+        self.to_relay.insert((key.to_string(), tab), id);
+        self.from_relay.insert(id, (key.to_string(), tab));
+        id
+    }
+
+    pub fn owner_key(&self, tab: i64) -> Option<&str> {
+        self.from_relay.get(&tab).map(|(key, _)| key.as_str())
+    }
+
+    pub fn local_tab_id(&self, tab: i64) -> Option<i64> {
+        self.from_relay.get(&tab).map(|(_, local)| *local)
+    }
+
+    pub fn lookup(&self, tab: i64) -> Option<(&str, i64)> {
+        self.from_relay.get(&tab).map(|(key, local)| (key.as_str(), *local))
+    }
+
+    pub fn seed(&mut self, relay_tab: i64, browser_key: &str, local: Option<i64>) {
+        if relay_tab >= self.next_tab_id && relay_tab < DIRECT_TAB_BASE {
+            self.next_tab_id = relay_tab + 1;
+        }
+        if let Some(local) = local {
+            let pair = (browser_key.to_string(), local);
+            if !self.from_relay.contains_key(&relay_tab) && !self.to_relay.contains_key(&pair) {
+                self.to_relay.insert(pair.clone(), relay_tab);
+                self.from_relay.insert(relay_tab, pair);
+                self.seeded_mappings.insert(relay_tab);
+            }
+        }
+    }
+
+    pub fn release_seeded(&mut self, tab: i64, live: bool) {
+        if self.seeded_mappings.remove(&tab)
+            && !live
+            && let Some(pair) = self.from_relay.remove(&tab)
+        {
+            self.to_relay.remove(&pair);
+        }
+    }
+
+    pub fn drop_stale_seeded(&mut self, browser_key: &str, is_retained: impl Fn(i64) -> bool) {
+        let stale: Vec<i64> = self
+            .seeded_mappings
+            .iter()
+            .copied()
+            .filter(|tab| !is_retained(*tab) && self.from_relay.get(tab).is_some_and(|(key, _)| key == browser_key))
+            .collect();
+        for tab in stale {
+            self.release_seeded(tab, false);
+        }
+    }
+}
+
+/// Active tool calls, client PIDs, pre-arrival cancellations, and chosen-id call reservations.
+#[derive(Default)]
+pub struct CallTracker {
+    /// Tool calls running, by call id.
+    pub running: HashMap<u64, RunningCall>,
+    /// Why running calls were stopped (the toolbar button, their client exiting), by call id.
+    pub stopped: HashMap<u64, String>,
+    /// Keys of calls cancelled before they reached the relay (POST /tools/cancel won the race), and when.
+    pub cancelled: HashMap<String, Instant>,
+    /// Every client process that has called (OpenCode-Browser-Client-Pid), while it lives.
+    pub clients: HashSet<u32>,
+    /// Chosen ids (`work-mail`) a `tabs new` is opening right now, so two calls can't open two tabs for one id.
+    pub reserved_chosen: HashMap<String, Instant>,
+    /// The chosen-id tabs running calls hold, by call id: a second call on one gets a busy error instead of interleaving.
+    pub chosen: HashMap<u64, i64>,
+}
+
+impl CallTracker {
+    pub fn stop_ids(&mut self, ids: &[u64], message: &str) -> usize {
+        for id in ids {
+            self.stopped.insert(*id, message.to_string());
+            self.running[id].abort.abort();
+        }
+        ids.len()
+    }
+}
+
 pub struct State {
     pub links: Vec<Arc<Link>>,
     /// Browsers driven directly (WebDriver BiDi), connected ones only.
     pub drivers: Vec<Arc<DriverEntry>>,
     /// Driver keys a `POST /drivers/connect` is connecting right now.
     pub connecting: HashSet<String>,
-    next_direct_id: i64,
     pub generation: u64,
-    to_relay: HashMap<(String, i64), i64>,
-    from_relay: HashMap<i64, (String, i64)>,
-    /// Relay tab ids whose `from_relay`/`to_relay` entry was pre-seeded from `tabs.json` at startup.
-    seeded_mappings: HashSet<i64>,
-    next_tab_id: i64,
+    pub ids: TabIdMap,
     next_presentation_epoch: u64,
     pub known: BTreeMap<String, KnownBrowser>,
     pub tabs: HashMap<i64, Tab>,
-    /// Tool calls running, by call id.
-    pub calls: HashMap<u64, RunningCall>,
-    /// Why running calls were stopped (the toolbar button, their client exiting), by call id.
-    pub stopped: HashMap<u64, String>,
-    /// Keys of calls cancelled before they reached the relay (POST /tools/cancel won the race), and when.
-    pub cancelled_calls: HashMap<String, std::time::Instant>,
-    /// Every client process that has called (OpenCode-Browser-Client-Pid), while it lives.
-    pub clients: HashSet<u32>,
+    pub calls: CallTracker,
     /// One handoff per tab.
     pub handoffs: HashMap<i64, Handoff>,
     /// Tabs of a browser that disconnected, by target id, until it reconnects.
     pub reconnect_owners: HashMap<String, KnownOwner>,
     /// Agent tabs from the registry of the relay before this one, by target id, until their browser announces them.
     pub restorable: HashMap<String, PersistedTab>,
-    /// Chosen ids (`work-mail`) a `tabs new` is opening right now, so two calls can't open two tabs for one id.
-    pub reserved_chosen: HashMap<String, Instant>,
-    /// The chosen-id tabs running calls hold, by call id: a second call on one gets a busy error instead of interleaving.
-    pub chosen_calls: HashMap<u64, i64>,
     pub gone: VecDeque<GoneTab>,
     pub tombstones: HashMap<String, String>,
     pub handshake: HandshakeStats,
@@ -363,12 +474,8 @@ pub struct State {
 impl State {
     /// Ends the running calls among `ids` that work in `tab`, with `message` as their error; returns how many.
     pub fn stop_calls_with_ids(&mut self, ids: &[u64], tab: i64, message: &str) -> usize {
-        let picked: Vec<u64> = ids.iter().copied().filter(|id| self.calls.get(id).is_some_and(|call| call.tabs.contains(&tab))).collect();
-        for id in &picked {
-            self.stopped.insert(*id, message.to_string());
-            self.calls[id].abort.abort();
-        }
-        picked.len()
+        let picked: Vec<u64> = ids.iter().copied().filter(|id| self.calls.running.get(id).is_some_and(|call| call.tabs.contains(&tab))).collect();
+        self.calls.stop_ids(&picked, message)
     }
 
     pub fn link(&self, key: &str) -> Option<Arc<Link>> {
@@ -408,20 +515,12 @@ impl State {
 
     /// A new id for a direct tab, never one a Chrome tab has or will be given, nor one an earlier relay handed out.
     pub fn alloc_direct_tab_id(&mut self, key: &str) -> i64 {
-        let mut id = self.next_direct_id.max(DIRECT_TAB_BASE);
-        while self.from_relay.contains_key(&id) || self.tabs.contains_key(&id) {
-            id += 1;
-        }
-        self.next_direct_id = id + 1;
-        self.from_relay.insert(id, (key.to_string(), id));
-        id
+        self.ids.alloc_direct(key, &self.tabs)
     }
 
     /// Lets a direct tab's id go once the tab is gone (ids only grow, so it isn't handed out again).
     pub fn release_direct_tab_id(&mut self, id: i64) {
-        if id >= DIRECT_TAB_BASE {
-            self.from_relay.remove(&id);
-        }
+        self.ids.release_direct(id);
     }
 
     /// The id agents see for the browser a tab is in.
@@ -434,25 +533,15 @@ impl State {
 
     /// The relay's id for a browser's tab, assigned the first time it's seen.
     pub fn relay_tab_id(&mut self, key: &str, tab: i64) -> i64 {
-        if let Some(id) = self.to_relay.get(&(key.to_string(), tab)) {
-            return *id;
-        }
-        let mut id = tab;
-        while self.from_relay.contains_key(&id) {
-            id = self.next_tab_id;
-            self.next_tab_id += 1;
-        }
-        self.to_relay.insert((key.to_string(), tab), id);
-        self.from_relay.insert(id, (key.to_string(), tab));
-        id
+        self.ids.relay_tab_id(key, tab)
     }
 
     pub fn owner_key(&self, tab: i64) -> Option<&str> {
-        self.from_relay.get(&tab).map(|(key, _)| key.as_str())
+        self.ids.owner_key(tab)
     }
 
     pub fn local_tab_id(&self, tab: i64) -> Option<i64> {
-        self.from_relay.get(&tab).map(|(_, local)| *local)
+        self.ids.local_tab_id(tab)
     }
 
     /// Allocates a strictly fresh non-zero epoch for tab presentation writes and workers.
@@ -471,17 +560,8 @@ impl State {
     /// multiple browsers with colliding Chrome tab ids keep their original relay ids regardless of reconnect order.
     pub fn load_restorable(&mut self, entries: Vec<PersistedTab>) {
         for entry in entries {
-            if entry.tab >= self.next_tab_id && entry.tab < DIRECT_TAB_BASE {
-                self.next_tab_id = entry.tab + 1;
-            }
-            if let Some(local) = Self::persisted_local_tab(&entry) {
-                let pair = (entry.browser_key.clone(), local);
-                if !self.from_relay.contains_key(&entry.tab) && !self.to_relay.contains_key(&pair) {
-                    self.to_relay.insert(pair.clone(), entry.tab);
-                    self.from_relay.insert(entry.tab, pair);
-                    self.seeded_mappings.insert(entry.tab);
-                }
-            }
+            let local = Self::persisted_local_tab(&entry);
+            self.ids.seed(entry.tab, &entry.browser_key, local);
             self.restorable.insert(entry.target_id.clone(), entry);
         }
     }
@@ -490,31 +570,18 @@ impl State {
     /// `browser_key` that are not backed by a live tab, reconnect record, or `keep_tabs`.
     pub fn drop_unrestored(&mut self, browser_key: &str, keep_tabs: &HashSet<i64>) {
         self.restorable.retain(|_, held| held.browser_key != browser_key || keep_tabs.contains(&held.tab));
-        let stale: Vec<i64> = self
-            .seeded_mappings
-            .iter()
-            .copied()
-            .filter(|tab| {
-                !self.tabs.contains_key(tab)
-                    && !keep_tabs.contains(tab)
-                    && !self.reconnect_owners.values().any(|k| k.tab == *tab)
-                    && self.from_relay.get(tab).is_some_and(|(key, _)| key == browser_key)
-            })
-            .collect();
-        for tab in stale {
-            self.release_seeded_tab(tab);
-        }
+        let tabs = &self.tabs;
+        let reconnect_owners = &self.reconnect_owners;
+        self.ids.drop_stale_seeded(browser_key, |tab| {
+            tabs.contains_key(&tab) || keep_tabs.contains(&tab) || reconnect_owners.values().any(|k| k.tab == tab)
+        });
     }
 
     /// Releases a single pre-seeded id mapping (and any `restorable` entry) for a tab that failed inventory setup.
     pub fn release_seeded_tab(&mut self, tab: i64) {
         self.restorable.retain(|_, held| held.tab != tab);
-        if self.seeded_mappings.remove(&tab)
-            && !self.tabs.contains_key(&tab)
-            && let Some(pair) = self.from_relay.remove(&tab)
-        {
-            self.to_relay.remove(&pair);
-        }
+        let live = self.tabs.contains_key(&tab);
+        self.ids.release_seeded(tab, live);
     }
 
     /// The attached tab with this caller-chosen id.
@@ -533,26 +600,26 @@ impl State {
 
     /// Marks a chosen id as being opened, unless another call is doing that (or it is attached already).
     pub fn reserve_chosen(&mut self, chosen: &str) -> bool {
-        self.reserved_chosen.retain(|_, at| at.elapsed() < Duration::from_secs(120));
+        self.calls.reserved_chosen.retain(|_, at| at.elapsed() < Duration::from_secs(120));
         if self.tab_by_chosen(chosen).is_some() {
             return false;
         }
-        self.reserved_chosen.insert(chosen.to_string(), Instant::now()).is_none()
+        self.calls.reserved_chosen.insert(chosen.to_string(), Instant::now()).is_none()
     }
 
     pub fn release_chosen(&mut self, chosen: &str) {
-        self.reserved_chosen.remove(chosen);
+        self.calls.reserved_chosen.remove(chosen);
     }
 
     /// A chosen id is opening (a `tabs new` is between its check and its tab being attached).
     pub fn chosen_reserved(&self, chosen: &str) -> bool {
-        self.reserved_chosen.get(chosen).is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+        self.calls.reserved_chosen.get(chosen).is_some_and(|at| at.elapsed() < Duration::from_secs(120))
     }
 
     /// The connected browser a relay tab id belongs to, and the tab's id there.
     pub fn browser_tab(&self, tab: i64) -> Option<(Arc<Link>, i64)> {
-        let (key, local) = self.from_relay.get(&tab)?;
-        Some((self.link(key)?, *local))
+        let (key, local) = self.ids.lookup(tab)?;
+        Some((self.link(key)?, local))
     }
 
     /// The browser's id and name for a profile: the id it had, else a new slug of its name unique among known
@@ -581,7 +648,7 @@ impl State {
 
     /// A call is running in the tab.
     pub fn tab_call_busy(&self, tab: i64) -> bool {
-        self.calls.values().any(|c| c.tabs.contains(&tab)) || self.chosen_calls.values().any(|held| *held == tab)
+        self.calls.running.values().any(|c| c.tabs.contains(&tab)) || self.calls.chosen.values().any(|held| *held == tab)
     }
 
     /// A call is running in the tab, or a capture or recording.
@@ -592,11 +659,11 @@ impl State {
     /// Background work or another call is using the tab. The chosen-id hold a running call takes on its own tab is
     /// not counted, so a tool can still decide whether that tab is idle.
     pub fn tab_work_busy(&self, tab: i64) -> bool {
-        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.calls.values().any(|call| call.tabs.contains(&tab))
+        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.calls.running.values().any(|call| call.tabs.contains(&tab))
     }
 
     pub fn busy(&self) -> bool {
-        !self.calls.is_empty() || self.tabs.values().any(|t| !t.busy_keys.is_empty())
+        !self.calls.running.is_empty() || self.tabs.values().any(|t| !t.busy_keys.is_empty())
     }
 
     /// Remembers a tab that went away, and why.
@@ -789,24 +856,15 @@ impl Relay {
                 links: Vec::new(),
                 drivers: Vec::new(),
                 connecting: HashSet::new(),
-                next_direct_id: DIRECT_TAB_BASE + (browse_core::time::now_ms() / 1000) as i64 * 8,
                 generation: 0,
-                to_relay: HashMap::new(),
-                from_relay: HashMap::new(),
-                seeded_mappings: HashSet::new(),
-                next_tab_id: SYNTHETIC_TAB_BASE,
+                ids: TabIdMap::new(),
                 next_presentation_epoch: 1,
                 known,
                 tabs: HashMap::new(),
-                calls: HashMap::new(),
-                stopped: HashMap::new(),
-                cancelled_calls: HashMap::new(),
-                clients: HashSet::new(),
+                calls: CallTracker::default(),
                 handoffs: HashMap::new(),
                 reconnect_owners: HashMap::new(),
                 restorable: HashMap::new(),
-                reserved_chosen: HashMap::new(),
-                chosen_calls: HashMap::new(),
                 gone: VecDeque::new(),
                 tombstones: HashMap::new(),
                 handshake: HandshakeStats::default(),

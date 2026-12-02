@@ -11,6 +11,8 @@
 //! - On-screen screenshot regions cut out of a clip-less viewport capture, so the user's view never resizes
 
 mod console;
+mod eval;
+mod file_chooser;
 mod input;
 mod network;
 mod pdf;
@@ -23,123 +25,74 @@ pub use wire::{Cdp, CdpError, CdpEvent};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use browse_core::{
     Arg, BodyKind, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, Dialog, DialogKind, DocumentId, DragOutcome,
-    DriverError, DriverResult, Emulation, Eval, Evaluated, FileChooser, FileChooserArm, Frame, FrameId, Image,
-    ImageFormat, JsError, KeyEvent, LoadState, Modifiers, MouseButton, NavigationError, NavigationErrorKind,
-    NavigationId, NetworkEvent, NetworkOptions, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId,
-    Returns, Screencast,
-    ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription, TabDriver, Viewport, World,
+    DriverError, DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, KeyEvent,
+    LoadState, Modifiers, NavigationError, NavigationErrorKind, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PdfOptions,
+    PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screencast, ScreencastFrame, ScreencastOptions,
+    Screenshot, Subscription, TabDriver, Viewport, World,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
 use crate::network::{NetworkBodyMap, NetworkDomain};
+use crate::file_chooser::{PendingFileChooser, file_chooser_frame, file_chooser_session_gone};
 use crate::wire::map_cdp_error;
 
-const TILE_SIDE: f64 = 4_096.0;
-const MAX_TILED_PIXELS: u64 = 16 * 1024 * 1024;
-
-fn world_name() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("__b{:x}", (nanos as u64) ^ (std::process::id() as u64).rotate_left(17))
-}
-
-fn str_of(value: &Value, key: &str) -> String {
+pub(crate) fn str_of(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The frame a chooser event belongs to, but only when the event came from that frame's own session.
-fn file_chooser_frame(st: &DriverState, named: &str, session: &Option<String>) -> Option<(FrameId, DocumentId)> {
-    let named = FrameId::from(named);
-    let frame = if !named.as_str().is_empty() {
-        Some(named)
-    } else if let Some(session) = session.as_ref() {
-        st.sessions.get(session).cloned()
-    } else {
-        st.main_frame.clone()
-    }?;
-    let entry = st.frames.get(&frame)?;
-    (entry.session.as_deref() == session.as_deref()).then(|| (frame.clone(), entry.frame.document))
-}
-
-/// Errors that just mean the child session went away while it was being armed.
-fn file_chooser_session_gone(error: &CdpError) -> bool {
-    match error {
-        CdpError::TargetClosed | CdpError::Disconnected => true,
-        CdpError::Protocol(message) => [
-            "No session with given id",
-            "Session closed",
-            "Target closed",
-            "No target with given id",
-            "Detached while handling command",
-        ]
-        .iter()
-        .any(|needle| message.contains(needle)),
-        CdpError::Timeout(_) => false,
-    }
-}
-
-struct PendingFileChooser {
-    frame: FrameId,
-    /// The frame's document when the chooser opened; a later document makes the node stale.
-    document: DocumentId,
-    backend_node_id: Option<i64>,
-}
-
 #[derive(Clone)]
-struct FrameEntry {
-    frame: Frame,
-    loader_id: String,
-    session: Option<String>,
+pub(crate) struct FrameEntry {
+    pub(crate) frame: Frame,
+    pub(crate) loader_id: String,
+    pub(crate) session: Option<String>,
 }
 
 #[derive(Default)]
-struct DriverState {
-    main_frame: Option<FrameId>,
-    frames: HashMap<FrameId, FrameEntry>,
+pub(crate) struct DriverState {
+    pub(crate) main_frame: Option<FrameId>,
+    pub(crate) frames: HashMap<FrameId, FrameEntry>,
     /// Active child target sessions (`session_id` -> `target_id`).
-    sessions: HashMap<String, FrameId>,
+    pub(crate) sessions: HashMap<String, FrameId>,
     /// Child sessions whose `Page.enable` finished, so chooser interception can be armed on them.
-    ready_sessions: HashSet<String>,
+    pub(crate) ready_sessions: HashSet<String>,
     /// Cached isolated world CDP `executionContextId` per `(frame_id, document_id)`.
-    isolated_worlds: HashMap<(FrameId, DocumentId), i64>,
+    pub(crate) isolated_worlds: HashMap<(FrameId, DocumentId), i64>,
     /// Active CDP session scope that opened the current JS dialog.
-    dialog_scope: Option<String>,
+    pub(crate) dialog_scope: Option<String>,
     /// Pressed mouse buttons bitmask for CDP `Input.dispatchMouseEvent`.
-    buttons: i64,
+    pub(crate) buttons: i64,
     /// Captured HTML5 drag payload from `Input.dragIntercepted`.
-    drag_data: Option<Value>,
+    pub(crate) drag_data: Option<Value>,
     /// The latest native file chooser seen while interception was armed.
-    file_chooser: Option<PendingFileChooser>,
+    pub(crate) file_chooser: Option<PendingFileChooser>,
     /// Whether file chooser interception is enabled on the tab and every attached child session.
-    intercept_file_chooser: bool,
+    pub(crate) intercept_file_chooser: bool,
     /// Generation of the current arm; a disarm only acts while its generation is current.
-    file_chooser_generation: u64,
+    pub(crate) file_chooser_generation: u64,
     /// Whether `Closed` terminal event has already been emitted.
-    closed: bool,
+    pub(crate) closed: bool,
 }
 
-struct Shared {
-    cdp: Arc<dyn Cdp>,
-    world_name: String,
-    state: Mutex<DriverState>,
-    events: Mutex<Option<broadcast::Sender<PageEvent>>>,
-    drag_watch: watch::Sender<u64>,
-    file_chooser_watch: watch::Sender<u64>,
+pub(crate) struct Shared {
+    pub(crate) cdp: Arc<dyn Cdp>,
+    pub(crate) world_name: String,
+    pub(crate) state: Mutex<DriverState>,
+    pub(crate) events: Mutex<Option<broadcast::Sender<PageEvent>>>,
+    pub(crate) drag_watch: watch::Sender<u64>,
+    pub(crate) file_chooser_watch: watch::Sender<u64>,
     /// Serializes file chooser interception transitions across the tab and its child sessions.
-    file_chooser_lock: tokio::sync::Mutex<()>,
-    page_init: tokio::sync::OnceCell<()>,
-    world_lock: tokio::sync::Mutex<()>,
-    network_domain: Arc<Mutex<NetworkDomain>>,
-    network_bodies: Arc<Mutex<NetworkBodyMap>>,
+    pub(crate) file_chooser_lock: tokio::sync::Mutex<()>,
+    pub(crate) page_init: tokio::sync::OnceCell<()>,
+    pub(crate) world_lock: tokio::sync::Mutex<()>,
+    pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
+    pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
 }
 
 impl Shared {
@@ -164,7 +117,7 @@ impl Shared {
         }
     }
 
-    fn session_for(&self, frame: &FrameId) -> Option<String> {
+    pub(crate) fn session_for(&self, frame: &FrameId) -> Option<String> {
         self.state
             .lock()
             .unwrap()
@@ -173,7 +126,7 @@ impl Shared {
             .and_then(|entry| entry.session.clone())
     }
 
-    fn document_for(&self, frame: &FrameId) -> DocumentId {
+    pub(crate) fn document_for(&self, frame: &FrameId) -> DocumentId {
         self.state
             .lock()
             .unwrap()
@@ -183,7 +136,7 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    async fn ensure_page_enabled(&self) -> DriverResult<()> {
+    pub(crate) async fn ensure_page_enabled(&self) -> DriverResult<()> {
         self.page_init
             .get_or_try_init(|| async {
                 self.cdp.send("Page.enable", json!({}), None).await.map_err(map_cdp_error)?;
@@ -312,130 +265,6 @@ impl Shared {
         }
         st.frames.remove(id);
         st.isolated_worlds.retain(|(f, _), _| f != id);
-    }
-
-    async fn isolated_context(&self, frame: &FrameId) -> DriverResult<(i64, DocumentId, Option<String>)> {
-        {
-            let st = self.state.lock().unwrap();
-            let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
-            let doc = entry.frame.document;
-            if let Some(&ctx) = st.isolated_worlds.get(&(frame.clone(), doc)) {
-                return Ok((ctx, doc, entry.session.clone()));
-            }
-        }
-        let _guard = self.world_lock.lock().await;
-        let (doc, session) = {
-            let st = self.state.lock().unwrap();
-            let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
-            let doc = entry.frame.document;
-            if let Some(&ctx) = st.isolated_worlds.get(&(frame.clone(), doc)) {
-                return Ok((ctx, doc, entry.session.clone()));
-            }
-            (doc, entry.session.clone())
-        };
-        let created = self
-            .cdp
-            .send(
-                "Page.createIsolatedWorld",
-                json!({
-                    "frameId": frame.as_str(),
-                    "worldName": self.world_name,
-                    "grantUniveralAccess": true,
-                }),
-                session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let context_id = created["executionContextId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not create an isolated world for the frame".into()))?;
-        let mut st = self.state.lock().unwrap();
-        let current_doc = st.frames.get(frame).map(|e| e.frame.document);
-        if current_doc != Some(doc) {
-            return Err(DriverError::Stale);
-        }
-        st.isolated_worlds.insert((frame.clone(), doc), context_id);
-        Ok((context_id, doc, session))
-    }
-
-    fn invalidate_isolated(&self, frame: &FrameId) {
-        self.state
-            .lock()
-            .unwrap()
-            .isolated_worlds
-            .retain(|(f, _), _| f != frame);
-    }
-
-    async fn main_world_document_object(&self, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {
-        let (ctx, doc, session) = self.isolated_context(frame).await?;
-        let doc_res = self
-            .cdp
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": "document", "contextId": ctx }),
-                session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let iso_id = str_of(&doc_res["result"], "objectId");
-        if iso_id.is_empty() {
-            return Err(DriverError::Stale);
-        }
-        let described = self
-            .cdp
-            .send("DOM.describeNode", json!({ "objectId": iso_id }), session.as_deref())
-            .await
-            .map_err(map_cdp_error);
-        let _ = self
-            .cdp
-            .send("Runtime.releaseObject", json!({ "objectId": iso_id }), session.as_deref())
-            .await;
-        let described = described?;
-        let backend = described["node"]["backendNodeId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not describe the frame document".into()))?;
-        let resolved = self
-            .cdp
-            .send("DOM.resolveNode", json!({ "backendNodeId": backend }), session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the frame document in main world".into()));
-        }
-        Ok((object_id, doc, session))
-    }
-
-    /// The element behind a file chooser, as a handle in its frame's isolated world.
-    async fn resolve_backend_node(&self, chooser: &PendingFileChooser, backend_node_id: i64) -> DriverResult<RemoteRef> {
-        let current = self
-            .state
-            .lock()
-            .unwrap()
-            .frames
-            .get(&chooser.frame)
-            .map(|entry| entry.frame.document);
-        if current != Some(chooser.document) {
-            return Err(DriverError::Stale);
-        }
-        let (context, document, session) = self.isolated_context(&chooser.frame).await?;
-        if document != chooser.document {
-            return Err(DriverError::Stale);
-        }
-        let resolved = self
-            .cdp
-            .send(
-                "DOM.resolveNode",
-                json!({ "backendNodeId": backend_node_id, "executionContextId": context }),
-                session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the file input behind the file chooser".into()));
-        }
-        Ok(RemoteRef::new(chooser.frame.clone(), World::Isolated, document, object_id))
     }
 
     fn handle_cdp_event(self: &Arc<Self>, event: CdpEvent) {
@@ -831,7 +660,7 @@ impl Shared {
 
 /// CDP implementation of `TabDriver`, `CaptureDriver`, and `Screencast`.
 pub struct CdpTabDriver {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -843,7 +672,7 @@ impl CdpTabDriver {
         let (file_chooser_watch, _) = watch::channel(0u64);
         let shared = Arc::new(Shared {
             cdp,
-            world_name: world_name(),
+            world_name: eval::world_name(),
             state: Mutex::new(DriverState::default()),
             events: Mutex::new(Some(events)),
             drag_watch,
@@ -871,139 +700,6 @@ impl CdpTabDriver {
 
     pub fn cdp(&self) -> &Arc<dyn Cdp> {
         &self.shared.cdp
-    }
-
-    async fn send_mouse(&self, params: Value) -> DriverResult<()> {
-        self.shared
-            .cdp
-            .send("Input.dispatchMouseEvent", params, None)
-            .await
-            .map_err(map_cdp_error)?;
-        Ok(())
-    }
-
-    async fn set_chooser_dialog(&self, enabled: bool, session: Option<&str>) -> Result<(), CdpError> {
-        self.shared
-            .cdp
-            .send("Page.setInterceptFileChooserDialog", json!({ "enabled": enabled }), session)
-            .await
-            .map(|_| ())
-    }
-
-    fn reset_file_chooser_arm(&self, arm: FileChooserArm) {
-        let mut st = self.shared.state.lock().unwrap();
-        if st.file_chooser_generation == arm.0 {
-            st.intercept_file_chooser = false;
-            st.file_chooser = None;
-        }
-    }
-
-    async fn disable_chooser_root(&self) {
-        if let Err(error) = self.set_chooser_dialog(false, None).await {
-            eprintln!("browse: turning off file chooser interception failed ({error}); retrying once");
-            if let Err(error) = self.set_chooser_dialog(false, None).await {
-                eprintln!("browse: turning off file chooser interception failed again ({error})");
-            }
-        }
-    }
-
-    async fn disable_chooser_child(&self, session: &str) {
-        let Err(error) = self.set_chooser_dialog(false, Some(session)).await else { return };
-        if file_chooser_session_gone(&error) {
-            return;
-        }
-        eprintln!("browse: turning off file chooser interception in a child frame failed ({error}); retrying once");
-        if let Err(error) = self.set_chooser_dialog(false, Some(session)).await
-            && !file_chooser_session_gone(&error)
-        {
-            eprintln!("browse: turning off file chooser interception in a child frame failed again ({error})");
-        }
-    }
-
-    async fn capture_raw(
-        &self,
-        format: ImageFormat,
-        quality: Option<i64>,
-        clip: Option<(f64, f64, f64, f64, f64)>,
-        beyond: bool,
-    ) -> DriverResult<Vec<u8>> {
-        let mut params = json!({
-            "format": format.name(),
-            "captureBeyondViewport": beyond,
-            "fromSurface": true,
-        });
-        if let Some((x, y, width, height, scale)) = clip {
-            params["clip"] = json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
-        }
-        if format != ImageFormat::Png {
-            params["quality"] = json!(quality.unwrap_or(80));
-        }
-        // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny JPEG
-        // screenshots nudge Chromium to paint one.
-        let mut nudge = params.clone();
-        nudge["format"] = json!("jpeg");
-        nudge["quality"] = json!(1);
-        if nudge.get("clip").is_some()
-            && let Some(object) = nudge.as_object_mut()
-        {
-            object.remove("captureBeyondViewport");
-        }
-        let cdp = self.shared.cdp.clone();
-        let nudges = async move {
-            for delay in [600u64, 1_000, 1_500, 2_000, 3_000, 5_000, 8_000] {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                let cdp = cdp.clone();
-                let nudge = nudge.clone();
-                tokio::spawn(async move {
-                    let _ = cdp.send("Page.captureScreenshot", nudge, None).await;
-                });
-            }
-            std::future::pending::<()>().await;
-        };
-        let result = tokio::select! {
-            res = self.shared.cdp.send("Page.captureScreenshot", params, None) => res.map_err(map_cdp_error)?,
-            _ = nudges => unreachable!(),
-        };
-        let data = result
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DriverError::Protocol("Chrome returned no image".into()))?;
-        base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| DriverError::Protocol(format!("invalid screenshot image data: {error}")))
-    }
-
-    async fn capture_tiled(&self, x: f64, y: f64, width: f64, height: f64, scale: f64) -> DriverResult<Vec<u8>> {
-        let dpr = self.viewport().await?.device_pixel_ratio;
-        let per_css = scale * dpr;
-        let total_width = (width * per_css).round() as u64;
-        let total_height = (height * per_css).round() as u64;
-        if total_width * total_height > MAX_TILED_PIXELS {
-            return Err(DriverError::Refused("too large to stitch (over 16 megapixels)".into()));
-        }
-        let strip = (TILE_SIDE / per_css).floor().max(1.0);
-        let mut rgba = Vec::new();
-        let mut stitched_height = 0u32;
-        let expected_width = total_width as u32;
-        let mut offset = 0.0;
-        while offset < height {
-            let part = strip.min(height - offset);
-            let left = x.round();
-            let top = (y + offset).round();
-            let tw = width.round().max(1.0);
-            let th = part.round().max(1.0);
-            let png_bytes = self
-                .capture_raw(ImageFormat::Png, None, Some((left, top, tw, th, scale)), true)
-                .await?;
-            let tile = browse_core::image::decode_png(&png_bytes)?;
-            if tile.width != expected_width {
-                return Err(DriverError::Protocol("tiles came back with different widths".into()));
-            }
-            stitched_height += tile.height;
-            rgba.extend_from_slice(&tile.data);
-            offset += part;
-        }
-        browse_core::image::encode_png(&browse_core::image::Rgba { width: expected_width, height: stitched_height, data: rgba })
     }
 }
 
@@ -1104,238 +800,27 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval {
-        self.shared.ensure_page_enabled().await?;
-        let return_by_value = opts.returns == Returns::Json;
-        match realm.world {
-            World::Isolated => {
-                let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
-                let mut params = json!({
-                    "expression": expression,
-                    "contextId": ctx,
-                    "returnByValue": return_by_value,
-                    "awaitPromise": opts.await_promise,
-                });
-                if opts.user_activation {
-                    params["userGesture"] = json!(true);
-                }
-                let result = self
-                    .shared
-                    .cdp
-                    .send("Runtime.evaluate", params, session.as_deref())
-                    .await
-                    .map_err(|e| {
-                        let mapped = map_cdp_error(e);
-                        if matches!(mapped, DriverError::Stale) {
-                            self.shared.invalidate_isolated(&realm.frame);
-                        }
-                        mapped
-                    })?;
-                Ok(parse_eval_result(&result, &realm.frame, World::Isolated, doc, return_by_value))
-            }
-            World::Main => {
-                let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
-                let declaration = format!("function () {{ return ({expression}); }}");
-                let mut params = json!({
-                    "functionDeclaration": declaration,
-                    "objectId": doc_obj,
-                    "returnByValue": return_by_value,
-                    "awaitPromise": opts.await_promise,
-                    "generatePreview": true,
-                });
-                if opts.user_activation {
-                    params["userGesture"] = json!(true);
-                }
-                let result = self
-                    .shared
-                    .cdp
-                    .send("Runtime.callFunctionOn", params, session.as_deref())
-                    .await
-                    .map_err(map_cdp_error);
-                let _ = self
-                    .shared
-                    .cdp
-                    .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                    .await;
-                let result = result?;
-                Ok(parse_eval_result(&result, &realm.frame, World::Main, doc, return_by_value))
-            }
-        }
+        self.eval_expression(realm, expression, opts).await
     }
 
     async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval {
-        self.shared.ensure_page_enabled().await?;
-        let return_by_value = opts.returns == Returns::Json;
-        let encoded_args: Vec<Value> = args
-            .iter()
-            .map(|arg| match arg {
-                Arg::Json(v) => json!({ "value": v }),
-                Arg::Ref(r) => json!({ "objectId": r.token() }),
-                Arg::Undefined => json!({}),
-            })
-            .collect();
-        let mut params = json!({
-            "functionDeclaration": function,
-            "arguments": encoded_args,
-            "returnByValue": return_by_value,
-            "awaitPromise": opts.await_promise,
-            "generatePreview": true,
-        });
-        if opts.user_activation {
-            params["userGesture"] = json!(true);
-        }
-
-        let (frame, world, doc, session, temp_doc_obj) = match on {
-            Receiver::Ref(handle) => {
-                params["objectId"] = json!(handle.token());
-                let session = self.shared.session_for(&handle.frame);
-                (handle.frame.clone(), handle.world, handle.document, session, None)
-            }
-            Receiver::Global(realm) => match realm.world {
-                World::Isolated => {
-                    let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
-                    params["executionContextId"] = json!(ctx);
-                    (realm.frame.clone(), World::Isolated, doc, session, None)
-                }
-                World::Main => {
-                    let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
-                    params["objectId"] = json!(doc_obj);
-                    (realm.frame.clone(), World::Main, doc, session, Some(doc_obj))
-                }
-            },
-        };
-
-        let result = self
-            .shared
-            .cdp
-            .send("Runtime.callFunctionOn", params, session.as_deref())
-            .await
-            .map_err(|e| {
-                let mapped = map_cdp_error(e);
-                if matches!(mapped, DriverError::Stale) && world == World::Isolated {
-                    self.shared.invalidate_isolated(&frame);
-                }
-                mapped
-            });
-        if let Some(doc_obj) = temp_doc_obj {
-            let _ = self
-                .shared
-                .cdp
-                .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                .await;
-        }
-        let result = result?;
-        Ok(parse_eval_result(&result, &frame, world, doc, return_by_value))
+        self.call_function(on, function, args, opts).await
     }
 
     async fn release(&self, refs: Vec<RemoteRef>) {
-        if refs.is_empty() {
-            return;
-        }
-        let mut set = tokio::task::JoinSet::new();
-        for handle in refs {
-            let cdp = self.shared.cdp.clone();
-            let session = self.shared.session_for(&handle.frame);
-            let id = handle.token().to_string();
-            set.spawn(async move {
-                let _ = cdp
-                    .send("Runtime.releaseObject", json!({ "objectId": id }), session.as_deref())
-                    .await;
-            });
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(400), async {
-            while set.join_next().await.is_some() {}
-        })
-        .await;
-        set.detach_all();
+        self.release_refs(refs).await;
     }
 
     async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef> {
-        if node.world == world {
-            return Ok(node.clone());
-        }
-        let session = self.shared.session_for(&node.frame);
-        let described = self
-            .shared
-            .cdp
-            .send("DOM.describeNode", json!({ "objectId": node.token() }), session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let backend = described["node"]["backendNodeId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not describe the node".into()))?;
-        let mut params = json!({ "backendNodeId": backend });
-        let doc = match world {
-            World::Main => self.shared.document_for(&node.frame),
-            World::Isolated => {
-                let (ctx, doc, _) = self.shared.isolated_context(&node.frame).await?;
-                params["executionContextId"] = json!(ctx);
-                doc
-            }
-        };
-        let resolved = self
-            .shared
-            .cdp
-            .send("DOM.resolveNode", params, session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the node in the target world".into()));
-        }
-        Ok(RemoteRef::new(node.frame.clone(), world, doc, object_id))
+        self.adopt_node(node, world).await
     }
 
     async fn frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef> {
-        let (parent, parent_session) = {
-            let st = self.shared.state.lock().unwrap();
-            let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
-            let parent = entry.frame.parent.clone().ok_or_else(|| {
-                DriverError::Protocol("The main frame has no owner element.".into())
-            })?;
-            let parent_entry = st.frames.get(&parent).ok_or(DriverError::Stale)?;
-            (parent, parent_entry.session.clone())
-        };
-        let owner = self
-            .shared
-            .cdp
-            .send(
-                "DOM.getFrameOwner",
-                json!({ "frameId": frame.as_str() }),
-                parent_session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let backend = owner["backendNodeId"]
-            .as_i64()
-            .ok_or_else(|| DriverError::Protocol("Chrome did not report the iframe element".into()))?;
-        let (ctx, doc, _) = self.shared.isolated_context(&parent).await?;
-        let resolved = self
-            .shared
-            .cdp
-            .send(
-                "DOM.resolveNode",
-                json!({ "backendNodeId": backend, "executionContextId": ctx }),
-                parent_session.as_deref(),
-            )
-            .await
-            .map_err(map_cdp_error)?;
-        let object_id = str_of(&resolved["object"], "objectId");
-        if object_id.is_empty() {
-            return Err(DriverError::Protocol("Chrome could not resolve the iframe element".into()));
-        }
-        Ok(RemoteRef::new(parent, World::Isolated, doc, object_id))
+        self.frame_element_ref(frame).await
     }
 
     async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
-        let session = self.shared.session_for(&node.frame);
-        let described = self
-            .shared
-            .cdp
-            .send("DOM.describeNode", json!({ "objectId": node.token() }), session.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        let frame_id = str_of(&described["node"], "frameId");
-        Ok((!frame_id.is_empty()).then(|| FrameId::from(frame_id)))
+        self.content_frame_id(node).await
     }
 
     async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()> {
@@ -1354,153 +839,23 @@ impl TabDriver for CdpTabDriver {
     }
 
     fn prepare_file_chooser_interception(&self) -> FileChooserArm {
-        let mut st = self.shared.state.lock().unwrap();
-        let generation = st.file_chooser_generation.wrapping_add(1).max(1);
-        st.file_chooser_generation = generation;
-        st.file_chooser = None;
-        FileChooserArm(generation)
+        self.prepare_file_chooser()
     }
 
     async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()> {
-        self.shared.ensure_page_enabled().await?;
-        let _transition = self.shared.file_chooser_lock.lock().await;
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            if st.file_chooser_generation != arm.0 {
-                return Err(DriverError::Refused("a newer file chooser interception replaced this arm".into()));
-            }
-            st.intercept_file_chooser = true;
-            st.file_chooser = None;
-        }
-        if let Err(error) = self.set_chooser_dialog(true, None).await {
-            self.reset_file_chooser_arm(arm);
-            return Err(map_cdp_error(error));
-        }
-        let children: Vec<String> = {
-            let st = self.shared.state.lock().unwrap();
-            st.sessions.keys().filter(|session| st.ready_sessions.contains(*session)).cloned().collect()
-        };
-        let mut armed = Vec::new();
-        for child in children {
-            match self.set_chooser_dialog(true, Some(&child)).await {
-                Ok(()) => armed.push(child),
-                // The session went away between listing and sending; it can no longer open a chooser.
-                Err(error) if file_chooser_session_gone(&error) => {}
-                Err(error) => {
-                    self.disable_chooser_root().await;
-                    for child in &armed {
-                        self.disable_chooser_child(child).await;
-                    }
-                    self.reset_file_chooser_arm(arm);
-                    return Err(map_cdp_error(error));
-                }
-            }
-        }
-        Ok(())
+        self.arm_file_chooser(arm).await
     }
 
     async fn disarm_file_chooser_interception(&self, arm: FileChooserArm) {
-        let _transition = self.shared.file_chooser_lock.lock().await;
-        let children: Vec<String> = {
-            let mut st = self.shared.state.lock().unwrap();
-            if st.file_chooser_generation != arm.0 {
-                // A newer arm owns interception now; this delayed disable must leave it alone.
-                return;
-            }
-            st.intercept_file_chooser = false;
-            st.file_chooser = None;
-            st.sessions.keys().cloned().collect()
-        };
-        self.disable_chooser_root().await;
-        for child in children {
-            self.disable_chooser_child(&child).await;
-        }
-        // Bump only after the disables went out, so a dropped disarm can be retried with the same arm; a newer
-        // prepare during the sends keeps its own generation.
-        let mut st = self.shared.state.lock().unwrap();
-        if st.file_chooser_generation == arm.0 {
-            st.file_chooser_generation = st.file_chooser_generation.wrapping_add(1).max(1);
-        }
+        self.disarm_file_chooser(arm).await;
     }
 
     async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>> {
-        let deadline = Instant::now() + timeout;
-        let mut changed = self.shared.file_chooser_watch.subscribe();
-        loop {
-            let pending = self.shared.state.lock().unwrap().file_chooser.take();
-            if let Some(pending) = pending {
-                let input = match pending.backend_node_id {
-                    Some(backend_node_id) => Some(self.shared.resolve_backend_node(&pending, backend_node_id).await?),
-                    None => None,
-                };
-                return Ok(Some(FileChooser { frame: pending.frame, input }));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            match tokio::time::timeout(remaining, changed.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => return Ok(None),
-            }
-        }
+        self.take_file_chooser_inner(timeout).await
     }
 
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
-        let params = match event {
-            PointerEvent::Move { x, y, modifiers } => {
-                let buttons = self.shared.state.lock().unwrap().buttons;
-                json!({
-                    "type": "mouseMoved",
-                    "x": x,
-                    "y": y,
-                    "button": input::pressed_button(buttons),
-                    "buttons": buttons,
-                    "modifiers": modifiers.bits() as i64,
-                })
-            }
-            PointerEvent::Down { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons |= input::button_bit(button);
-                    st.buttons
-                };
-                json!({
-                    "type": "mousePressed",
-                    "x": x,
-                    "y": y,
-                    "button": button.as_str(),
-                    "buttons": buttons,
-                    "clickCount": click_count as i64,
-                    "modifiers": modifiers.bits() as i64,
-                })
-            }
-            PointerEvent::Up { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons &= !input::button_bit(button);
-                    st.buttons
-                };
-                json!({
-                    "type": "mouseReleased",
-                    "x": x,
-                    "y": y,
-                    "button": button.as_str(),
-                    "buttons": buttons,
-                    "clickCount": click_count as i64,
-                    "modifiers": modifiers.bits() as i64,
-                })
-            }
-            PointerEvent::Wheel { x, y, delta_x, delta_y, modifiers } => json!({
-                "type": "mouseWheel",
-                "x": x,
-                "y": y,
-                "deltaX": delta_x,
-                "deltaY": delta_y,
-                "modifiers": modifiers.bits() as i64,
-            }),
-        };
-        self.send_mouse(params).await
+        self.dispatch_pointer(event).await
     }
 
     async fn key(&self, event: KeyEvent) -> DriverResult<()> {
@@ -1521,86 +876,8 @@ impl TabDriver for CdpTabDriver {
         Ok(())
     }
 
-    async fn drag(
-        &self,
-        from: (f64, f64),
-        to: (f64, f64),
-        steps: &[PointerStep],
-        modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
-        self.shared.state.lock().unwrap().drag_data = None;
-        let _ = self
-            .shared
-            .cdp
-            .send("Input.setInterceptDrags", json!({ "enabled": true }), None)
-            .await;
-        self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await?;
-        self.pointer(PointerEvent::Down {
-            x: from.0,
-            y: from.1,
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers,
-        })
-        .await?;
-        let nudge = (
-            from.0 + (to.0 - from.0).signum() * 5.0,
-            from.1 + (to.1 - from.1).signum() * 5.0,
-        );
-        self.pointer(PointerEvent::Move { x: nudge.0, y: nudge.1, modifiers }).await?;
-
-        let mut rx = self.shared.drag_watch.subscribe();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(150),
-            rx.wait_for(|_| self.shared.state.lock().unwrap().drag_data.is_some()),
-        )
-        .await;
-        let _ = self
-            .shared
-            .cdp
-            .send("Input.setInterceptDrags", json!({ "enabled": false }), None)
-            .await;
-
-        let data = self.shared.state.lock().unwrap().drag_data.take();
-        for step in steps {
-            if step.delay_ms > 0.0 {
-                tokio::time::sleep(Duration::from_micros((step.delay_ms * 1000.0) as u64)).await;
-            }
-            self.pointer(PointerEvent::Move { x: step.x, y: step.y, modifiers }).await?;
-        }
-        self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
-
-        let outcome = if let Some(data) = data {
-            for kind in ["dragEnter", "dragOver", "drop"] {
-                self.shared
-                    .cdp
-                    .send(
-                        "Input.dispatchDragEvent",
-                        json!({
-                            "type": kind,
-                            "x": to.0,
-                            "y": to.1,
-                            "data": data,
-                            "modifiers": modifiers.bits() as i64,
-                        }),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            DragOutcome::Dropped
-        } else {
-            DragOutcome::NotDraggable
-        };
-        self.pointer(PointerEvent::Up {
-            x: to.0,
-            y: to.1,
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers,
-        })
-        .await?;
-        Ok(outcome)
+    async fn drag(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DriverResult<DragOutcome> {
+        self.dispatch_drag(from, to, steps, modifiers).await
     }
 
     async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()> {
@@ -1657,55 +934,7 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image> {
-        let (clip, beyond) = match shot.area {
-            ScreenshotArea::Viewport => (None, false),
-            ScreenshotArea::Clip { rect, beyond_viewport } => (
-                Some((rect.x, rect.y, rect.width, rect.height, shot.scale)),
-                beyond_viewport,
-            ),
-        };
-        if let Some((x, y, width, height, scale)) = clip
-            && !beyond
-        {
-            // A clip makes Chrome resize the tab's view to it while capturing (see raster), so a region on screen is
-            // taken from a capture of the whole viewport, without a clip.
-            let viewport = self.viewport().await?;
-            let zoom = viewport.page_zoom;
-            let on_screen = raster::OnScreen {
-                region: (x - viewport.page_x * zoom, y - viewport.page_y * zoom, width, height),
-                viewport: (viewport.width * zoom, viewport.height * zoom),
-                ratio: viewport.device_pixel_ratio,
-                scale,
-            };
-            // The whole viewport at native resolution is Chrome's own image, in the format asked for, unless
-            // scrollbars make the capture larger than the region.
-            if shot.format != ImageFormat::Png && on_screen.is_whole(on_screen.expected_whole()) {
-                let bytes = self.capture_raw(shot.format, shot.quality, None, false).await?;
-                if raster::as_is(&bytes, &on_screen) {
-                    return Ok(Image { bytes, format: shot.format, note: None });
-                }
-            }
-            let png = self.capture_raw(ImageFormat::Png, None, None, false).await?;
-            return raster::cut(png, &on_screen, shot.format, shot.quality);
-        }
-        match self.capture_raw(shot.format, shot.quality, clip, beyond).await {
-            Ok(bytes) => Ok(Image { bytes, format: shot.format, note: None }),
-            Err(DriverError::Protocol(message))
-                if beyond
-                    && message.contains("Unable to capture screenshot")
-                    && let Some((x, y, w, h, s)) = clip =>
-            {
-                let stitched = self.capture_tiled(x, y, w, h, s).await.map_err(|error| {
-                    DriverError::Protocol(format!(
-                        "Chrome couldn't capture this screenshot ({message}; in tiles: {error}). Capture a clip or an element instead."
-                    ))
-                })?;
-                let note = (shot.format != ImageFormat::Png)
-                    .then(|| format!("taken in tiles and returned as PNG (asked for {})", shot.format.name()));
-                Ok(Image { bytes: stitched, format: ImageFormat::Png, note })
-            }
-            Err(error) => Err(error),
-        }
+        self.take_screenshot(shot).await
     }
 
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {
@@ -1905,111 +1134,9 @@ impl Screencast for CdpTabDriver {
     }
 }
 
-fn parse_eval_result(
-    value: &Value,
-    frame: &FrameId,
-    world: World,
-    doc: DocumentId,
-    return_by_value: bool,
-) -> Result<Evaluated, Box<JsError>> {
-    if let Some(details) = value.get("exceptionDetails") {
-        return Err(Box::new(parse_js_error(details)));
-    }
-    let result = &value["result"];
-    if !return_by_value
-        && let Some(object_id) = result.get("objectId").and_then(Value::as_str)
-        && !object_id.is_empty()
-    {
-        let handle = RemoteRef::new(frame.clone(), world, doc, object_id);
-        return if result.get("subtype").and_then(Value::as_str) == Some("node") {
-            Ok(Evaluated::Node(handle))
-        } else {
-            Ok(Evaluated::Object(handle))
-        };
-    }
-    Ok(Evaluated::Json(result.get("value").cloned().unwrap_or(Value::Null)))
-}
-
-fn parse_js_error(details: &Value) -> JsError {
-    let exception = &details["exception"];
-    let class_name = exception.get("className").and_then(Value::as_str).map(str::to_string);
-    let subtype = exception.get("subtype").and_then(Value::as_str);
-    let description = exception.get("description").and_then(Value::as_str);
-    let is_error = subtype == Some("error") || class_name.as_deref().is_some_and(|c| c.ends_with("Error"));
-
-    let message = if is_error {
-        let raw = description
-            .map(str::to_string)
-            .or_else(|| exception.get("value").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| str_of(details, "text"));
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim_start().starts_with("at ")).collect();
-        let joined = lines.join("\n");
-        let stripped = joined.strip_prefix("Uncaught ").unwrap_or(&joined).to_string();
-        if stripped.is_empty() { "the page threw an exception".into() } else { stripped }
-    } else if let Some(value) = exception.get("value") {
-        format!("threw {}", serde_json::to_string(value).unwrap_or_default())
-    } else if let Some(unserializable) = exception.get("unserializableValue").and_then(Value::as_str) {
-        format!("threw {unserializable}")
-    } else if exception.get("type").and_then(Value::as_str) == Some("undefined") {
-        "threw undefined".into()
-    } else if let Some(preview) = exception.pointer("/preview/properties").and_then(Value::as_array) {
-        let fields: Vec<String> = preview
-            .iter()
-            .map(|p| format!("{}: {}", str_of(p, "name"), str_of(p, "value")))
-            .collect();
-        format!("threw {} {{ {} }}", class_name.as_deref().unwrap_or("Object"), fields.join(", "))
-    } else {
-        format!("threw {}", description.unwrap_or("a value"))
-    };
-
-    let stack = description.map(str::to_string);
-    let has_stack_trace = !details["stackTrace"].is_null();
-    let is_compile_syntax_error = class_name.as_deref() == Some("SyntaxError") && !has_stack_trace;
-
-    JsError {
-        name: class_name,
-        message,
-        stack,
-        thrown: exception.get("value").cloned(),
-        url: details.get("url").and_then(Value::as_str).map(str::to_string),
-        line: details.get("lineNumber").and_then(Value::as_i64),
-        column: details.get("columnNumber").and_then(Value::as_i64),
-        is_compile_syntax_error,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn entry(id: &str, session: Option<&str>, document: u64) -> FrameEntry {
-        FrameEntry {
-            frame: Frame {
-                id: FrameId::from(id),
-                parent: None,
-                url: String::new(),
-                name: String::new(),
-                document: DocumentId(document),
-            },
-            loader_id: String::new(),
-            session: session.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn chooser_events_only_match_their_own_session() {
-        let mut st = DriverState { main_frame: Some(FrameId::from("main")), ..DriverState::default() };
-        st.frames.insert(FrameId::from("main"), entry("main", None, 1));
-        st.frames.insert(FrameId::from("child"), entry("child", Some("s1"), 2));
-        st.sessions.insert("s1".into(), FrameId::from("child"));
-
-        assert_eq!(file_chooser_frame(&st, "", &None), Some((FrameId::from("main"), DocumentId(1))));
-        assert_eq!(file_chooser_frame(&st, "", &Some("s1".into())), Some((FrameId::from("child"), DocumentId(2))));
-        assert_eq!(file_chooser_frame(&st, "child", &Some("s1".into())), Some((FrameId::from("child"), DocumentId(2))));
-        // An OOPIF frame id reported on the root session belongs to another session's DOM: ignore it.
-        assert_eq!(file_chooser_frame(&st, "child", &None), None);
-        assert_eq!(file_chooser_frame(&st, "", &Some("gone".into())), None);
-    }
 
     /// A CDP connection that answers `Page.handleJavaScriptDialog` as Chrome does with no dialog showing.
     struct DialogCdp {
