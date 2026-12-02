@@ -295,7 +295,7 @@ function Onboarding() {
             <Button variant="neutral" size="large" onClick={() => location.assign(settingsUrl())}>
               Open settings
             </Button>
-            <span class="muted">You're set. When an agent needs you to sign in or confirm something, the page shows a card.</span>
+            <span class="muted">You're set. If an agent needs you to sign in, it stops and shows a Your turn card on that tab.</span>
           </footer>
         </Show>
       </section>

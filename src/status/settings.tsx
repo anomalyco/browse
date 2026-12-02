@@ -11,6 +11,7 @@ import { Icon } from "@opencode/ui/icon"
 import { Select } from "@opencode/ui/select"
 import { Switch } from "@opencode/ui/switch"
 import { TextInput } from "@opencode/ui/text-input"
+import { Tooltip } from "@opencode/ui/tooltip"
 import { showToast, Toast } from "@opencode/ui/toast"
 import {
   AGENT_DIAGNOSTICS,
@@ -38,7 +39,6 @@ import {
   type AgentRelayState,
   type AgentWindowPlacement,
   type AutoUpdateMode,
-  type RelayOverrides,
 } from "../shared/protocol"
 import { unpackedExtensionId } from "../agent-relay/protocol"
 import { cliUpdateText, describeStatus } from "./describe"
@@ -159,16 +159,20 @@ function Settings() {
       </Section>
 
       <Section title="Agent tabs">
-        <Row label="Open agent tabs in a separate window" description="Off: they open in the background of the window you're using.">
+        <Row
+          label="Open agent tabs in a separate window"
+          description="Off: they open in the background of the window you're using."
+          fixedBy={state()?.overrides?.agentWindow && "OPENCODE_BROWSER_AGENT_WINDOW"}
+        >
           <Switch
             hideLabel
-            checked={agentWindow() === "separate"}
+            disabled={state()?.overrides?.agentWindow !== undefined}
+            checked={(state()?.overrides?.agentWindow ?? agentWindow()) === "separate"}
             onChange={(on) => setAgentWindow((on ? "separate" : "current") satisfies AgentWindowPlacement)}
           >
             Open agent tabs in a separate window
           </Switch>
         </Row>
-        <Override overrides={state()?.overrides} setting="agentWindow" />
         <Row label="Group agent tabs" description="Keeps the tabs agents open together in a tab group.">
           <Choice options={groupingOptions} value={grouping()} onChange={(value) => setGrouping(value)} />
         </Row>
@@ -198,12 +202,17 @@ function Settings() {
         <Row
           label="Human-like input"
           description="Curved mouse paths, paced typing and scrolling. Off is faster, but easier for sites to flag as a bot."
+          fixedBy={state()?.overrides?.humanInput && "OPENCODE_BROWSER_HUMAN_INPUT"}
         >
-          <Switch hideLabel checked={human() === "on"} onChange={(on) => setHuman(on ? "on" : "off")}>
+          <Switch
+            hideLabel
+            disabled={state()?.overrides?.humanInput !== undefined}
+            checked={(state()?.overrides?.humanInput ?? human()) === "on"}
+            onChange={(on) => setHuman(on ? "on" : "off")}
+          >
             Human-like input
           </Switch>
         </Row>
-        <Override overrides={state()?.overrides} setting="humanInput" />
       </Section>
 
       <Section title="Handoffs">
@@ -236,26 +245,17 @@ function Settings() {
             <Row
               label="Automatic updates"
               description={[updateFacts(autoUpdate()), "Off: browse tells you here when a new version is out."].filter(Boolean).join(" ")}
+              fixedBy={autoUpdate().overriddenBy}
             >
               <Switch
                 hideLabel
-                checked={autoUpdate().mode === "on"}
+                disabled={autoUpdate().overriddenBy !== undefined}
+                checked={(autoUpdate().overriddenBy ? autoUpdate().effective : autoUpdate().mode) === "on"}
                 onChange={(on) => relay.send({ type: "autoUpdate.set", mode: on ? "on" : "notify" })}
               >
                 Automatic updates
               </Switch>
             </Row>
-            <Show when={autoUpdate().overriddenBy}>
-              {(variable) => (
-                <div class="row-note">
-                  <Note tone="warn">
-                    In effect:{" "}
-                    {({ on: "automatic", notify: "notify only", off: "off" } satisfies Record<AutoUpdateMode, string>)[autoUpdate().effective]}. Set
-                    by <code>{variable()}</code> on the relay.
-                  </Note>
-                </div>
-              )}
-            </Show>
           </Section>
         )}
       </Show>
@@ -361,8 +361,11 @@ function Section(props: { title: string; children: JSX.Element }) {
   )
 }
 
-/** A setting on one line: what it is (and a sentence on it) on the left, the control on the right; a narrow page stacks them. */
-function Row(props: { label: string; description?: string; children: JSX.Element }) {
+/**
+ * A setting on one line: what it is (and a sentence on it) on the left, the control on the right; a narrow page stacks
+ * them. `fixedBy` names the relay's environment variable when it fixes the setting.
+ */
+function Row(props: { label: string; description?: string; fixedBy?: string; children: JSX.Element }) {
   return (
     <div class="row">
       <div class="row-text">
@@ -375,7 +378,26 @@ function Row(props: { label: string; description?: string; children: JSX.Element
           )}
         </Show>
       </div>
-      <div class="row-control">{props.children}</div>
+      <div class="row-control">
+        {/* A setting the relay's environment fixes: the control shows the value in effect, disabled, and this says why. */}
+        <Show when={props.fixedBy}>
+          {(variable) => (
+            <Tooltip
+              placement="top"
+              value={
+                <>
+                  Set by <code>{variable()}</code> on the relay. Unset it there to change this here.
+                </>
+              }
+            >
+              <span class="row-fixed" tabIndex={0} aria-label={`Set by ${variable()} on the relay`}>
+                <Icon name="info" />
+              </span>
+            </Tooltip>
+          )}
+        </Show>
+        {props.children}
+      </div>
     </div>
   )
 }
@@ -428,27 +450,6 @@ function statusDetail(state: AgentRelayState | undefined) {
 /** The one action the state calls for, if any. */
 const primaryAction = (state: AgentRelayState | undefined) =>
   state?.status === "unpaired" || state?.status === "untrusted" ? "pair" : state?.status === "conflict" || state?.status === "incompatible" ? "reconnect" : undefined
-
-// A setting the relay's environment fixes wins over the page's; say so, with the value in effect.
-const overrideNotes: { [Key in keyof RelayOverrides]-?: { variable: string; labels: Record<NonNullable<RelayOverrides[Key]>, string> } } = {
-  agentWindow: { variable: "OPENCODE_BROWSER_AGENT_WINDOW", labels: { current: "in your window", separate: "in a separate window" } },
-  humanInput: { variable: "OPENCODE_BROWSER_HUMAN_INPUT", labels: { on: "on", off: "off" } },
-}
-function Override(props: { overrides: RelayOverrides | undefined; setting: keyof RelayOverrides }) {
-  const value = () => props.overrides?.[props.setting]
-  return (
-    <Show when={value()}>
-      {(current) => (
-        <div class="row-note">
-          <Note tone="warn">
-          In effect: {(overrideNotes[props.setting].labels as Record<string, string>)[current()]}. Set by{" "}
-          <code>{overrideNotes[props.setting].variable}</code> on the relay.
-          </Note>
-        </div>
-      )}
-    </Show>
-  )
-}
 
 /** The relay's update state, in a sentence or two. */
 function updateFacts(autoUpdate: NonNullable<AgentRelayState["autoUpdate"]>) {

@@ -58,6 +58,12 @@
   color: var(--v2-text-text-muted);
 }
 
+/* The browser's name starts the line, so it lines up with the title above instead of sitting in a padded chip. */
+.status-sub code {
+  padding: 0;
+  background: none;
+}
+
 .status-update {
   display: flex;
   flex-direction: column;
@@ -104,13 +110,11 @@
   box-shadow: inset 0 0 0 0.5px var(--v2-border-border-muted);
 }
 
-.row,
-.row-note {
+.row {
   border-bottom: 0.5px solid var(--v2-border-border-base);
 }
 
-.row:last-child,
-.row-note:last-child {
+.row:last-child {
   border-bottom: none;
 }
 
@@ -119,16 +123,6 @@
   align-items: center;
   gap: 16px;
   padding-block: 20px;
-}
-
-/* A note on the row above it (a setting the relay fixes) reads as part of that row. */
-.row:has(+ .row-note) {
-  border-bottom: none;
-}
-
-.row-note {
-  padding-bottom: 20px;
-  margin-top: -8px;
 }
 
 .row-text {
@@ -155,6 +149,23 @@
   flex-shrink: 0;
   align-items: center;
   justify-content: flex-end;
+}
+
+.row-control {
+  gap: 8px;
+}
+
+/* The info icon beside a control the relay's environment fixes. */
+.row-fixed {
+  display: inline-flex;
+  color: var(--v2-icon-icon-muted);
+  border-radius: 4px;
+  cursor: default;
+}
+
+.row-fixed:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--v2-border-border-focus);
 }
 
 .row-control > [data-component="switch"] {
