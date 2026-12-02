@@ -4,7 +4,8 @@
 import { defaultRelayPort, isJsonObject, relayPortHint, relayPorts } from "../../agent-relay/protocol"
 import { probeRelayPort } from "../../agent-relay/probe"
 import { RELAY_ADDRESS_KEY, relayAddress } from "../../shared/protocol"
-import { DISCOVERED_KIND_KEY, DISCOVERED_PORT_KEY, PORT_KEY, PROVEN_PORT_KEY, TOKENS_KEY, type AgentRelayLog } from "./wire"
+import type { RelayContext } from "./context"
+import { DISCOVERED_KIND_KEY, DISCOVERED_PORT_KEY, PORT_KEY, PROVEN_PORT_KEY, TOKENS_KEY } from "./wire"
 
 /** Where the next connection dials. */
 export type RelayTarget = {
@@ -59,19 +60,13 @@ export function chooseRelayPort(
  * The worker's scan after a failed connection. Automatic connections only, and at most one scan per
  * SCAN_INTERVAL_MS; a found port is stored as the discovered port and the connection moves there.
  */
-export function createRelayDiscovery(deps: {
-  readonly log: AgentRelayLog
-  /** The port the failed attempt dialled, and whether that connection was automatic. */
-  readonly current: () => { readonly port: number; readonly automatic: boolean }
-  /** Connects again, now that the discovered port is stored. */
-  readonly reconnect: (reason: string) => void
-}) {
+export function createRelayDiscovery(ctx: RelayContext) {
   let lastScan = 0
   /** Ports that answered /version but closed without the relay's proof since the last successful authentication. */
   const unproven = new Set<number>()
 
   const scan = async (missed: () => void) => {
-    const failed = deps.current().port
+    const failed = ctx.port
     const stored = await chrome.storage.local.get([TOKENS_KEY, DISCOVERED_PORT_KEY, DISCOVERED_KIND_KEY, PROVEN_PORT_KEY])
     let proven = relayPortHint(stored[PROVEN_PORT_KEY])
     // A port only a scan found and no connection ever proved is a hint at best: forget it before looking again, so a
@@ -103,9 +98,9 @@ export function createRelayDiscovery(deps: {
     })
     // The port that just failed is already the right one: back off and try it again later.
     if (next === undefined || next === failed) return missed()
-    deps.log.add("relay.discovery", { found: found.join(","), port: next })
+    ctx.log.add("relay.discovery", { found: found.join(","), port: next })
     await chrome.storage.local.set({ [DISCOVERED_PORT_KEY]: next, [DISCOVERED_KIND_KEY]: "scan" })
-    deps.reconnect("discovery")
+    ctx.resetAndConnect("discovery")
   }
 
   return {
@@ -120,9 +115,9 @@ export function createRelayDiscovery(deps: {
      * authenticates somewhere; the pairing gate in handshake.ts stays the only thing that decides what is obeyed.
      */
     afterClose(closed: { readonly trusted: boolean; readonly deliberate: boolean; readonly code: number }, missed: () => void): boolean {
-      if (!deps.current().automatic) return false
+      if (!ctx.automatic) return false
       if (closed.deliberate) return false
-      if (!closed.trusted) unproven.add(deps.current().port)
+      if (!closed.trusted) unproven.add(ctx.port)
       const now = Date.now()
       if (now - lastScan < SCAN_INTERVAL_MS) return false
       lastScan = now

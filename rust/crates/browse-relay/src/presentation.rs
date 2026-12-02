@@ -591,6 +591,9 @@ impl Relay {
                 .map(|lab| lab.to_string())
                 .collect();
         }
+        if let Some(minutes) = params.get("idleMinutes").and_then(Value::as_u64) {
+            link.set_idle_ttl((minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60))));
+        }
         if let Some(mode) = params.get("autoUpdate").and_then(Value::as_str).filter(|m| matches!(*m, "on" | "notify" | "off")) {
             self.store_auto_update_mode(mode);
             rlog!("autoupdate.mode", mode = mode);

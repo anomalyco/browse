@@ -20,11 +20,12 @@ pub enum BrowserRef {
     Direct(Arc<DriverEntry>),
 }
 
-/// A tab idle cleanup may close (`Relay::idle_candidates`).
+/// A tab the relay's idle sweep may close or release (`Relay::idle_candidates`).
 #[derive(Debug, Clone)]
 pub struct IdleCandidate {
     pub tab: i64,
     pub owner: Owner,
+    pub direct: bool,
     pub link_key: String,
     pub idle: Duration,
 }
@@ -347,19 +348,28 @@ impl Relay {
             .collect()
     }
 
-    /// Tabs idle cleanup may close: no call used them for `ttl`. A call, a handoff, a capture or a recording on a tab
-    /// keeps it open, and so does `keepOpen`.
+    /// Direct tabs and lent extension tabs the relay's idle sweep would reap after `ttl`.
+    #[cfg(test)]
     pub fn idle_tabs(&self, ttl: Duration) -> Vec<(i64, Owner)> {
         self.idle_candidates().into_iter().filter(|c| c.idle >= ttl).map(|c| (c.tab, c.owner)).collect()
     }
 
-    /// Every tab idle cleanup may close, with how long no call used it and its browser's link.
+    /// Every tab the relay's own idle sweep may close or release, with how long no call used it and its browser's link.
+    /// Agent-opened extension tabs are owned by the extension's `TabCleanup` alarm, which sees whether the user
+    /// activated, pinned, ungrouped, or is playing audio in the tab.
     pub fn idle_candidates(&self) -> Vec<IdleCandidate> {
         let st = self.st();
         st.tabs
             .values()
-            .filter(|t| !t.options.keep_open && !t.closing && !t.is_focused() && st.handoff_for_tab(t.id).is_none() && !st.tab_busy(t.id))
-            .map(|t| IdleCandidate { tab: t.id, owner: t.owner, link_key: t.link_key.clone(), idle: t.last_used.elapsed() })
+            .filter(|t| {
+                (t.is_direct() || t.owner == Owner::User)
+                    && !t.options.keep_open
+                    && !t.closing
+                    && !t.is_focused()
+                    && st.handoff_for_tab(t.id).is_none()
+                    && !st.tab_busy(t.id)
+            })
+            .map(|t| IdleCandidate { tab: t.id, owner: t.owner, direct: t.is_direct(), link_key: t.link_key.clone(), idle: t.last_used.elapsed() })
             .collect()
     }
 

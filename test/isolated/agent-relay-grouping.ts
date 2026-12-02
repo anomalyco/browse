@@ -628,25 +628,31 @@ describe("toolbar clicks that can't attach", () => {
 })
 
 describe("relay settings", () => {
-  test("the extension sends the input setting, again when it changes, and never invalid values", async () => {
+  test("the extension sends the input and idle settings, again when they change, and never invalid values", async () => {
     // The first connection's settings went out with pairing (beforeEach cleared the log); ask again.
     await stub.chrome.storage.local.set({ humanInput: "off" })
     await until(() => settings().length === 1)
-    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" } })
+    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" }, idleMinutes: 10 })
     await stub.chrome.storage.local.set({ humanInput: "on" })
     await until(() => settings().length === 2)
-    expect(settings()[1]).toEqual({ humanInput: "on", labs: { pdf: "off" } })
+    expect(settings()[1]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 })
     await stub.chrome.storage.local.set({ humanInput: 3 })
     await until(() => settings().length === 3)
-    expect(settings()[2]).toEqual({ humanInput: "on", labs: { pdf: "off" } })
+    expect(settings()[2]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 })
+    await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 30 })
+    await until(() => settings().length === 4)
+    expect(settings()[3]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 30 })
+    await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 10 })
+    await until(() => settings().length === 5)
+    expect(settings()[4]).toEqual({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 })
   })
 
   test("browse Labs features go to the relay off unless turned on", async () => {
     const last = () => JSON.stringify(settings().at(-1))
     await stub.chrome.storage.local.set({ labsPdf: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "on" } }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "on" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsPdf: "maybe" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off" } }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off" }, idleMinutes: 10 }))
   })
 
   test("the relay's overrides show on the status page; unknown ones are dropped, and they go with the connection", async () => {
@@ -688,7 +694,7 @@ describe("the relay's settings tool", () => {
     })
     expect(pageSaw).toEqual([{ agentTabsGrouping: "shared", agentTabsGroupCollapse: "off", muteTabs: "on", humanInput: "off", tabCleanupIdleMinutes: 0, handoffNotifications: "always" }])
     await until(() => settings().length === 1)
-    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" } })
+    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off" }, idleMinutes: 0 })
     await userWindow()
     const agent = await agentTab("github")
     expect(group(agent.groupId)!.title).toBe(`Agents · 1${MARKER}${MARKER}`)
@@ -704,6 +710,14 @@ describe("the relay's settings tool", () => {
     }
     expect(pageSaw).toEqual([])
     expect((await command("settings.get", {})).settings).toMatchObject({ grouping: "shared" })
+  })
+
+  test("debugger.attach with agent: true tracks an adopted popup for idle cleanup", async () => {
+    const { user } = await userWindow()
+    const popup = await stub.chrome.tabs.create({ windowId: user.id, url: "https://popup.example/" })
+    expect(await TabCleanup.isTracked(popup.id!)).toBe(false)
+    await command("debugger.attach", { tabId: popup.id!, agent: true })
+    expect(await TabCleanup.isTracked(popup.id!)).toBe(true)
   })
 
   test("turning muteTabs on mutes the tabs agents already have open; off unmutes only the ones browse muted", async () => {

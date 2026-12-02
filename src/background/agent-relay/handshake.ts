@@ -12,10 +12,8 @@ import {
   BROWSER_NAME_KEY,
   RELAY_ADDRESS_KEY,
   relayAddress,
-  type AgentRelayState,
   type AgentRelayStatus,
   type PairingSource,
-  type ProtocolSkew,
 } from "../../shared/protocol"
 import {
   ecdhKeyPair,
@@ -30,6 +28,7 @@ import {
   type PairingCode,
 } from "../pairing"
 import { TabCleanup } from "../tab-cleanup"
+import { relaySnapshot, type RelayContext } from "./context"
 import { codePort, relayTarget } from "./discovery"
 import { discoveredRelay, shownRelayPort } from "./discovered"
 import {
@@ -47,7 +46,6 @@ import {
   SPENT_KEY,
   TOKENS_KEY,
   withTimeout,
-  type AgentRelayLog,
   type Credential,
   type Handshake,
 } from "./wire"
@@ -73,37 +71,18 @@ function loopbackToken(tokens: Record<string, unknown>): string | undefined {
   return found
 }
 
-export function createRelayHandshake(deps: {
-  readonly log: AgentRelayLog
-  readonly relayTabs: Set<number>
-  readonly currentSocket: () => WebSocket | undefined
-  readonly hostPort: () => { readonly host: string; readonly port: number }
-  /** The address is automatic: a pairing code may only go to the port it was given for (never a scanned one). */
-  readonly automatic: () => boolean
-  readonly status: () => AgentRelayStatus
-  readonly snapshot: () => AgentRelayState
-  readonly generation: () => number
-  readonly notify: () => void
-  readonly resetAndConnect: (reason: string, closeReason?: string) => void
-  readonly onAuthenticated: (current: WebSocket, skew: ProtocolSkew | undefined) => void
-}) {
-  /** Sockets whose relay proved it holds this browser's token; nothing else is obeyed. */
-  const trusted = new WeakSet<WebSocket>()
+export function createRelayHandshake(
+  ctx: RelayContext,
+  ops: { readonly onAuthenticated: (current: WebSocket) => void },
+) {
   /** What each socket pairs with, for its close to say what was refused. */
   const credentials = new WeakMap<WebSocket, Credential>()
   /** The handshake in flight on a socket: this extension's nonce, and the code exchange's state once it started. */
   const handshakes = new WeakMap<WebSocket, Handshake>()
   /** The relay (`host:port`) that refused this browser's token since the worker started: a code goes first there. */
   let tokenRefused: string | undefined
-  /** The relay refused the last code (wrong, used, expired, or too many tries). */
-  let codeRejected = false
   /** This worker is removing a used code from storage: that change mustn't restart the connection. */
   let clearingCode = false
-  let pairing: PairingSource = "none"
-  /** A code install wrote into this unpacked build was found. */
-  let unpacked = false
-  /** Which side to update when the relay's protocol doesn't match this extension's. */
-  let skew: ProtocolSkew | undefined
   /** The pairing file read in flight, or its result once found. */
   let pairingFileRead: Promise<PairingFile | undefined> | undefined
   /** The file code whose port was applied, so the same code never overrides a later scan. */
@@ -115,7 +94,7 @@ export function createRelayHandshake(deps: {
    */
   const outcomes = new Set<{ after: number; resolve: (status: AgentRelayStatus) => void }>()
   const settle = (attempt: number) => {
-    const currentStatus = deps.status()
+    const currentStatus = ctx.status
     for (const waiter of outcomes)
       if (attempt > waiter.after) {
         outcomes.delete(waiter)
@@ -167,7 +146,7 @@ export function createRelayHandshake(deps: {
     if (typeof tokens[`127.0.0.1:${target.port}`] === "string") return
     const port = file.port
     if (port === undefined) return
-    deps.log.add("pairing.port", { port })
+    ctx.log.add("pairing.port", { port })
     if (relayPortHint(stored[DISCOVERED_PORT_KEY]) === port && stored[DISCOVERED_KIND_KEY] === "hint") {
       pairingHintFileCode = code
       return
@@ -187,10 +166,9 @@ export function createRelayHandshake(deps: {
    * burn the code. The token's proof is bound to the port, so trying one that moved ports is safe.
    */
   const credential = async (): Promise<Credential | undefined> => {
-    const { host, port } = deps.hostPort()
+    const { host, port, automatic } = ctx
     const address = `${host}:${port}`
     const local = host === "127.0.0.1"
-    const automatic = deps.automatic()
     const stored = await chrome.storage.local.get([PAIRING_KEY, TOKENS_KEY, SPENT_KEY, CODE_PORT_KEY])
     const spent = new Set(Array.isArray(stored[SPENT_KEY]) ? (stored[SPENT_KEY] as unknown[]) : [])
     const tokens = isJsonObject(stored[TOKENS_KEY]) ? stored[TOKENS_KEY] : {}
@@ -210,10 +188,10 @@ export function createRelayHandshake(deps: {
       : token !== undefined ? { kind: "token", token }
       : undefined
     const source: PairingSource = next?.kind ?? "none"
-    if (source !== pairing || unpacked !== (file?.code !== undefined)) {
-      pairing = source
-      unpacked = file?.code !== undefined
-      deps.notify()
+    if (source !== ctx.pairing.source || ctx.pairing.unpacked !== (file?.code !== undefined)) {
+      ctx.pairing.source = source
+      ctx.pairing.unpacked = file?.code !== undefined
+      ctx.notify()
     }
     return next
   }
@@ -242,7 +220,7 @@ export function createRelayHandshake(deps: {
     const using = await credential()
     const name = await browserName()
     const ecdh = using?.kind === "code" ? await ecdhKeyPair() : undefined
-    if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return
+    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     if (using === undefined) return current.close(1000, "Not paired")
     const nonce = randomNonce()
     // The proofs are bound to the port this socket dialled (see pairing.ts).
@@ -255,13 +233,13 @@ export function createRelayHandshake(deps: {
     credentials.set(current, using)
     // An older relay waits for commands it never gets; one that doesn't pair in time isn't ours.
     setTimeout(() => {
-      if (deps.currentSocket() === current && current.readyState === WebSocket.OPEN && !trusted.has(current)) {
-        deps.log.add("pairing.rejected", { reason: "no challenge" })
+      if (ctx.socket === current && current.readyState === WebSocket.OPEN && !ctx.trusted.has(current)) {
+        ctx.log.add("pairing.rejected", { reason: "no challenge" })
         current.close(4006, "Relay did not pair")
       }
     }, CONNECT_TIMEOUT)
     const mode = using.kind === "token" ? "token" : using.code.legacy ? "legacy" : "code"
-    if (using.kind === "code") deps.log.add("pairing.code", { source: using.source, legacy: using.code.legacy })
+    if (using.kind === "code") ctx.log.add("pairing.code", { source: using.source, legacy: using.code.legacy })
     current.send(
       JSON.stringify({
         method: "hello",
@@ -291,8 +269,8 @@ export function createRelayHandshake(deps: {
     await rememberToken(token)
     await spendCode(code.code)
     tokenRefused = undefined
-    codeRejected = false
-    deps.log.add("pairing.token", { legacy: code.legacy })
+    ctx.pairing.codeRejected = false
+    ctx.log.add("pairing.token", { legacy: code.legacy })
   }
 
   /**
@@ -301,7 +279,7 @@ export function createRelayHandshake(deps: {
    * the proof is bound to the port, so a wrong relay simply rejects it.
    */
   const rememberToken = async (token: string) => {
-    const { host, port } = deps.hostPort()
+    const { host, port } = ctx
     const address = `${host}:${port}`
     const stored = await chrome.storage.local.get(TOKENS_KEY)
     const tokens = isJsonObject(stored[TOKENS_KEY]) ? stored[TOKENS_KEY] : {}
@@ -332,8 +310,8 @@ export function createRelayHandshake(deps: {
     const refuse = (reason: string) => {
       handshakes.delete(current)
       // An older relay, or a program posing as one on this port: it gets nothing.
-      deps.log.add("pairing.rejected", { reason })
-      if (deps.currentSocket() === current && current.readyState === WebSocket.OPEN)
+      ctx.log.add("pairing.rejected", { reason })
+      if (ctx.socket === current && current.readyState === WebSocket.OPEN)
         current.close(4006, "Relay failed pairing")
     }
     if (!pending) return refuse(`unexpected ${String(message?.method ?? message?.id ?? "message")}`)
@@ -370,7 +348,7 @@ export function createRelayHandshake(deps: {
         const key = await pairingSessionKey(await pairingCodeMaterial(using.code), secret, transcript)
         if (!using.code.legacy) {
           // Prove the code; the relay finds which of its pending codes it is and answers with auth.token.
-          if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return
+          if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
           pending.session = { key, relayNonce }
           current.send(JSON.stringify({ method: "auth.code", params: { proof: await sessionProof(key, "extension") } }))
           return
@@ -380,11 +358,11 @@ export function createRelayHandshake(deps: {
       }
     }
     handshakes.delete(current)
-    if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return
+    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     if (token === undefined) return refuse("no token")
     if (using.kind === "code") await adoptToken(token, using.code)
     else await rememberToken(token)
-    if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return
+    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     current.send(
       JSON.stringify({
         method: "auth.response",
@@ -394,7 +372,7 @@ export function createRelayHandshake(deps: {
     // The protocols the relay speaks (newer relays say): outside them, the relay keeps this connection but sends no
     // work, so show which side to update instead of "connected".
     const range = pending.protocol
-    skew =
+    ctx.pairing.skew =
       typeof range?.version === "number" && extensionProtocolVersion > range.version
         ? "update-cli"
         : typeof range?.min === "number" && extensionProtocolVersion < range.min
@@ -402,33 +380,33 @@ export function createRelayHandshake(deps: {
           : undefined
     // Only this computer's automatic connection makes a port proven: a remote relay and the PORT_KEY dev pin are
     // dialled exactly as given, so they must not overwrite the port the form and scans treat as proven.
-    if (deps.automatic() && deps.hostPort().host === "127.0.0.1")
+    if (ctx.automatic && ctx.host === "127.0.0.1")
       await chrome.storage.local.set({ [PROVEN_PORT_KEY]: pending.port })
-    trusted.add(current)
+    ctx.trusted.add(current)
     tokenRefused = undefined
-    codeRejected = false
-    deps.log.add("pairing.ok", { source: using.kind })
+    ctx.pairing.codeRejected = false
+    ctx.log.add("pairing.ok", { source: using.kind })
     // Tabs an agent opened say so: a relay that can't match one to a session after a restart releases it rather
     // than closing it, and a released tab stays tracked so the user's idle-cleanup setting decides when it goes.
-    for (const tabId of Array.from(deps.relayTabs)) {
+    for (const tabId of Array.from(ctx.relayTabs)) {
       // The cleanup tracking says who opened the tab: a tab it doesn't track (or couldn't tell us about) is not an
       // agent's, so the relay releases it rather than closing it.
       const agent = (await withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS)) === true
-      if (deps.currentSocket() !== current) return
+      if (ctx.socket !== current) return
       current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(agent ? { agent: true } : {}) } }))
     }
     current.send(JSON.stringify({ method: "ready" }))
-    deps.log.add("hello", { tabs: deps.relayTabs.size, protocol: extensionProtocolVersion })
-    deps.onAuthenticated(current, skew)
+    ctx.log.add("hello", { tabs: ctx.relayTabs.size, protocol: extensionProtocolVersion })
+    ops.onAuthenticated(current)
   }
 
   const onCloseRefusal = (current: WebSocket, code: number) => {
     const used = credentials.get(current)
-    if (used && !trusted.has(current) && code === 4006) {
-      const { host, port } = deps.hostPort()
+    if (used && !ctx.trusted.has(current) && code === 4006) {
+      const { host, port } = ctx
       if (used.kind === "token") tokenRefused = `${host}:${port}`
       else {
-        codeRejected = true
+        ctx.pairing.codeRejected = true
         void spendCode(used.code.code).catch(() => undefined)
       }
     }
@@ -446,10 +424,10 @@ export function createRelayHandshake(deps: {
       clearingCode = false
       return
     }
-    if (PAIRING_KEY in changes && changes[PAIRING_KEY]?.newValue !== undefined) codeRejected = false
-    deps.log.add("pairing.changed")
+    if (PAIRING_KEY in changes && changes[PAIRING_KEY]?.newValue !== undefined) ctx.pairing.codeRejected = false
+    ctx.log.add("pairing.changed")
     pairingFileRead = undefined
-    deps.resetAndConnect("pairing", "Pairing changed")
+    ctx.resetAndConnect("pairing", "Pairing changed")
   }
 
   const connectTo = async (
@@ -463,8 +441,8 @@ export function createRelayHandshake(deps: {
     const before = await chrome.storage.local.get([
       RELAY_ADDRESS_KEY, PAIRING_KEY, PORT_KEY, DISCOVERED_PORT_KEY, DISCOVERED_KIND_KEY, PROVEN_PORT_KEY,
     ])
-    const current = deps.hostPort()
-    const automatic = deps.automatic()
+    const current = { host: ctx.host, port: ctx.port }
+    const automatic = ctx.automatic
     // The port the form shows is not a typed hint when it is submitted unchanged: a code-only form sends the shown
     // address, and treating it as a hint would pin whatever fallback the page happened to display.
     const shownPort = shownRelayPort(automatic, discoveredRelay(before), current.port)
@@ -495,13 +473,13 @@ export function createRelayHandshake(deps: {
       (hinted !== undefined && (relayPortHint(before[DISCOVERED_PORT_KEY]) !== hinted || beforeKind !== "hint")) ||
       clearDiscovered
     const outcome = new Promise<AgentRelayStatus>((resolve) => {
-      const waiter = { after: deps.generation(), resolve }
+      const waiter = { after: ctx.generation, resolve }
       outcomes.add(waiter)
       setTimeout(() => {
-        if (outcomes.delete(waiter)) resolve(deps.status())
+        if (outcomes.delete(waiter)) resolve(ctx.status)
       }, CONNECT_TIMEOUT + 2_000)
     })
-    deps.log.add("relay.configure", { address: value || "this computer", code: code !== undefined })
+    ctx.log.add("relay.configure", { address: value || "this computer", code: code !== undefined })
     if (code !== undefined) {
       // Typed again after it was refused: the user wants it tried.
       const spent = (await chrome.storage.local.get(SPENT_KEY))[SPENT_KEY]
@@ -528,9 +506,9 @@ export function createRelayHandshake(deps: {
     else {
       pairingFileRead = undefined
       tokenRefused = undefined
-      deps.resetAndConnect("user", "Checking the connection")
+      ctx.resetAndConnect("user", "Checking the connection")
     }
-    return { status: await outcome, address: deps.snapshot().relay.address }
+    return { status: await outcome, address: relaySnapshot(ctx).relay.address }
   }
 
   /**
@@ -539,9 +517,9 @@ export function createRelayHandshake(deps: {
    */
   const pairLink = async (input: string, hint?: number) => {
     const code = normalizePairingCode(input)
-    if (code === undefined || code.legacy || deps.status() === "connected") return false
+    if (code === undefined || code.legacy || ctx.status === "connected") return false
     const port = relayPortHint(hint)
-    deps.log.add("pairing.link")
+    ctx.log.add("pairing.link")
     const stored = await chrome.storage.local.get([RELAY_ADDRESS_KEY, PAIRING_KEY])
     const saved = relayAddress(stored[RELAY_ADDRESS_KEY])
     // A link with no browse-range port is still for this computer. Keep a saved loopback address only when it pins a
@@ -562,23 +540,18 @@ export function createRelayHandshake(deps: {
     })
     // The write reconnects through storage.onChanged; only an unchanged address and code need the explicit nudge.
     if ((stored[RELAY_ADDRESS_KEY] ?? "") === address && stored[PAIRING_KEY] === code.code)
-      deps.resetAndConnect("pairing", "Pairing changed")
+      ctx.resetAndConnect("pairing", "Pairing changed")
     return true
   }
 
   const reconnect = () => {
-    deps.log.add("reconnect.requested")
+    ctx.log.add("reconnect.requested")
     pairingFileRead = undefined
     tokenRefused = undefined
-    deps.resetAndConnect("user")
+    ctx.resetAndConnect("user")
   }
 
   return {
-    trusted,
-    pairingState: () => ({ pairing, skew, codeRejected, unpacked }),
-    setSkew: (next: ProtocolSkew | undefined) => {
-      skew = next
-    },
     settle,
     credential,
     pairingHint,

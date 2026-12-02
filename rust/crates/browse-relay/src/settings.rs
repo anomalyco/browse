@@ -155,6 +155,12 @@ fn lookup<'a>(settings: &'a [(String, String)], key: &str) -> &'a str {
     settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("")
 }
 
+/// Idle timeout parsed from canonical settings (`"never"` / `0` -> `None`).
+pub fn idle_ttl(stored: &[(String, String)]) -> Option<std::time::Duration> {
+    let minutes = lookup(stored, "idleMinutes").parse::<u64>().ok()?;
+    (minutes > 0).then(|| std::time::Duration::from_secs(minutes.saturating_mul(60)))
+}
+
 pub fn report(stored: &[(String, String)]) -> Value {
     let fixed = overrides();
     let mut map = Map::new();
