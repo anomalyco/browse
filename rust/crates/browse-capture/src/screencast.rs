@@ -277,7 +277,7 @@ mod tests {
 
     use async_trait::async_trait;
     use browse_core::{
-        Arg, BodyKind, CallOptions, CaptureDriver, ConsoleEvent, DragOutcome, DriverError, DriverResult, Eval, FileChooser, FileChooserArm,
+        Arg, BodyKind, CallOptions, CaptureDriver, ConsoleEvent, DragOutcome, DriverError, DriverResult, Eval,
         Frame as PageFrame, FrameId, Image, KeyEvent, Modifiers, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent,
         PointerStep, Realm, Receiver, RemoteRef, RequestId, Viewport, World,
     };
@@ -336,16 +336,6 @@ mod tests {
         }
         async fn set_files(&self, _input: &RemoteRef, _paths: &[PathBuf]) -> DriverResult<()> {
             Ok(())
-        }
-        fn prepare_file_chooser_interception(&self) -> FileChooserArm {
-            FileChooserArm(0)
-        }
-        async fn arm_file_chooser_interception(&self, _arm: FileChooserArm) -> DriverResult<()> {
-            Ok(())
-        }
-        async fn disarm_file_chooser_interception(&self, _arm: FileChooserArm) {}
-        async fn take_file_chooser(&self, _timeout: Duration) -> DriverResult<Option<FileChooser>> {
-            Ok(None)
         }
         async fn pointer(&self, _event: PointerEvent) -> DriverResult<()> {
             Ok(())

@@ -34,6 +34,12 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
+/// Creates `dir` (and missing parents) and sets it readable/writable only by this user (0700 on Unix).
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+}
+
 pub(super) fn open_options(write: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
     if write {

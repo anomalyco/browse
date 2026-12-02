@@ -19,7 +19,43 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use crate::bail_user;
-pub use os::create_private_dir;
+pub use os::{create_private_dir, ensure_private_dir};
+
+/// The user's home directory (`USERPROFILE` then `HOME` on Windows; `HOME` then `USERPROFILE` on Unix).
+pub fn home_dir() -> Option<PathBuf> {
+    let vars = if cfg!(windows) { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] };
+    vars.into_iter()
+        .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute()))
+}
+
+/// Writes `bytes` atomically to `path` (0600 temp file created with `create_new`, synced, and renamed into place),
+/// ensuring the parent folder exists as 0700 on Unix.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_dir(parent)?;
+    }
+    let temporary = partial_path(path, "tmp");
+    let result = (|| {
+        let mut file = os::open_options(true).open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        os::sync_parent(path);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Writes `value` as pretty JSON atomically (0600 temp file and rename).
+pub fn write_private_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    text.push('\n');
+    write_private(path, text.as_bytes())
+}
 
 pub const FILE_ROOTS_VARIABLE: &str = "OPENCODE_BROWSER_FILE_ROOTS";
 const FILES_DIRECTORY_PREFIX: &str = "opencode-browser-files-";
@@ -97,7 +133,7 @@ fn browse_owned() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("OPENCODE_BROWSER_HOME").filter(|value| !value.is_empty()) {
         folders.push(PathBuf::from(home));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let home = home_dir();
     for (variable, fallback) in
         [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache")]
     {
@@ -589,6 +625,23 @@ mod tests {
         commit(roots, &partial, &dest, "record").unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"mp4bytes");
         assert_eq!(std::fs::metadata(&dest).unwrap().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn write_private_json_creates_private_parent_and_overwrites_atomically() {
+        let root = temp_root("write-private");
+        let file = root.join("nested").join("state.json");
+        write_private_json(&file, &serde_json::json!({ "ok": 1 })).unwrap();
+        write_private_json(&file, &serde_json::json!({ "ok": 2 })).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(r#""ok": 2"#) && text.ends_with('\n'), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(file.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

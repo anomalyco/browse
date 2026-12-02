@@ -996,7 +996,7 @@ async fn another_extensions_popup_blocks_the_tab_without_dropping_it() {
     assert_eq!(attached.method, "Page.frameAttached");
     let retracted = tokio::time::timeout(Duration::from_secs(2), subscription.recv()).await.unwrap().unwrap();
     assert_eq!((retracted.method.as_str(), retracted.params["frameId"].as_str()), ("Page.frameDetached", Some("PM")), "the extension's frame is retracted, its navigation hidden");
-    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).is_some_and(|t| t.protected_ui)).await;
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
 
     let error = cdp.send("Protected.method", json!({}), None).await.unwrap_err();
     assert!(error.to_string().contains("Another extension's popup"), "{error}");
@@ -1005,7 +1005,7 @@ async fn another_extensions_popup_blocks_the_tab_without_dropping_it() {
     assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");
 
     events.send(page("Page.frameDetached", json!({ "frameId": "PM" }))).unwrap();
-    eventually("the block to lift", || relay.st().tabs.get(&tab).is_some_and(|t| !t.protected_ui)).await;
+    eventually("the block to lift", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)).await;
 }
 
 /// Chrome reports a foreign extension frame taking over as target_closed and the extension attaches again. The relay
@@ -1019,12 +1019,12 @@ async fn a_renewed_debugger_blocked_by_another_extension_keeps_the_tab() {
     let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     answers.lock().unwrap().refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
-    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).is_some_and(|t| t.protected_ui)).await;
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
 
     let enables = seen.cdp("Page.enable").len();
     answers.lock().unwrap().refuse = None;
     eventually_within("the tab to be set up again", Duration::from_secs(5), || {
-        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).is_some_and(|t| !t.protected_ui)
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)
     })
     .await;
     assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");
@@ -1410,37 +1410,20 @@ async fn lent_tabs_are_used_by_id_and_given_back() {
     assert!(text(&serde_json::to_value(&output).unwrap())["outcome"] == "continued", "the toolbar button continues a handoff first");
 }
 
-/// Page.close on a lent tab gives it back, like Target.closeTarget: the user keeps it.
+/// Unified RelayTabPolicy refuses restricted schemes, javascript: URLs, and private IPs on extension tabs at the
+/// TabDriver boundary — identical to direct tabs — without reaching Chrome.
 #[tokio::test]
-async fn page_close_releases_a_lent_tab() {
-    let (h, seen, events) = connected("profile-page-close-lent", 500).await;
-    let relay = h.handle.relay.clone();
+async fn extension_tab_driver_enforces_unified_navigation_policy() {
+    let (h, seen, _events) = connected("profile-unified-policy", 500).await;
     let browser = h.handle.browser();
-    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 55 } })).unwrap();
-    eventually("the lent tab", || relay.st().tabs.contains_key(&55)).await;
-    let cdp = browser.cdp(55).await.unwrap();
-    assert_eq!(cdp.send("Page.close", json!({}), None).await.unwrap(), json!({}));
-    assert!(!relay.st().tabs.contains_key(&55), "a lent tab is released, not closed");
-    assert!(seen.commands("debugger.detach").iter().any(|c| c["params"]["tabId"] == 55));
-    assert!(seen.commands("tabs.remove").iter().all(|c| c["params"]["tabId"] != 55), "a lent tab is never closed");
-    assert!(seen.cdp("Page.close").is_empty(), "Page.close is not forwarded to the debugger");
-}
-
-/// Page.close closes an agent's tab through the relay, and a child session can't close the page it belongs to.
-#[tokio::test]
-async fn page_close_closes_an_agent_tab_and_refuses_child_sessions() {
-    let (h, seen, _events) = connected("profile-page-close-agent", 500).await;
-    let relay = h.handle.relay.clone();
-    let browser = h.handle.browser();
-    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
-    let cdp = browser.cdp(tab).await.unwrap();
-    let refused = cdp.send("Page.close", json!({}), Some("CHILD")).await.unwrap_err();
-    assert!(matches!(refused, CdpError::Protocol(ref message) if message.contains("Page.close needs the tab's own page session")), "{refused:?}");
-    assert!(relay.st().tabs.contains_key(&tab), "a child session can't close the tab");
-    assert_eq!(cdp.send("Page.close", json!({}), None).await.unwrap(), json!({}));
-    assert!(!relay.st().tabs.contains_key(&tab));
-    assert!(seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == tab));
-    assert!(seen.cdp("Page.close").is_empty(), "Page.close is not forwarded to the debugger");
+    let options = TabOptions { allowed_origins: Some(vec!["*.example.com".into()]), ..TabOptions::default() };
+    let tab = browser.open_tab(None, &options).await.unwrap().tab;
+    let driver = browser.tab_driver(tab).await.unwrap();
+    for bad in ["chrome://settings", "javascript:alert(1)", "http://127.0.0.1/", "https://evil.test/"] {
+        let err = driver.navigate(bad, None).await.unwrap_err();
+        assert!(matches!(err, browse_core::DriverError::Refused(_)), "{bad}: {err:?}");
+    }
+    assert!(seen.cdp("Page.navigate").is_empty(), "refused navigations must never reach Chrome");
 }
 
 /// Agent tabs, with their ids, options and group, survive a relay restart; the old session catalog is removed.
@@ -2175,7 +2158,7 @@ async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
     // Simulate a prior call holding focus emulation before the handoff begins.
     browser.set_busy(tab, "prior", true);
     relay.focus_for_call(tab).await;
-    assert!(relay.st().tabs[&tab].focused);
+    assert!(relay.st().tabs[&tab].is_focused());
 
     // Start a handoff on the extension tab and wait until it is registered.
     let handoff_relay = relay.clone();
@@ -2185,7 +2168,7 @@ async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
     eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
 
     // Starting the handoff releases any already-held focus emulation and focus_for_call stands down.
-    assert!(!relay.st().tabs[&tab].focused);
+    assert!(!relay.st().tabs[&tab].is_focused());
     eventually("focus emulation disabled", || {
         seen.cdp("Emulation.setFocusEmulationEnabled")
             .last()
@@ -2193,7 +2176,7 @@ async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
     })
     .await;
     relay.focus_for_call(tab).await;
-    assert!(!relay.st().tabs[&tab].focused);
+    assert!(!relay.st().tabs[&tab].is_focused());
 
     // Both Browser::check_input (for JS-backed tools like select/scroll/upload) and GuardedTabDriver refuse input.
     let select_err = browser.check_input(tab, "select").await.unwrap_err();

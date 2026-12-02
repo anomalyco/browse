@@ -132,7 +132,7 @@ impl Launched {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+    browse_core::files::home_dir()
 }
 
 /// Where Playwright keeps its browsers on this OS.

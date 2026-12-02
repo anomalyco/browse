@@ -45,24 +45,63 @@ pub const SYNTHETIC_TAB_BASE: i64 = 1_000_000_000;
 /// Tab ids of direct-driver tabs start here, above Chrome's `i32` tab ids and the relay's own collision range.
 pub const DIRECT_TAB_BASE: i64 = 3_000_000_000;
 
-/// How browse reaches a tab: through the Chrome extension's link, or a direct protocol driver (WebDriver BiDi).
-#[derive(Clone)]
-pub enum Backend {
-    Extension,
-    Direct(Arc<DriverEntry>),
+/// Extension-specific debugger/CDP state for a tab driven through the Chrome extension.
+pub struct ExtensionTab {
+    pub events: broadcast::Sender<CdpEvent>,
+    pub children: HashMap<String, Child>,
+    pub suppressed: HashSet<String>,
+    pub focused: bool,
+    /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
+    /// it (cli/src/cdp/protected-frames.ts).
+    pub protected_ui: bool,
+    /// Child frames showing another extension's document; their events are hidden from tools.
+    pub protected_frames: HashSet<String>,
+    /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
+    pub unattachable: bool,
+    /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
+    pub child_frames: HashSet<String>,
+    /// The one CDP handle tools get for this attachment.
+    pub cdp: Option<Arc<crate::cdp::TabCdp>>,
+    /// Bumped when the tab's last call ends, so a later call cancels the pending "idle" presentation.
+    pub idle_epoch: u64,
 }
 
-impl Backend {
-    pub fn direct(&self) -> Option<&Arc<DriverEntry>> {
-        match self {
-            Backend::Direct(entry) => Some(entry),
-            Backend::Extension => None,
+impl ExtensionTab {
+    pub fn new(events: broadcast::Sender<CdpEvent>, cdp: Option<Arc<crate::cdp::TabCdp>>) -> Self {
+        Self {
+            events,
+            children: HashMap::new(),
+            suppressed: HashSet::new(),
+            focused: false,
+            protected_ui: false,
+            protected_frames: HashSet::new(),
+            unattachable: false,
+            child_frames: HashSet::new(),
+            cdp,
+            idle_epoch: 0,
         }
     }
 
-    pub fn is_direct(&self) -> bool {
-        matches!(self, Backend::Direct(_))
+    pub fn cdp(&mut self, relay: &Arc<Relay>, tab: i64) -> Arc<crate::cdp::TabCdp> {
+        self.cdp
+            .get_or_insert_with(|| Arc::new(crate::cdp::TabCdp { relay: relay.clone(), tab, events: self.events.downgrade() }))
+            .clone()
     }
+}
+
+/// Direct-driver state for a tab driven without the extension (WebDriver BiDi / Firefox).
+pub struct DirectTab {
+    pub entry: Arc<DriverEntry>,
+    /// Unguarded driver: the relay's own enforcement (blanking an off-list page, even in a read-only tab) goes through it.
+    pub raw_driver: Arc<dyn browse_core::TabDriver>,
+    /// Page-event observer task for this tab.
+    pub observer: Option<tokio::task::AbortHandle>,
+}
+
+/// How browse reaches a tab: through the Chrome extension's link, or a direct protocol driver (WebDriver BiDi).
+pub enum TabTransport {
+    Extension(Box<ExtensionTab>),
+    Direct(DirectTab),
 }
 
 /// A browser the relay drives directly (`POST /drivers/connect`), next to the extension's links.
@@ -141,44 +180,57 @@ pub struct Tab {
     pub busy_keys: HashSet<String>,
     /// News for the next call that uses the tab (an allowlist stop, a replaced tab), shown as warnings.
     pub warnings: Vec<String>,
-    /// Bumped when the tab's last call ends, so a later call cancels the pending "idle" presentation.
-    pub idle_epoch: u64,
     pub created_at: String,
-    pub events: broadcast::Sender<CdpEvent>,
-    pub children: HashMap<String, Child>,
-    pub suppressed: HashSet<String>,
     pub crashed: bool,
     pub main_frame: Option<String>,
     pub last_used: Instant,
     /// `last_used` as ISO 8601, for the `tabs` list.
     pub last_used_at: String,
-    pub focused: bool,
     pub fresh_popup: bool,
-    /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
-    /// it (cli/src/cdp/protected-frames.ts).
-    pub protected_ui: bool,
-    /// Child frames showing another extension's document; their events are hidden from tools.
-    pub protected_frames: HashSet<String>,
-    /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
-    pub unattachable: bool,
     /// browse is closing it (an agent asked): its going away is no news to the agent.
     pub closing: bool,
-    /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
-    pub child_frames: HashSet<String>,
-    /// The one CDP handle tools get for this attachment.
-    pub cdp: Option<Arc<crate::cdp::TabCdp>>,
     /// The one protocol-agnostic TabDriver tools get for this attachment.
     pub driver: Option<Arc<dyn browse_core::TabDriver>>,
-    /// How browse reaches the tab.
-    pub backend: Backend,
-    /// A direct tab's unguarded driver: the relay's own enforcement (blanking an off-list page, even in a read-only
-    /// tab) goes through it.
-    pub raw_driver: Option<Arc<dyn browse_core::TabDriver>>,
-    /// A direct tab's page-event observer.
-    pub observer: Option<tokio::task::AbortHandle>,
+    /// Backend-specific transport state (Chrome extension debugger vs. direct driver).
+    pub transport: TabTransport,
 }
 
 impl Tab {
+    pub fn is_direct(&self) -> bool {
+        matches!(self.transport, TabTransport::Direct(_))
+    }
+
+    pub fn extension(&self) -> Option<&ExtensionTab> {
+        match &self.transport {
+            TabTransport::Extension(ext) => Some(ext),
+            TabTransport::Direct(_) => None,
+        }
+    }
+
+    pub fn extension_mut(&mut self) -> Option<&mut ExtensionTab> {
+        match &mut self.transport {
+            TabTransport::Extension(ext) => Some(ext),
+            TabTransport::Direct(_) => None,
+        }
+    }
+
+    pub fn direct(&self) -> Option<&DirectTab> {
+        match &self.transport {
+            TabTransport::Direct(direct) => Some(direct),
+            TabTransport::Extension(_) => None,
+        }
+    }
+
+    pub fn direct_mut(&mut self) -> Option<&mut DirectTab> {
+        match &mut self.transport {
+            TabTransport::Direct(direct) => Some(direct),
+            TabTransport::Extension(_) => None,
+        }
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.extension().is_some_and(|ext| ext.focused)
+    }
     pub fn add_warning(&mut self, warning: String) {
         if !self.warnings.contains(&warning) && self.warnings.len() < 10 {
             self.warnings.push(warning);
@@ -374,9 +426,9 @@ impl State {
 
     /// The id agents see for the browser a tab is in.
     pub fn browser_id_of(&self, tab: &Tab) -> Option<String> {
-        match &tab.backend {
-            Backend::Direct(entry) => Some(entry.id.clone()),
-            Backend::Extension => self.link(&tab.link_key).map(|l| l.id.clone()),
+        match &tab.transport {
+            TabTransport::Direct(direct) => Some(direct.entry.id.clone()),
+            TabTransport::Extension(_) => self.link(&tab.link_key).map(|l| l.id.clone()),
         }
     }
 
@@ -836,7 +888,7 @@ impl Relay {
 
     /// The tab is driven directly (it may be gone already: ids in the direct range are never extension tabs).
     pub fn is_direct_tab(&self, tab: i64) -> bool {
-        tab >= DIRECT_TAB_BASE || self.st().tabs.get(&tab).is_some_and(|t| t.backend.is_direct())
+        tab >= DIRECT_TAB_BASE || self.st().tabs.get(&tab).is_some_and(Tab::is_direct)
     }
 
     pub async fn ext_link(&self, link: &Arc<Link>, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -886,31 +938,39 @@ impl Relay {
                 return Err(RpcError::Remote(navigate_detached_message(&url)));
             }
             Err(RpcError::Remote(message))
-                if protected_ui_error(message) || (message.contains("not attached") && self.st().tabs.get(&tab).is_some_and(|t| t.protected_ui)) =>
+                if protected_ui_error(message)
+                    || (message.contains("not attached") && self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui)) =>
             {
-                if let Some(entry) = self.st().tabs.get_mut(&tab)
-                    && !std::mem::replace(&mut entry.protected_ui, true) {
-                        crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
-                    }
+                if let Some(ext) = self.st().tabs.get_mut(&tab).and_then(Tab::extension_mut)
+                    && !std::mem::replace(&mut ext.protected_ui, true)
+                {
+                    crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
+                }
                 return Err(RpcError::ProtectedUi(protected_ui_message(tab)));
             }
-            Err(RpcError::Remote(message)) if unattachable_error(message) || (message.contains("not attached") && self.st().tabs.get(&tab).is_some_and(|t| t.unattachable)) => {
+            Err(RpcError::Remote(message))
+                if unattachable_error(message)
+                    || (message.contains("not attached") && self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.unattachable)) =>
+            {
                 let url = {
                     let mut st = self.st();
                     let Some(entry) = st.tabs.get_mut(&tab) else { return result };
-                    if !std::mem::replace(&mut entry.unattachable, true) {
-                        crate::rlog!("tab.unattachable", tabId = tab, method = method, url = crate::protocol::short_url(&entry.url));
+                    let url = entry.url.clone();
+                    if let Some(ext) = entry.extension_mut()
+                        && !std::mem::replace(&mut ext.unattachable, true)
+                    {
+                        crate::rlog!("tab.unattachable", tabId = tab, method = method, url = crate::protocol::short_url(&url));
                     }
-                    entry.url.clone()
+                    url
                 };
                 return Err(RpcError::Unattachable(unattachable_message(tab, &url)));
             }
             Ok(_) if session.is_none() => {
-                if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                    if std::mem::replace(&mut entry.protected_ui, false) {
+                if let Some(ext) = self.st().tabs.get_mut(&tab).and_then(Tab::extension_mut) {
+                    if std::mem::replace(&mut ext.protected_ui, false) {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = false);
                     }
-                    entry.unattachable = false;
+                    ext.unattachable = false;
                 }
             }
             _ => {}
@@ -974,7 +1034,7 @@ impl Relay {
                 .tabs
                 .values()
                 // A direct tab's context id doesn't outlive its session, so a later relay can't give it back.
-                .filter(|t| !t.closing && !t.backend.is_direct())
+                .filter(|t| !t.closing && !t.is_direct())
                 .map(|t| PersistedTab {
                     tab: t.id,
                     local_tab: st.local_tab_id(t.id).filter(|&local| local != t.id || t.id >= SYNTHETIC_TAB_BASE),

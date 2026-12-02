@@ -20,7 +20,7 @@ const CONNECTED: &str = "✓ Connected to your browser. Ask your agent to open a
 const PAIRED_OFFLINE: &str = "! Not connected yet. Open the browser profile already paired with browse and make sure the extension is enabled. It reconnects automatically.";
 
 pub fn home() -> PathBuf {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default()
+    browse_core::files::home_dir().unwrap_or_default()
 }
 
 pub fn config_home() -> PathBuf {

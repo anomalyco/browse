@@ -85,6 +85,53 @@ id_type!(RequestId);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct DocumentId(pub u64);
 
+impl DocumentId {
+    pub fn next() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Whether navigating from `current` to `next` only changes the URL fragment (same document).
+pub fn is_fragment_change(current: &str, next: &str) -> bool {
+    next.contains('#')
+        && !current.is_empty()
+        && current.split('#').next().unwrap_or("") == next.split('#').next().unwrap_or("")
+}
+
+/// Pre-order traversal of a frame map starting at `root`, visiting each frame's children in sorted id order.
+pub fn order_frames<K, T, V>(
+    frames: &std::collections::HashMap<K, T>,
+    root: K,
+    parent_of: impl Fn(&T) -> Option<&K>,
+    extract: impl Fn(&T) -> V,
+) -> Vec<V>
+where
+    K: Eq + std::hash::Hash + Ord + Clone,
+{
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(entry) = frames.get(&id) {
+            out.push(extract(entry));
+            let mut children: Vec<K> = frames
+                .iter()
+                .filter(|(_, candidate)| parent_of(candidate) == Some(&id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            children.sort();
+            children.reverse();
+            stack.extend(children);
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Typed errors
 // ---------------------------------------------------------------------------
@@ -833,13 +880,19 @@ pub trait TabDriver: Send + Sync {
     async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>>;
     async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()>;
     /// Reserves the generation for the next arm of file chooser interception.
-    fn prepare_file_chooser_interception(&self) -> FileChooserArm;
+    fn prepare_file_chooser_interception(&self) -> FileChooserArm {
+        FileChooserArm(0)
+    }
     /// Enables interception for `arm` on the tab and every attached child frame.
-    async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()>;
+    async fn arm_file_chooser_interception(&self, _arm: FileChooserArm) -> DriverResult<()> {
+        Err(DriverError::Unsupported("file chooser interception"))
+    }
     /// Disables interception for `arm`, unless a newer arm has replaced it.
-    async fn disarm_file_chooser_interception(&self, arm: FileChooserArm);
+    async fn disarm_file_chooser_interception(&self, _arm: FileChooserArm) {}
     /// The file chooser opened since interception was armed, waiting up to `timeout` for one.
-    async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>>;
+    async fn take_file_chooser(&self, _timeout: Duration) -> DriverResult<Option<FileChooser>> {
+        Err(DriverError::Unsupported("file chooser interception"))
+    }
 
     // --- Input & dialogs ---
 
@@ -937,141 +990,82 @@ impl GuardedTabDriver {
     }
 }
 
-#[async_trait]
-impl TabDriver for GuardedTabDriver {
-    fn events(&self) -> broadcast::Receiver<PageEvent> {
-        self.inner.events()
-    }
-
-    async fn frames(&self) -> DriverResult<Vec<Frame>> {
-        self.inner.frames().await
-    }
-
-    async fn navigate(&self, url: &str, referrer: Option<&str>) -> DriverResult<Option<NavigationId>> {
-        self.check_write("navigate")?;
-        if let Err(reason) = self.policy.check_navigation(url).await {
-            return Err(DriverError::Refused(reason));
+macro_rules! guarded_tab_driver {
+    (
+        read { $(async fn $rname:ident(&self $(, $rarg:ident : $rty:ty)*) $(-> $rret:ty)?;)* }
+        write { $($action:literal => async fn $wname:ident(&self $(, $warg:ident : $wty:ty)*) -> $wret:ty;)* }
+        custom { $($custom:tt)* }
+    ) => {
+        #[async_trait]
+        impl TabDriver for GuardedTabDriver {
+            fn events(&self) -> broadcast::Receiver<PageEvent> { self.inner.events() }
+            fn prepare_file_chooser_interception(&self) -> FileChooserArm { self.inner.prepare_file_chooser_interception() }
+            fn capture(&self) -> &dyn CaptureDriver { self.inner.capture() }
+            $(
+                async fn $rname(&self $(, $rarg: $rty)*) $(-> $rret)? {
+                    self.inner.$rname($($rarg),*).await
+                }
+            )*
+            $(
+                async fn $wname(&self $(, $warg: $wty)*) -> $wret {
+                    self.check_write($action)?;
+                    self.inner.$wname($($warg),*).await
+                }
+            )*
+            $($custom)*
         }
-        self.inner.navigate(url, referrer).await
-    }
+    };
+}
 
-    async fn reload(&self, bypass_cache: bool) -> DriverResult<()> {
-        self.check_write("reload")?;
-        self.inner.reload(bypass_cache).await
-    }
-
-    async fn traverse_history(&self, delta: i32) -> DriverResult<bool> {
-        self.check_write("navigate")?;
-        self.inner.traverse_history(delta).await
-    }
-
-    async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval {
-        self.inner.evaluate(realm, expression, opts).await
-    }
-
-    async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval {
-        self.inner.call(on, function, args, opts).await
-    }
-
-    async fn release(&self, refs: Vec<RemoteRef>) {
-        self.inner.release(refs).await
-    }
-
-    async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef> {
-        self.inner.adopt(node, world).await
-    }
-
-    async fn frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef> {
-        self.inner.frame_element(frame).await
-    }
-
-    async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
-        self.inner.content_frame(node).await
-    }
-
-    async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()> {
-        self.check_write("upload")?;
-        self.inner.set_files(input, paths).await
-    }
-
-    fn prepare_file_chooser_interception(&self) -> FileChooserArm {
-        self.inner.prepare_file_chooser_interception()
-    }
-
-    async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()> {
-        self.check_write("upload")?;
-        self.inner.arm_file_chooser_interception(arm).await
-    }
-
-    async fn disarm_file_chooser_interception(&self, arm: FileChooserArm) {
+guarded_tab_driver! {
+    read {
+        async fn frames(&self) -> DriverResult<Vec<Frame>>;
+        async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval;
+        async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval;
+        async fn release(&self, refs: Vec<RemoteRef>);
+        async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef>;
+        async fn frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef>;
+        async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>>;
         // Turning interception off is cleanup, never input: a read-only tab must still be able to do it.
-        self.inner.disarm_file_chooser_interception(arm).await
+        async fn disarm_file_chooser_interception(&self, arm: FileChooserArm);
+        async fn viewport(&self) -> DriverResult<Viewport>;
+        async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image>;
+        async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()>;
+        async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>>;
     }
-
-    async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>> {
-        self.check_write("upload")?;
-        self.inner.take_file_chooser(timeout).await
+    write {
+        "reload"   => async fn reload(&self, bypass_cache: bool) -> DriverResult<()>;
+        "navigate" => async fn traverse_history(&self, delta: i32) -> DriverResult<bool>;
+        "upload"   => async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()>;
+        "upload"   => async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()>;
+        "upload"   => async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>>;
+        "key"      => async fn key(&self, event: KeyEvent) -> DriverResult<()>;
+        "type"     => async fn insert_text(&self, text: &str) -> DriverResult<()>;
+        "drag"     => async fn drag(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DriverResult<DragOutcome>;
+        "dialog"   => async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
     }
-
-    async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
-        if !matches!(event, PointerEvent::Wheel { .. }) {
-            self.check_write("pointer")?;
+    custom {
+        async fn navigate(&self, url: &str, referrer: Option<&str>) -> DriverResult<Option<NavigationId>> {
+            self.check_write("navigate")?;
+            if let Err(reason) = self.policy.check_navigation(url).await {
+                return Err(DriverError::Refused(reason));
+            }
+            self.inner.navigate(url, referrer).await
         }
-        self.inner.pointer(event).await
-    }
 
-    async fn key(&self, event: KeyEvent) -> DriverResult<()> {
-        self.check_write("key")?;
-        self.inner.key(event).await
-    }
-
-    async fn insert_text(&self, text: &str) -> DriverResult<()> {
-        self.check_write("type")?;
-        self.inner.insert_text(text).await
-    }
-
-    async fn drag(
-        &self,
-        from: (f64, f64),
-        to: (f64, f64),
-        steps: &[PointerStep],
-        modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
-        self.check_write("drag")?;
-        self.inner.drag(from, to, steps, modifiers).await
-    }
-
-    async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()> {
-        self.check_write("dialog")?;
-        self.inner.answer_dialog(accept, text).await
-    }
-
-    async fn viewport(&self) -> DriverResult<Viewport> {
-        self.inner.viewport().await
-    }
-
-    async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image> {
-        self.inner.screenshot(shot).await
-    }
-
-    /// Media emulation only changes how the page renders for reading, so read-only tabs may still use it.
-    async fn emulate(&self, change: Emulation) -> DriverResult<()> {
-        if !matches!(change, Emulation::Media(_)) {
-            self.check_write("emulate")?;
+        async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
+            if !matches!(event, PointerEvent::Wheel { .. }) {
+                self.check_write("pointer")?;
+            }
+            self.inner.pointer(event).await
         }
-        self.inner.emulate(change).await
-    }
 
-    async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()> {
-        self.inner.interrupt(frame).await
-    }
-
-    /// Reads the page like a screenshot, so read-only tabs may print too.
-    async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>> {
-        self.inner.print_pdf(options).await
-    }
-
-    fn capture(&self) -> &dyn CaptureDriver {
-        self.inner.capture()
+        /// Media emulation only changes how the page renders for reading, so read-only tabs may still use it.
+        async fn emulate(&self, change: Emulation) -> DriverResult<()> {
+            if !matches!(change, Emulation::Media(_)) {
+                self.check_write("emulate")?;
+            }
+            self.inner.emulate(change).await
+        }
     }
 }

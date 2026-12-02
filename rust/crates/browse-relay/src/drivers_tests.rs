@@ -157,16 +157,6 @@ impl TabDriver for FakeTab {
     async fn content_frame(&self, _node: &RemoteRef) -> DriverResult<Option<FrameId>> {
         Ok(None)
     }
-    fn prepare_file_chooser_interception(&self) -> browse_core::FileChooserArm {
-        browse_core::FileChooserArm(0)
-    }
-    async fn arm_file_chooser_interception(&self, _arm: browse_core::FileChooserArm) -> DriverResult<()> {
-        Err(DriverError::Unsupported("file chooser interception"))
-    }
-    async fn disarm_file_chooser_interception(&self, _arm: browse_core::FileChooserArm) {}
-    async fn take_file_chooser(&self, _timeout: Duration) -> DriverResult<Option<browse_core::FileChooser>> {
-        Err(DriverError::Unsupported("file chooser interception"))
-    }
     async fn set_files(&self, _input: &RemoteRef, _paths: &[PathBuf]) -> DriverResult<()> {
         Ok(())
     }

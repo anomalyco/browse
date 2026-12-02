@@ -358,7 +358,7 @@ impl Relay {
         let st = self.st();
         st.tabs
             .values()
-            .filter(|t| !t.options.keep_open && !t.closing && !t.focused && st.handoff_for_tab(t.id).is_none() && !st.tab_busy(t.id))
+            .filter(|t| !t.options.keep_open && !t.closing && !t.is_focused() && st.handoff_for_tab(t.id).is_none() && !st.tab_busy(t.id))
             .map(|t| IdleCandidate { tab: t.id, owner: t.owner, link_key: t.link_key.clone(), idle: t.last_used.elapsed() })
             .collect()
     }
@@ -492,10 +492,11 @@ pub(crate) fn tab_read_only(st: &crate::relay::State, tab: TabId) -> Option<bool
         .or_else(|| st.restorable.values().find(|held| held.tab == tab).map(|held| held.options.read_only))
 }
 
-/// Semantic policy enforced at the `TabDriver` boundary for every protocol the relay hosts.
-struct RelayTabPolicy {
-    relay: Arc<Relay>,
-    tab: TabId,
+/// Semantic policy enforced at the `TabDriver` boundary for every protocol the relay hosts (both Chrome extension
+/// tabs and direct WebDriver BiDi tabs).
+pub(crate) struct RelayTabPolicy {
+    pub(crate) relay: Arc<Relay>,
+    pub(crate) tab: TabId,
 }
 
 #[async_trait]
@@ -505,21 +506,17 @@ impl TabPolicy for RelayTabPolicy {
     }
 
     async fn check_navigation(&self, url: &str) -> Result<(), String> {
-        let st = self.relay.st();
-        let allowed = st
-            .tabs
-            .get(&self.tab)
-            .and_then(|t| t.options.allowed_origins.as_deref());
-        if let Some(allowed) = allowed
-            && let Ok(rules) = crate::domain::parse_origin_patterns(allowed)
-            && !crate::domain::check_url(url, &rules, false).allowed()
-        {
-            return Err(format!(
-                "browse blocked navigation to {url}: not in allowedOrigins ({})",
-                allowed.join(", ")
-            ));
+        if let Some(refusal) = crate::guardrails::guard("Page.navigate", &json!({ "url": url }), false, &Vec::new) {
+            return Err(refusal);
         }
-        Ok(())
+        if crate::drivers::is_javascript(url) {
+            return Err("browse blocked navigate to a javascript: URL: run script with the evaluate tool instead".into());
+        }
+        let options = self.relay.st().tabs.get(&self.tab).map(|t| t.options.clone()).unwrap_or_default();
+        match self.relay.navigation_refusal(&options, Some(self.tab), "navigate", url).await {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
     }
 
     fn check_input(&self, action: &str) -> Result<(), String> {
@@ -536,7 +533,7 @@ pub struct RelayBrowser(pub Arc<Relay>);
 
 impl RelayBrowser {
     /// Raw CDP handle for a tab (used by relay-internal CDP guardrail tests, `tab_driver` and `bring_to_front`).
-    pub async fn cdp(&self, tab: TabId) -> anyhow::Result<Arc<dyn Cdp>> {
+    pub(crate) async fn cdp(&self, tab: TabId) -> anyhow::Result<Arc<dyn Cdp>> {
         self.0.await_tab(tab).await;
         self.0.usable_tab(tab)?;
         if self.0.is_direct_tab(tab) {
@@ -544,13 +541,8 @@ impl RelayBrowser {
         }
         self.0.note_call_tab(tab);
         let mut st = self.0.st();
-        let entry = st.tabs.get_mut(&tab).context("The tab went away")?;
-        if let Some(cdp) = &entry.cdp {
-            return Ok(cdp.clone());
-        }
-        let cdp = Arc::new(crate::cdp::TabCdp { relay: self.0.clone(), tab, events: entry.events.downgrade() });
-        entry.cdp = Some(cdp.clone());
-        Ok(cdp)
+        let ext = st.tabs.get_mut(&tab).context("The tab went away")?.extension_mut().context("Tab is not a CDP extension tab")?;
+        Ok(ext.cdp(&self.0, tab))
     }
 }
 
@@ -590,17 +582,10 @@ impl Browser for RelayBrowser {
         if let Some(driver) = &entry.driver {
             return Ok(driver.clone());
         }
-        if entry.backend.is_direct() {
+        let Some(ext) = entry.extension_mut() else {
             bail!("Tab {tab} lost its browser driver");
-        }
-        let cdp = match &entry.cdp {
-            Some(cdp) => cdp.clone(),
-            None => {
-                let cdp = Arc::new(crate::cdp::TabCdp { relay: self.0.clone(), tab, events: entry.events.downgrade() });
-                entry.cdp = Some(cdp.clone());
-                cdp
-            }
         };
+        let cdp = ext.cdp(&self.0, tab);
         let raw: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp);
         let policy = Arc::new(RelayTabPolicy { relay: self.0.clone(), tab });
         let driver: Arc<dyn TabDriver> = GuardedTabDriver::new(raw, policy);
@@ -663,8 +648,8 @@ impl Browser for RelayBrowser {
 
     async fn connected_locally(&self, tab: TabId) -> bool {
         let st = self.0.st();
-        if let Some(entry) = st.tabs.get(&tab).and_then(|t| t.backend.direct()) {
-            return entry.local;
+        if let Some(direct) = st.tabs.get(&tab).and_then(|t| t.direct()) {
+            return direct.entry.local;
         }
         st.browser_tab(tab).map(|(link, _)| link.local).unwrap_or(false)
     }

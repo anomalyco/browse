@@ -2,8 +2,8 @@
 //! redaction, opt-in page console capture and screen recording (CDP screencast → MJPEG Matroska, optionally transcoded
 //! with ffmpeg).
 //! Downloads aren't offered: Chrome refuses Page/Browser.setDownloadBehavior through chrome.debugger, and the browser
-//! may run on another machine than the relay. Everything runs over raw CDP through `ToolContext::browser`; nothing
-//! enables the Runtime or Console domains unless the agent starts a console capture.
+//! may run on another machine than the relay. Everything runs over `TabDriver` and `CaptureDriver` through
+//! `ToolContext::browser`; nothing enables the Runtime or Console domains unless the agent starts a console capture.
 
 use std::sync::Arc;
 

@@ -198,27 +198,7 @@ impl TabPage {
 
     pub fn frames(&self) -> Vec<FrameInfo> {
         let state = self.shared.state.lock().unwrap();
-        let mut out = Vec::new();
-        let mut queue = vec![state.main_frame.clone()];
-        let mut seen = HashSet::new();
-        while let Some(id) = queue.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(frame) = state.frames.get(&id) {
-                out.push(frame.clone());
-                let mut children: Vec<_> = state
-                    .frames
-                    .values()
-                    .filter(|f| f.parent.as_deref() == Some(id.as_str()))
-                    .map(|f| f.id.clone())
-                    .collect();
-                children.sort();
-                children.reverse();
-                queue.extend(children);
-            }
-        }
-        out
+        browse_core::order_frames(&state.frames, state.main_frame.clone(), |f| f.parent.as_ref(), Clone::clone)
     }
 
     pub fn main_url(&self) -> String {
@@ -805,11 +785,6 @@ pub enum ElementOr {
     Status(String),
 }
 
-pub fn is_fragment_change(current: &str, next: &str) -> bool {
-    let base = |url: &str| url.split('#').next().unwrap_or("").to_string();
-    next.contains('#') && !current.is_empty() && base(current) == base(next)
-}
-
 pub fn truncate(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         return value.to_string();
@@ -1170,16 +1145,6 @@ mod tests {
         async fn set_files(&self, _: &RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
             Err(DriverError::Unsupported("set_files"))
         }
-        fn prepare_file_chooser_interception(&self) -> browse_core::FileChooserArm {
-            browse_core::FileChooserArm(0)
-        }
-        async fn arm_file_chooser_interception(&self, _: browse_core::FileChooserArm) -> browse_core::DriverResult<()> {
-            Err(DriverError::Unsupported("file chooser"))
-        }
-        async fn disarm_file_chooser_interception(&self, _: browse_core::FileChooserArm) {}
-        async fn take_file_chooser(&self, _: Duration) -> browse_core::DriverResult<Option<browse_core::FileChooser>> {
-            Err(DriverError::Unsupported("file chooser"))
-        }
         async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
             Ok(())
         }
@@ -1332,9 +1297,9 @@ mod tests {
 
     #[test]
     fn fragment_changes() {
-        assert!(is_fragment_change("https://a.example/x", "https://a.example/x#top"));
-        assert!(is_fragment_change("https://a.example/x#a", "https://a.example/x#b"));
-        assert!(!is_fragment_change("https://a.example/x", "https://a.example/y#top"));
-        assert!(!is_fragment_change("https://a.example/x#a", "https://a.example/x"));
+        assert!(browse_core::is_fragment_change("https://a.example/x", "https://a.example/x#top"));
+        assert!(browse_core::is_fragment_change("https://a.example/x#a", "https://a.example/x#b"));
+        assert!(!browse_core::is_fragment_change("https://a.example/x", "https://a.example/y#top"));
+        assert!(!browse_core::is_fragment_change("https://a.example/x#a", "https://a.example/x"));
     }
 }

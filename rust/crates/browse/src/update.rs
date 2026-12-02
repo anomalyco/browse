@@ -112,17 +112,7 @@ fn check_failure(state: &Value) -> Option<&str> {
 pub fn update_state(change: impl FnOnce(&mut Value)) -> anyhow::Result<()> {
     let mut state = state();
     change(&mut state);
-    write_private(&state_path(), format!("{:#}\n", state).as_bytes())
-}
-
-pub fn write_private(file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let dir = file.parent().context("no parent folder")?;
-    std::fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!(".{}.{}.tmp", file.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    std::fs::write(&temporary, bytes)?;
-    set_mode_bits(&temporary, 0o600);
-    std::fs::rename(&temporary, file)?;
-    Ok(())
+    browse_core::files::write_private_json(&state_path(), &state).map_err(Into::into)
 }
 
 fn set_mode_bits(_file: &Path, _mode: u32) {
@@ -142,7 +132,7 @@ fn rollout_bucket() -> u64 {
         return saved;
     }
     let bucket = session::random_u64() % 100;
-    let _ = write_private(&file, format!("{bucket}\n").as_bytes());
+    let _ = browse_core::files::write_private(&file, format!("{bucket}\n").as_bytes());
     bucket
 }
 
