@@ -132,7 +132,7 @@
 }
 
 .guide-body {
-  padding: 32px 24px;
+  padding: 40px 24px;
 }
 
 .steps {
@@ -143,7 +143,7 @@
 
 .step {
   display: flex;
-  gap: 20px;
+  gap: 24px;
   align-items: stretch;
 }
 
@@ -195,7 +195,7 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
   padding-bottom: 24px;
 }
@@ -221,18 +221,29 @@
   color: var(--v2-text-text-muted);
 }
 
+.step-desc .kbd {
+  margin: 0 2px;
+}
+
+.num [data-component="icon"] {
+  width: 16px;
+  height: 16px;
+}
+
 .kbd {
   display: inline-flex;
   align-items: center;
   height: 18px;
-  padding: 0 4px;
+  padding: 0 3px;
   border-radius: 2px;
   background: linear-gradient(rgb(255 255 255 / 0.06), rgb(255 255 255 / 0)), var(--v2-background-bg-layer-02);
   box-shadow: inset 0 0 0 0.5px var(--v2-border-border-base);
   color: var(--v2-text-text-base);
   font-family: var(--font-family-mono);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0;
   vertical-align: middle;
 }
 
@@ -242,11 +253,16 @@
   align-self: flex-start;
   align-items: stretch;
   max-width: 100%;
-  min-height: 32px;
+  height: 32px;
   border-radius: 6px;
   background: var(--v2-background-bg-button-neutral);
-  box-shadow: var(--v2-elevation-raised);
+  box-shadow: var(--v2-elevation-button-neutral);
   overflow: hidden;
+}
+
+.cmd-menu [data-component="icon"] {
+  width: 16px;
+  height: 16px;
 }
 
 .cmd-menu {
@@ -282,9 +298,9 @@
   display: inline-flex;
   flex: 1 1 auto;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
   min-width: 0;
-  padding: 4px 4px 4px 12px;
+  padding: 0 6px 0 12px;
 }
 
 /* One line, whatever the command is: the code area scrolls instead of wrapping, so the picker and copy button stay put. */
@@ -296,20 +312,34 @@
   white-space: nowrap;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
+  scrollbar-width: none;
 }
 
-.cmd-text code::-webkit-scrollbar {
-  height: 4px;
+/* A prompt to paste, as Console's code snippets: it wraps over as many lines as it needs, the copy button in its corner. */
+.prompt {
+  position: relative;
+  min-width: 0;
 }
 
-.cmd-text code::-webkit-scrollbar-track {
-  background: transparent;
+.prompt pre {
+  margin: 0;
+  padding: 12px 44px 12px 16px;
+  border-radius: 6px;
+  background: var(--v2-background-bg-layer-02);
+  box-shadow: inset 0 0 0 0.5px var(--v2-border-border-muted);
+  color: var(--v2-text-text-base);
+  font-family: var(--font-family-mono);
+  font-size: 13px;
+  line-height: 20px;
+  letter-spacing: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-.cmd-text code::-webkit-scrollbar-thumb {
-  border-radius: 2px;
-  background: var(--v2-border-border-strong);
+.prompt > [data-component="icon-button-v2"] {
+  position: absolute;
+  top: 8px;
+  inset-inline-end: 8px;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -322,12 +352,27 @@
   }
 }
 
+/* Links in the guide read as Console's: the text's own colour, underlined with a hairline that darkens on hover. */
 .guide .link {
   border: 0;
   background: none;
   padding: 0;
   font: inherit;
+  font-weight: 530;
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--v2-border-border-strong);
+  white-space: nowrap;
   cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .guide .link:hover {
+    color: var(--v2-text-text-base);
+    text-decoration-color: var(--v2-text-text-base);
+  }
 }
 
 .waiting {
@@ -379,6 +424,28 @@
   width: 1px;
   height: 12px;
   background: var(--v2-border-border-strong);
+}
+
+.onboarding-command-hint {
+  display: block;
+  max-width: 45vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-family-mono);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 11px;
+  letter-spacing: 0;
+}
+
+.onboarding-command-menu [data-component="menu-v2-item"][data-checked] [data-slot="menu-v2-item-content"] {
+  color: var(--v2-text-text-base);
+  font-weight: 440;
+}
+
+.onboarding-command-menu [data-component="menu-v2-item"] [data-slot="menu-v2-item-indicator"] {
+  display: none;
 }
 
 @media (max-width: 520px) {
