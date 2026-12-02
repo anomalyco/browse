@@ -8,17 +8,20 @@
 mod actions;
 mod aftermath;
 pub mod challenge;
+mod emulate;
 mod eval;
-mod files;
 pub mod human;
 pub mod input;
 mod navigation;
 pub mod page;
+mod schemas;
 mod scripts;
 pub mod snapshot;
 pub mod state;
 pub mod target;
 mod tools;
+mod upload;
+mod webmcp;
 
 pub use page::{Element, TabPage};
 pub use tools::tools;

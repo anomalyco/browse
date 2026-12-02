@@ -577,7 +577,7 @@ async fn an_allowlist_block_ends_the_navigate_call_that_caused_it() {
         let task = tokio::spawn(async { std::future::pending::<()>().await });
         relay.inflight.lock().unwrap().insert(id, crate::relay::InFlight { tool: tool.into(), tab: Some(tab), since: std::time::Instant::now() });
         relay.call_started(id, task.abort_handle(), None, None);
-        relay.st().calls.get_mut(&id).unwrap().tabs.insert(tab);
+        relay.st().calls.running.get_mut(&id).unwrap().tabs.insert(tab);
         task
     };
     let leave = |url: &str| {
@@ -588,7 +588,7 @@ async fn an_allowlist_block_ends_the_navigate_call_that_caused_it() {
     let navigate = running(1, "navigate");
     leave("https://evil.test/");
     eventually("the navigate call to stop", || navigate.is_finished()).await;
-    let error = relay.st().stopped.get(&1).cloned().unwrap_or_default();
+    let error = relay.st().calls.stopped.get(&1).cloned().unwrap_or_default();
     assert!(error.starts_with(&format!("Domain allowlist: tab {tab} went to https://evil.test/")), "{error}");
     assert!(relay.st().tabs[&tab].warnings.is_empty(), "the error carries the news, not a warning as well");
     relay.call_finished(1);
@@ -630,7 +630,7 @@ async fn a_quiet_connected_client_does_not_keep_the_relay_from_going_idle() {
     relay.st().last_activity = std::time::Instant::now() - Duration::from_secs(60);
     assert!(!relay.idle(Duration::ZERO), "a running call still holds the relay");
     relay.call_finished(1);
-    assert!(relay.st().clients.contains(&std::process::id()), "the client that called is still alive");
+    assert!(relay.st().calls.clients.contains(&std::process::id()), "the client that called is still alive");
     assert!(relay.idle(Duration::ZERO), "a quiet connected client doesn't hold an update back");
     task.abort();
 }
@@ -1649,7 +1649,7 @@ async fn one_client_exiting_stops_only_its_own_calls() {
     crate::serve::sweep_clients(&relay).await;
     assert!(relay.st().handoffs.contains_key(&tab), "another process exiting doesn't stop this one's handoff");
     assert!(!waiting.is_finished());
-    assert_eq!(relay.st().clients.iter().copied().collect::<Vec<_>>(), vec![live]);
+    assert_eq!(relay.st().calls.clients.iter().copied().collect::<Vec<_>>(), vec![live]);
 
     // A call whose own process exited is stopped, naming that process.
     relay.finish_handoff(tab, "continued");
@@ -1710,7 +1710,7 @@ async fn a_cancelled_call_stops() {
     let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
     let output = tokio::time::timeout(Duration::from_secs(5), crate::serve::call_tool_keyed(&relay, call, None, Some("key-2".into()))).await.unwrap().unwrap();
     assert!(output.is_error && text(&output).contains("cancelled"), "{}", text(&output));
-    assert!(!relay.st().cancelled_calls.contains_key("key-2"));
+    assert!(!relay.st().calls.cancelled.contains_key("key-2"));
     assert!(!relay.st().handoffs.contains_key(&tab));
     let (status, _) = http(port, "POST", "/tools/cancel", Some(&token), Some(json!({}))).await;
     assert_eq!(status, 400);

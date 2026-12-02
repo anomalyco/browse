@@ -690,7 +690,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
             let mut st = relay.st();
             let busy = st.tab_call_busy(tab) || st.chosen_reserved(chosen);
             if !busy {
-                st.chosen_calls.insert(id, tab);
+                st.calls.chosen.insert(id, tab);
             }
             busy
         };
@@ -711,7 +711,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     relay.call_started(id, task.abort_handle(), client_pid, key);
     let _ = start_tx.send(());
     let outcome = task.await;
-    let stopped = relay.st().stopped.remove(&id);
+    let stopped = relay.st().calls.stopped.remove(&id);
     let used = relay.call_finished(id);
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
     let ms = started.elapsed().as_millis() as u64;
@@ -819,10 +819,10 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let mut st = relay.st();
         let mut alive = HashMap::new();
         let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
-        let mut dead: Vec<u32> = st.calls.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
-        st.clients.retain(|pid| alive(*pid));
+        st.calls.clients.retain(|pid| alive(*pid));
         dead
     };
     for pid in dead {

@@ -18,7 +18,8 @@ use tokio::sync::{broadcast, oneshot};
 use crate::browser::RelayTabPolicy;
 use crate::relay::{DirectTab, DriverEntry, Owner, Relay, Tab, TabTransport};
 use crate::rlog;
-use crate::tabs::{Release, real_url, url_allowed};
+use crate::observe::url_allowed;
+use crate::tabs::{Release, real_url};
 
 /// How many browsers the relay drives directly at once.
 pub const MAX_DRIVERS: usize = 8;
