@@ -700,9 +700,10 @@ pub struct Relay {
     pub origins: HashSet<String>,
     pub file_roots: Vec<PathBuf>,
     pub auto_update: Option<AutoUpdateStatus>,
-    /// Idle cleanup for directly driven tabs, or an extension too old to report its setting
+    /// Idle cleanup for directly driven tabs, or a lent tab on an extension too old to report its setting
     /// (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, the idle close setting's 10 minute default when unset; None: never).
-    /// Extension tabs follow their browser's idleMinutes setting instead (`serve::reap_idle`).
+    /// Lent extension tabs follow their browser's idleMinutes setting (`serve::reap_idle`); agent-opened extension
+    /// tabs are closed by the extension's own `TabCleanup` alarm.
     pub idle_tab_ttl: Option<Duration>,
     pub state: Mutex<State>,
     pub changed: Notify,

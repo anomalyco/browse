@@ -1,6 +1,7 @@
 import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { DebuggerHub } from "../debugger-hub"
-import { DETACHED_COMMAND, FOREIGN_FRAME, NAVIGATE_DETACHED, number, sleep, string, text, type AgentRelayLog } from "./wire"
+import type { RelayContext } from "./context"
+import { DETACHED_COMMAND, FOREIGN_FRAME, NAVIGATE_DETACHED, number, sleep, string, text } from "./wire"
 
 // about:blank with a fragment crashes Chrome and Vivaldi when navigated through CDP; the fragment means nothing on
 // about:blank, so send plain about:blank instead. The current page isn't checked, and url spelling varies.
@@ -14,13 +15,9 @@ function aboutBlankNavigation(url: string): string {
   return url
 }
 
-export function createRelayDebugger(deps: {
-  readonly log: AgentRelayLog
-  readonly relayTabs: Set<number>
-  readonly notify: () => void
-  readonly forget: (tabId: number) => void
-  readonly send: (message: JsonObject) => void
-}) {
+export function createRelayDebugger(
+  deps: Pick<RelayContext, "log" | "relayTabs" | "notify" | "forget" | "send">,
+) {
   /** Re-attaches the relay to a tab whose debugger dropped; true when it is attached again. */
   const reattach = (tabId: number) =>
     DebuggerHub.attach(tabId).then(

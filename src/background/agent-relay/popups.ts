@@ -1,15 +1,13 @@
-import type { JsonObject } from "../../agent-relay/protocol"
 import { MUTE_TABS_KEY, muteTabs } from "../../shared/protocol"
+import type { RelayContext } from "./context"
 import { AgentWindow } from "./window"
 import { TabCleanup } from "../tab-cleanup"
-import { text, type AgentRelayLog } from "./wire"
+import { text } from "./wire"
 
-export function installPopupAdoption(deps: {
-  readonly log: AgentRelayLog
-  readonly relayTabs: Set<number>
-  readonly send: (message: JsonObject) => void
-  readonly countShared: (groupId: number) => Promise<void>
-}) {
+export function installPopupAdoption(
+  ctx: RelayContext,
+  ops: { readonly countShared: (groupId: number) => Promise<void> },
+) {
   /** The active tab of each window and the one before it, to give a window back its tab after an agent popup. */
   const activeTabs = new Map<number, { current: number; previous?: number }>()
   chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
@@ -48,7 +46,7 @@ export function installPopupAdoption(deps: {
     ])
     const window = await chrome.windows.get(tab.windowId).catch(() => undefined)
     const separate = agentWindow !== undefined && openerWindow === agentWindow
-    deps.log.add("tab.opened", { tabId, opener, window: window?.type, agentWindow: tab.windowId === agentWindow, separate })
+    ctx.log.add("tab.opened", { tabId, opener, window: window?.type, agentWindow: tab.windowId === agentWindow, separate })
     // Focus that just moved to the agent window came from the popup, not from the user going there.
     const justFocused = focus.current !== agentWindow || Date.now() - focus.at < 2_000
     if (window?.focused && tab.windowId === agentWindow && justFocused) {
@@ -77,7 +75,7 @@ export function installPopupAdoption(deps: {
       current.groupId !== openerTab.groupId
     )
       await chrome.tabs.group({ tabIds: [tabId], groupId: openerTab.groupId }).then(
-        () => deps.countShared(openerTab.groupId),
+        () => ops.countShared(openerTab.groupId),
         () => undefined,
       )
     // After the move and grouping, which would otherwise read as the user claiming the tab.
@@ -86,12 +84,12 @@ export function installPopupAdoption(deps: {
 
   chrome.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => {
     void adoptOpened(tabId, sourceTabId)
-      .catch((error: unknown) => deps.log.add("tab.opened.error", { error: text(error) }))
+      .catch((error: unknown) => ctx.log.add("tab.opened.error", { error: text(error) }))
       // Once it's moved and grouped: the relay attaches it as a page of the opener's session, so the agent's
       // Playwright sees it (page.waitForEvent("popup"), context.pages()).
       .finally(async () => {
-        if (!deps.relayTabs.has(sourceTabId)) return
-        deps.send({ method: "tabs.opened", params: { tabId, openerTabId: sourceTabId } })
+        if (!ctx.relayTabs.has(sourceTabId)) return
+        ctx.send({ method: "tabs.opened", params: { tabId, openerTabId: sourceTabId } })
       })
   })
 }

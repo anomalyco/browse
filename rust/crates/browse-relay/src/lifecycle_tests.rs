@@ -66,58 +66,104 @@ async fn a_lent_tab_survives_a_relay_restart() {
 
 #[tokio::test]
 async fn a_chosen_tab_closes_when_idle_like_any_other() {
-    let (h, _seen, _events) = connected("profile-chosen-idle", 400).await;
+    use self::drivers_tests::{FakeBrowser, register};
+
+    let (h, seen, _events) = connected("profile-chosen-idle", 400).await;
     let relay = h.handle.relay.clone();
-    let named = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap())["tab"].as_i64().unwrap();
-    let plain = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+
+    // On a direct browser, the relay's own idle sweep treats chosen-id and plain tabs identically.
+    let direct_named = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail-ff", "browser": "firefox" })).await).unwrap())["tab"].as_i64().unwrap();
+    let direct_plain = h.handle.browser().open_tab(None, &TabOptions { browser: Some("firefox".into()), ..TabOptions::default() }).await.unwrap().tab;
     {
         let mut st = relay.st();
-        for tab in [named, plain] {
-            let entry = st.tabs.get_mut(&tab).unwrap();
-            entry.last_used = std::time::Instant::now() - Duration::from_secs(3_600);
+        for tab in [direct_named, direct_plain] {
+            st.tabs.get_mut(&tab).unwrap().last_used = std::time::Instant::now() - Duration::from_secs(3_600);
         }
     }
     let idle = relay.idle_tabs(Duration::from_secs(60));
-    assert!(idle.iter().any(|(tab, _)| *tab == named), "a chosen id closes when idle: {idle:?}");
-    assert!(idle.iter().any(|(tab, _)| *tab == plain), "other idle tabs still close: {idle:?}");
+    assert!(idle.iter().any(|(tab, _)| *tab == direct_named), "a direct chosen id closes when idle: {idle:?}");
+    assert!(idle.iter().any(|(tab, _)| *tab == direct_plain), "other direct idle tabs still close: {idle:?}");
+
+    // On an extension browser, chosen-id tabs do not set keepOpen (so extension TabCleanup closes them when idle),
+    // and explicit `tabs close --idleMinutes 0` closes them on demand.
+    let named = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap())["tab"].as_i64().unwrap();
+    assert_ne!(seen.commands("tabs.create")[0]["params"].get("keepOpen").and_then(Value::as_bool), Some(true));
+    eventually("keepOpen false", || seen.commands("tabs.keepOpen").iter().any(|c| c["params"] == json!({ "tabId": named, "keepOpen": false }))).await;
     let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail", "idleMinutes": 0 })).await).unwrap());
     assert_eq!(closed["closed"], json!([named]), "{closed}");
     assert!(!relay.st().tabs.contains_key(&named));
 }
 
-/// The relay's own sweep follows the extension's idleMinutes, not the direct-browser TTL (#377).
+/// The relay's idle sweep leaves agent-opened extension tabs to the extension's `TabCleanup` alarm and detaches lent
+/// extension tabs following the browser's pushed `idleMinutes` setting (zero `settings.get` polls), falling back to
+/// `settings.get` only for older extensions that never pushed `idleMinutes`.
 #[tokio::test]
 async fn idle_cleanup_follows_the_extension_setting() {
-    let (h, seen, _events) = connected("profile-idle-setting", 420).await;
+    let (h, seen, events) = connected("profile-idle-setting", 420).await;
     let relay = h.handle.relay.clone();
-    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
-    let idle_for = |minutes: u64| relay.st().tabs.get_mut(&tab).unwrap().last_used = std::time::Instant::now() - Duration::from_secs(minutes * 60);
     let direct = Some(Duration::from_secs(15 * 60));
 
-    tool(&relay, "settings", json!({ "set": { "idleMinutes": "never" } })).await;
+    // Agent-opened extension tabs are owned by the extension's TabCleanup alarm, not Rust reap_idle.
+    let agent = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    relay.st().tabs.get_mut(&agent).unwrap().last_used = std::time::Instant::now() - Duration::from_secs(600 * 60);
+    crate::serve::reap_idle(&relay, direct).await;
+    assert!(seen.commands("tabs.remove").is_empty(), "relay never closes agent extension tabs on idle");
+    assert!(relay.st().tabs.contains_key(&agent));
+
+    // Lent extension tabs follow the browser's pushed idleMinutes setting with zero settings.get polls.
+    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 425 } })).unwrap();
+    eventually("lent tab attached", || relay.st().tabs.contains_key(&425)).await;
+    let idle_for = |minutes: u64| relay.st().tabs.get_mut(&425).unwrap().last_used = std::time::Instant::now() - Duration::from_secs(minutes * 60);
+
+    events.send(json!({ "method": "settings", "params": { "humanInput": "on", "labs": { "pdf": "off" }, "idleMinutes": 0 } })).unwrap();
+    eventually("pushed idle_ttl = never", || relay.st().default_link().and_then(|l| l.idle_ttl()) == Some(None)).await;
     idle_for(600);
     crate::serve::reap_idle(&relay, direct).await;
-    assert!(seen.commands("tabs.remove").is_empty(), "never keeps the tab open");
-    assert!(relay.st().tabs.contains_key(&tab));
+    assert!(relay.st().tabs.contains_key(&425), "never keeps the lent tab attached");
+    assert!(seen.commands("settings.get").is_empty(), "pushed idleMinutes avoids polling settings.get");
 
-    tool(&relay, "settings", json!({ "set": { "idleMinutes": 30 } })).await;
+    events.send(json!({ "method": "settings", "params": { "humanInput": "on", "labs": { "pdf": "off" }, "idleMinutes": 30 } })).unwrap();
+    eventually("pushed idle_ttl = 30m", || relay.st().default_link().and_then(|l| l.idle_ttl()) == Some(Some(Duration::from_secs(30 * 60)))).await;
     idle_for(16);
     crate::serve::reap_idle(&relay, direct).await;
-    assert!(seen.commands("tabs.remove").is_empty(), "the extension's 30 minute setting wins over the direct TTL");
+    assert!(relay.st().tabs.contains_key(&425), "the extension's 30 minute setting wins over the direct TTL");
     idle_for(31);
     crate::serve::reap_idle(&relay, direct).await;
-    assert_eq!(seen.commands("tabs.remove").len(), 1, "past the setting it closes");
-    assert!(!relay.st().tabs.contains_key(&tab));
+    assert!(!relay.st().tabs.contains_key(&425), "past 30 minutes the lent tab detaches");
+    assert_eq!(seen.commands("debugger.detach").len(), 1, "lent tab detaches instead of closing");
+    assert!(seen.commands("tabs.remove").is_empty(), "lent tab is never closed");
+    assert!(seen.commands("settings.get").is_empty(), "still zero settings.get polls");
+}
+
+/// A popup opened while an agent is busy in a lent tab is adopted as an agent tab; the relay marks its
+/// `debugger.attach` with `agent: true` so the extension's `TabCleanup` tracks and closes it when idle.
+#[tokio::test]
+async fn popup_from_busy_lent_tab_marks_debugger_attach_as_agent() {
+    let (h, seen, events) = connected("profile-lent-popup-agent", 426).await;
+    let relay = h.handle.relay.clone();
+    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 426 } })).unwrap();
+    eventually("lent tab attached", || relay.st().tabs.contains_key(&426)).await;
+    h.handle.browser().set_busy(426, "call", true);
+    events.send(json!({ "method": "tabs.opened", "params": { "tabId": 427, "openerTabId": 426 } })).unwrap();
+    eventually("popup adopted", || relay.st().tabs.contains_key(&427)).await;
+    let attach = seen
+        .commands("debugger.attach")
+        .into_iter()
+        .find(|c| c["params"]["tabId"] == json!(427))
+        .expect("popup debugger.attach");
+    assert_eq!(attach["params"]["agent"], json!(true), "busy lent popup must ask extension to track it: {attach}");
 }
 
 /// A direct TTL like the one from OPENCODE_BROWSER_IDLE_TAB_TTL_MS (passed to `reap_idle` the way the relay does)
-/// covers tabs no browser setting covers: 0 (`None`) never, and a time closes past it. An extension tab still follows
-/// its browser's idleMinutes setting.
+/// covers direct tabs only: 0 (`None`) never, and a time closes past it. Lent extension tabs without a pushed
+/// `idleMinutes` fall back to `settings.get` and follow their browser's setting rather than the env var.
 #[tokio::test]
 async fn environment_idle_time_covers_tabs_without_a_setting_only() {
     use self::drivers_tests::{FakeBrowser, register};
 
-    let (h, _seen, _events) = connected("profile-env-idle", 430).await;
+    let (h, _seen, events) = connected("profile-env-idle", 430).await;
     let relay = h.handle.relay.clone();
     let fake = FakeBrowser::new();
     register(&relay, &fake).await;
@@ -137,21 +183,27 @@ async fn environment_idle_time_covers_tabs_without_a_setting_only() {
     crate::serve::reap_idle(&relay, Some(Duration::from_secs(20 * 60))).await;
     assert!(!relay.st().tabs.contains_key(&direct), "21 minutes is past the environment's 20");
 
-    // A tab in the extension's browser still follows the extension's own setting, not the environment's value.
-    let ext = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    // A lent extension tab on an extension that hasn't pushed idleMinutes falls back to settings.get, not the env var.
+    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 435 } })).unwrap();
+    eventually("lent tab attached", || relay.st().tabs.contains_key(&435)).await;
     tool(&relay, "settings", json!({ "set": { "idleMinutes": 30 } })).await;
-    idle_for(ext, 16);
+    idle_for(435, 16);
     crate::serve::reap_idle(&relay, Some(Duration::from_secs(60))).await;
-    assert!(relay.st().tabs.contains_key(&ext), "the extension's 30 minutes wins over the 1 minute environment value");
-    idle_for(ext, 31);
+    assert!(relay.st().tabs.contains_key(&435), "the extension's 30 minutes wins over the 1 minute environment value");
+    idle_for(435, 31);
     crate::serve::reap_idle(&relay, Some(Duration::from_secs(60))).await;
-    assert!(!relay.st().tabs.contains_key(&ext), "past the extension's 30 minutes the tab closes");
+    assert!(!relay.st().tabs.contains_key(&435), "past the extension's 30 minutes the lent tab detaches");
 }
 
 #[tokio::test]
 async fn keep_open_tabs_survive_idle_cleanup() {
+    use self::drivers_tests::{FakeBrowser, register};
+
     let (h, seen, _events) = connected("profile-keep-open", 405).await;
     let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+
     let opened = tool(&relay, "tabs", json!({ "action": "new", "id": "keep-me", "keepOpen": true })).await;
     let kept = text(&serde_json::to_value(&opened).unwrap())["tab"].as_i64().unwrap();
     assert!(!tool_text(&opened).contains("can't keep tabs open"), "a capable extension needs no warning: {}", tool_text(&opened));
@@ -165,16 +217,20 @@ async fn keep_open_tabs_survive_idle_cleanup() {
     let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
     let entry = listed["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == kept).unwrap();
     assert_eq!(entry["keepOpen"], true, "tabs list shows the option: {entry}");
+
+    // On a direct browser, the relay's own idle sweep keeps keepOpen tabs and reaps normal ones.
+    let direct_kept = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "keep-ff", "browser": "firefox", "keepOpen": true })).await).unwrap())["tab"].as_i64().unwrap();
+    let direct_normal = h.handle.browser().open_tab(None, &TabOptions { browser: Some("firefox".into()), ..TabOptions::default() }).await.unwrap().tab;
     {
         let mut st = relay.st();
-        for tab in [kept, normal] {
+        for tab in [kept, direct_kept, direct_normal] {
             let entry = st.tabs.get_mut(&tab).unwrap();
             entry.last_used = std::time::Instant::now() - Duration::from_secs(3_600);
         }
     }
     let idle = relay.idle_tabs(Duration::from_secs(60));
-    assert!(!idle.iter().any(|(tab, _)| *tab == kept), "a keepOpen tab stays: {idle:?}");
-    assert!(idle.iter().any(|(tab, _)| *tab == normal), "a normal tab still closes: {idle:?}");
+    assert!(!idle.iter().any(|(tab, _)| *tab == direct_kept), "a keepOpen direct tab stays: {idle:?}");
+    assert!(idle.iter().any(|(tab, _)| *tab == direct_normal), "a normal direct tab still closes: {idle:?}");
     let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "keep-me", "idleMinutes": 0 })).await).unwrap());
     assert_eq!(closed["closed"], json!([]), "{closed}");
 
@@ -189,7 +245,7 @@ async fn keep_open_tabs_survive_idle_cleanup() {
 }
 
 /// The Chrome Web Store 0.0.17 extension speaks protocol 3 but announces no capabilities and predates keepOpen:
-/// keepOpen is the relay's alone, and the agent is told the extension still closes the tab when idle.
+/// keepOpen only exempts the tab from explicit `tabs close --idleMinutes`, and the agent is told the extension still closes it when idle.
 #[tokio::test]
 async fn keep_open_on_an_older_extension_warns_and_keeps_the_tab() {
     let (h, seen, _events) = connected_versioned("profile-keep-open-old", 440, &[], "0.0.17").await;
@@ -209,7 +265,8 @@ async fn keep_open_on_an_older_extension_warns_and_keeps_the_tab() {
         let mut st = relay.st();
         st.tabs.get_mut(&kept).unwrap().last_used = std::time::Instant::now() - Duration::from_secs(3_600);
     }
-    assert!(!relay.idle_tabs(Duration::from_secs(60)).iter().any(|(tab, _)| *tab == kept), "the relay's own exemption still keeps it");
+    let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "keep-me", "idleMinutes": 0 })).await).unwrap());
+    assert_eq!(closed["closed"], json!([]), "keepOpen still exempts the tab from explicit idle close: {closed}");
 
     // Turning it on for an existing chosen-id tab warns too, and sends nothing.
     let plain = tool(&relay, "tabs", json!({ "action": "new", "id": "later" })).await;

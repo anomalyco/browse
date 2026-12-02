@@ -102,6 +102,8 @@ pub struct Link {
     pub human_input: Mutex<Option<bool>>,
     /// The Labs features the user turned on in this browser's options page (like "pdf").
     pub labs: Mutex<HashSet<String>>,
+    /// The browser's idleMinutes setting pushed in the `settings` event (outer `None` = not pushed yet; inner `None` = never).
+    pub idle_ttl: Mutex<Option<Option<Duration>>>,
     pub announced: Mutex<HashSet<i64>>,
     pub announced_agent: Mutex<HashSet<i64>>,
     pub inventory: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -150,6 +152,7 @@ impl Link {
             pong: Notify::new(),
             human_input: Mutex::new(None),
             labs: Mutex::new(HashSet::new()),
+            idle_ttl: Mutex::new(None),
             announced: Mutex::new(HashSet::new()),
             announced_agent: Mutex::new(HashSet::new()),
             inventory: Mutex::new(Vec::new()),
@@ -205,6 +208,14 @@ impl Link {
 
     pub fn lab_enabled(&self, lab: &str) -> bool {
         self.labs.lock().unwrap().contains(lab)
+    }
+
+    pub fn idle_ttl(&self) -> Option<Option<Duration>> {
+        *self.idle_ttl.lock().unwrap()
+    }
+
+    pub fn set_idle_ttl(&self, ttl: Option<Duration>) {
+        *self.idle_ttl.lock().unwrap() = Some(ttl);
     }
 
     pub fn send_raw(&self, value: &Value) {

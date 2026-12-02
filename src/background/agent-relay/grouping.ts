@@ -2,6 +2,7 @@ import { isJsonObject } from "../../agent-relay/protocol"
 import { AgentGroups } from "./groups"
 import { serialQueue } from "../serial"
 import { TabCleanup } from "../tab-cleanup"
+import type { RelayContext } from "./context"
 import {
   autoNamed,
   GROUP_COLOR,
@@ -10,15 +11,9 @@ import {
   SESSION_GROUPS_KEY,
   sharedGroup,
   sharedTitle,
-  type AgentRelayLog,
 } from "./wire"
 
-export function createRelayGrouping(deps: {
-  readonly log: AgentRelayLog
-  readonly relayTabs: Set<number>
-  readonly currentSocket: () => WebSocket | undefined
-  readonly isReloading: () => boolean
-}) {
+export function createRelayGrouping(ctx: RelayContext) {
   /**
    * Each agent session's tab group, so a session keeps one group while its display name changes. Stored, so a service
    * worker restart doesn't put a session's next tab in a second group. Group ids don't survive a browser restart.
@@ -84,9 +79,9 @@ export function createRelayGrouping(deps: {
     if (groupId !== undefined) {
       if (tab.groupId !== groupId) await chrome.tabs.group({ tabIds: [tabId], groupId })
     } else {
-      if (deps.currentSocket() !== current) throw new Error("The relay reconnected while grouping the tab")
+      if (ctx.socket !== current) throw new Error("The relay reconnected while grouping the tab")
       groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
-      if (deps.currentSocket() !== current) {
+      if (ctx.socket !== current) {
         await undoGroup(tabId)
         throw new Error("The relay reconnected while grouping the tab")
       }
@@ -133,10 +128,10 @@ export function createRelayGrouping(deps: {
       await AgentGroups.adopt(target.id)
       return target.id
     }
-    if (deps.currentSocket() !== current) throw new Error("The relay reconnected while grouping the tab")
+    if (ctx.socket !== current) throw new Error("The relay reconnected while grouping the tab")
     const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
     // chrome.tabs.group changes the tab before it resolves, so a stale command undoes its anonymous group.
-    if (deps.currentSocket() !== current) {
+    if (ctx.socket !== current) {
       await undoGroup(tabId)
       throw new Error("The relay reconnected while grouping the tab")
     }
@@ -174,8 +169,8 @@ export function createRelayGrouping(deps: {
     if (!grouped && !options.finished && !options.released) return
     const current = grouped ? await chrome.tabGroups.get(tab.groupId).catch(() => undefined) : undefined
     if (grouped && !ownedGroup(current?.title)) return
-    if (!options.released && !deps.isReloading() && (await TabCleanup.isTracked(tabId))) {
-      deps.log.add("tab.closed", { tabId, reason: "agent finished with it" })
+    if (!options.released && !ctx.reloading && (await TabCleanup.isTracked(tabId))) {
+      ctx.log.add("tab.closed", { tabId, reason: "agent finished with it" })
       await TabCleanup.closeAgentTab(tabId).catch(() => undefined)
       return
     }
@@ -192,7 +187,7 @@ export function createRelayGrouping(deps: {
     const groups = (await chrome.tabGroups.query({})).filter((item) => ownedGroup(item.title))
     for (const item of groups)
       for (const tab of await chrome.tabs.query({ groupId: item.id }))
-        if (tab.id !== undefined && !deps.relayTabs.has(tab.id) && !(await TabCleanup.isTracked(tab.id)))
+        if (tab.id !== undefined && !ctx.relayTabs.has(tab.id) && !(await TabCleanup.isTracked(tab.id)))
           await chrome.tabs.ungroup(tab.id).catch(() => undefined)
   }
 

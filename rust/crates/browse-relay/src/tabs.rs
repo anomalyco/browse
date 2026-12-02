@@ -196,7 +196,8 @@ impl Relay {
         let limit = Some(if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
         if !already_attached {
-            self.ext_tab(tab, "debugger.attach", json!({})).await?;
+            let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
+            self.ext_tab(tab, "debugger.attach", params).await?;
         }
         self.debugger(tab, None, "Page.enable", json!({}), limit).await?;
         if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
@@ -280,7 +281,7 @@ impl Relay {
         // The extension runs its own idle cleanup, so it needs the same exemption the relay has. Always send the
         // current value to an extension that knows keep-open: it keeps the flag per tracked tab, and a tab it released
         // stays tracked, so a stale true would otherwise never be cleared (sending false is harmless when untracked).
-        // An extension that can't hold a tab gets a warning instead: the tab still opens, and only the relay keeps it.
+        // An extension that can't hold a tab gets a warning instead: the tab still opens, and keepOpen only exempts it from explicit `tabs close --idleMinutes`.
         // The warning is for a tab the agent just opened: an attach that reattaches an existing tab (a reconnect, a
         // renewed debugger, a relay restart reclaiming it) must not tell it again.
         if link.keeps_open() {

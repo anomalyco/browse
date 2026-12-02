@@ -420,7 +420,11 @@ impl Tool for SettingsTool {
         let after = if writable.is_empty() {
             before.clone()
         } else {
-            read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?
+            let after = read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?;
+            if link.idle_ttl().is_some() {
+                link.set_idle_ttl(crate::settings::idle_ttl(&after));
+            }
+            after
         };
         crate::rlog!("settings.set", changes = writable.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>().join(","));
         Ok(json_output(crate::settings::describe_changes(&before, &after, &requested)))
