@@ -58,6 +58,9 @@ pub struct ExtensionTab {
     pub protected_frames: HashSet<String>,
     /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
     pub unattachable: bool,
+    /// Chrome detached the debugger while the tab was waiting on a handoff (e.g. a password manager passkey prompt);
+    /// reattach is deferred until the handoff finishes so the user's UI isn't evicted.
+    pub detached_during_handoff: bool,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
     /// The one CDP handle tools get for this attachment.
@@ -76,6 +79,7 @@ impl ExtensionTab {
             protected_ui: false,
             protected_frames: HashSet::new(),
             unattachable: false,
+            detached_during_handoff: false,
             child_frames: HashSet::new(),
             cdp,
             idle_epoch: 0,

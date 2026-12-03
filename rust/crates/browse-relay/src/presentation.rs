@@ -86,8 +86,11 @@ impl Drop for PendingHandoff {
             rlog!("handoff.finished", tabId = self.tab, outcome = "cancelled", reason = "call stopped");
         }
         self.relay.finish_handoff_id(self.tab, &self.id, "cancelled");
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.relay.refresh_presentation(self.tab, false);
+            let relay = self.relay.clone();
+            let tab = self.tab;
+            handle.spawn(async move { relay.reattach_after_handoff(tab).await });
         }
     }
 }
@@ -410,6 +413,7 @@ impl Relay {
         rlog!("handoff.finished", tabId = tab, outcome = outcome);
         if is_extension {
             self.refresh_presentation(tab, false);
+            self.reattach_after_handoff(tab).await;
         }
         Ok(HandoffResult { outcome: outcome.to_string(), note: None })
     }

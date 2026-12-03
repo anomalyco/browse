@@ -905,6 +905,27 @@ impl Relay {
         match reason {
             "target_closed" => {
                 let renewed = params.get("reattached") == Some(&Value::Bool(true));
+                let waiting = params.get("waiting") == Some(&Value::Bool(true));
+                if !renewed && waiting {
+                    let deferred = {
+                        let mut st = self.st();
+                        if st.handoffs.contains_key(&tab) {
+                            if let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut) {
+                                ext.detached_during_handoff = true;
+                                ext.focused = false;
+                                ext.children.clear();
+                                ext.suppressed.clear();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if deferred {
+                        rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
+                        return;
+                    }
+                }
                 if renewed {
                     let Some(attach) = self.st().tabs.get(&tab).map(|t| Attach::again(t, true, None)) else { return };
                     rlog!("debugger.renewed", tabId = tab);
@@ -985,6 +1006,84 @@ impl Relay {
             tokio::time::sleep(Duration::from_secs(2)).await;
             if !self.st().tabs.contains_key(&tab) {
                 return;
+            }
+        }
+    }
+
+    /// Reattaches a tab whose debugger Chrome detached while waiting on a handoff (e.g. a 1Password passkey prompt).
+    /// Tries once immediately so the agent's next tool call finds the tab ready; if another extension's UI is still
+    /// dismissing, marks it blocked and continues retrying in the background without stalling the handoff return.
+    pub(crate) async fn reattach_after_handoff(self: &Arc<Self>, tab: i64) {
+        let mut attach = {
+            let mut st = self.st();
+            // A replacement handoff is already waiting on this tab: keep it detached until the newer handoff finishes.
+            if st.handoffs.contains_key(&tab) {
+                return;
+            }
+            let Some(entry) = st.tabs.get_mut(&tab) else { return };
+            if entry.closing {
+                return;
+            }
+            let Some(ext) = entry.extension_mut() else { return };
+            if !std::mem::replace(&mut ext.detached_during_handoff, false) {
+                return;
+            }
+            Attach::again(entry, false, Some(entry.target_id.clone()))
+        };
+        let check_allowlist = || {
+            let url = self.st().tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_default();
+            if real_url(&url) {
+                self.check_committed_url(tab, &url);
+            }
+        };
+        let error = match self.setup_tab(attach.clone()).await {
+            Ok(_) => {
+                rlog!("debugger.reattached", tabId = tab, after = "handoff");
+                check_allowlist();
+                return;
+            }
+            Err(error) => error,
+        };
+        match classify_reattach_failure(&error) {
+            DebuggerFailure::AlreadyAttached => {
+                attach.already_attached = true;
+                if self.setup_tab(attach.clone()).await.is_ok() {
+                    rlog!("debugger.reattached", tabId = tab, after = "handoff");
+                    check_allowlist();
+                    return;
+                }
+                let relay = self.clone();
+                tokio::spawn(async move { relay.reattach(attach).await });
+            }
+            DebuggerFailure::ProtectedUi { already_attached } | DebuggerFailure::Unattachable { already_attached } => {
+                attach.already_attached |= already_attached;
+                let unattachable = matches!(classify_reattach_failure(&error), DebuggerFailure::Unattachable { .. });
+                {
+                    let mut st = self.st();
+                    if let Some(entry) = st.tabs.get_mut(&tab) {
+                        let url = entry.url.clone();
+                        if let Some(ext) = entry.extension_mut() {
+                            if unattachable {
+                                if !std::mem::replace(&mut ext.unattachable, true) {
+                                    rlog!("tab.unattachable", tabId = tab, method = "debugger.attach", url = short_url(&url));
+                                }
+                            } else if !std::mem::replace(&mut ext.protected_ui, true) {
+                                rlog!("tab.protected_ui", tabId = tab, blocked = true, method = "debugger.attach");
+                            }
+                        }
+                    }
+                }
+                let relay = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if relay.st().tabs.contains_key(&tab) {
+                        relay.reattach(attach).await;
+                    }
+                });
+            }
+            DebuggerFailure::Fatal => {
+                rlog!("debugger.reattach_failed", tabId = tab, after = "handoff", error = error.to_string());
+                self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached");
             }
         }
     }
