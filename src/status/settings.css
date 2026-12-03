@@ -1,7 +1,11 @@
-/* The settings page: one card in the onboarding guide's clothes. A status head, a row per setting, Advanced last. */
+/* The settings page, in the desktop app's settings clothes: a status card, then titled sections whose rows sit in a
+   card with a hairline between them (packages/app/src/settings/settings.css in opencode). */
 .settings {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  max-width: 720px;
   margin: 0 auto;
   padding: 32px 24px 64px;
   font-size: 13px;
@@ -9,50 +13,61 @@
   letter-spacing: -0.04px;
 }
 
-.card {
-  margin-top: 24px;
-  border: 0.5px solid var(--v2-border-border-muted);
-  border-radius: 6px;
-  background: var(--v2-background-bg-layer-01);
-  overflow: hidden;
+.settings button {
+  cursor: pointer;
 }
 
-.card-head {
+/* The connection, in a card of its own above every setting. */
+.status-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 16px;
+  gap: 16px;
+  padding: 20px;
+  border-radius: 8px;
+  background: var(--v2-background-bg-layer-01);
+  box-shadow: inset 0 0 0 0.5px var(--v2-border-border-muted);
 }
 
-.head-line {
+.status-line {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
 }
 
-.head-status {
+.status-line > .dot {
+  align-self: flex-start;
+  margin-top: 7px;
+}
+
+.status-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.status-title {
   font-size: 15px;
   line-height: 20px;
-  font-weight: 530;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
 }
 
-.head-sub {
+.status-sub {
   color: var(--v2-text-text-muted);
 }
 
-.head-action {
-  margin-left: auto;
+/* The browser's name starts the line, so it lines up with the title above instead of sitting in a padded chip. */
+.status-sub code {
+  padding: 0;
+  background: none;
 }
 
-/* The outdated CLI line sits directly under the connection, before any setting. */
-.head-notice {
-  padding: 0 16px 16px;
-}
-
-.head-notice .note {
-  margin: 0;
+.status-update {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .dot {
@@ -75,106 +90,108 @@
   background: var(--v2-state-fg-warning);
 }
 
-.section {
-  padding: 14px 16px 16px;
-}
-
-.section-title {
-  margin-bottom: 6px;
-  color: var(--v2-text-text-muted);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 530;
-  letter-spacing: 0;
-}
-
-.section-body {
+.settings-section {
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
+.settings-section-title {
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  line-height: 16px;
+  color: var(--v2-text-text-base);
+}
+
+.settings-list {
+  padding-inline: 20px;
+  border-radius: 8px;
+  background: var(--v2-background-bg-layer-01);
+  box-shadow: inset 0 0 0 0.5px var(--v2-border-border-muted);
+}
+
+.row {
+  border-bottom: 0.5px solid var(--v2-border-border-base);
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
 .row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 24px;
+  gap: 16px;
+  padding-block: 20px;
 }
 
 .row-text {
   display: flex;
+  flex: 1;
   flex-direction: column;
-  gap: 2px;
+  gap: 8px;
   min-width: 0;
 }
 
 .row-label {
-  font-weight: 530;
+  font-weight: var(--font-weight-medium);
+  line-height: 16px;
 }
 
 .row-desc {
-  max-width: 58ch;
+  margin-block: -3.5px;
   color: var(--v2-text-text-muted);
-}
-
-.row-desc code {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--v2-background-bg-layer-02);
+  font-weight: var(--font-weight-regular);
 }
 
 .row-control {
   display: flex;
-  flex: none;
+  flex-shrink: 0;
   align-items: center;
+  justify-content: flex-end;
+}
+
+.row-control {
   gap: 8px;
 }
 
-/* Controls keep one width per kind, so the columns line up from row to row. */
-.row-control > .seg-window {
-  width: 220px;
+/* The info icon beside a control the relay's environment fixes. */
+.row-fixed {
+  display: inline-flex;
+  color: var(--v2-icon-icon-muted);
+  border-radius: 4px;
+  cursor: default;
 }
 
-.row-control > .seg-group {
-  width: 288px;
+.row-fixed:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--v2-border-border-focus);
 }
 
-.row-control > .seg-collapse {
-  width: 248px;
-}
-
-.row-control > .seg-idle {
-  width: 272px;
-}
-
-.row-control > .seg-update {
-  width: 240px;
-}
-
-.name-form {
-  display: flex;
+.row-control > [data-component="switch"] {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  padding: 4px;
 }
 
-.name-form [data-component="text-input-v2"] {
+.row-control [data-component="text-input-v2"] {
   width: 220px;
+}
+
+/* @opencode/ui writes the inline select's 530 as a number, past --font-weight-medium (pages.css). */
+.row-control [data-component="select-v2"][data-appearance="inline"] [data-slot="select-v2-value-text"] {
+  font-weight: var(--font-weight-medium);
 }
 
 /* The update command, in the same raised field as the setup guide's commands. */
 .settings .copy-box {
   width: 100%;
-  max-width: 560px;
   min-height: 32px;
   padding: 2px 4px 2px 12px;
   border: 0;
   border-radius: 6px;
   background: var(--v2-background-bg-button-neutral);
-  box-shadow: var(--v2-elevation-raised);
-}
-
-.section-body > .row-desc + .copy-box {
-  margin-top: -8px;
+  box-shadow: var(--v2-elevation-button-neutral);
 }
 
 .settings .copy-box code {
@@ -182,52 +199,56 @@
   line-height: 18px;
 }
 
-.advanced-summary {
+/* Advanced: the section heading is the button, as in the desktop app's Browser settings. */
+.advanced-toggle {
   display: flex;
+  width: 100%;
   align-items: center;
-  gap: 8px;
-  padding: 13px 16px;
-  list-style: none;
-  cursor: pointer;
-  color: var(--v2-text-text-muted);
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: start;
 }
 
-.advanced-summary::-webkit-details-marker {
-  display: none;
-}
-
-.advanced-summary:focus-visible {
-  outline: 2px solid var(--v2-border-border-focus);
-  outline-offset: -2px;
+.advanced-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--v2-border-border-focus);
 }
 
 .advanced-title {
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 530;
+  flex: none;
 }
 
 .advanced-hint {
-  color: var(--v2-text-text-faint);
-  font-size: 12px;
-  line-height: 16px;
+  min-width: 0;
+  margin-inline-start: 8px;
+  overflow: hidden;
+  color: var(--v2-text-text-muted);
+  font-weight: var(--font-weight-regular);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .advanced-chevron {
-  margin-left: auto;
-  color: var(--v2-text-text-faint);
-  transition: transform 200ms var(--ease-out);
+  display: flex;
+  flex: none;
+  opacity: 0.4;
 }
 
-.advanced[open] .advanced-chevron {
-  transform: rotate(180deg);
+.advanced-toggle:focus-visible .advanced-chevron {
+  opacity: 1;
 }
 
 .advanced-body {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  padding: 2px 16px 16px;
+  padding-block: 20px;
 }
 
 .advanced-status {
@@ -252,45 +273,29 @@
 }
 
 .settings-foot {
-  margin-top: 16px;
-  padding: 0 4px;
+  margin-top: -16px;
   color: var(--v2-text-text-faint);
   font-size: 12px;
   line-height: 18px;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .advanced-summary:hover {
-    background: var(--v2-overlay-simple-overlay-hover);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .advanced-chevron {
-    transition: none;
+  .advanced-toggle:hover .advanced-chevron {
+    opacity: 1;
   }
 }
 
 /* Narrow: every row stacks, so the label reads above its control. */
-@media (max-width: 620px) {
+@media (max-width: 640px) {
   .row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
+    flex-wrap: wrap;
   }
   .row-control {
+    width: 100%;
     justify-content: flex-start;
   }
-  .row-control > [data-slot="segmented-control-v2"] {
+  .row-control [data-component="text-input-v2"] {
     width: 100%;
-  }
-  .name-form {
-    width: 100%;
-  }
-  .name-form [data-component="text-input-v2"] {
-    flex: 1;
-    width: auto;
-    min-width: 0;
   }
   .advanced-hint {
     display: none;
@@ -300,8 +305,5 @@
 @media (max-width: 520px) {
   .settings {
     padding: 20px 12px 48px;
-  }
-  .card {
-    margin-top: 16px;
   }
 }

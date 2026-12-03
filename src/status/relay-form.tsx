@@ -50,6 +50,8 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
         <Field>
           <Field.Label>Relay address</Field.Label>
           <TextInput
+            appearance="large"
+            surface="layer-1"
             value={address()}
             onInput={(event) => {
               setEdited(true)
@@ -63,6 +65,8 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
         <Field>
           <Field.Label>Pairing code</Field.Label>
           <TextInput
+            appearance="large"
+            surface="layer-1"
             value={code()}
             onInput={(event) => setCode(event.currentTarget.value)}
             placeholder="XXXX-XXXX"
@@ -77,7 +81,7 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
         </p>
       </Show>
       <div class="actions">
-        <Button type="submit" variant="contrast" disabled={pending()}>
+        <Button type="submit" variant="contrast" size="large" disabled={pending()}>
           {pending() ? "Connecting…" : "Connect"}
         </Button>
       </div>

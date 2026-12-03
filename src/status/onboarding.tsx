@@ -159,7 +159,7 @@ function Onboarding() {
           step={step()}
           command={
             how === "agent" ? (
-              <Command text={AGENT_PROMPT} label="Copy prompt" />
+              <Prompt text={AGENT_PROMPT} />
             ) : (
               <Command
                 text={method().command}
@@ -295,11 +295,7 @@ function Onboarding() {
             <Button variant="neutral" size="large" onClick={() => location.assign(settingsUrl())}>
               Open settings
             </Button>
-            <span class="sep" aria-hidden="true" />
-            <span class="muted">
-              You're set. When an agent needs you for a login, the page shows a card. The debugging bar's button (Cancel
-              or OK) disconnects browse from every tab; click the browse button on a tab to lend it again.
-            </span>
+            <span class="muted">You're set. If an agent needs you to sign in, it stops and shows a Your turn card on that tab.</span>
           </footer>
         </Show>
       </section>
@@ -359,16 +355,33 @@ function Command(props: { text: string; label: string; picker?: JSX.Element }) {
   )
 }
 
+/** A prompt to paste into an agent, on as many lines as it takes, with a copy button in its corner. */
+function Prompt(props: { text: string }) {
+  const [copied, flash] = createFlash("copy", "check")
+  return (
+    <div class="prompt">
+      <pre>{props.text}</pre>
+      <IconButton
+        variant="ghost-muted"
+        size="small"
+        aria-label="Copy prompt"
+        icon={<Icon name={copied() === "check" ? "check" : "copy"} size="small" />}
+        onClick={() => void navigator.clipboard.writeText(props.text).then(flash)}
+      />
+    </div>
+  )
+}
+
 /** The install method picker that sits on the left of a command box. */
 function MethodMenu(props: { methods: InstallMethod[]; value: InstallMethod; onChange: (method: InstallMethod) => void }) {
   return (
     <Menu placement="bottom-start" gutter={4}>
       <Menu.Trigger class="cmd-menu" aria-label="Install method">
         {props.value.label}
-        <Icon name="chevron-down" size="small" />
+        <Icon name="outline-chevron-down" />
       </Menu.Trigger>
       <Menu.Portal>
-        <Menu.Content>
+        <Menu.Content class="onboarding-command-menu">
           <Menu.RadioGroup
             value={props.value.id}
             onChange={(id) => {
@@ -376,7 +389,21 @@ function MethodMenu(props: { methods: InstallMethod[]; value: InstallMethod; onC
               if (picked) props.onChange(picked)
             }}
           >
-            <For each={props.methods}>{(method) => <Menu.RadioItem value={method.id} closeOnSelect>{method.label}</Menu.RadioItem>}</For>
+            <For each={props.methods}>
+              {(method) => (
+                <Menu.RadioItem
+                  value={method.id}
+                  closeOnSelect
+                  shortcut={
+                    <code class="onboarding-command-hint">
+                      {method.command.length > 30 ? method.command.slice(0, 28) + "…" : method.command}
+                    </code>
+                  }
+                >
+                  {method.label}
+                </Menu.RadioItem>
+              )}
+            </For>
           </Menu.RadioGroup>
         </Menu.Content>
       </Menu.Portal>
@@ -559,8 +586,17 @@ function CodeForm(props: { relay: Relay; label: string; onPaired: () => void }) 
         <Rich text={props.label} />
       </p>
       <div class="inline-form">
-        <TextInput value={code()} onInput={(event) => setCode(event.currentTarget.value)} placeholder="XXXX-XXXX" aria-label="Pairing code" autocomplete="off" spellcheck={false} />
-        <Button type="submit" variant="contrast" disabled={pending()}>
+        <TextInput
+          appearance="large"
+          surface="layer-1"
+          value={code()}
+          onInput={(event) => setCode(event.currentTarget.value)}
+          placeholder="XXXX-XXXX"
+          aria-label="Pairing code"
+          autocomplete="off"
+          spellcheck={false}
+        />
+        <Button type="submit" variant="contrast" size="large" disabled={pending()}>
           {pending() ? "Pairing…" : "Pair"}
         </Button>
       </div>
