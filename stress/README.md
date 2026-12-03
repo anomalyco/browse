@@ -196,10 +196,14 @@ and warm-profile runs separately.
   5. **Environment & network parity (15):** Window vs Dedicated/Shared/Service Workers (`navigator`, UA-CH, full `Intl`,
      `OffscreenCanvas` 2D, WebGL, WebGPU), `document.nextHopProtocol` vs subresources, same-origin & sandboxed `srcdoc`
      iframe parity, and outer vs inner window geometry.
-- **Detector sites** (`stress/stealth/sites.ts`): `sannysoft`, `browserscan`, `creepjs`, `rebrowser`, `brotector`,
-  `botd`, `deviceandbrowserinfo`, `incolumitas`, `pixelscan`, `pixelscan-bot`, `fingerprint-demo`, `recaptcha-v3`,
-  `browserleaks-tls`, `browserleaks-js`, and `cloudcruise-turnstile`. Each gets a screenshot (ground truth), a
-  best-effort verdict, and any `Challenge:` line from `execute`.
+- **Detector & WAF demo sites** (`stress/stealth/sites.ts`, 24 built-in):
+  - **Fingerprint / CDP / behavioral:** `sannysoft`, `browserscan`, `creepjs`, `rebrowser`, `brotector`, `botd`,
+    `deviceandbrowserinfo`, `incolumitas`, `pixelscan`, `pixelscan-bot`, `fingerprint-demo`, `fingerprint-scan`,
+    `browserleaks-tls`, `browserleaks-js`.
+  - **Bot-protection / WAF demos:** `datadome-home`, `datadome-vercel`, `akamai-datashield`, `cloudflare-challenge`,
+    `antibot-challenge`, `nowsecure`, `cloudcruise-turnstile`, `recaptcha-v3`, `recaptcha-v2`, `hcaptcha-demo`.
+  Each gets a screenshot (ground truth), vendor-signal + `served`/`challenged`/`blocked` extraction (also used as the
+  default extract for custom `--sites-file` JSON lists), and any `Challenge:` line from `execute`.
 
 Results go to `~/stress-results/<time>-stealth/` (or `--out`): top-level `results.json` + `summary.md` plus per-browser
 `<browser>/{probe.json,scorecard.json,summary.md,probe.png,<site>.png}`. Exit codes: `0` pass, `1` fail / below
