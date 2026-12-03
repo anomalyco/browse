@@ -50,7 +50,7 @@
 .status-title {
   font-size: 15px;
   line-height: 20px;
-  font-weight: 530;
+  font-weight: var(--font-weight-medium);
   letter-spacing: 0;
 }
 
@@ -98,7 +98,7 @@
 
 .settings-section-title {
   font-size: 13px;
-  font-weight: 530;
+  font-weight: var(--font-weight-medium);
   line-height: 16px;
   color: var(--v2-text-text-base);
 }
@@ -134,14 +134,14 @@
 }
 
 .row-label {
-  font-weight: 530;
+  font-weight: var(--font-weight-medium);
   line-height: 16px;
 }
 
 .row-desc {
   margin-block: -3.5px;
   color: var(--v2-text-text-muted);
-  font-weight: 440;
+  font-weight: var(--font-weight-regular);
 }
 
 .row-control {
@@ -176,6 +176,11 @@
 
 .row-control [data-component="text-input-v2"] {
   width: 220px;
+}
+
+/* @opencode/ui writes the inline select's 530 as a number, past --font-weight-medium (pages.css). */
+.row-control [data-component="select-v2"][data-appearance="inline"] [data-slot="select-v2-value-text"] {
+  font-weight: var(--font-weight-medium);
 }
 
 /* The update command, in the same raised field as the setup guide's commands. */
@@ -224,7 +229,7 @@
   margin-inline-start: 8px;
   overflow: hidden;
   color: var(--v2-text-text-muted);
-  font-weight: 440;
+  font-weight: var(--font-weight-regular);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
