@@ -476,15 +476,9 @@ impl<'a> Input<'a> {
         self.dispatch(move |d| async move { d.key(event).await }).await
     }
 
-    /// Waits out a human key hold between `key_down` and `key_up`; instant without human input.
-    async fn hold_key(&mut self) {
-        self.state.before_key_up(self.human).await;
-    }
-
     /// Releases Shift when a run held it, before a character that doesn't need it.
     async fn release_shift(&mut self, shift: &mut Option<KeyDef>) -> Result<()> {
         if let Some(def) = shift.clone() {
-            self.hold_key().await;
             self.key_up(&def).await?;
             *shift = None;
         }
@@ -519,7 +513,6 @@ impl<'a> Input<'a> {
         }
         let outcome = async {
             self.key_down(&def).await?;
-            self.hold_key().await;
             self.key_up(&def).await
         }
         .await;
@@ -553,7 +546,6 @@ impl<'a> Input<'a> {
                         self.release_shift(shift).await?;
                     }
                     self.key_down(&def).await?;
-                    self.hold_key().await;
                     self.key_up(&def).await?;
                 }
                 None => {

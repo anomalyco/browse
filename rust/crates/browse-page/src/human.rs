@@ -5,7 +5,7 @@
 //! travels a curved, eased path from the pointer's last position (a cubic Bezier with a perpendicular bow,
 //! minimum-jerk velocity, ~60-120 Hz samples, tremor that nudges whole pixels, an occasional overshoot), its
 //! duration growing with distance (Fitts' law); presses land a few pixels off center, settle before pressing and
-//! hold 60-140 ms; key presses are spaced 30-110 ms and held 45-125 ms; wheel scrolls glide in eased ~60 Hz bursts.
+//! hold 60-140 ms; key presses are spaced 30-110 ms; wheel scrolls glide in eased ~60 Hz bursts.
 
 use std::time::{Duration, Instant};
 
@@ -75,11 +75,6 @@ pub fn random(min: f64, max: f64) -> f64 {
 /// Normal-ish noise (sum of uniforms).
 fn noise(scale: f64) -> f64 {
     (unit() + unit() + unit() - 1.5) * scale
-}
-
-/// A human key hold: 45-125 ms, skewed to the shorter side because fingers roll on to the next key.
-pub fn key_hold_ms() -> f64 {
-    45.0 + unit().min(unit()) * 80.0
 }
 
 /// Minimum-jerk position profile: slow start, fast middle, slow arrival.
@@ -228,18 +223,6 @@ impl InputState {
         }
         self.last_key_at = Some(Instant::now());
     }
-
-    /// Waits out the rest of a human key hold, 45-125 ms from the press; returns 0 and waits not at all without
-    /// human input.
-    pub async fn before_key_up(&mut self, human: bool) -> f64 {
-        if !human {
-            return 0.0;
-        }
-        let hold = key_hold_ms();
-        sleep_ms(hold - since_ms(self.last_key_at)).await;
-        self.last_key_at = Some(Instant::now());
-        hold
-    }
 }
 
 #[cfg(test)]
@@ -264,21 +247,6 @@ mod tests {
         let path = trajectory(Point { x: 3.4, y: 7.2 }, Point { x: 480.6, y: 320.9 });
         assert!(!path.is_empty());
         assert!(path.iter().all(|(p, _)| p.x.fract() == 0.0 && p.y.fract() == 0.0), "{path:?}");
-    }
-
-    #[test]
-    fn a_held_key_lasts_a_human_moment() {
-        for _ in 0..200 {
-            assert!((45.0..=125.0).contains(&key_hold_ms()));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_key_release_waits_not_at_all_without_human_input() {
-        let mut state = InputState::default();
-        let started = Instant::now();
-        assert_eq!(state.before_key_up(false).await, 0.0);
-        assert!(started.elapsed() < Duration::from_millis(20));
     }
 
     #[test]

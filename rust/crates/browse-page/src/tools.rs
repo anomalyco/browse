@@ -482,16 +482,6 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     .await
 }
 
-/// The most characters `fill` types one key at a time: long values are pasted in at once, which is faster and stays
-/// clear of a page that caps or reformats input as it is typed.
-const MAX_TYPED_CHARS: usize = 64;
-
-/// Whether `fill` can type this text with real key events, so the page sees keydown, beforeinput, input and keyup as
-/// from a person: short, plain US-keyboard ASCII, and nothing that moves focus (tab, newline) or submits a form.
-fn key_typeable(text: &str) -> bool {
-    !text.is_empty() && text.chars().count() <= MAX_TYPED_CHARS && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-}
-
 async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool) -> Result<Value> {
     let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&field.spec, &resolved.label);
@@ -542,9 +532,6 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                     }
                     if text.is_empty() {
                         input.press("Delete").await?;
-                    } else if input.human() && key_typeable(&text) {
-                        // Real key events, as a person typing fires them, instead of one untrusted insert.
-                        input.type_text(&text, 0.0).await?;
                     } else {
                         input.insert_text(&text).await?;
                     }
@@ -1286,21 +1273,6 @@ mod tests {
         let text = text_of(&output);
         assert!(text.contains("CDP was used") && !text.contains("read-only"), "{text}");
         assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 1);
-    }
-
-    /// Only short plain US-keyboard text is typed one key at a time; anything else is inserted at once.
-    #[test]
-    fn fill_types_short_plain_ascii_with_keys() {
-        assert!(key_typeable("Ada Lovelace"));
-        assert!(key_typeable("a@b.co-1_2/3 ~!?"));
-        assert!(key_typeable(&"x".repeat(MAX_TYPED_CHARS)));
-        assert!(!key_typeable(""));
-        assert!(!key_typeable(&"x".repeat(MAX_TYPED_CHARS + 1)));
-        assert!(!key_typeable("line\nbreak"));
-        assert!(!key_typeable("carriage\rreturn"));
-        assert!(!key_typeable("tab\there"));
-        assert!(!key_typeable("café"));
-        assert!(!key_typeable("🙂"));
     }
 
     /// The keyboard path finds the same option selectOptions would, and only when it names exactly one.
