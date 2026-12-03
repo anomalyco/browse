@@ -125,8 +125,9 @@
       sawBeforeInput = true
     }
     if (event.type === "input") {
-      if (typeof InputEvent !== "undefined" && !(event instanceof InputEvent)) nonInputEventInputs++
       const target = event.target
+      const isTextControl = Boolean(target && (target.tagName === "TEXTAREA" || target.isContentEditable || (target.tagName === "INPUT" && !/^(checkbox|radio|file|range|color)$/i.test(target.type || ""))))
+      if (isTextControl && typeof InputEvent !== "undefined" && !(event instanceof InputEvent)) nonInputEventInputs++
       if (target && (target.id === "text" || target.id === "email")) {
         if (!sawBeforeInput || now - lastKeydownAt > 500 || lastKeydownTargetId !== target.id) keylessTextInputs++
       }

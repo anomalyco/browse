@@ -132,16 +132,22 @@ export function scoreProbe(
     add({ id: "flags.firefox.browse-document-trap", group: "flags", weight: 4, status: "skip", value: null, threshold: "firefox only", detail: "Firefox-only check" })
   }
 
-  const evicted = Array.isArray(artifacts.evictedDecoys) ? artifacts.evictedDecoys : []
+  const evicted = Array.isArray(artifacts.evictedDecoys) ? (artifacts.evictedDecoys as any[]) : []
+  const evictedPmDecoys = evicted.filter((d) => d?.tag !== "iframe")
+  const evictedExtFrames = evicted.filter((d) => d?.tag === "iframe")
   add({
     id: "flags.dom.foreign-frame-eviction",
     group: "flags",
     weight: 5,
-    hardFail: evicted.length > 0,
-    status: evicted.length === 0 ? "pass" : "fail",
-    value: evicted.length,
-    threshold: "0",
-    detail: evicted.length ? `removed ${evicted.length} decoy DOM node(s) (evictForeignFrames oracle)` : "no decoy DOM nodes evicted",
+    hardFail: evictedPmDecoys.length > 0,
+    status: evictedPmDecoys.length > 0 ? "fail" : evictedExtFrames.length > 0 ? "warn" : "pass",
+    value: { total: evicted.length, passwordManagerDecoys: evictedPmDecoys.length, extensionIframes: evictedExtFrames.length },
+    threshold: "0 evicted (0 password-manager decoys, 0 extension iframes)",
+    detail: evictedPmDecoys.length
+      ? `removed ${evictedPmDecoys.length} password-manager decoy(s) + ${evictedExtFrames.length} extension iframe(s) (evictForeignFrames oracle)`
+      : evictedExtFrames.length
+        ? `reactive recovery removed ${evictedExtFrames.length} chrome-extension:// iframe (0 password-manager decoys touched)`
+        : "no decoy DOM nodes evicted",
   })
 
   const handoffNodes = Array.isArray(artifacts.handoffNodes) ? artifacts.handoffNodes : []

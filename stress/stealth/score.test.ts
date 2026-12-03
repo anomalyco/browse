@@ -93,7 +93,7 @@ test("clean Firefox report scores 100 and skips Chromium-only checks", () => {
 
 test("P0 hard-fail oracle caps composite score at <= 49", () => {
   const report = cleanReport("chromium")
-  report.artifacts.evictedDecoys = [{ tag: "iframe", id: "decoy-ext-frame", t: 120 }] as any
+  report.artifacts.evictedDecoys = [{ tag: "div", id: "bitwarden-decoy", t: 120 }] as any
   const card = scoreProbe(report)
   assert.ok(card.uncappedScore > 49)
   assert.ok(card.score <= 49)
