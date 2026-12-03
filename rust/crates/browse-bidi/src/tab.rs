@@ -1,6 +1,7 @@
 //! The per-tab WebDriver BiDi driver: frame tree, document ids, navigation lifecycle, dialogs, script and refs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +40,12 @@ const CACHE_RESTORE: Duration = Duration::from_secs(10);
 
 pub(crate) fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A random value for a name page code must not be able to predict: `RandomState` seeds itself from the system's
+/// randomness, and each instance differs from the last.
+fn session_nonce() -> u64 {
+    std::collections::hash_map::RandomState::new().hash_one(0u8)
 }
 
 /// Firefox shows failed loads as `about:neterror?e=...&u=<url>`; the frame's URL is the one that failed.
@@ -172,6 +179,10 @@ impl State {
 pub(crate) struct Shared {
     pub transport: Arc<dyn BiDiTransport>,
     pub top: FrameId,
+    /// The per-driver property name on `globalThis` holding the watchdog's document tag. Random, so page code
+    /// can't install a setter (or a same-named own property) for it in advance, and defined with
+    /// `Object.defineProperty` so a page's prototype setter never runs even if it guessed the name.
+    document_tag: String,
     pub state: Mutex<State>,
     events: broadcast::Sender<PageEvent>,
     /// Bumped on every frame, document, realm or close change; script calls race it.
@@ -528,14 +539,20 @@ impl Shared {
         }
     }
 
-    /// Tags a committed document in browse's sandbox, so the watchdog can tell it from its successor.
+    /// Tags a committed document in browse's sandbox, so the watchdog can tell it from its successor. The tag lives
+    /// under a random own property, defined (not assigned) so a page's `window` setter for the old fixed name never
+    /// runs and the property is invisible to `for (k in window)`.
     async fn mark(self: Arc<Self>, frame: FrameId, document: DocumentId) {
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             self.transport.send(
                 "script.evaluate",
                 json!({
-                    "expression": format!("globalThis.__browseDocument = {}; 0", document.0),
+                    "expression": format!(
+                        "Object.defineProperty(globalThis, \"{tag}\", {{ value: {document}, enumerable: false, writable: true, configurable: true }}); 0",
+                        tag = self.document_tag,
+                        document = document.0,
+                    ),
                     "target": value::target(&frame, World::Isolated),
                     "awaitPromise": false,
                     "resultOwnership": "none",
@@ -565,7 +582,10 @@ impl Shared {
             let probe = self.transport.send(
                 "script.evaluate",
                 json!({
-                    "expression": "[location.href, document.readyState, globalThis.__browseDocument ?? null]",
+                    "expression": format!(
+                        "[location.href, document.readyState, Object.getOwnPropertyDescriptor(globalThis, \"{tag}\")?.value ?? null]",
+                        tag = self.document_tag,
+                    ),
                     "target": value::target(&frame, World::Isolated),
                     "awaitPromise": false,
                     "resultOwnership": "none",
@@ -722,6 +742,7 @@ impl BiDiTabDriver {
         let shared = Arc::new(Shared {
             transport,
             top,
+            document_tag: format!("__browseDocument_{:016x}", session_nonce()),
             state: Mutex::new(state),
             events,
             changed,
@@ -1106,12 +1127,20 @@ impl TabDriver for BiDiTabDriver {
 
     async fn content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
         let (document, epoch) = self.shared.document_of(&node.frame)?;
-        let this = value::checked_token(node, &node.frame, document)?.reference();
+        let token = value::checked_token(node, &node.frame, document)?;
+        // A node's sharedId names it in every realm of its document, so read the frame through browse's sandbox
+        // rather than running the call in the page's own world (where page code could see or hook it). Any other
+        // ref's handle only exists in the realm that returned it, so it keeps the ref's world.
+        let world = match &token {
+            Token::Node { .. } => World::Isolated,
+            Token::Object { .. } => node.world,
+        };
+        let this = token.reference();
         let params = json!({
             "functionDeclaration": "function () { return this.contentWindow; }",
             "this": this,
             "arguments": [],
-            "target": value::target(&node.frame, node.world),
+            "target": value::target(&node.frame, world),
             "awaitPromise": false,
             "resultOwnership": "none",
             "serializationOptions": { "maxObjectDepth": 0, "maxDomDepth": 0 },

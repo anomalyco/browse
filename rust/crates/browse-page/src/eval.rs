@@ -201,6 +201,12 @@ pub enum Outcome {
     Undefined { block: bool },
 }
 
+/// Options for an ordinary eval call. Reading the page must not claim a user gesture: `userGesture: true` makes
+/// `navigator.userActivation.isActive` / `hasBeenActive` true before the user has clicked or typed anything.
+pub(crate) fn call_options() -> CallOptions {
+    CallOptions { returns: Returns::Json, await_promise: true, user_activation: false }
+}
+
 pub async fn run(page: &Arc<TabPage>, target: &Target, compile: Option<String>, expression: &str, arg: Option<&Value>, callable: bool) -> Result<Outcome> {
     let expression = expression.trim().trim_end_matches(';').trim_end();
     let known = compiles(page, &compile, &expression_body(expression)).await;
@@ -222,7 +228,7 @@ pub async fn run(page: &Arc<TabPage>, target: &Target, compile: Option<String>, 
                 &receiver,
                 &declaration(&body, callable, expression),
                 &args,
-                CallOptions { returns: Returns::Json, await_promise: true, user_activation: true },
+                call_options(),
             )
             .await?;
         let value = match outcome {
@@ -330,4 +336,17 @@ pub fn lost_context(page: &TabPage, navigated: bool) -> anyhow::Error {
 
 pub fn is_lost(error: &anyhow::Error) -> bool {
     is_stale(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_does_not_claim_user_activation() {
+        let options = call_options();
+        assert!(!options.user_activation, "eval must not set userGesture: it would fake navigator.userActivation");
+        assert!(options.await_promise);
+        assert_eq!(options.returns, Returns::Json);
+    }
 }

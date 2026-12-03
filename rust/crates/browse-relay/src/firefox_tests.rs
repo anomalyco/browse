@@ -293,9 +293,19 @@ fn prefs_are_added_once_and_removed_cleanly() {
     assert!(remove_browse_prefs(&profile).unwrap());
     assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap(), "user_pref(\"x\", 1);\n");
 
-    // A profile that sets the pref itself is left as it is.
-    std::fs::write(profile.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", true);\n").unwrap();
+    // A profile that turns the pref off already is left as it is.
+    std::fs::write(profile.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
     assert!(!ensure_real_profile_prefs(&profile).unwrap());
+
+    // One that turns Firefox's recommended prefs on gets browse's line after its own (the last line wins), once.
+    std::fs::write(profile.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", true);\nuser_pref(\"x\", 1);\n").unwrap();
+    assert!(ensure_real_profile_prefs(&profile).unwrap());
+    let text = std::fs::read_to_string(profile.join("prefs.js")).unwrap();
+    assert!(text.starts_with("user_pref(\"remote.prefs.recommended\", true);\nuser_pref(\"x\", 1);\n"), "{text}");
+    assert!(text.ends_with("user_pref(\"remote.prefs.recommended\", false);\n"), "{text}");
+    assert_eq!(text.matches("remote.prefs.recommended").count(), 2);
+    assert!(!ensure_real_profile_prefs(&profile).unwrap(), "idempotent once browse's line is last");
+    assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap().matches("remote.prefs.recommended").count(), 2);
 
     let restores = mkdir(&s.0.join("restores"));
     std::fs::write(restores.join("prefs.js"), "user_pref(\"browser.startup.page\", 3);\n").unwrap();

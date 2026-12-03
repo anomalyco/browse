@@ -148,7 +148,8 @@ impl CdpTabDriver {
                     "objectId": doc_obj,
                     "returnByValue": return_by_value,
                     "awaitPromise": opts.await_promise,
-                    "generatePreview": true,
+                    // Previews walk getters and proxies in the page for data nothing reads.
+                    "generatePreview": false,
                 });
                 if opts.user_activation {
                     params["userGesture"] = json!(true);
@@ -186,7 +187,8 @@ impl CdpTabDriver {
             "arguments": encoded_args,
             "returnByValue": return_by_value,
             "awaitPromise": opts.await_promise,
-            "generatePreview": true,
+            // Previews walk getters and proxies in the page for data nothing reads.
+            "generatePreview": false,
         });
         if opts.user_activation {
             params["userGesture"] = json!(true);

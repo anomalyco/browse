@@ -159,14 +159,18 @@ impl CdpTabDriver {
             object.remove("captureBeyondViewport");
         }
         let cdp = self.shared.cdp.clone();
+        // The nudge sends live in a JoinSet: dropping this future (as the select below does when the capture
+        // finishes first) aborts every nudge still pending, so no stray screenshots outlive the capture.
+        let mut tasks = tokio::task::JoinSet::new();
         let nudges = async move {
             for delay in [600u64, 1_000, 1_500, 2_000, 3_000, 5_000, 8_000] {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let cdp = cdp.clone();
                 let nudge = nudge.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let _ = cdp.send("Page.captureScreenshot", nudge, None).await;
                 });
+                while tasks.try_join_next().is_some() {}
             }
             std::future::pending::<()>().await;
         };
