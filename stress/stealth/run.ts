@@ -1,141 +1,37 @@
-// Stealth check for browse on a real browser (a Mac with Chrome or Helium), never in CI: it opens public detector
-// sites. Drives browse the way an agent does, through the MCP server (session_new + execute):
+// Stealth benchmark for browse on a real browser (Chrome-family extension and/or Firefox WebDriver BiDi).
+// Drives the Rust `browse` binary through its MCP server (tabs + execute with human input on):
 //
-// 1. The local probe (probe.html, served on 127.0.0.1) records CDP-specific tells while browse moves the mouse,
-//    clicks and types: screenX/screenY vs clientX/clientY, empty coalesced/predicted events, event timing, document
-//    vs subresource nextHopProtocol, window vs worker navigator values, window sizes and focus, non-native
-//    Function.prototype.toString, automation globals and DOM artifacts, foreign main-world call stacks.
-// 2. Public detectors (bot.sannysoft.com, BrowserScan, CreepJS, rebrowser's bot-detector, deviceandbrowserinfo,
-//    pixelscan, fingerprint.com's demo, a reCAPTCHA v3 score page): a screenshot plus a best-effort verdict each.
+// 1. Local probe (probe.html v2 + snapshot.js, served on 127.0.0.1): records CDP/BiDi/extension/input-kinematics
+//    tells and computes a deterministic 0-100 scorecard (score.ts) with pass/warn/fail checks and exit codes.
+// 2. Public detector sites (sites.ts, skipped under --probe-only): screenshot + best-effort verdict each.
 //
-//   node stress/stealth/run.ts [--probe-only | --sites-only] [--sites sannysoft,creepjs] [--sites-file sites.json]
-//                              [--out dir] [--wait-ms 8000] [--session stealth] [--keep-session]
+//   node stress/stealth/run.ts --probe-only [--browser Chrome | --browsers chrome,firefox | --browsers all]
+//                              [--min-score 85] [--strict] [--baseline path/scorecard.json] [--update-baseline path]
+//                              [--keep-visible] [--keep-tab] [--json] [--out dir]
+//   node stress/stealth/run.ts [--sites-only] [--sites sannysoft,rebrowser,brotector] [--sites-file sites.json]
+//                              [--wait-ms 8000] [--list-sites]
 //
-// Results go to <out>/ (default ~/stress-results/<time>-stealth/): results.json, summary.md, probe.json and PNGs.
-// The CLI is this checkout's cli/dist/cli.mjs (or $BROWSE_REPO's); OPENCODE_BROWSER_HOME / OPENCODE_BROWSER_PORT pick
-// the relay, as for every browse command. Run it on a dedicated browser profile when you can (see stress/README.md).
+// Binary resolution: $BROWSE_STRESS_BINARY -> ~/.local/bin/browse -> rust/target/release/browse -> rust/target/debug/browse.
 import fs from "node:fs"
 import http from "node:http"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { parseArgs } from "node:util"
+import { binaryPath as installedBinary, resultsRoot } from "../lib/env.ts"
 import { McpClient, type ToolResult } from "../lib/mcp.ts"
 import { mdEscape, oneLine } from "../lib/results.ts"
+import { detectBrowserKind, formatScorecardMarkdown, scoreProbe, type Scorecard } from "./score.ts"
+import { defaultSites, genericExtract, type DetectorSite } from "./sites.ts"
 
-type Site = {
+type ConnectedBrowser = {
   readonly id: string
-  readonly url: string
-  /** Extra settle time after DOMContentLoaded, for sites that compute their verdict over seconds. */
-  readonly waitMs?: number
-  /** Body of an async function run in the page (Patchright's isolated world reads the DOM): returns the verdict. */
-  readonly extract: string
+  readonly name: string
+  readonly driver: string
+  readonly protocol: string
+  readonly connected: boolean
+  readonly default?: boolean
 }
-
-const genericExtract = `return { title: document.title, text: document.body ? document.body.innerText.slice(0, 1500) : "" }`
-
-const defaultSites: readonly Site[] = [
-  {
-    id: "sannysoft",
-    url: "https://bot.sannysoft.com/",
-    waitMs: 4_000,
-    extract: `
-      const cells = Array.from(document.querySelectorAll("td"))
-      const failed = cells.filter((td) => /failed/i.test(td.className)).map((td) => (td.previousElementSibling?.textContent || td.textContent || "").trim().slice(0, 60))
-      const warn = cells.filter((td) => /warn/i.test(td.className)).map((td) => (td.previousElementSibling?.textContent || "").trim().slice(0, 60))
-      const passed = cells.filter((td) => /passed/i.test(td.className)).length
-      return { passed, failed, warn }`,
-  },
-  {
-    id: "browserscan",
-    url: "https://www.browserscan.net/bot-detection",
-    waitMs: 8_000,
-    extract: `
-      const text = document.body.innerText
-      const result = /Test Results?:?\\s*\\n?\\s*([^\\n]+)/i.exec(text)?.[1]
-      const abnormal = Array.from(document.querySelectorAll("*")).filter((el) => el.children.length === 0 && /^(abnormal|bot)$/i.test(el.textContent.trim())).length
-      return { result: result || null, abnormalMarks: abnormal, excerpt: text.slice(0, 800) }`,
-  },
-  {
-    id: "creepjs",
-    url: "https://abrahamjuliot.github.io/creepjs/",
-    waitMs: 15_000,
-    extract: `
-      const text = document.body.innerText
-      const pick = (pattern) => pattern.exec(text)?.[1] ?? null
-      return {
-        headless: pick(/(\\d+%)\\s*headless/i),
-        likeHeadless: pick(/(\\d+%)\\s*like headless/i),
-        stealth: pick(/(\\d+%)\\s*stealth/i),
-        trustScore: pick(/trust score:?\\s*([\\d.]+%?)/i),
-        lies: pick(/lies\\s*\\(?(\\d+)\\)?/i),
-      }`,
-  },
-  {
-    id: "rebrowser",
-    url: "https://bot-detector.rebrowser.net/",
-    waitMs: 6_000,
-    extract: `
-      // Rows are [emoji + test name, time since load, notes]; the emoji is the status.
-      const statusOf = { "🟢": "pass", "🔴": "fail", "🟡": "warn", "🟠": "warn", "⚪": "not triggered" }
-      const rows = Array.from(document.querySelectorAll("tbody tr, tr")).map((tr) => Array.from(tr.cells, (cell) => cell.innerText.trim().replace(/\\s+/g, " ")))
-      const tests = rows.filter((cells) => cells.length >= 3 && /^\\p{Extended_Pictographic}/u.test(cells[0])).map((cells) => {
-        const emoji = Object.keys(statusOf).find((key) => cells[0].startsWith(key))
-        return { test: cells[0].replace(/^[\\p{Extended_Pictographic}\\uFE0F\\s]+/u, ""), status: emoji ? statusOf[emoji] : cells[0].slice(0, 2), detail: cells[2].slice(0, 160) }
-      })
-      const unique = tests.filter((entry, index) => tests.findIndex((other) => other.test === entry.test) === index)
-      return { failed: unique.filter((entry) => entry.status === "fail" || entry.status === "warn").map((entry) => entry.test), passed: unique.filter((entry) => entry.status === "pass").length, tests: unique }`,
-  },
-  {
-    id: "deviceandbrowserinfo",
-    url: "https://deviceandbrowserinfo.com/are_you_a_bot",
-    waitMs: 6_000,
-    extract: `
-      const text = document.body.innerText
-      // The raw detection JSON lists every check; the true ones are what flagged.
-      const flagged = Array.from(text.matchAll(/"(\\w+)":\\s*true/g), (match) => match[1])
-      return { verdict: /You are (?:a )?(human|bot)/i.exec(text)?.[0] ?? null, flagged }`,
-  },
-  {
-    // The home page is a landing page; the scan runs on /fingerprint-check.
-    id: "pixelscan",
-    url: "https://pixelscan.net/fingerprint-check",
-    waitMs: 15_000,
-    extract: `
-      const text = document.body.innerText
-      const card = (label) => new RegExp("([^\\\\n]+)\\\\n+" + label + "\\\\n").exec(text)?.[1]?.trim() ?? null
-      return { consistent: /fingerprint is\\s*(consistent|inconsistent)/i.exec(text)?.[1] ?? null, proxy: card("Proxy"), masking: card("Fingerprint"), bot: card("Bot check") }`,
-  },
-  {
-    id: "pixelscan-bot",
-    url: "https://pixelscan.net/bot-check",
-    waitMs: 12_000,
-    extract: `
-      const text = document.body.innerText
-      const card = (label) => new RegExp(label + "\\\\n+([^\\\\n]+)").exec(text)?.[1]?.trim() ?? null
-      // Both banners are in the DOM; only the one that applies is visible.
-      const banner = Array.from(document.querySelectorAll("h1, h2, h3, p, span, div")).find((el) => el.children.length === 0 && /^(You'?re .*human|Bot Behavior Detected)/i.test(el.textContent.trim()) && el.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
-      return { verdict: banner ? banner.textContent.trim() : null, navigator: card("Navigator"), webdriver: card("Webdriver"), cdp: card("CDP"), userAgent: card("User Agent") }`,
-  },
-  {
-    // /bot-firewall only lists past bot visits; the playground shows this visit's Smart Signals.
-    id: "fingerprint-demo",
-    url: "https://demo.fingerprint.com/playground",
-    waitMs: 12_000,
-    extract: `
-      const text = document.body.innerText
-      const signal = (label) => new RegExp(label + "\\\\t?\\\\n([^\\\\n]+)").exec(text)?.[1]?.trim() ?? null
-      return { bot: signal("Bot"), tampering: signal("Browser Tampering"), devtools: signal("Developer Tools"), virtualMachine: signal("Virtual Machine"), suspectScore: signal("Suspect Score") }`,
-  },
-  {
-    id: "recaptcha-v3",
-    url: "https://antcpt.com/score_detector/",
-    waitMs: 8_000,
-    extract: `
-      const text = document.body.innerText
-      return { score: /score is:?\\s*([\\d.]+)/i.exec(text)?.[1] ?? null, excerpt: text.slice(0, 400) }`,
-  },
-]
 
 const { values: args } = parseArgs({
   options: {
@@ -143,33 +39,98 @@ const { values: args } = parseArgs({
     "sites-only": { type: "boolean", default: false },
     sites: { type: "string" },
     "sites-file": { type: "string" },
+    "list-sites": { type: "boolean", default: false },
+    browser: { type: "string" },
+    browsers: { type: "string" },
     out: { type: "string" },
     "wait-ms": { type: "string" },
-    session: { type: "string" },
+    "timeout-ms": { type: "string" },
+    "min-score": { type: "string" },
+    strict: { type: "boolean", default: false },
+    baseline: { type: "string" },
+    "update-baseline": { type: "string" },
+    json: { type: "boolean", default: false },
+    "keep-visible": { type: "boolean", default: false },
+    "keep-tab": { type: "boolean", default: false },
     "keep-session": { type: "boolean", default: false },
+    group: { type: "string" },
   },
 })
 
+if (args["list-sites"]) {
+  for (const site of defaultSites) console.log(`${site.id}\t${site.url}`)
+  process.exit(0)
+}
+
 const here = import.meta.dirname
 const repo = process.env.BROWSE_REPO ?? path.resolve(here, "../..")
-const cli = path.join(repo, "cli/dist/cli.mjs")
-if (!fs.existsSync(cli)) throw new Error(`No browse CLI at ${cli}: build it (cd cli && bun build.ts) or set BROWSE_REPO`)
-const stamp = new Date().toISOString().replace(/[:.]/g, "-")
-const out = path.resolve(args.out ?? path.join(process.env.BROWSE_STRESS_RESULTS ?? path.join(os.homedir(), "stress-results"), `${stamp}-stealth`))
-fs.mkdirSync(out, { recursive: true })
+const keepTab = args["keep-tab"] || args["keep-session"]
+const minScore = args["min-score"] !== undefined ? Number(args["min-score"]) : 85
 const extraWaitMs = args["wait-ms"] ? Number(args["wait-ms"]) : undefined
-const session = args.session ?? `stealth-${Date.now().toString(36)}`
+const baseTimeoutMs = args["timeout-ms"] ? Number(args["timeout-ms"]) : 90_000
 
-function chooseSites(): readonly Site[] {
+function resolveBrowseBinary(): string {
+  const candidates = [
+    process.env.BROWSE_STRESS_BINARY,
+    installedBinary,
+    path.join(repo, "rust/target/release/browse"),
+    path.join(repo, "rust/target/debug/browse"),
+  ].filter((p): p is string => Boolean(p))
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate
+  }
+  throw new Error(`No Rust browse binary found (checked: ${candidates.join(", ")}). Build with \`cargo build -p browse\` or set BROWSE_STRESS_BINARY.`)
+}
+
+function chooseSites(): readonly DetectorSite[] {
   if (args["sites-file"]) {
-    const custom = JSON.parse(fs.readFileSync(args["sites-file"], "utf8")) as Array<Partial<Site> & { id: string; url: string }>
-    return custom.map((site) => ({ ...site, extract: site.extract ?? defaultSites.find((known) => known.id === site.id)?.extract ?? genericExtract }))
+    const custom = JSON.parse(fs.readFileSync(args["sites-file"], "utf8")) as Array<Partial<DetectorSite> & { id: string; url: string }>
+    return custom.map((site) => ({
+      ...site,
+      extract: site.extract ?? defaultSites.find((known) => known.id === site.id)?.extract ?? genericExtract,
+    }))
   }
   if (!args.sites) return defaultSites
   const wanted = args.sites.split(",").map((id) => id.trim()).filter(Boolean)
   const unknown = wanted.filter((id) => !defaultSites.some((site) => site.id === id))
   if (unknown.length) throw new Error(`Unknown sites: ${unknown.join(", ")} (known: ${defaultSites.map((site) => site.id).join(", ")})`)
   return defaultSites.filter((site) => wanted.includes(site.id))
+}
+
+function parseExecuteText(text: string): { readonly valueText: string; readonly warnings: string[]; readonly challenge: string | null } {
+  const sections = text.split("\n\n")
+  let start = 0
+  if (sections[0]?.startsWith("tab: ")) start = 1
+  const valueParts: string[] = []
+  const warnings: string[] = []
+  let challenge: string | null = null
+  for (let i = start; i < sections.length; i++) {
+    const section = sections[i] ?? ""
+    if (section.startsWith("Warnings:\n")) {
+      for (const line of section.split("\n").slice(1)) warnings.push(line.replace(/^- /, ""))
+    } else if (section.startsWith("Console:\n")) {
+      // ignore console tail in structured parsing
+    } else if (section.startsWith("Page: ") || section.startsWith("Challenge: ")) {
+      for (const line of section.split("\n")) {
+        if (line.startsWith("Challenge: ")) challenge = line.slice("Challenge: ".length)
+      }
+    } else {
+      valueParts.push(section)
+    }
+  }
+  return { valueText: valueParts.join("\n\n").trim(), warnings, challenge }
+}
+
+function extractFilePath(valueText: string): string {
+  const trimmed = valueText.trim()
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    try { return String(JSON.parse(trimmed)) } catch { return trimmed.slice(1, -1) }
+  }
+  return trimmed
+}
+
+function slug(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "browser"
 }
 
 // ---- local probe server -------------------------------------------------------------------------------
@@ -185,7 +146,10 @@ self.addEventListener("message", (event) => {
 async function startProbeServer(): Promise<{ readonly url: string; readonly close: () => Promise<void> }> {
   const server = http.createServer((request, response) => {
     const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname
-    const send = (type: string, body: string | Buffer) => { response.writeHead(200, { "content-type": type, "cache-control": "no-store" }); response.end(body) }
+    const send = (type: string, body: string | Buffer) => {
+      response.writeHead(200, { "content-type": type, "cache-control": "no-store" })
+      response.end(body)
+    }
     if (pathname === "/" || pathname === "/probe.html") return send("text/html; charset=utf-8", fs.readFileSync(path.join(here, "probe.html")))
     if (pathname === "/snapshot.js") return send("text/javascript", fs.readFileSync(path.join(here, "snapshot.js")))
     if (pathname === "/probe-sw.js") return send("text/javascript", serviceWorker)
@@ -198,137 +162,262 @@ async function startProbeServer(): Promise<{ readonly url: string; readonly clos
   return { url: `http://127.0.0.1:${port}/probe.html`, close: () => new Promise((resolve) => server.close(() => resolve())) }
 }
 
-// ---- browse through MCP -------------------------------------------------------------------------------
-
-const client = new McpClient([process.execPath, cli, "mcp"])
-
-async function execute(code: string, timeoutMs = 120_000): Promise<{ readonly value: any; readonly result: ToolResult }> {
-  const result = await client.call("execute", { session, code }, timeoutMs)
-  if (result.isError) throw new Error(`execute failed: ${result.text.slice(0, 800)}`)
-  return { value: result.data?.value, result }
+function selectBrowsers(connected: readonly ConnectedBrowser[]): readonly ConnectedBrowser[] {
+  const active = connected.filter((b) => b.connected)
+  if (active.length === 0) throw new Error("No connected browser found in `browse status`. Pair Chrome or run `browse firefox` first.")
+  const matchOne = (query: string) => {
+    const q = query.toLowerCase()
+    const found = active.find((b) => b.id.toLowerCase() === q || b.name.toLowerCase() === q || b.id.toLowerCase().includes(q) || b.name.toLowerCase().includes(q))
+    if (!found) throw new Error(`Browser ${JSON.stringify(query)} is not connected (connected: ${active.map((b) => `${b.name} (${b.id})`).join(", ")})`)
+    return found
+  }
+  if (args.browsers) {
+    if (args.browsers.trim().toLowerCase() === "all") return active
+    const chosen: ConnectedBrowser[] = []
+    for (const token of args.browsers.split(",").map((t) => t.trim()).filter(Boolean)) {
+      const b = matchOne(token)
+      if (!chosen.some((x) => x.id === b.id)) chosen.push(b)
+    }
+    return chosen
+  }
+  if (args.browser) return [matchOne(args.browser)]
+  return [active.find((b) => b.default) ?? active[0]!]
 }
 
-function copyArtifact(from: unknown, name: string): string | undefined {
+function copyArtifact(from: unknown, targetDir: string, name: string): string | undefined {
   if (typeof from !== "string" || !fs.existsSync(from)) return undefined
-  const target = path.join(out, name)
+  const target = path.join(targetDir, name)
   fs.copyFileSync(from, target)
   return target
 }
 
-async function runProbe(): Promise<Record<string, unknown>> {
-  const server = await startProbeServer()
+async function main(): Promise<number> {
+  const binary = resolveBrowseBinary()
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+  const out = path.resolve(args.out ?? path.join(resultsRoot, `${stamp}-stealth`))
+  fs.mkdirSync(out, { recursive: true })
+  const group = args.group ?? `stealth-${Date.now().toString(36)}`
+  const baseline = args.baseline ? (JSON.parse(fs.readFileSync(args.baseline, "utf8")) as Scorecard) : undefined
+
+  const client = new McpClient([binary, "mcp"], {
+    OPENCODE_BROWSER_TOOLS: "execute",
+    OPENCODE_BROWSER_HUMAN_INPUT: "on",
+  })
+
+  async function execInTab(tab: number, code: string, timeoutMs = baseTimeoutMs): Promise<{ readonly text: string; readonly parsed: ReturnType<typeof parseExecuteText>; readonly result: ToolResult }> {
+    const result = await client.call("execute", { tab, code, timeoutMs }, timeoutMs + 30_000)
+    if (result.isError) throw new Error(`execute failed: ${result.text.slice(0, 800)}`)
+    return { text: result.text, parsed: parseExecuteText(result.text), result }
+  }
+
+  async function execJson<T = any>(tab: number, fileName: string, codeReturningPayload: string, timeoutMs = baseTimeoutMs): Promise<{ readonly data: T; readonly parsed: ReturnType<typeof parseExecuteText> }> {
+    const wrapped = `const __payload = await (async () => {\n${codeReturningPayload}\n})();\nreturn await files.write(${JSON.stringify(fileName)}, JSON.stringify(__payload));`
+    const { parsed } = await execInTab(tab, wrapped, timeoutMs)
+    const filePath = extractFilePath(parsed.valueText)
+    if (!fs.existsSync(filePath)) throw new Error(`execute did not write ${fileName} (got: ${parsed.valueText.slice(0, 200)})`)
+    return { data: JSON.parse(fs.readFileSync(filePath, "utf8")) as T, parsed }
+  }
+
+  const perBrowserResults: Record<string, any> = {}
+  const results: Record<string, unknown> = {
+    startedAt: new Date().toISOString(),
+    binary,
+    group,
+    host: os.hostname(),
+    platform: `${os.platform()} ${os.release()}`,
+    browsers: perBrowserResults,
+  }
+
+  let anyInfraFailure = false
+  let anyScoreFailure = false
+
   try {
-    await execute(`await page.goto(${JSON.stringify(server.url)}, { waitUntil: "load" }); await page.locator('#ready[data-ready="1"]').waitFor()`)
-    // Human-shaped activity through browse's normal input path: moves, hovers, clicks, typing, a scroll.
-    await execute(`
-      const box = async (selector) => (await page.locator(selector).boundingBox())
-      for (const selector of ['#pad-a', '#pad-c', '#pad-b', '#target']) {
-        const b = await box(selector)
-        await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
-        await page.waitForTimeout(150)
+    await client.initialize()
+    const listed = await client.request("tools/list", {}, 30_000)
+    const toolNames = new Set<string>((listed?.tools ?? []).map((t: any) => String(t.name)))
+    for (const needed of ["execute", "tabs", "status"]) {
+      if (!toolNames.has(needed)) {
+        throw new Error(`Required MCP tool \`${needed}\` is missing (available: ${Array.from(toolNames).join(", ")}). Ensure relay isn't pinned to OPENCODE_BROWSER_TOOLS=plain.`)
       }
-      await page.hover('#pad-a')
-      await page.click('#target')
-      await page.click('#text')
-      await page.keyboard.type('The quick brown fox jumps over the lazy dog')
-      await page.mouse.wheel(0, 200)
-      await page.waitForTimeout(300)
-      await page.mouse.wheel(0, -200)
-      return true`)
-    // What a main-world evaluate looks like to the page (execute's default page.evaluate runs in an isolated world).
-    const mainWorld = await execute(`return await page.evaluate(() => window.__stealthProbeStack ? window.__stealthProbeStack() : null, undefined, undefined, false)`)
-      .then(({ value }) => value, (error) => ({ error: oneLine(error) }))
-    const finished = await execute(`
-      await page.click('#finish')
-      await page.locator('#report[data-done="1"]').waitFor({ timeout: 20000 })
-      await page.screenshot({ path: files.path('stealth-probe.png'), fullPage: true })
-      return { report: JSON.parse(await page.locator('#report').textContent()), screenshot: files.path('stealth-probe.png') }`)
-    const report = { ...finished.value.report, mainWorldEvaluateStack: mainWorld, executeWarnings: finished.result.data?.warnings ?? [] }
-    fs.writeFileSync(path.join(out, "probe.json"), `${JSON.stringify(report, null, 2)}\n`)
-    copyArtifact(finished.value.screenshot, "probe.png")
-    return report
-  } finally {
-    await server.close()
-  }
-}
-
-async function runSite(site: Site): Promise<Record<string, unknown>> {
-  const waitMs = extraWaitMs ?? site.waitMs ?? 6_000
-  const started = Date.now()
-  try {
-    const { value, result } = await execute(`
-      let navigationError = null
-      const response = await page.goto(${JSON.stringify(site.url)}, { waitUntil: "domcontentloaded", timeout: 30000 }).catch((error) => { navigationError = error.message; return null })
-      await page.waitForTimeout(${waitMs})
-      const verdict = await page.evaluate(async () => { ${site.extract} }).catch((error) => ({ extractError: error.message }))
-      const shot = files.path(${JSON.stringify(`stealth-${site.id}.png`)})
-      await page.screenshot({ path: shot, fullPage: false }).catch(() => {})
-      return { status: response ? response.status() : null, finalUrl: page.url(), title: await page.title().catch(() => ""), navigationError, verdict, screenshot: shot }`, waitMs + 90_000)
-    const screenshot = copyArtifact(value.screenshot, `${site.id}.png`)
-    return { id: site.id, url: site.url, ms: Date.now() - started, ...value, screenshot, challenge: result.data?.aftermath?.challenge ?? null }
-  } catch (error) {
-    return { id: site.id, url: site.url, ms: Date.now() - started, error: oneLine(error) }
-  }
-}
-
-function probeHighlights(report: any): string[] {
-  if (!report || report.error) return [`probe failed: ${report?.error ?? "no report"}`]
-  const input = report.input ?? {}
-  const lines = [
-    `screen==client on ${input.screenEqualsClient ?? "n/a"} of mouse events (x only ${input.screenXEqualsClientX ?? "n/a"}, y only ${input.screenYEqualsClientY ?? "n/a"}); expected offset ${JSON.stringify(input.expectedScreenOffset?.dx)}, ${JSON.stringify(input.expectedScreenOffset?.dy)}; seen median ${input.screenOffset?.dx?.median ?? "n/a"}, ${input.screenOffset?.dy?.median ?? "n/a"}`,
-    `empty getCoalescedEvents on ${input.coalescedEmpty ?? "n/a"} of pointermoves; empty getPredictedEvents on ${input.predictedEmpty ?? "n/a"}`,
-    `untrusted events: ${input.untrusted ?? "n/a"}; click detail ${JSON.stringify(input.clickDetail ?? [])}`,
-    `mousemove interval ms ${JSON.stringify(input.mousemoveIntervalMs)}; key interval ms ${JSON.stringify(input.keyIntervalMs)}; key dwell ms ${JSON.stringify(input.keyDwellMs)}`,
-    `document nextHopProtocol ${JSON.stringify(report.navigation?.documentNextHopProtocol)}; subresources ${JSON.stringify((report.navigation?.subresources ?? []).map((entry: any) => entry.nextHopProtocol))}`,
-    `window/worker mismatches: ${JSON.stringify(report.workers?.mismatches ?? [])}`,
-    `outer-inner ${JSON.stringify(report.window?.outerMinusInner)}; visibility ${report.window?.visibilityState}; hasFocus ${report.window?.hasFocus}`,
-    `non-native functions: ${JSON.stringify(Object.entries(report.native ?? {}).filter(([, value]) => value !== "native").map(([key]) => key))}`,
-    `automation globals ${JSON.stringify(report.artifacts?.automationGlobals ?? [])}; extra globals ${JSON.stringify(report.artifacts?.extraGlobals ?? [])}; unexpected nodes ${JSON.stringify(report.artifacts?.unexpectedNodes ?? [])}`,
-    `foreign main-world calls ${JSON.stringify(report.artifacts?.trappedForeignCalls ?? [])}; console serialized an Error stack (Runtime.enable) ${report.artifacts?.consoleSerializedStack}`,
-    `main-world evaluate stack ${JSON.stringify(report.mainWorldEvaluateStack)}`,
-    `navigator.webdriver ${report.misc?.webdriver}; plugins ${report.misc?.pluginsLength}; WebGL ${JSON.stringify(report.misc?.webgl)}`,
-  ]
-  return lines
-}
-
-const results: Record<string, unknown> = { startedAt: new Date().toISOString(), session, cli, host: os.hostname(), platform: `${os.platform()} ${os.release()}` }
-try {
-  await client.initialize()
-  const status = await client.call("status", {}, 60_000)
-  results.status = status.data ?? status.text.slice(0, 2000)
-  const created = await client.call("session_new", { id: session }, 60_000)
-  if (created.isError) throw new Error(`session_new failed: ${created.text}`)
-  if (!args["sites-only"]) {
-    results.probe = await runProbe().catch((error) => ({ error: oneLine(error) }))
-  }
-  if (!args["probe-only"]) {
-    const sites: Record<string, unknown>[] = []
-    for (const site of chooseSites()) {
-      console.error(`stealth: ${site.id}`)
-      sites.push(await runSite(site))
     }
-    results.sites = sites
+
+    const status = await client.call("status", {}, 60_000)
+    results.status = status.data ?? status.text.slice(0, 2000)
+    const connected = (status.data?.extension?.browsers ?? []) as ConnectedBrowser[]
+    const targets = selectBrowsers(connected)
+
+    const probeServer = args["sites-only"] ? null : await startProbeServer()
+    try {
+      for (const browser of targets) {
+        const key = slug(browser.id)
+        const browserOut = path.join(out, key)
+        fs.mkdirSync(browserOut, { recursive: true })
+        console.error(`stealth: browser=${browser.name} (${browser.id}, ${browser.protocol})`)
+
+        const opened = await client.call("tabs", {
+          action: "new",
+          url: "about:blank",
+          browser: browser.id,
+          group,
+          keepOpen: true,
+          ...(args["keep-visible"] ? { keepVisible: true } : {}),
+        }, 60_000)
+        if (opened.isError) throw new Error(`tabs new failed for ${browser.id}: ${opened.text}`)
+        const tab = Number(opened.data?.tab)
+        if (!Number.isFinite(tab)) throw new Error(`tabs new returned no numeric tab id: ${opened.text}`)
+
+        const entry: Record<string, unknown> = { browser, tab }
+        perBrowserResults[key] = entry
+
+        try {
+          if (probeServer) {
+            await execInTab(tab, `await page.goto(${JSON.stringify(probeServer.url)}, { waitUntil: "load" }); await page.locator('#ready[data-ready="1"]').waitFor()`)
+            // Isolated-world evaluate BEFORE any user input to test userActivation leak.
+            await execInTab(tab, `return await page.evaluate(() => 1 + 1)`)
+            // Realistic interaction across mouse, typing, fill, select, drag, and wheel.
+            await execInTab(tab, `
+              const box = async (selector) => (await page.locator(selector).boundingBox())
+              for (const selector of ['#pad-a', '#pad-c', '#pad-b', '#target']) {
+                const b = await box(selector)
+                await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
+                await page.waitForTimeout(150)
+              }
+              await page.hover('#pad-a')
+              await page.click('#target')
+              await page.click('#text')
+              await page.keyboard.type('The quick brown fox jumps over the lazy dog')
+              await page.fill('#email', 'stealth-check@example.com')
+              await page.selectOption('#sel', 'b')
+              await page.dragAndDrop('#drag-src', '#drag-dst').catch(() => {})
+              await page.mouse.wheel(0, 200)
+              await page.waitForTimeout(300)
+              await page.mouse.wheel(0, -200)
+              return true`)
+            // Explicit main-world evaluate (3-arg signature: fn, arg, isolated=false).
+            const mainWorld = await execJson(tab, `stealth-mainworld-${key}.json`, `
+              return await page.evaluate(() => window.__stealthProbeStack ? window.__stealthProbeStack() : null, undefined, false)
+            `).then((r) => r.data, (error) => ({ error: oneLine(error) }))
+
+            const finished = await execJson<{ report: any; screenshot: string }>(tab, `stealth-probe-${key}.json`, `
+              await page.click('#finish')
+              await page.locator('#report[data-done="1"]').waitFor({ timeout: 20000 })
+              const shot = files.path(${JSON.stringify(`stealth-probe-${key}.png`)})
+              await page.screenshot({ path: shot, fullPage: true })
+              return { report: JSON.parse(await page.locator('#report').textContent()), screenshot: shot }
+            `)
+
+            const report = {
+              ...finished.data.report,
+              mainWorldEvaluateStack: mainWorld,
+              executeWarnings: finished.parsed.warnings,
+            }
+            fs.writeFileSync(path.join(browserOut, "probe.json"), `${JSON.stringify(report, null, 2)}\n`)
+            copyArtifact(finished.data.screenshot, browserOut, "probe.png")
+
+            const kind = detectBrowserKind(report, `${browser.name} ${browser.id} ${browser.protocol}`)
+            const scorecard = scoreProbe(report, { browser: kind, strict: args.strict, baseline })
+            fs.writeFileSync(path.join(browserOut, "scorecard.json"), `${JSON.stringify(scorecard, null, 2)}\n`)
+            if (args["update-baseline"]) {
+              fs.writeFileSync(path.resolve(args["update-baseline"]), `${JSON.stringify(scorecard, null, 2)}\n`)
+            }
+            entry.probe = report
+            entry.scorecard = scorecard
+
+            const regressed = Boolean(scorecard.baselineDiff && scorecard.baselineDiff.regressions.length > 0)
+            if (scorecard.summary.fail > 0 || scorecard.score < minScore || regressed) {
+              anyScoreFailure = true
+            }
+          }
+
+          if (!args["probe-only"]) {
+            const siteResults: Record<string, unknown>[] = []
+            for (const site of chooseSites()) {
+              console.error(`stealth[${key}]: ${site.id}`)
+              const waitMs = extraWaitMs ?? site.waitMs ?? 6_000
+              const started = Date.now()
+              try {
+                const { data, parsed } = await execJson<any>(tab, `stealth-site-${key}-${site.id}.json`, `
+                  let navigationError = null
+                  const response = await page.goto(${JSON.stringify(site.url)}, { waitUntil: "domcontentloaded", timeout: 30000 }).catch((error) => { navigationError = error.message; return null })
+                  await page.waitForTimeout(${waitMs})
+                  const verdict = await page.evaluate(async () => { ${site.extract} }).catch((error) => ({ extractError: error.message }))
+                  const shot = files.path(${JSON.stringify(`stealth-${key}-${site.id}.png`)})
+                  await page.screenshot({ path: shot, fullPage: false }).catch(() => {})
+                  return { status: response ? response.status() : null, finalUrl: page.url(), title: await page.title().catch(() => ""), navigationError, verdict, screenshot: shot }
+                `, waitMs + 60_000)
+                const screenshot = copyArtifact(data.screenshot, browserOut, `${site.id}.png`)
+                siteResults.push({ id: site.id, url: site.url, ms: Date.now() - started, ...data, screenshot, challenge: parsed.challenge })
+              } catch (error) {
+                siteResults.push({ id: site.id, url: site.url, ms: Date.now() - started, error: oneLine(error) })
+              }
+            }
+            entry.sites = siteResults
+          }
+
+          const perMd = [
+            `# browse stealth run — ${browser.name} (${browser.id})`,
+            "",
+            `Protocol: \`${browser.protocol}\` · Driver: \`${browser.driver}\` · Platform: ${results.platform}`,
+            "",
+            ...(entry.scorecard ? [formatScorecardMarkdown("Local probe scorecard", entry.scorecard as Scorecard)] : []),
+            ...(Array.isArray(entry.sites) ? [
+              "## Detector sites",
+              "",
+              "| Site | Status | Verdict | Challenge | Screenshot |",
+              "| --- | --- | --- | --- | --- |",
+              ...(entry.sites as any[]).map((s) => `| ${s.id} | ${s.error ? `error: ${mdEscape(s.error)}` : s.status ?? s.navigationError ?? ""} | ${mdEscape(JSON.stringify(s.verdict ?? null).slice(0, 260))} | ${mdEscape(String(s.challenge ?? ""))} | ${s.screenshot ? path.basename(s.screenshot) : ""} |`),
+              "",
+            ] : []),
+          ].join("\n")
+          fs.writeFileSync(path.join(browserOut, "summary.md"), `${perMd}\n`)
+        } finally {
+          if (!keepTab) await client.call("tabs", { action: "close", tab }, 30_000).catch(() => undefined)
+        }
+      }
+    } finally {
+      if (probeServer) await probeServer.close()
+    }
+  } catch (error) {
+    anyInfraFailure = true
+    results.error = oneLine(error)
+    console.error(`stealth: fatal: ${results.error}`)
+  } finally {
+    await client.close()
+    results.finishedAt = new Date().toISOString()
+    fs.writeFileSync(path.join(out, "results.json"), `${JSON.stringify(results, null, 2)}\n`)
+
+    const rows = Object.entries(perBrowserResults).map(([key, entry]) => {
+      const card = entry.scorecard as Scorecard | undefined
+      return `| ${entry.browser.name} (\`${key}\`) | \`${entry.browser.protocol}\` | ${card ? `**${card.score}/100** (${card.grade})` : "n/a"} | ${card ? `${card.summary.pass}/${card.summary.warn}/${card.summary.fail}/${card.summary.skip}` : "n/a"} | ${card?.hardFailed.length ? card.hardFailed.join(", ") : "—"} |`
+    })
+    const topMd = [
+      `# browse stealth benchmark ${results.startedAt}`,
+      "",
+      `Binary: \`${binary}\` · Platform: ${results.platform}`,
+      "",
+      ...(rows.length ? [
+        "| Browser | Protocol | Score | Pass/Warn/Fail/Skip | Hard-Fail Oracles |",
+        "| --- | --- | --- | --- | --- |",
+        ...rows,
+        "",
+      ] : []),
+      ...Object.entries(perBrowserResults).flatMap(([key, entry]) =>
+        entry.scorecard ? [formatScorecardMarkdown(`${entry.browser.name} (\`${key}\`)`, entry.scorecard as Scorecard)] : []
+      ),
+    ].join("\n")
+    fs.writeFileSync(path.join(out, "summary.md"), `${topMd}\n`)
+
+    if (args.json) {
+      const cards = Object.fromEntries(Object.entries(perBrowserResults).map(([k, v]) => [k, v.scorecard ?? null]))
+      console.log(JSON.stringify({ out, scorecards: cards, error: results.error ?? null }, null, 2))
+    } else {
+      console.log(out)
+    }
   }
-} finally {
-  if (!args["keep-session"]) await client.call("session_delete", { session }, 60_000).catch(() => undefined)
-  await client.close()
-  results.finishedAt = new Date().toISOString()
-  fs.writeFileSync(path.join(out, "results.json"), `${JSON.stringify(results, null, 2)}\n`)
-  const summary = [
-    `# browse stealth run ${results.startedAt}`,
-    "",
-    `Session \`${session}\`, CLI \`${cli}\`, ${results.platform}.`,
-    "",
-    ...(results.probe ? ["## Local probe", "", ...probeHighlights(results.probe).map((line) => `- ${mdEscape(line)}`), "", "Full report: `probe.json`, screenshot `probe.png`.", ""] : []),
-    ...(Array.isArray(results.sites) ? [
-      "## Detector sites",
-      "",
-      "| Site | Status | Verdict | Challenge | Screenshot |",
-      "| --- | --- | --- | --- | --- |",
-      ...(results.sites as any[]).map((site) => `| ${site.id} | ${site.error ? `error: ${mdEscape(site.error)}` : site.status ?? site.navigationError ?? ""} | ${mdEscape(JSON.stringify(site.verdict ?? null).slice(0, 300))} | ${site.challenge ? `${site.challenge.vendor} ${site.challenge.kind} ${site.challenge.status}` : ""} | ${site.screenshot ? path.basename(site.screenshot) : ""} |`),
-      "",
-    ] : []),
-  ].join("\n")
-  fs.writeFileSync(path.join(out, "summary.md"), `${summary}\n`)
-  console.log(out)
+
+  if (anyInfraFailure) return 2
+  if (anyScoreFailure) return 1
+  return 0
 }
+
+process.exit(await main())
