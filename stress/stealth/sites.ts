@@ -42,7 +42,7 @@ export const vendorProbeExtract = `
   const blockSignals = []
   if (/just a moment|checking your browser|verify you are human/i.test(title + " " + text)) blockSignals.push("cloudflare-challenge")
   if (/attention required|sorry, you have been blocked/i.test(title + " " + text)) blockSignals.push("cloudflare-block")
-  if (/captcha-delivery\\.com/i.test(urls) || /datadome|please enable js and disable any ad blocker/i.test(text)) blockSignals.push("datadome-challenge")
+  if (/captcha-delivery\\.com/i.test(urls) || /please enable js and disable any ad blocker|you have been blocked by datadome/i.test(text)) blockSignals.push("datadome-challenge")
   if (/access denied/i.test(title) && /reference #/i.test(text)) blockSignals.push("akamai-block")
   if (/access to this page has been denied|press & hold/i.test(title + " " + text)) blockSignals.push("perimeterx-challenge")
   if (/incapsula incident id/i.test(text)) blockSignals.push("imperva-block")
@@ -124,15 +124,6 @@ export const defaultSites: readonly DetectorSite[] = [
     extract: `
       const text = document.body ? document.body.innerText : ""
       return { title: document.title, detections: text.slice(0, 1000) }`,
-  },
-  {
-    id: "botd",
-    vendor: "fingerprintjs",
-    url: "https://fingerprintjs.github.io/BotD/",
-    waitMs: 6_000,
-    extract: `
-      const text = document.body ? document.body.innerText : ""
-      return { bot: /bot\\s*[:=]\\s*(true|false)/i.exec(text)?.[1] ?? null, excerpt: text.slice(0, 800) }`,
   },
   {
     id: "deviceandbrowserinfo",

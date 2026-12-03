@@ -196,8 +196,8 @@ and warm-profile runs separately.
   5. **Environment & network parity (15):** Window vs Dedicated/Shared/Service Workers (`navigator`, UA-CH, full `Intl`,
      `OffscreenCanvas` 2D, WebGL, WebGPU), `document.nextHopProtocol` vs subresources, same-origin & sandboxed `srcdoc`
      iframe parity, and outer vs inner window geometry.
-- **Detector & WAF demo sites** (`stress/stealth/sites.ts`, 24 built-in):
-  - **Fingerprint / CDP / behavioral:** `sannysoft`, `browserscan`, `creepjs`, `rebrowser`, `brotector`, `botd`,
+- **Detector & WAF demo sites** (`stress/stealth/sites.ts`, 23 built-in):
+  - **Fingerprint / CDP / behavioral:** `sannysoft`, `browserscan`, `creepjs`, `rebrowser`, `brotector`,
     `deviceandbrowserinfo`, `incolumitas`, `pixelscan`, `pixelscan-bot`, `fingerprint-demo`, `fingerprint-scan`,
     `browserleaks-tls`, `browserleaks-js`.
   - **Bot-protection / WAF demos:** `datadome-home`, `datadome-vercel`, `akamai-datashield`, `cloudflare-challenge`,
