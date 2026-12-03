@@ -258,24 +258,47 @@ fn ask(name: &str) -> anyhow::Result<Choice> {
     })
 }
 
-/// First-run noise a dedicated profile doesn't need. browse's own profile keeps Firefox's recommended remote prefs.
+/// First-run noise a dedicated profile doesn't need, plus `remote.prefs.recommended` off: its defaults are the
+/// test-only remote prefs, which a page can see (`typeof window.dump`, `focusmanager.testmode`,
+/// `dom.permissions.testing.enabled`, a lax `security.fileuri.strict_origin_policy`). Real profiles get the same
+/// pref from `ensure_real_profile_prefs`.
 const DEDICATED_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
+user_pref("remote.prefs.recommended", false);
 "#;
+
+/// The pref a dedicated profile made before browse set it may lack; `start` appends it to an existing user.js too.
+const RECOMMENDED_OFF: &str = "user_pref(\"remote.prefs.recommended\", false);";
+
+/// Writes a dedicated profile's user.js, or adds the recommended-prefs line to one made before browse set it.
+fn ensure_dedicated_prefs(profile: &Path) -> std::io::Result<()> {
+    browse_relay::paths::ensure_private_dir(profile)?;
+    let user = profile.join("user.js");
+    match std::fs::read_to_string(&user) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::write(&user, DEDICATED_PREFS),
+        Err(error) => Err(error),
+        Ok(text) if text.trim().is_empty() => std::fs::write(&user, DEDICATED_PREFS),
+        Ok(text) if text.lines().any(|line| line.trim() == RECOMMENDED_OFF) => Ok(()),
+        Ok(mut text) => {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(RECOMMENDED_OFF);
+            text.push('\n');
+            std::fs::write(&user, text)
+        }
+    }
+}
 
 /// Starts a browser that isn't running, with WebDriver BiDi on, and connects it.
 fn start(target: &Target) -> anyhow::Result<i32> {
     let mut prefs_added = false;
     if target.dedicated {
-        browse_relay::paths::ensure_private_dir(&target.profile)?;
-        let user = target.profile.join("user.js");
-        if !user.exists() {
-            std::fs::write(&user, DEDICATED_PREFS)?;
-        }
+        ensure_dedicated_prefs(&target.profile)?;
     } else {
         prefs_added = match firefox::ensure_real_profile_prefs(&target.profile) {
             Ok(added) => added,
@@ -802,6 +825,24 @@ mod tests {
         assert_eq!(target.app_flag(), "");
         target.app.kind = AppKind::Zen;
         assert_eq!(target.app_flag(), " --app zen");
+    }
+
+    #[test]
+    fn dedicated_prefs_turn_remote_defaults_off() {
+        let dir = std::env::temp_dir().join(format!("browse-cli-firefox-prefs-{}", crate::session::random_u64()));
+        let profile = dir.join("p");
+        std::fs::create_dir_all(&profile).unwrap();
+        ensure_dedicated_prefs(&profile).unwrap();
+        assert_eq!(std::fs::read_to_string(profile.join("user.js")).unwrap(), DEDICATED_PREFS);
+        // A profile made before the pref existed gets it once, after what it had.
+        std::fs::write(profile.join("user.js"), "user_pref(\"a.b\", true);").unwrap();
+        ensure_dedicated_prefs(&profile).unwrap();
+        ensure_dedicated_prefs(&profile).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(profile.join("user.js")).unwrap(),
+            "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

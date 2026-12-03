@@ -273,3 +273,80 @@ test("Page.navigate that detaches the debugger reports where the tab is, or the 
     debuggerApi.sendCommand = realSend
   }
 })
+
+test("reattach leaves focus emulation to the relay", async () => {
+  const debuggerApi = (stub.chrome as unknown as {
+    debugger: { sendCommand: (debuggee: unknown, method: string, params?: unknown) => Promise<unknown> }
+  }).debugger
+  const sent: string[] = []
+  const realSend = debuggerApi.sendCommand
+  debuggerApi.sendCommand = async (_debuggee, method) => {
+    sent.push(method)
+    return {}
+  }
+  const { createRelayDebugger } = await import("../../src/background/agent-relay/debugger")
+  const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
+  const { DebuggerHub } = await import("../../src/background/debugger-hub")
+  const relayTabs = new Set<number>()
+  const debuggerOps = createRelayDebugger({
+    log: createAgentRelayLog(),
+    relayTabs,
+    notify: () => {},
+    forget: () => {},
+    send: () => {},
+  })
+  const tab = await stub.chrome.tabs.create({ url: "https://example.com/focus" })
+  try {
+    expect(await debuggerOps.reattach(tab.id!)).toBe(true)
+    // Force-enabling focus emulation here would make a background tab report the active tab's focus; the relay
+    // sets it when it knows the user is looking.
+    expect(sent).toEqual([])
+    expect(relayTabs.has(tab.id!)).toBe(true)
+  } finally {
+    debuggerApi.sendCommand = realSend
+    await DebuggerHub.detach(tab.id!)
+  }
+})
+
+test("a foreign-frame failure still asks the page to evict frames and retries", async () => {
+  const debuggerApi = (stub.chrome as unknown as {
+    debugger: { sendCommand: (debuggee: unknown, method: string, params?: unknown) => Promise<unknown> }
+  }).debugger
+  const realSend = debuggerApi.sendCommand
+  let calls = 0
+  debuggerApi.sendCommand = async (_debuggee, method) => {
+    calls++
+    if (method === "Runtime.evaluate" && calls === 1) throw new Error("Cannot access a chrome-extension:// URL of different extension")
+    return { result: { value: 1 } }
+  }
+  const messages: unknown[] = []
+  const tabsApi = stub.chrome.tabs as unknown as { sendMessage: (id: number, message: unknown) => Promise<unknown> }
+  const realTabsSend = tabsApi.sendMessage
+  tabsApi.sendMessage = async (_id: number, message: unknown) => {
+    messages.push(message)
+    return { removed: 2 }
+  }
+  const { createRelayDebugger } = await import("../../src/background/agent-relay/debugger")
+  const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
+  const { DebuggerHub } = await import("../../src/background/debugger-hub")
+  const log = createAgentRelayLog()
+  const debuggerOps = createRelayDebugger({
+    log,
+    relayTabs: new Set<number>(),
+    notify: () => {},
+    forget: () => {},
+    send: () => {},
+  })
+  const tab = await stub.chrome.tabs.create({ url: "https://example.com/foreign" })
+  try {
+    expect(await debuggerOps.sendCommand({ tabId: tab.id!, method: "Runtime.evaluate", params: { expression: "1" } })).toEqual({ result: { value: 1 } })
+    expect(messages).toEqual([{ action: "evict-extension-frames" }])
+    expect(calls).toBe(2)
+    const entries = await log.entries()
+    expect(entries.filter((entry) => entry.event === "evict").map((entry) => entry.removed)).toEqual([2])
+  } finally {
+    debuggerApi.sendCommand = realSend
+    tabsApi.sendMessage = realTabsSend
+    await DebuggerHub.detach(tab.id!)
+  }
+})

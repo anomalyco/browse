@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use browse_core::{DragOutcome, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Arg as DriverArg, DragOutcome, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Map, Value, json};
 
 use crate::actions::{self, PointerOptions};
@@ -668,6 +668,145 @@ async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Valu
     }
 }
 
+/// Reads a `<select>`: whether it is a single select, its current index, and each option's value and state. None
+/// when the element is not a select or cannot be read, so the caller sets the option directly instead.
+async fn select_state(c: &Ctx, element: &crate::page::Element) -> Option<Value> {
+    const DECLARATION: &str = r#"function (element) {
+        if (!(element instanceof HTMLSelectElement)) return null;
+        return {
+            multiple: element.multiple,
+            disabled: element.disabled,
+            selectedIndex: element.selectedIndex,
+            options: Array.from(element.options).map((option, index) => ({
+                index,
+                value: option.value,
+                label: option.label,
+                disabled: option.disabled || !!(option.parentElement && option.parentElement.nodeName === "OPTGROUP" && option.parentElement.disabled),
+                hidden: !!option.hidden,
+            })),
+        };
+    }"#;
+    let args = [DriverArg::Ref(element.handle.clone())];
+    c.page.call_helpers_fn(&element.frame, DECLARATION, &args, true, false).await.ok().filter(Value::is_object)
+}
+
+/// The index of the first option `wanted` names, matching as selectOptions does (value, label, index).
+fn option_index(state: &Value, wanted: &Value) -> Option<usize> {
+    let entries = state["options"].as_array()?;
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let index = wanted.get("index").and_then(Value::as_u64);
+    let value = wanted.get("value").and_then(Value::as_str);
+    let label = wanted.get("label").and_then(Value::as_str);
+    let value_or_label = wanted.get("valueOrLabel").and_then(Value::as_str);
+    entries.iter().position(|option| {
+        let has_label = option["label"].as_str().unwrap_or("");
+        let matches_label = |text: &str| has_label == text || normalize(has_label) == normalize(text);
+        if index.is_some_and(|index| option["index"].as_u64() != Some(index)) {
+            return false;
+        }
+        if let Some(value) = value
+            && option["value"].as_str() != Some(value)
+        {
+            return false;
+        }
+        if let Some(label) = label
+            && !matches_label(label)
+        {
+            return false;
+        }
+        if let Some(text) = value_or_label
+            && option["value"].as_str() != Some(text)
+            && !matches_label(text)
+        {
+            return false;
+        }
+        true
+    })
+}
+
+/// Focuses the select and says whether it now has focus; None when it cannot be focused (removed, disabled, hidden).
+async fn focus_select(c: &Ctx, element: &crate::page::Element) -> Option<bool> {
+    c.page.call_element(element, "focus", vec![], true).await.ok()?;
+    c.page.call_element(element, "isFocused", vec![], false).await.ok()?.as_bool()
+}
+
+/// If the target option's label starts with an ASCII alphanumeric character that no other enabled, visible option
+/// shares, pressing that single character selects it via the browser's native type-ahead on macOS, Linux and Windows
+/// without opening a native popup or firing intermediate change events.
+fn unique_typeahead_char(entries: &[Value], target_index: usize) -> Option<char> {
+    let first_alnum = |option: &Value| -> Option<char> {
+        let ch = option["label"].as_str()?.trim().chars().next()?;
+        ch.is_ascii_alphanumeric().then(|| ch.to_ascii_lowercase())
+    };
+    let wanted = first_alnum(entries.get(target_index)?)?;
+    let collision = entries.iter().enumerate().any(|(i, option)| {
+        i != target_index
+            && option["disabled"].as_bool() != Some(true)
+            && option["hidden"].as_bool() != Some(true)
+            && first_alnum(option) == Some(wanted)
+    });
+    (!collision).then_some(wanted)
+}
+
+/// Selects a single option with one trusted key press (unique first-letter type-ahead on all platforms, or a single
+/// arrow press on Linux/Windows), so the page sees one trusted key + input/change event without intermediate onchange
+/// triggers or macOS native popups. Returns None when selectOptions should set it directly instead.
+async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::Element, options: &[Value]) -> Result<Option<Value>> {
+    if !input.human() || options.len() != 1 {
+        return Ok(None);
+    }
+    let Some(state) = select_state(c, element).await else { return Ok(None) };
+    if state["multiple"].as_bool() != Some(false) || state["disabled"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let Some(target_index) = option_index(&state, &options[0]) else { return Ok(None) };
+    let Some(entries) = state["options"].as_array() else { return Ok(None) };
+    let Some(target) = entries.get(target_index) else { return Ok(None) };
+    // A disabled or hidden option is not reachable with the keyboard (selectOptions reports the disabled one).
+    if target["disabled"].as_bool() == Some(true) || target["hidden"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let current_index = state["selectedIndex"].as_i64().unwrap_or(-1);
+    let delta = target_index as i64 - current_index;
+    if delta == 0 {
+        return Ok(Some(json!([target["value"].clone()])));
+    }
+    if let Some(ch) = unique_typeahead_char(entries, target_index) {
+        if focus_select(c, element).await != Some(true) {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 4];
+        input.type_text(ch.encode_utf8(&mut buf), 0.0).await?;
+        let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
+        if landed == Some(target_index as i64) {
+            return Ok(Some(json!([target["value"].clone()])));
+        }
+        return Ok(None);
+    }
+    // On macOS, ArrowDown/Up on a closed `<select>` opens the native popup menu instead of moving `selectedIndex`.
+    if input.mac() {
+        return Ok(None);
+    }
+    // Arrow keys skip options that are disabled or hidden; only take the key path when one press lands directly on
+    // the target so pages with onchange handlers never see intermediate values.
+    let (first, last, key) = if delta > 0 { (current_index + 1, target_index as i64, "ArrowDown") } else { (target_index as i64, current_index - 1, "ArrowUp") };
+    let steps = (first..=last)
+        .filter(|index| entries.get(*index as usize).is_some_and(|option| option["disabled"].as_bool() != Some(true) && option["hidden"].as_bool() != Some(true)))
+        .count();
+    if steps != 1 {
+        return Ok(None);
+    }
+    if focus_select(c, element).await != Some(true) {
+        return Ok(None);
+    }
+    input.press(key).await?;
+    let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
+    if landed != Some(target_index as i64) {
+        return Ok(None);
+    }
+    Ok(Some(json!([target["value"].clone()])))
+}
+
 async fn select(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let c = open_input(&ctx, &args, "select").await?;
     let spec = Spec::from_args(&args).ok_or_else(|| anyhow!("select needs a ref or a selector"))?;
@@ -688,10 +827,15 @@ async fn select(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         })
         .collect::<Result<_>>()?;
     let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
-    run_action(&c, AfterOptions::default(), move |c, _input, out| {
+    run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
             let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
-            let selected = select_options(c, &resolved.element, &options, timeout).await?;
+            // A person chooses with the keyboard, so the page sees trusted key and change events; anything the keys
+            // can't reach is set directly.
+            let selected = match select_by_key(c, input, &resolved.element, &options).await? {
+                Some(selected) => selected,
+                None => select_options(c, &resolved.element, &options, timeout).await?,
+            };
             out.insert("target".into(), target_label(&spec, &resolved.label));
             out.insert("selected".into(), selected);
             Ok(())
@@ -1129,5 +1273,21 @@ mod tests {
         let text = text_of(&output);
         assert!(text.contains("CDP was used") && !text.contains("read-only"), "{text}");
         assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The keyboard path finds the same option selectOptions would, and only when it names exactly one.
+    #[test]
+    fn option_index_matches_like_select_options() {
+        let state = json!({ "options": [
+            { "index": 0, "value": "us", "label": "United States" },
+            { "index": 1, "value": "ca", "label": "Canada" },
+        ]});
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "us" })), Some(0));
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Canada" })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Canada \n" })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "value": "ca" })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "label": "United  States" })), Some(0));
+        assert_eq!(option_index(&state, &json!({ "index": 1 })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Atlantis" })), None);
     }
 }

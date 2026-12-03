@@ -181,6 +181,8 @@ impl crate::CdpTabDriver {
                     "button": pressed_button(buttons),
                     "buttons": buttons,
                     "modifiers": modifiers.bits() as i64,
+                    // A real pointer only reports pressure while a button is held down.
+                    "force": if buttons != 0 { 0.5 } else { 0.0 },
                 })
             }
             PointerEvent::Down { x, y, button, click_count, modifiers } => {
@@ -197,6 +199,8 @@ impl crate::CdpTabDriver {
                     "buttons": buttons,
                     "clickCount": click_count as i64,
                     "modifiers": modifiers.bits() as i64,
+                    // A pressed pointer reports real pressure; 0 is the synthetic-event tell.
+                    "force": 0.5,
                 })
             }
             PointerEvent::Up { x, y, button, click_count, modifiers } => {
@@ -213,6 +217,8 @@ impl crate::CdpTabDriver {
                     "buttons": buttons,
                     "clickCount": click_count as i64,
                     "modifiers": modifiers.bits() as i64,
+                    // A released pointer carries no pressure.
+                    "force": 0.0,
                 })
             }
             PointerEvent::Wheel { x, y, delta_x, delta_y, modifiers } => json!({

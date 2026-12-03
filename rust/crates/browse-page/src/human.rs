@@ -3,9 +3,9 @@
 //! A naive driver teleports the mouse: one mouseMoved straight to the exact center of the target, then a press and
 //! release a few milliseconds apart. Behavioral bot detection scores exactly that. With human input on, every move
 //! travels a curved, eased path from the pointer's last position (a cubic Bezier with a perpendicular bow,
-//! minimum-jerk velocity, ~60-120 Hz samples, sub-pixel tremor, an occasional overshoot), its duration growing with
-//! distance (Fitts' law); presses land a few pixels off center, settle before pressing and hold 60-140 ms; key
-//! presses are spaced 30-110 ms; wheel scrolls glide in eased ~60 Hz bursts.
+//! minimum-jerk velocity, ~60-120 Hz samples, tremor that nudges whole pixels, an occasional overshoot), its
+//! duration growing with distance (Fitts' law); presses land a few pixels off center, settle before pressing and
+//! hold 60-140 ms; key presses are spaced 30-110 ms; wheel scrolls glide in eased ~60 Hz bursts.
 
 use std::time::{Duration, Instant};
 
@@ -90,11 +90,10 @@ fn bezier(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
     }
 }
 
-fn round1(value: f64) -> f64 {
-    (value * 10.0).round() / 10.0
-}
-
 /// Points (with the delay before each, in ms) for one human-looking movement from `from` to `to`, excluding `to`.
+///
+/// Points land on whole CSS pixels: a mouse reports integer coordinates, and a fixed decimal lattice would give
+/// every event a telltale `.1`-`.9` fraction that no real pointer produces.
 pub fn trajectory(from: Point, to: Point) -> Vec<(Point, f64)> {
     let dx = to.x - from.x;
     let dy = to.y - from.y;
@@ -132,7 +131,19 @@ pub fn trajectory(from: Point, to: Point) -> Vec<(Point, f64)> {
     }
     // The caller's own event lands exactly on the target.
     points.pop();
-    points.into_iter().map(|(p, d)| (Point { x: round1(p.x), y: round1(p.y) }, d)).collect()
+    let mut out: Vec<(Point, f64)> = Vec::with_capacity(points.len());
+    for (p, d) in points {
+        let rounded = Point { x: p.x.round(), y: p.y.round() };
+        if let Some(last) = out.last_mut()
+            && last.0.x == rounded.x
+            && last.0.y == rounded.y
+        {
+            last.1 += d;
+        } else {
+            out.push((rounded, d));
+        }
+    }
+    out
 }
 
 /// Keeps a pointer position on screen: never negative, inside the viewport when it's known.
@@ -178,7 +189,7 @@ impl InputState {
             self.aim = Some(Aim { x: target.x, y: target.y, dx: noise(2.2), dy: noise(1.6) });
         }
         let aim = self.aim.unwrap();
-        Point { x: round1(target.x + aim.dx), y: round1(target.y + aim.dy) }
+        Point { x: (target.x + aim.dx).round(), y: (target.y + aim.dy).round() }
     }
 
     /// Where a first movement on the page starts: somewhere plausible near the target, not the corner.
@@ -226,8 +237,16 @@ mod tests {
         assert!(path.len() > 5);
         let last = path.last().unwrap().0;
         assert!((last.x - to.x).abs() < 40.0 && (last.y - to.y).abs() < 40.0);
-        assert!(path.iter().all(|(_, delay)| *delay >= 8.0 && *delay <= 18.0));
+        assert!(path.iter().all(|(_, delay)| *delay >= 8.0));
+        assert!(path.windows(2).all(|w| w[0].0.x != w[1].0.x || w[0].0.y != w[1].0.y));
         assert!(trajectory(from, Point { x: 11.0, y: 10.0 }).is_empty());
+    }
+
+    #[test]
+    fn trajectory_points_are_whole_pixels() {
+        let path = trajectory(Point { x: 3.4, y: 7.2 }, Point { x: 480.6, y: 320.9 });
+        assert!(!path.is_empty());
+        assert!(path.iter().all(|(p, _)| p.x.fract() == 0.0 && p.y.fract() == 0.0), "{path:?}");
     }
 
     #[test]

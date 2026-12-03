@@ -783,12 +783,14 @@ fn append_prefs(profile: &Path, text: &str, lines: &[&str]) -> io::Result<()> {
 }
 
 /// Adds `remote.prefs.recommended = false` (under browse's marker) to a real profile's prefs.js, so
-/// `--remote-debugging-port` leaves its password autofill, Safe Browsing, extension updates and Sync alone. Only
-/// while the profile isn't running. Returns whether it was added (false: the profile sets the pref already).
+/// `--remote-debugging-port` leaves its password autofill, Safe Browsing, extension updates and Sync alone (and a
+/// page doesn't see the test-only remote prefs). A profile that sets the pref to `true` itself gets browse's line
+/// after its own, which wins: the last line of prefs.js is the value Firefox uses. Only while the profile isn't
+/// running. Returns whether it was added (false: the profile turns the pref off already).
 pub fn ensure_real_profile_prefs(profile: &Path) -> io::Result<bool> {
     refuse_running(profile)?;
     let text = read_prefs(profile)?;
-    if pref_value(&text, "remote.prefs.recommended").is_some() {
+    if pref_value(&text, "remote.prefs.recommended").as_deref() == Some("false") {
         return Ok(false);
     }
     append_prefs(profile, &text, &[PREFS_MARKER, RECOMMENDED_OFF])?;

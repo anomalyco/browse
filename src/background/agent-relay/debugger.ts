@@ -22,8 +22,8 @@ export function createRelayDebugger(
   const reattach = (tabId: number) =>
     DebuggerHub.attach(tabId).then(
       () => {
-        // A new attachment starts without the relay's focus emulation, which keeps a background tab from throttling.
-        void chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined)
+        // Focus emulation is the relay's to set (it knows which tab the user is looking at); forcing it on here would
+        // leave a background tab reporting document.hidden and document.hasFocus() as if it were the active one.
         if (!deps.relayTabs.has(tabId)) {
           deps.relayTabs.add(tabId)
           deps.notify()

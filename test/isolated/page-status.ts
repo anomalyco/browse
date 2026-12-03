@@ -41,7 +41,8 @@ class Node extends FakeEventTarget {
     return node === this || this.children.some((child) => child.contains(node))
   }
   querySelectorAll(): Element[] {
-    return []
+    // The script walks the page for foreign frames; return every element below this node.
+    return this.children.flatMap((child) => [...(child instanceof Element ? [child] : []), ...child.querySelectorAll()])
   }
 }
 
@@ -142,9 +143,26 @@ class Document extends Node {
   }
 }
 
+type FakeRecord = { addedNodes: Node[]; target?: unknown; attributeName?: string }
 class MutationObserver {
-  observe() {}
-  disconnect() {}
+  /** The observer the script made last, so a test can see whether it is watching the page. */
+  static last: MutationObserver | undefined
+  connected = false
+  private readonly callback: ((records: FakeRecord[]) => void) | undefined
+  constructor(callback?: (records: FakeRecord[]) => void) {
+    this.callback = callback
+    MutationObserver.last = this
+  }
+  observe() {
+    this.connected = true
+  }
+  disconnect() {
+    this.connected = false
+  }
+  /** Fires a batch of records, as Chrome would while the observer is connected. */
+  emit(records: FakeRecord[]) {
+    if (this.connected) this.callback?.(records)
+  }
 }
 
 const shadows: ShadowRoot[] = []
@@ -165,6 +183,14 @@ Object.defineProperty(performance, "now", { value: () => now, configurable: true
 await import("../../src/content/page-status")
 
 const tell = (message: unknown) => (chrome.runtime.onMessage as unknown as StubEvent).emit(message, {}, () => {})
+/** Sends a message to the script and returns what it answered. */
+function ask(message: unknown) {
+  let answer: unknown
+  ;(chrome.runtime.onMessage as unknown as StubEvent).emit(message, {}, (value: unknown) => {
+    answer = value
+  })
+  return answer
+}
 let handoff = 0
 function waitFor(message = "Sign in") {
   const handoffId = `handoff-${++handoff}`
@@ -341,5 +367,46 @@ describe("retop", () => {
     expect(host()).toBeUndefined()
     document.dispatchEvent({ type: "toggle", target: new HTMLElement("DIV"), newState: "open" })
     expect(element.hidden).toBe(0)
+  })
+})
+
+describe("foreign frames", () => {
+  /** A frame or host another extension (or the page, as a decoy) put in the DOM. */
+  function decoy(tag: string, attributes: Record<string, string> = {}) {
+    const element = new HTMLElement(tag)
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value)
+    document.documentElement.append(element)
+    return element
+  }
+
+  test("a running agent leaves the page's decoy frames alone; only a failed command asks for them to go", () => {
+    const iframe = decoy("IFRAME", { src: "chrome-extension://aaa/decoy.html" })
+    const bitwarden = decoy("DIV")
+    bitwarden.id = "bitwarden-decoy"
+    const onepassword = decoy("COM-1PASSWORD-FIELD")
+    const embed = decoy("EMBED", { src: "chrome-extension://bbb/decoy" })
+    const own = decoy("IFRAME", { src: "chrome-extension://stubextensionid/content.html" })
+    try {
+      tell({ action: "page-status.set", status: { state: "running", owner: "session" } })
+      // Nothing is deleted just because an agent runs, and nothing watches the page for new frames either: a site's
+      // decoys (or a password manager's UI) stay exactly where the site put them.
+      for (const element of [iframe, bitwarden, onepassword, embed]) expect(document.documentElement.contains(element)).toBe(true)
+      expect(MutationObserver.last?.connected ?? false).toBe(false)
+      const late = decoy("IFRAME", { src: "chrome-extension://ccc/late.html" })
+      expect(document.documentElement.contains(late)).toBe(true)
+
+      // The background's request after a debugger command actually failed on a foreign frame removes concrete
+      // chrome-extension:// frames first without touching unrelated password-manager hosts.
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 3 })
+      expect([iframe, embed, late].some((element) => document.documentElement.contains(element))).toBe(false)
+      expect([bitwarden, onepassword].every((element) => document.documentElement.contains(element))).toBe(true)
+      // A second request with no open chrome-extension:// frames falls back to closed-shadow password-manager hosts.
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 2 })
+      expect([bitwarden, onepassword].some((element) => document.documentElement.contains(element))).toBe(false)
+      // This extension's own frame is never touched.
+      expect(document.documentElement.contains(own)).toBe(true)
+    } finally {
+      for (const element of [iframe, bitwarden, onepassword, embed, own]) element.remove()
+    }
   })
 })

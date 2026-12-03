@@ -52,11 +52,12 @@ export function attachedTabs() {
  * extension reload or update (the attachments are gone too, so the tabs are attached again). Either way the relay
  * gets its sessions' tabs back instead of losing them.
  *
- * An attachment that outlived the worker is replaced by a fresh one: whatever the old worker left half done on it
- * (a dialog or a paused child target nobody answered while no worker ran, which left every later command on the tab
- * timing out) goes with it, and the relay sets the tab up again from scratch anyway.
+ * An attachment that outlived the worker and still answers is adopted as it is: detaching and re-attaching only
+ * flashes the debugging infobar and resizes the page's viewport again. One that doesn't answer (a dialog or a paused
+ * child target the old worker left nobody to answer, which made later commands time out) is replaced. The relay sets
+ * the tab up again from scratch in either case, because a new worker's memory starts empty.
  */
-export async function restore() {
+export async function restore(probeTimeoutMs = 1500) {
   const stored = ((await chrome.storage.local.get(RELAY_KEY))[RELAY_KEY] ?? []) as unknown[]
   await Promise.all(
     stored.map(async (item) => {
@@ -65,6 +66,12 @@ export async function restore() {
       const tab = await chrome.tabs.get(tabId).catch(() => undefined)
       if (!tab) return
       if (await ownedByUs(tabId)) {
+        // Target.getTargetInfo is answered by the browser even when the renderer is wedged behind an unanswered
+        // dialog or paused child target; probe the renderer with a timeout before adopting.
+        if (await rendererAlive(tabId, probeTimeoutMs)) {
+          attached.add(tabId)
+          return
+        }
         await chrome.debugger.detach({ tabId }).catch(() => undefined)
         await attach(tabId).catch(() => undefined)
         return
@@ -121,6 +128,24 @@ async function ownedByUs(tabId: number) {
     () => true,
     () => false,
   )
+}
+
+/** Confirms the renderer answers (not wedged behind an unanswered dialog or paused child) without running JS. */
+async function rendererAlive(tabId: number, timeoutMs: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      chrome.debugger.sendCommand({ tabId }, "Page.getLayoutMetrics").then(
+        () => true,
+        () => false,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 function message(error: unknown) {
