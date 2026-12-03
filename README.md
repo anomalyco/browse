@@ -310,7 +310,9 @@ the relay over a WebSocket and runs its commands in your browser through `chrome
 - **The relay** (`browse serve`, in `rust/`) keeps agent tabs, handoffs, recordings and network captures, drives
   each tab through a protocol driver (Chrome DevTools Protocol via the extension, or WebDriver BiDi directly for
   Firefox-family browsers), and runs `execute` scripts in an embedded JavaScript engine (QuickJS). It runs until it's
-  stopped (`browse restart`, `browse uninstall`, a signal) or restarts onto an update.
+  stopped (`browse restart`, `browse uninstall`, a signal) or restarts onto an update. The relay browse starts runs
+  apart from the agent that started it, so closing that agent doesn't stop it (on Linux with systemd, in a user scope
+  of its own via `systemd-run`).
 - **The extension** (`src/`) runs the relay's commands through `chrome.debugger`, keeps agent tabs in collapsed groups
   by default (or their own window), closes idle ones, and shows the toolbar badge and the handoff card.
 - **Quiet in the page.** browse doesn't enable the CDP domains pages can detect, runs its own code in isolated worlds

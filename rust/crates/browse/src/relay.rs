@@ -182,8 +182,24 @@ pub fn start() -> anyhow::Result<()> {
 
 /// Starts `<executable> serve` detached, with only the environment it needs (never the agent's API keys).
 pub fn start_from(executable: &std::path::Path) -> anyhow::Result<()> {
-    let mut command = Command::new(executable);
-    command.arg("serve").env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    if let Some(systemd_run) = systemd_run()
+        && start_in_scope(&systemd_run, executable)
+    {
+        return Ok(());
+    }
+    let mut command = relay_command(executable);
+    command.arg("serve");
+    detach(&mut command);
+    spawn(&mut command).context("failed to start the browse relay")?;
+    Ok(())
+}
+
+/// `program` with stdio closed and the relay's environment: the allowlist, `OPENCODE_BROWSER_*`, locale and the package
+/// managers' settings.
+fn relay_command(program: &std::path::Path) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     for (name, value) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_uppercase();
         // The package managers' own settings, for a global install's updates.
@@ -194,15 +210,53 @@ pub fn start_from(executable: &std::path::Path) -> anyhow::Result<()> {
     }
     // Started by browse, not a person in a terminal: it may restart itself onto an update (serve.rs).
     command.env("OPENCODE_BROWSER_MANAGED_RELAY", "1");
+    command
+}
+
+/// `systemd-run` when this is a systemd machine. A process group doesn't leave the caller's cgroup, so when systemd
+/// stops the scope an agent runs in (desktop apps start each agent session in its own), the relay would go with it.
+#[cfg(target_os = "linux")]
+fn systemd_run() -> Option<std::path::PathBuf> {
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return None;
+    }
+    browse_core::sys::on_path("systemd-run")
+}
+
+/// Starts the relay in a transient scope of its own under the user's systemd, so it outlives the caller's scope.
+/// `systemd-run --scope` creates the scope and then execs the relay in place; false when it exited (or hung) before
+/// that, e.g. with no user systemd or session bus, and the caller then starts the relay directly.
+#[cfg(target_os = "linux")]
+fn start_in_scope(systemd_run: &std::path::Path, executable: &std::path::Path) -> bool {
+    let Ok(launcher) = std::fs::canonicalize(systemd_run) else { return false };
+    let mut command = relay_command(systemd_run);
+    command.args(["--user", "--scope", "--collect", "--quiet", "--description=browse relay", "--"]).arg(executable).arg("serve");
     detach(&mut command);
-    spawn(&mut command).context("failed to start the browse relay")?;
-    Ok(())
+    let Ok(mut child) = command.spawn() else { return false };
+    let exe = format!("/proc/{}/exe", child.id());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        // Once its executable isn't systemd-run any more, the scope exists and the relay runs in it.
+        if std::fs::read_link(&exe).is_ok_and(|path| path != launcher) {
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return false,
+            Ok(None) if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 #[cfg(unix)]
 fn detach(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    // Its own process group, so a terminal's Ctrl+C or an agent's exit doesn't take the relay with it.
+    // Its own process group, so a terminal's Ctrl+C or an agent's exit doesn't take the relay with it. On Linux,
+    // start_in_scope also takes it out of the caller's systemd scope.
     command.process_group(0);
 }
 
@@ -419,6 +473,13 @@ mod tests {
 
     fn browse(body: &[u8]) -> bool {
         matches!(answer(200, body), Answer::Browse(_))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scope_that_cant_be_created_falls_back_to_a_direct_start() {
+        // systemd-run exits with an error before it execs the relay: no user systemd or session bus.
+        assert!(!start_in_scope(std::path::Path::new("/bin/false"), std::path::Path::new("/bin/true")));
     }
 
     #[test]
