@@ -185,11 +185,32 @@ function raise() {
 }
 
 /**
- * Removes other extensions' frames and password-manager hosts (1Password's custom elements and Dashlane's
- * webcard keep their UI in closed shadow roots, so the host itself goes) from `root` and the open shadow roots inside it. A frame
- * from another extension makes Chrome refuse debugger commands or detach the debugger. Runs only on the background's
- * request, after such a failure, so a normal page (or its own decoy frames) is never touched. Returns how many
- * elements it removed.
+ * Bitwarden's inline autofill button and list: a custom element with a random tag name, `popover="manual"`, no
+ * id, class or children, a closed shadow root holding its extension frame, and inline `all: initial` plus fixed,
+ * block, top z-index styles, all `!important`. browse's own popover host is a plain `div`, so it never matches.
+ */
+function isBitwardenInlineMenu(element: Element, tag: string): boolean {
+  if (!(element instanceof HTMLElement) || !tag.includes("-")) return false
+  if (element.shadowRoot || element.childNodes.length > 0 || element.id || element.className) return false
+  if (element.getAttribute("popover") !== "manual") return false
+  const style = element.style
+  const important = (name: string, value: string) =>
+    style.getPropertyValue(name) === value && style.getPropertyPriority(name) === "important"
+  return (
+    important("position", "fixed") &&
+    important("display", "block") &&
+    important("z-index", "2147483647") &&
+    // `all: initial !important`; Chromium splits the shorthand once a longhand is set after it.
+    important("color", "initial")
+  )
+}
+
+/**
+ * Removes other extensions' frames and password-manager hosts (1Password's custom elements, Dashlane's webcard and
+ * Bitwarden's inline menu and notification bar keep their UI in closed shadow roots, so the host itself goes) from
+ * `root` and the open shadow roots inside it. A frame from another extension makes Chrome refuse debugger commands
+ * or detach the debugger. Runs only on the background's request, after such a failure, so a normal page (or its own
+ * decoy frames) is never touched. Returns how many elements it removed.
  */
 function evictForeignFrames(root: Node): number {
   const own = `chrome-extension://${chrome.runtime.id}`
@@ -206,6 +227,9 @@ function evictForeignFrames(root: Node): number {
       element.hasAttribute("data-onepassword-extension") ||
       element.hasAttribute("data-lastpass-root") ||
       element.id.startsWith("bitwarden-") ||
+      // Bitwarden's save/update notification bar keeps its extension frame in a closed shadow root.
+      tag === "bit-notification-bar-root" ||
+      isBitwardenInlineMenu(element, tag) ||
       // Dashlane's webcard host keeps its extension frame in a (usually closed) shadow root.
       (element.hasAttribute("data-dashlanecreated") && element.getAttribute("aria-label") === "dashlane webcard")
     )
