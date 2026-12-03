@@ -27,6 +27,7 @@ import {
   unwrapToken,
   type PairingCode,
 } from "../pairing"
+import { DebuggerHub } from "../debugger-hub"
 import { TabCleanup } from "../tab-cleanup"
 import { relaySnapshot, type RelayContext } from "./context"
 import { codePort, relayTarget } from "./discovery"
@@ -388,7 +389,12 @@ export function createRelayHandshake(
     ctx.log.add("pairing.ok", { source: using.kind })
     // Tabs an agent opened say so: a relay that can't match one to a session after a restart releases it rather
     // than closing it, and a released tab stays tracked so the user's idle-cleanup setting decides when it goes.
-    for (const tabId of Array.from(ctx.relayTabs)) {
+    // Only announce tabs whose debugger is actually attached: a tab temporarily detached during a waiting handoff
+    // stays in relayTabs so Continue/toolbar still work, and announcing it as attached would fail Page.enable on
+    // reconnect and close it.
+    const liveAttached = new Set(DebuggerHub.attachedTabs())
+    const announced = Array.from(ctx.relayTabs).filter((tabId) => liveAttached.has(tabId))
+    for (const tabId of announced) {
       // The cleanup tracking says who opened the tab: a tab it doesn't track (or couldn't tell us about) is not an
       // agent's, so the relay releases it rather than closing it.
       const agent = (await withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS)) === true
@@ -396,7 +402,7 @@ export function createRelayHandshake(
       current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(agent ? { agent: true } : {}) } }))
     }
     current.send(JSON.stringify({ method: "ready" }))
-    ctx.log.add("hello", { tabs: ctx.relayTabs.size, protocol: extensionProtocolVersion })
+    ctx.log.add("hello", { tabs: announced.length, protocol: extensionProtocolVersion })
     ops.onAuthenticated(current)
   }
 

@@ -16,8 +16,9 @@ function aboutBlankNavigation(url: string): string {
 }
 
 export function createRelayDebugger(
-  deps: Pick<RelayContext, "log" | "relayTabs" | "notify" | "forget" | "send">,
+  deps: Pick<RelayContext, "log" | "relayTabs" | "pageStatuses" | "notify" | "forget" | "send">,
 ) {
+  const isWaiting = (tabId: number) => deps.pageStatuses.get(tabId)?.state === "waiting"
   /** Re-attaches the relay to a tab whose debugger dropped; true when it is attached again. */
   const reattach = (tabId: number) =>
     DebuggerHub.attach(tabId).then(
@@ -70,7 +71,8 @@ export function createRelayDebugger(
       return await call()
     } catch (error) {
       if (sessionId === undefined && navigateUrl !== undefined && DETACHED_COMMAND.test(text(error))) return navigateDetached(tabId, error)
-      if (!FOREIGN_FRAME.test(text(error))) throw error
+      // Never evict another extension's UI (e.g. 1Password passkey prompt) while waiting on the user.
+      if (!FOREIGN_FRAME.test(text(error)) || isWaiting(tabId)) throw error
       for (let attempt = 0; attempt < 2; attempt++) {
         deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error) })
         await evictForeignFrames(tabId)
@@ -95,9 +97,16 @@ export function createRelayDebugger(
   /**
    * Chrome reports a foreign extension frame taking over as target_closed, the same as a closed tab. While
    * the tab still exists, evict the frame and attach again; the relay then verifies the tab is still usable.
+   * While waiting on the user (handoff or demonstrate), leave the foreign UI untouched and stay detached so
+   * password managers (e.g. 1Password passkey prompts) can finish; the relay reattaches once the user continues.
    */
   const recover = async (tabId: number, reason: string) => {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+    if (tab && isWaiting(tabId)) {
+      deps.log.add("debugger.deferred", { tabId, reason })
+      deps.send({ method: "debugger.detached", params: { tabId, reason, waiting: true } })
+      return
+    }
     let kept = false
     if (tab) {
       await evictForeignFrames(tabId)

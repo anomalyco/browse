@@ -463,3 +463,122 @@ async fn multi_browser_restart_preserves_colliding_tab_ids_in_reverse_reconnect_
     })
     .await;
 }
+
+/// Issue #485: while a handoff is waiting on the user (e.g. a 1Password passkey prompt), Chrome detaching the
+/// debugger with target_closed leaves the tab detached without probing or reattaching until the user continues.
+#[tokio::test]
+async fn target_closed_during_handoff_stays_detached_until_user_continues() {
+    let answers = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-handoff-passkey", 510, answers.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+
+    let handoff_relay = relay.clone();
+    let handoff = tokio::spawn(async move {
+        handoff_relay.run_handoff(tab, "Sign in with your passkey", Duration::from_secs(30)).await
+    });
+    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
+    let handoff_id = relay.st().handoffs[&tab].id.clone();
+
+    let attaches_before = seen.commands("debugger.attach").len();
+    let probes_before = seen.cdp("Target.getTargetInfo").len();
+    let enables_before = seen.cdp("Page.enable").len();
+
+    // 1Password opens its passkey prompt and Chrome detaches with target_closed.
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
+    eventually("tab to record deferred reattach", || {
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+    })
+    .await;
+
+    // Wait past the old 50/100/150 ms probe window: the relay must not probe or reattach while waiting.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(seen.commands("debugger.attach").len(), attaches_before, "must not reattach during handoff");
+    assert_eq!(seen.cdp("Target.getTargetInfo").len(), probes_before, "must not probe during handoff");
+    assert!(relay.st().tabs.contains_key(&tab), "tab stays registered");
+
+    // User finishes passkey sign-in and clicks Continue: relay reattaches before run_handoff returns.
+    relay.complete_handoff(tab, &handoff_id);
+    let result = tokio::time::timeout(Duration::from_secs(5), handoff).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.outcome, "continued");
+    assert!(seen.commands("debugger.attach").len() > attaches_before, "relay reattached after Continue");
+    assert!(seen.cdp("Page.enable").len() > enables_before, "relay re-enabled Page after Continue");
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.detached_during_handoff));
+}
+
+/// If another extension's UI is still dismissing when the user clicks Continue, run_handoff returns promptly,
+/// marks the tab blocked, and retries reattach in the background until it clears.
+#[tokio::test]
+async fn handoff_reattach_retries_in_background_if_protected_ui_still_active() {
+    let answers = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-handoff-protected", 520, answers.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+
+    let handoff_relay = relay.clone();
+    let handoff = tokio::spawn(async move {
+        handoff_relay.run_handoff(tab, "Sign in with your passkey", Duration::from_secs(30)).await
+    });
+    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
+    let handoff_id = relay.st().handoffs[&tab].id.clone();
+
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
+    eventually("tab to record deferred reattach", || {
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+    })
+    .await;
+
+    let enables_before = seen.cdp("Page.enable").len();
+    answers.lock().unwrap().refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+    relay.complete_handoff(tab, &handoff_id);
+
+    // Must not hang waiting for the foreign frame to disappear.
+    let result = tokio::time::timeout(Duration::from_secs(3), handoff).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.outcome, "continued");
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui));
+
+    // Once the password-manager UI finishes closing, background retry reattaches and clears protected_ui.
+    answers.lock().unwrap().refuse = None;
+    eventually_within("tab to reattach once popup clears", Duration::from_secs(5), || {
+        seen.cdp("Page.enable").len() > enables_before
+            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)
+    })
+    .await;
+}
+
+/// If a passkey sign-in redirected onto an off-allowlist origin while detached during handoff, reattaching after
+/// Continue enforces the tab's domain allowlist and blanks the page.
+#[tokio::test]
+async fn handoff_reattach_enforces_domain_allowlist() {
+    let answers = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-handoff-allowlist", 530, answers.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let options = TabOptions { allowed_origins: Some(vec!["https://allowed.example".into()]), ..TabOptions::default() };
+    let tab = browser.open_tab(None, &options).await.unwrap().tab;
+
+    let handoff_relay = relay.clone();
+    let handoff = tokio::spawn(async move {
+        handoff_relay.run_handoff(tab, "Sign in with passkey", Duration::from_secs(30)).await
+    });
+    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
+    let handoff_id = relay.st().handoffs[&tab].id.clone();
+
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
+    eventually("tab to record deferred reattach", || {
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+    })
+    .await;
+
+    // Simulate navigation onto a disallowed origin while detached.
+    answers.lock().unwrap().queued.insert(tab, std::collections::VecDeque::from(["https://other.example/landed".to_string()]));
+    relay.complete_handoff(tab, &handoff_id);
+    let result = tokio::time::timeout(Duration::from_secs(5), handoff).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.outcome, "continued");
+    eventually("off-list page to be blanked", || {
+        seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")
+    })
+    .await;
+}
