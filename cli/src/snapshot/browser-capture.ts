@@ -634,14 +634,18 @@ const captureSnapshotInBrowser = (
   type PendingEntry = BrowserEntry & { readonly interactiveElement?: Element; readonly frameElement?: Element }
   const entries: PendingEntry[] = []
   let truncated = false
-  const add = (entry: PendingEntry): void => {
-    if (entry.depth > settings.depth) return
+  const add = (entry: PendingEntry): boolean => {
+    if (entry.depth > settings.depth) return false
     if (entries.length >= settings.maxCandidates) {
       truncated = true
-      return
+      return false
     }
     entries.push(entry)
+    return true
   }
+  // Elements whose line carries their own text, and the names printed, so the text note counts only what no line shows.
+  const coveringElements = new Set<Element>()
+  const shownNames = new Set<string>()
   const headerSelector = "input, textarea, select, button, [role='searchbox'], [role='combobox'], [role='button'], a[href][aria-label]"
   const headerRoots = autoScopedMain && typeof document.querySelectorAll === "function"
     ? Array.from(document.querySelectorAll("header, [role='banner']")).filter((h) => isVisible(h) && !root.contains?.(h))
@@ -777,6 +781,7 @@ const captureSnapshotInBrowser = (
             const parentKeys = structuralParentKeys(navigation)
             const baseDepth = headingDepth(navigation)
             const count = controls.length
+            coveringElements.add(navigation)
             add({
               depth: baseDepth + parentKeys.length,
               baseDepth,
@@ -885,7 +890,7 @@ const captureSnapshotInBrowser = (
       const hit = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2)
       return hit === element ? undefined : label
     })()
-    add({
+    const added = add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
       ...(isStructural ? { key: structuralKey(element) } : {}),
@@ -912,6 +917,18 @@ const captureSnapshotInBrowser = (
           (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10))),
       }),
     })
+    if (added && displayName) {
+      shownNames.add(displayName)
+      // Lists, tables, groups and dialogs are named by a label, not by the text inside them.
+      if (!isFrame && (!isStructural || role === "listitem" || role === "row")) coveringElements.add(element)
+      // A control's label text is its name.
+      for (const label of Array.from((element as HTMLInputElement).labels ?? [])) coveringElements.add(label)
+      const rootNode = element.getRootNode() as Document | ShadowRoot
+      for (const id of (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean)) {
+        const label = rootNode.getElementById?.(id) ?? document.getElementById(id)
+        if (label) coveringElements.add(label)
+      }
+    }
   }
   const selected: BrowserEntry[] = entries
     .map((entry, index) => ({ entry, index }))
@@ -935,7 +952,59 @@ const captureSnapshotInBrowser = (
       (!selected.some((entry) => Boolean(entry.selector)) && typeof performance !== "undefined" && performance.now() < 2_500)
     ),
   )
-  const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : [])]
+  // Text in plain divs and spans gets no line. Say how much visible text that leaves out, so a snapshot with no
+  // match for some text isn't read as the page not having it. A truncated or controls-only snapshot already says
+  // it isn't the whole page.
+  const textNote = (() => {
+    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
+    const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"])
+    const isInline = (element: Element): boolean => {
+      const display = styleOf(element).display
+      return display.startsWith("inline") || display === "contents"
+    }
+    const blocks = new Map<Element, string[]>()
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        if (node instanceof Element) {
+          if (skippedTags.has(node.localName) || coveringElements.has(node)) return NodeFilter.FILTER_REJECT
+          const style = styleOf(node)
+          if (
+            node.hasAttribute("hidden") ||
+            node.getAttribute("aria-hidden") === "true" ||
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.opacity === "0"
+          ) {
+            return NodeFilter.FILTER_REJECT
+          }
+          return NodeFilter.FILTER_SKIP
+        }
+        return NodeFilter.FILTER_ACCEPT
+      },
+    })
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent ?? ""
+      if (!/[\p{L}\p{N}]/u.test(text)) continue
+      let block = node.parentElement
+      while (block && block !== root && isInline(block)) block = block.parentElement
+      if (!block) continue
+      const parts = blocks.get(block) ?? []
+      parts.push(text)
+      blocks.set(block, parts)
+    }
+    let count = 0
+    for (const [block, parts] of blocks) {
+      const text = normalize(parts.join(" "))
+      if (!text || shownNames.has(text)) continue
+      // Visually hidden text (a 1px clipped screen reader label) isn't on screen.
+      const rect = block.getBoundingClientRect()
+      if (rect.width < 2 || rect.height < 2) continue
+      count++
+    }
+    if (count === 0) return undefined
+    return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`
+  })()
+  const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : []), ...(textNote ? [textNote] : [])]
   return {
     entries: selected,
     truncated: truncated || selected.length < entries.length,

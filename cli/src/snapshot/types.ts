@@ -127,7 +127,7 @@ export type SnapshotCaptureResult = {
   readonly needsSettle?: boolean
   /**
    * Plain sentences describing how the capture scoped itself, shown above the snapshot lines: how a `within` scope
-   * resolved, and what auto-scoping to `<main>` left outside it.
+   * resolved, what auto-scoping to `<main>` left outside it, and how much visible plain text no line shows.
    */
   readonly notes?: readonly string[]
 }
