@@ -582,3 +582,19 @@ async fn handoff_reattach_enforces_domain_allowlist() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_link_the_relay_closes_is_dropped_even_if_the_extension_never_answers() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let mut socket = pair_with_token(h.handle.port(), &h.paths, "profile-z").await;
+    send(&mut socket, json!({ "method": "ready" })).await;
+    eventually("the browser to connect", || relay.st().connected()).await;
+    let link = relay.st().links[0].clone();
+    // The socket is never read again, so the extension never answers the close.
+    link.close(4002, "Extension websocket did not answer liveness probe");
+    assert!(!link.connected(), "a closed link is not connected");
+    eventually("the link to leave", || relay.st().links.is_empty()).await;
+    assert_eq!(relay.extension_status()["connected"], false);
+    drop(socket);
+}

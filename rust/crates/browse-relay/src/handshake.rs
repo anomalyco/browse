@@ -298,8 +298,9 @@ impl Handshake {
             (link, replaced)
         };
         if let Some(replaced) = replaced {
-            replaced.close(4001, "Extension replaced");
+            // Its tabs go before its socket's loop wakes, so that loop can't race this into link_closed.
             relay.link_closed(&replaced, "Extension replaced");
+            replaced.close(4001, "Extension replaced");
         }
         relay.st().links.push(link.clone());
         rlog!(
@@ -352,6 +353,10 @@ where
             }
             _ = &mut stopped => {
                 let _ = out.send(close_frame(1001, "Relay closed"));
+                break;
+            }
+            _ = async { link.as_ref().expect("checked").closing.notified().await }, if link.is_some() => {
+                close_reason = "closed by the relay".into();
                 break;
             }
         };
