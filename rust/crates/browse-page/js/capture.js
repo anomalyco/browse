@@ -823,13 +823,14 @@ return ((rootOrSettings, locatorSettings, naming) => {
   let truncated = !1;
   const add = (entry) => {
     if (entry.depth > settings.depth)
-      return;
+      return !1;
     if (entries.length >= settings.maxCandidates) {
       truncated = !0;
-      return;
+      return !1;
     }
     entries.push(entry);
-  }, headerSelector = "input, textarea, select, button, [role='searchbox'], [role='combobox'], [role='button'], a[href][aria-label]", headerRoots = autoScopedMain && typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll("header, [role='banner']")).filter((h) => isVisible(h) && !root.contains?.(h)) : [], headerCandidateSet = new Set(headerRoots.flatMap((h) => querySelectorAllDeep(h, headerSelector).filter((el) => !el.closest?.("nav, [role='navigation']")))), collapsedNavigation = new Set, nonCollapsibleNavigation = new WeakSet;
+    return !0;
+  }, coveringElements = new Set, shownNames = new Set, headerSelector = "input, textarea, select, button, [role='searchbox'], [role='combobox'], [role='button'], a[href][aria-label]", headerRoots = autoScopedMain && typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll("header, [role='banner']")).filter((h) => isVisible(h) && !root.contains?.(h)) : [], headerCandidateSet = new Set(headerRoots.flatMap((h) => querySelectorAllDeep(h, headerSelector).filter((el) => !el.closest?.("nav, [role='navigation']")))), collapsedNavigation = new Set, nonCollapsibleNavigation = new WeakSet;
   let reservedLists = 0;
   const scopeNote = (() => {
     if (!autoScopedMain || window.top !== window)
@@ -952,6 +953,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
           if (controls.length > 0 && controls.every(isLinkElement) && (navigation.matches("nav, [role='navigation']") || controls.length >= 8 && !navigation.querySelector?.("h1, main, [role='main'], input, textarea, select"))) {
             collapsedNavigation.add(navigation);
             const parentKeys = structuralParentKeys(navigation), baseDepth = headingDepth(navigation), count = controls.length;
+            coveringElements.add(navigation);
             add({
               depth: baseDepth + parentKeys.length,
               baseDepth,
@@ -1022,7 +1024,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
         return;
       return document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) === element ? void 0 : label;
     })();
-    add({
+    if (add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
       ...isStructural ? { key: structuralKey(element) } : {},
@@ -1042,12 +1044,69 @@ return ((rootOrSettings, locatorSettings, naming) => {
         inActiveOverlay,
         structuralEssential: isStructural && role !== "iframe" && role !== "row" && role !== "listitem" && role !== "code" && (role !== "group" || Boolean(displayName)) && (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10)))
       })
-    });
+    }) && displayName) {
+      shownNames.add(displayName);
+      if (!isFrame && (!isStructural || role === "listitem" || role === "row"))
+        coveringElements.add(element);
+      for (const label of Array.from(element.labels ?? []))
+        coveringElements.add(label);
+      const rootNode = element.getRootNode();
+      for (const id of (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean)) {
+        const label = rootNode.getElementById?.(id) ?? document.getElementById(id);
+        if (label)
+          coveringElements.add(label);
+      }
+    }
   }
   const selected = entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry: { interactiveElement, frameElement, ...rest } }) => ({
     ...rest,
     ...interactiveElement ? { selector: cssPath(interactiveElement) } : frameElement ? { selector: frameSelector(frameElement), iframe: !0 } : {}
-  })), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), notes = [...rootNote ? [rootNote] : [], ...scopeNote ? [scopeNote] : []];
+  })), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
+    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
+      return;
+    const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {
+      const display = styleOf(element).display;
+      return display.startsWith("inline") || display === "contents";
+    }, blocks = new Map, walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        if (node instanceof Element) {
+          if (skippedTags.has(node.localName) || coveringElements.has(node))
+            return NodeFilter.FILTER_REJECT;
+          const style = styleOf(node);
+          if (node.hasAttribute("hidden") || node.getAttribute("aria-hidden") === "true" || style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+            return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    for (let node = walker.nextNode();node; node = walker.nextNode()) {
+      const text = node.textContent ?? "";
+      if (!/[\p{L}\p{N}]/u.test(text))
+        continue;
+      let block = node.parentElement;
+      while (block && block !== root && isInline(block))
+        block = block.parentElement;
+      if (!block)
+        continue;
+      const parts = blocks.get(block) ?? [];
+      parts.push(text);
+      blocks.set(block, parts);
+    }
+    let count = 0;
+    for (const [block, parts] of blocks) {
+      const text = normalize(parts.join(" "));
+      if (!text || shownNames.has(text))
+        continue;
+      const rect = block.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2)
+        continue;
+      count++;
+    }
+    if (count === 0)
+      return;
+    return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`;
+  })(), notes = [...rootNote ? [rootNote] : [], ...scopeNote ? [scopeNote] : [], ...textNote ? [textNote] : []];
   return {
     entries: selected,
     truncated: truncated || selected.length < entries.length,
