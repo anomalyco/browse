@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::protocol::{self, BROWSER_RELOADING, BROWSER_UNRESPONSIVE, NOT_CONNECTED};
+use crate::rlog;
 
 #[derive(Debug, Clone)]
 pub struct Timeouts {
@@ -99,6 +100,8 @@ pub struct Link {
     pings: AtomicUsize,
     probing: AtomicBool,
     pub pong: Notify,
+    /// Notified when the relay closes the link (`close`).
+    pub closing: Notify,
     pub human_input: Mutex<Option<bool>>,
     /// The Labs features the user turned on in this browser's options page (like "pdf").
     pub labs: Mutex<HashSet<String>>,
@@ -150,6 +153,7 @@ impl Link {
             pings: AtomicUsize::new(0),
             probing: AtomicBool::new(false),
             pong: Notify::new(),
+            closing: Notify::new(),
             human_input: Mutex::new(None),
             labs: Mutex::new(HashSet::new()),
             idle_ttl: Mutex::new(None),
@@ -222,8 +226,14 @@ impl Link {
         let _ = self.out.send(Message::Text(value.to_string().into()));
     }
 
+    /// The relay ends the link: it stops counting as connected now, and the socket's loop drops it without waiting
+    /// for the extension to answer the close (a frozen browser or a half-open connection never does).
     pub fn close(&self, code: u16, reason: &str) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            rlog!("extension.closing", browser = self.id.clone(), code = code, reason = reason);
+        }
         let _ = self.out.send(Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() })));
+        self.closing.notify_one();
     }
 
     /// The socket closed: every waiting command fails.

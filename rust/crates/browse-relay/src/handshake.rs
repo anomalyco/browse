@@ -354,6 +354,10 @@ where
                 let _ = out.send(close_frame(1001, "Relay closed"));
                 break;
             }
+            _ = async { link.as_ref().expect("checked").closing.notified().await }, if link.is_some() => {
+                close_reason = "closed by the relay".into();
+                break;
+            }
         };
         let Some(Ok(message)) = next else { break };
         match message {
