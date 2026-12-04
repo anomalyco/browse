@@ -298,8 +298,9 @@ impl Handshake {
             (link, replaced)
         };
         if let Some(replaced) = replaced {
-            replaced.close(4001, "Extension replaced");
+            // Its tabs go before its socket's loop wakes, so that loop can't race this into link_closed.
             relay.link_closed(&replaced, "Extension replaced");
+            replaced.close(4001, "Extension replaced");
         }
         relay.st().links.push(link.clone());
         rlog!(
