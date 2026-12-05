@@ -266,7 +266,10 @@ extension from your browser to finish.
   these with the `settings` tool when you ask them to.
 - **Labs** (under **labs** on the options page, each off until you turn it on): experimental features. **Save pages
   as PDF** gives agents the `pdf` tool and `page.pdf()` in `execute`. Restart your agent after turning one on so it
-  sees the new tool. Labs features only work in browsers that have the browse extension.
+  sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
+  computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
+  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
+  features only work in browsers that have the browse extension.
 
 ## Tools
 

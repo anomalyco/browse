@@ -734,7 +734,7 @@ fn retaking_the_state_lock_panics_instead_of_deadlocking() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     })
     .unwrap();
     let held = relay.st();
@@ -756,7 +756,7 @@ fn the_state_lock_can_be_taken_again_once_released() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     };
     let one = crate::relay::Relay::new(config(paths.clone())).unwrap();
     let two = crate::relay::Relay::new(config(paths.clone())).unwrap();
@@ -784,7 +784,7 @@ fn an_address_never_replaces_a_known_browser_name() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     })
     .unwrap();
     let mut st = relay.st();
@@ -968,7 +968,7 @@ fn a_persist_queued_after_the_final_one_does_nothing() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     })
     .unwrap();
     relay.persist_now();
@@ -2090,7 +2090,7 @@ async fn only_a_local_unnamed_chrome_hello_is_looked_up() {
             build_id: String::new(),
             auto_update: None,
             firefox: None,
-            installed: Some(installed),
+            installed: Some(installed), profile_names: None,
         })
         .unwrap()
     };

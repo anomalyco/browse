@@ -260,8 +260,9 @@ impl Handshake {
     }
 
     /// `computer`: the name of the computer the browser runs on, and whether it is only its address. `brand`: what the
-    /// relay makes of the browser the hello names (`local_brand`).
-    fn accept(&self, hello: &Value, key: String, computer: (String, bool), brand: Brand) -> Arc<Link> {
+    /// relay makes of the browser the hello names (`local_brand`). `profile`: the name of its profile on this computer,
+    /// when the user turned on the Labs feature (`local_profile`).
+    fn accept(&self, hello: &Value, key: String, computer: (String, bool), brand: Brand, profile: Option<String>) -> Arc<Link> {
         let relay = &self.relay;
         let params = &hello["params"];
         let local = crate::origins::is_local_peer(&self.peer);
@@ -269,7 +270,11 @@ impl Handshake {
         let said = str_field(params, "browser").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("Browser");
         let previous = relay.st().known.get(&key).map(|known| known.name.clone());
         let browser = browser_label(&brand, said, previous.as_deref(), &computer.0);
-        let (name, fallback) = if named.is_empty() { (format!("{browser} on {}", computer.0), computer.1) } else { (named, false) };
+        let (name, fallback) = match (named.is_empty(), profile) {
+            (false, _) => (named, false),
+            (true, Some(profile)) => (profile_label(browser, &profile), false),
+            (true, None) => (format!("{browser} on {}", computer.0), computer.1),
+        };
         let capabilities: HashSet<String> = params["capabilities"]
             .as_array()
             .map(|list| list.iter().filter_map(Value::as_str).filter(|c| c.len() <= 64).map(str::to_string).collect())
@@ -384,7 +389,8 @@ where
                             None => (peer.ip().to_string(), true),
                         };
                         let brand = local_brand(&relay, &peer, &hello).await;
-                        link = Some(handshake.accept(&hello, key, computer, brand));
+                        let profile = local_profile(&relay, &peer, &hello).await;
+                        link = Some(handshake.accept(&hello, key, computer, brand, profile));
                     }
                     Err(Closing(code, reason)) => {
                         let _ = out.send(close_frame(code, &reason));
@@ -488,6 +494,41 @@ pub(crate) fn helium_among(installed: &[String]) -> Brand {
     if installed.iter().all(|name| name == "Helium" || OWN_BRAND.contains(&name.as_str())) { Brand::Is("Helium".into()) } else { Brand::Unsure }
 }
 
+/// The Labs feature that names a local browser after its profile; the extension says in its hello that it's on.
+pub(crate) const PROFILE_NAMES_LAB: &str = "profileNames";
+
+/// For a browser on this computer with no name of its own, and the Labs feature on: the name of its profile ("Work"),
+/// found by the browse key the hello carries. None when it can't be found in time, and the usual name applies.
+pub(crate) async fn local_profile(relay: &Relay, peer: &SocketAddr, hello: &Value) -> Option<String> {
+    let params = &hello["params"];
+    let named = str_field(params, "name").is_some_and(|name| !name.trim().is_empty());
+    let on = params["labs"][PROFILE_NAMES_LAB].as_str() == Some("on");
+    if named || !on || !crate::origins::is_local_peer(peer) {
+        return None;
+    }
+    let key = str_field(params, "profileId")?.to_string();
+    let lookup = relay.profile_names.clone()?;
+    match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::task::spawn_blocking(move || lookup(&key))).await {
+        Ok(Ok(Some(profile))) => {
+            let profile: String = profile.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(40).collect();
+            (!profile.is_empty()).then_some(profile)
+        }
+        Ok(Ok(None)) => {
+            rlog!("extension.profile_not_found");
+            None
+        }
+        _ => {
+            rlog!("extension.profile_lookup_failed");
+            None
+        }
+    }
+}
+
+/// "Chrome – Work": a local browser named after its profile.
+pub(crate) fn profile_label(browser: &str, profile: &str) -> String {
+    format!("{browser} – {profile}")
+}
+
 /// The browser half of "<browser> on <computer>": `previous` is the name this browser's key already has.
 pub(crate) fn browser_label<'a>(brand: &'a Brand, hello: &'a str, previous: Option<&str>, computer: &str) -> &'a str {
     match brand {
@@ -500,4 +541,45 @@ pub(crate) fn browser_label<'a>(brand: &'a Brand, hello: &'a str, previous: Opti
 
 fn close_frame(code: u16, reason: &str) -> Message {
     Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_profile, profile_label};
+    use crate::paths::Paths;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn only_a_local_unnamed_hello_with_the_lab_on_is_named_after_its_profile() {
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-profile-{}", browse_core::rand::random_hex(6))));
+        let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
+            paths: paths.clone(),
+            configured_port: 0,
+            port: 0,
+            host: "127.0.0.1".into(),
+            version: "0".into(),
+            build_id: String::new(),
+            auto_update: None,
+            firefox: None,
+            installed: None,
+            profile_names: Some(Arc::new(|key: &str| (key == "key-work").then(|| " Work\n".to_string()))),
+        })
+        .unwrap();
+        let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let remote: std::net::SocketAddr = "192.0.2.1:1".parse().unwrap();
+        let hello = |extra: Value| {
+            let mut params = json!({ "browser": "Chrome", "profileId": "key-work", "labs": { "profileNames": "on" } });
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({ "method": "hello", "params": params })
+        };
+        assert_eq!(local_profile(&relay, &local, &hello(json!({}))).await.as_deref(), Some("Work"));
+        assert_eq!(local_profile(&relay, &local, &hello(json!({ "labs": {} }))).await, None, "the lab is off");
+        assert_eq!(local_profile(&relay, &local, &hello(json!({ "name": "Mine" }))).await, None, "its own name");
+        assert_eq!(local_profile(&relay, &remote, &hello(json!({}))).await, None, "another computer");
+        assert_eq!(local_profile(&relay, &local, &hello(json!({ "profileId": "other" }))).await, None, "not found");
+        assert_eq!(profile_label("Chrome", "Work"), "Chrome – Work");
+        assert_eq!(relay.st().identify(&paths, "k", &profile_label("Chrome", "Work"), false).0, "chrome-work");
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
 }

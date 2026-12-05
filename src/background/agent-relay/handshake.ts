@@ -10,6 +10,8 @@ import {
 } from "../../agent-relay/protocol"
 import {
   BROWSER_NAME_KEY,
+  LABS_PROFILE_NAMES_KEY,
+  labToggle,
   RELAY_ADDRESS_KEY,
   relayAddress,
   type AgentRelayStatus,
@@ -220,6 +222,7 @@ export function createRelayHandshake(
     if (!stored) await chrome.storage.local.set({ [PROFILE_KEY]: profile })
     const using = await credential()
     const name = await browserName()
+    const profileNames = labToggle((await chrome.storage.local.get(LABS_PROFILE_NAMES_KEY))[LABS_PROFILE_NAMES_KEY])
     const ecdh = using?.kind === "code" ? await ecdhKeyPair() : undefined
     if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     if (using === undefined) return current.close(1000, "Not paired")
@@ -259,6 +262,8 @@ export function createRelayHandshake(
           // and the computer ("Chrome on MacBook").
           browser: browserBrand(),
           ...(name ? { name } : {}),
+          // Labs: with no name set, a relay on this computer names the browser after its profile ("Chrome – Work").
+          ...(profileNames === "on" ? { labs: { profileNames } } : {}),
           pairing: { nonce, mode, ...(ecdh ? { ecdh: ecdh.publicKey } : {}) },
         },
       }),
@@ -419,11 +424,11 @@ export function createRelayHandshake(
   }
 
   const onPairingStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
-    if (area !== "local" || !(PAIRING_KEY in changes || RELAY_ADDRESS_KEY in changes || BROWSER_NAME_KEY in changes))
-      return
+    const renamed = BROWSER_NAME_KEY in changes || LABS_PROFILE_NAMES_KEY in changes
+    if (area !== "local" || !(PAIRING_KEY in changes || RELAY_ADDRESS_KEY in changes || renamed)) return
     if (
       !(RELAY_ADDRESS_KEY in changes) &&
-      !(BROWSER_NAME_KEY in changes) &&
+      !renamed &&
       clearingCode &&
       changes[PAIRING_KEY]?.newValue === undefined
     ) {
