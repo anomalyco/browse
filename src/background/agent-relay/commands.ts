@@ -55,6 +55,34 @@ async function waitUntilLoaded(tabId: number, log: AgentRelayLog, deadline: numb
   log.add("tabs.create.loadingTimeout", { tabId })
 }
 
+/** Pages whose address the relay may see: another extension's page or the browser's own stay as it last knew them. */
+const REPORTED_PROTOCOLS = new Set(["http:", "https:", "file:", "about:"])
+function reportedPage(tab: chrome.tabs.Tab): { url: string; title: string } | undefined {
+  if (!tab.url) return undefined
+  let protocol: string
+  try {
+    protocol = new URL(tab.url).protocol
+  } catch {
+    return undefined
+  }
+  return REPORTED_PROTOCOLS.has(protocol) ? { url: tab.url, title: tab.title ?? "" } : undefined
+}
+
+/** The url and title of each of `tabIds` the relay may see, by tab id; a tab that's gone is left out. */
+async function pagesOf(tabIds: readonly number[]): Promise<Record<string, { url: string; title: string }>> {
+  const tabs = await Promise.all(
+    tabIds.map((tabId) => withTimeout(chrome.tabs.get(tabId), TAB_PAGE_MS).catch(() => undefined)),
+  )
+  const pages: Record<string, { url: string; title: string }> = {}
+  for (const tab of tabs) {
+    if (!tab || tab === TIMED_OUT || tab.id === undefined) continue
+    const page = reportedPage(tab)
+    if (page) pages[tab.id] = page
+  }
+  return pages
+}
+const TAB_PAGE_MS = 1_500
+
 export function createRelayCommands(
   ctx: RelayContext,
   ops: {
@@ -196,6 +224,18 @@ export function createRelayCommands(
         return {
           windows: await AgentWindow.windowsOf(
             Array.isArray(params?.tabIds) ? params.tabIds.filter((id): id is number => typeof id === "number") : [],
+          ),
+        }
+      case "tabs.pages":
+        // Where the relay's tabs are, for those it can't ask through the debugger (detached while a password
+        // manager's prompt is open during a handoff). Only tabs it drives or waits on: nothing about other browsing.
+        return {
+          pages: await pagesOf(
+            Array.isArray(params?.tabIds)
+              ? params.tabIds.filter(
+                  (id): id is number => typeof id === "number" && (ctx.relayTabs.has(id) || ctx.pageStatuses.has(id)),
+                )
+              : [],
           ),
         }
       case "tabs.remove":

@@ -199,13 +199,13 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         _ => json!({ "tabId": tab, "windowId": 500 + tab, "rule": "last-focused" }),
                     }
                 }
-                "tabs.windows" => {
-                    let windows: serde_json::Map<String, Value> = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|tab| (tab.to_string(), json!(500 + tab))).collect();
-                    json!({ "windows": windows })
+                "tabs.windows" | "tabs.pages" => {
+                    let tabs = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64);
+                    let windows: serde_json::Map<String, Value> = tabs.clone().map(|tab| (tab.to_string(), json!(500 + tab))).collect();
+                    let pages: serde_json::Map<String, Value> = tabs.map(|tab| (tab.to_string(), json!({ "url": format!("https://example.com/now/{tab}"), "title": "Now" }))).collect();
+                    json!({ "windows": windows, "pages": pages })
                 }
-                "debugger.attach" => {
-                    json!({})
-                }
+                "debugger.attach" => json!({}),
                 "settings.get" | "settings.set" => {
                     let mut settings = settings.lock().unwrap();
                     if let Some(values) = params["values"].as_object() {

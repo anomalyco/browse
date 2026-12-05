@@ -20,6 +20,8 @@ pub const CAPABILITY_TAB_RELEASE: &str = "tab-release";
 /// The extension places a new tab by `newWindow`, `beside` and `follow`, and answers `tabs.windows`.
 pub const CAPABILITY_TAB_WINDOWS: &str = "tab-windows";
 pub const CAPABILITY_KEEP_OPEN: &str = "keep-open";
+/// The extension answers `tabs.pages`: the url and title of tabs whose debugger is detached.
+pub const CAPABILITY_TAB_PAGES: &str = "tab-pages";
 pub const PAIRING_SCHEME: &str = "opencode-browser-pairing-v3";
 
 /// The extension version that started handling keep-open without announcing it: 0.1.2 through 0.1.5 handle

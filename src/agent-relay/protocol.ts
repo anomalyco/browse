@@ -14,6 +14,8 @@ export const extensionCapabilityTabRelease = "tab-release"
 export const extensionCapabilityTabWindows = "tab-windows"
 /** The extension can hold a tab past its own idle cleanup (`tabs.keepOpen`, `keepOpen` on `tabs.create`). */
 export const extensionCapabilityKeepOpen = "keep-open"
+/** The extension answers `tabs.pages`: the url and title of tabs whose debugger is detached. */
+export const extensionCapabilityTabPages = "tab-pages"
 
 export const unpackedExtensionId = "afeafocngkodbmaipcngoamamfmekgfo"
 export const unpackedReloadAdvice = "Reload browse on your browser's extensions page (↻)."
@@ -62,6 +64,7 @@ const commandMethods = [
   "tabs.remove",
   "tabs.keepOpen",
   "tabs.windows",
+  "tabs.pages",
   "tabs.group",
   "tabs.ungroup",
   "action.setAttached",

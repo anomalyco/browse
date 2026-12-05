@@ -507,6 +507,35 @@ async fn target_closed_during_handoff_stays_detached_until_user_continues() {
     assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.detached_during_handoff));
 }
 
+/// Issue #502: while the debugger stays detached for a handoff, the tab list still follows the page (from the
+/// browser's tab list, which the fake extension answers with https://example.com/now/<tab>) without reattaching.
+#[tokio::test]
+async fn tabs_list_follows_a_tab_detached_during_handoff() {
+    let answers = TargetUrls::default();
+    let capabilities = ["tab-release", "tab-windows", "keep-open", "tab-pages"];
+    let (h, seen, events) = connected_with_urls_and_capabilities("profile-handoff-list", 540, answers.clone(), &capabilities).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let handoff_relay = relay.clone();
+    let _handoff = tokio::spawn(async move { handoff_relay.run_handoff(tab, "Sign in", Duration::from_secs(30)).await });
+    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
+    eventually("tab to record deferred reattach", || {
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+    })
+    .await;
+    let attaches_before = seen.commands("debugger.attach").len();
+    // Detached, the tab can't answer through CDP.
+    answers.lock().unwrap().queued.insert(tab, VecDeque::from(["!error".to_string()]));
+
+    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "list" })).await).unwrap());
+    let entry = listed["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == tab).cloned().unwrap();
+    assert_eq!(entry["url"], format!("https://example.com/now/{tab}"), "{listed}");
+    assert_eq!(entry["title"], "Now", "{listed}");
+    assert_eq!(seen.commands("tabs.pages").len(), 1);
+    assert_eq!(seen.commands("debugger.attach").len(), attaches_before, "must not reattach during handoff");
+}
+
 /// If another extension's UI is still dismissing when the user clicks Continue, run_handoff returns promptly,
 /// marks the tab blocked, and retries reattach in the background until it clears.
 #[tokio::test]
