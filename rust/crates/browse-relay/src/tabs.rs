@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 use crate::domain;
 use crate::observe::{rules, url_allowed};
 use crate::link::{Link, RpcError};
-use crate::protocol::{CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS};
+use crate::protocol::{CAPABILITY_TAB_PAGES, CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS};
 
 /// Why newWindow and windowOf don't work in a directly driven browser.
 const DIRECT_WINDOWS: &str = "newWindow and windowOf work in browsers browse reaches through its extension, not in a directly driven one (Firefox); open the tab without them.";
@@ -373,12 +373,37 @@ impl Relay {
     /// The browser window each of `tabs` is in now, from extensions that can say (CAPABILITY_TAB_WINDOWS), by relay
     /// tab id. A browser that doesn't answer in time leaves its tabs out.
     pub async fn tab_windows(&self, tabs: &[i64]) -> HashMap<i64, i64> {
+        self.ask_tabs(tabs, CAPABILITY_TAB_WINDOWS, "tabs.windows", "windows")
+            .await
+            .into_iter()
+            .filter_map(|(tab, window)| window.as_i64().map(|window| (tab, window)))
+            .collect()
+    }
+
+    /// The url and title Chrome's tab list shows for each of `tabs`, from extensions that can say
+    /// (CAPABILITY_TAB_PAGES), by relay tab id: for a tab whose debugger is detached (a password manager's prompt
+    /// during a handoff), where CDP can't answer. A tab on a page the extension doesn't report is left out.
+    pub async fn tab_pages(&self, tabs: &[i64]) -> HashMap<i64, (String, String)> {
+        self.ask_tabs(tabs, CAPABILITY_TAB_PAGES, "tabs.pages", "pages")
+            .await
+            .into_iter()
+            .filter_map(|(tab, page)| {
+                let url = page.get("url").and_then(Value::as_str).filter(|url| !url.is_empty())?;
+                Some((tab, (url.to_string(), page.get("title").and_then(Value::as_str).unwrap_or_default().to_string())))
+            })
+            .collect()
+    }
+
+    /// Asks each browser that supports `capability` about its tabs among `tabs` with `method`, and returns each tab's
+    /// entry in the answer's `field` (keyed by the browser's own tab id). A browser that doesn't answer in time leaves
+    /// its tabs out.
+    async fn ask_tabs(&self, tabs: &[i64], capability: &str, method: &'static str, field: &'static str) -> Vec<(i64, Value)> {
         let mut by_link: HashMap<String, LinkTabs> = HashMap::new();
         {
             let st = self.st();
             for &tab in tabs {
                 if let Some((link, local)) = st.browser_tab(tab)
-                    && link.supports(CAPABILITY_TAB_WINDOWS)
+                    && link.supports(capability)
                 {
                     by_link.entry(link.key.clone()).or_insert_with(|| (link.clone(), Vec::new())).1.push((tab, local));
                 }
@@ -386,13 +411,13 @@ impl Relay {
         }
         let asks = by_link.into_values().map(|(link, tabs)| async move {
             let locals: Vec<i64> = tabs.iter().map(|(_, local)| *local).collect();
-            let answer = tokio::time::timeout(Duration::from_secs(2), link.call("tabs.windows", json!({ "tabIds": locals }), None)).await;
-            let windows = match answer {
-                Ok(Ok(answer)) => answer.get("windows").cloned().unwrap_or_default(),
+            let answer = tokio::time::timeout(Duration::from_secs(2), link.call(method, json!({ "tabIds": locals }), None)).await;
+            let found = match answer {
+                Ok(Ok(answer)) => answer.get(field).cloned().unwrap_or_default(),
                 _ => Value::Null,
             };
             tabs.into_iter()
-                .filter_map(|(tab, local)| windows.get(local.to_string()).and_then(Value::as_i64).map(|window| (tab, window)))
+                .filter_map(|(tab, local)| found.get(local.to_string()).cloned().map(|value| (tab, value)))
                 .collect::<Vec<_>>()
         });
         futures_util::future::join_all(asks).await.into_iter().flatten().collect()

@@ -142,10 +142,13 @@ async fn refresh_titles(relay: &Arc<Relay>) {
     crate::drivers::refresh_direct_titles(relay).await;
     let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.is_direct()).map(|t| t.id).collect();
     let lookups = tabs.into_iter().map(|tab| async move { (tab, relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await) });
+    let mut unanswered = Vec::new();
     for (tab, result) in futures_util::future::join_all(lookups).await {
-        if let Ok(result) = result
-            && let Some(entry) = relay.st().tabs.get_mut(&tab)
-        {
+        let Ok(result) = result else {
+            unanswered.push(tab);
+            continue;
+        };
+        if let Some(entry) = relay.st().tabs.get_mut(&tab) {
             // A tab on another extension's page reports no url; keep the one browse last knew.
             if let Some(url) = result["targetInfo"]["url"].as_str().filter(|url| !url.is_empty()) {
                 entry.url = url.to_string();
@@ -153,6 +156,17 @@ async fn refresh_titles(relay: &Arc<Relay>) {
             if let Some(title) = result["targetInfo"]["title"].as_str() {
                 entry.title = title.to_string();
             }
+        }
+    }
+    // A tab whose debugger is detached (a password manager's prompt during a handoff) can't answer through CDP and
+    // sends no navigation events; the browser's tab list still knows where it is, without attaching again.
+    if unanswered.is_empty() {
+        return;
+    }
+    for (tab, (url, title)) in relay.tab_pages(&unanswered).await {
+        if let Some(entry) = relay.st().tabs.get_mut(&tab) {
+            entry.url = url;
+            entry.title = title;
         }
     }
 }
