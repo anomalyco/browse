@@ -23,6 +23,7 @@ import {
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
   LABS_PDF_KEY,
+  LABS_PROFILE_NAMES_KEY,
   MUTE_TABS_KEY,
   agentGroupCollapse,
   agentGrouping,
@@ -60,6 +61,7 @@ function Settings() {
   const [human, setHuman] = createStored(HUMAN_INPUT_KEY, humanInput)
   const [notifications, setNotifications] = createStored(HANDOFF_NOTIFICATIONS_KEY, handoffNotifications)
   const [labsPdf, setLabsPdf] = createStored(LABS_PDF_KEY, labToggle)
+  const [labsProfileNames, setLabsProfileNames] = createStored(LABS_PROFILE_NAMES_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -233,6 +235,18 @@ function Settings() {
         >
           <Switch hideLabel checked={labsPdf() === "on"} onChange={(on) => setLabsPdf(on ? "on" : "off")}>
             Save pages as PDF
+          </Switch>
+        </Row>
+        <Row
+          label="Name this browser after its profile"
+          description="Experimental. When “Name for agents” is empty and the relay runs on this computer, agents see this browser by its profile, like Chrome – Work, instead of Chrome on your computer. Its id changes once."
+        >
+          <Switch
+            hideLabel
+            checked={labsProfileNames() === "on"}
+            onChange={(on) => setLabsProfileNames(on ? "on" : "off")}
+          >
+            Name this browser after its profile
           </Switch>
         </Row>
       </Section>

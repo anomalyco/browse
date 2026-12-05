@@ -133,6 +133,69 @@ pub fn with_extension() -> Vec<String> {
     names
 }
 
+/// The name of the profile, in a browser here, whose browse extension holds `key` (the `profileId` it sends the relay),
+/// as the browser shows it: "Work", or the account's name for a profile still called "Person 1". The extension keeps
+/// the key in its own storage, which Chromium writes to `<profile>/Local Extension Settings/<extension id>/`. The store
+/// extension's storage is searched first, then that of extensions loaded unpacked.
+pub fn profile_name(key: &str) -> Option<String> {
+    profile_name_in(&browsers().into_iter().map(|b| b.user_data).collect::<Vec<_>>(), &store_id(), key)
+}
+
+fn profile_name_in(roots: &[PathBuf], store: &str, key: &str) -> Option<String> {
+    // A random id: anything short or odd could match by chance.
+    if key.len() < 16 || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let profiles: Vec<(PathBuf, Value)> = roots
+        .iter()
+        .filter_map(|root| Some((root, read_json(&root.join("Local State"))?)))
+        .flat_map(|(root, state)| match state.pointer("/profile/info_cache").and_then(Value::as_object) {
+            Some(cache) => cache.iter().map(|(dir, info)| (root.join(dir), info.clone())).collect(),
+            None => Vec::new(),
+        })
+        .collect();
+    let holds = |profile: &Path, extension: &str| storage_holds(&profile.join("Local Extension Settings").join(extension), key.as_bytes());
+    let (_, info) = profiles
+        .iter()
+        .find(|(profile, _)| holds(profile, store))
+        .or_else(|| profiles.iter().find(|(profile, _)| unpacked_extensions(profile).iter().any(|id| holds(profile, id))))?;
+    shown_name(info)
+}
+
+/// The ids of the extensions loaded unpacked in a profile.
+fn unpacked_extensions(profile: &Path) -> Vec<String> {
+    const UNPACKED: u64 = 4;
+    let mut ids: Vec<String> = ["Secure Preferences", "Preferences"]
+        .iter()
+        .filter_map(|file| read_json(&profile.join(file)))
+        .filter_map(|prefs| prefs.pointer("/extensions/settings").and_then(Value::as_object).cloned())
+        .flat_map(|settings| settings.into_iter().filter(|(_, s)| s.get("location").and_then(Value::as_u64) == Some(UNPACKED)).map(|(id, _)| id))
+        .filter(|id| id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Whether an extension's storage folder (LevelDB) has `needle` in one of its files.
+fn storage_holds(folder: &Path, needle: &[u8]) -> bool {
+    const MAX_FILE: u64 = 8 << 20;
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        let data = matches!(path.extension().and_then(|e| e.to_str()), Some("log" | "ldb"));
+        data && entry.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
+            && std::fs::read(&path).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+    })
+}
+
+/// A profile's name as the browser shows it: its own, or the account's name while it still has a default one.
+fn shown_name(info: &Value) -> Option<String> {
+    let text = |key: &str| info.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let default = info.get("is_using_default_name").and_then(Value::as_bool) == Some(true);
+    default.then(|| text("gaia_name").or_else(|| text("gaia_given_name"))).flatten().or_else(|| text("name")).map(str::to_string)
+}
+
 pub use browse_core::sys::on_path;
 
 fn spawn(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> bool {
@@ -173,5 +236,49 @@ pub fn open_default(url: &str) -> bool {
         Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).status().is_ok_and(|s| s.success())
     } else {
         Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STORE: &str = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
+    const UNPACKED: &str = "abcdefghijklmnopabcdefghijklmnop";
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_profile_is_found_by_the_key_its_extension_stores() {
+        let root = std::env::temp_dir().join(format!("browse-profile-name-{}", browse_core::rand::random_hex(6)));
+        let state = serde_json::json!({ "profile": { "info_cache": {
+            "Default": { "name": "Person 1", "is_using_default_name": true, "gaia_name": "Ada Lovelace" },
+            "Profile 1": { "name": "Work", "is_using_default_name": false, "gaia_name": "Ada Lovelace" },
+            "Profile 2": { "name": "Client", "is_using_default_name": false },
+            "Profile 3": { "name": "Person 3", "is_using_default_name": true },
+        } } });
+        write(&root.join("Local State"), state.to_string().as_bytes());
+        let storage = |profile: &str, extension: &str| root.join(profile).join("Local Extension Settings").join(extension).join("000003.log");
+        let record = |id: &str| format!("\u{1}agentRelayProfile{{\"id\":\"{id}\"}}").into_bytes();
+        write(&storage("Default", STORE), &record("11111111-1111-4111-8111-111111111111"));
+        write(&storage("Profile 1", STORE), &record("22222222-2222-4222-8222-222222222222"));
+        write(&storage("Profile 3", STORE), &record("44444444-4444-4444-8444-444444444444"));
+        // An unpacked build: found only through the profile's list of unpacked extensions.
+        write(&storage("Profile 2", UNPACKED), &record("33333333-3333-4333-8333-333333333333"));
+        let prefs = serde_json::json!({ "extensions": { "settings": { UNPACKED: { "location": 4 } } } });
+        write(&root.join("Profile 2").join("Preferences"), prefs.to_string().as_bytes());
+
+        let roots = [root.join("missing"), root.clone()];
+        let name = |key: &str| profile_name_in(&roots, STORE, key);
+        assert_eq!(name("22222222-2222-4222-8222-222222222222").as_deref(), Some("Work"));
+        assert_eq!(name("11111111-1111-4111-8111-111111111111").as_deref(), Some("Ada Lovelace"), "a default name shows the account's");
+        assert_eq!(name("44444444-4444-4444-8444-444444444444").as_deref(), Some("Person 3"), "no account");
+        assert_eq!(name("33333333-3333-4333-8333-333333333333").as_deref(), Some("Client"));
+        assert_eq!(name("55555555-5555-4555-8555-555555555555"), None);
+        assert_eq!(name("1111"), None, "too short to be a key");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

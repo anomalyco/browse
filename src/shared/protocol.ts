@@ -246,6 +246,8 @@ export const handoffNotifications = (value: unknown): HandoffNotifications => (v
 
 /** browse Labs: experimental features, each "off" unless the user turns it on. pdf: agents can save pages as PDF. */
 export const LABS_PDF_KEY = "labsPdf"
+/** browse Labs: name this browser after its profile ("Chrome – Work") when no name is set. Sent in the hello. */
+export const LABS_PROFILE_NAMES_KEY = "labsProfileNames"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 

@@ -45,6 +45,7 @@ pub fn run() -> anyhow::Result<i32> {
         build_id: BUILD_ID.into(),
         auto_update: Some(Arc::new(update::status_json)),
         installed: Some(Arc::new(browsers::with_extension)),
+        profile_names: Some(Arc::new(browsers::profile_name)),
         ..ServeOptions::default()
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;

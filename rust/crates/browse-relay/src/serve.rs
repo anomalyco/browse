@@ -54,6 +54,8 @@ pub struct ServeOptions {
     /// The Chrome-family browsers here with browse enabled, to name a local browser that says it is Chrome (Helium
     /// does, on purpose). None: the extension's word is kept.
     pub installed: Option<crate::relay::InstalledBrowsers>,
+    /// Names a local browser after its profile when the user turned on the Labs feature. None: never.
+    pub profile_names: Option<crate::relay::ProfileNames>,
 }
 
 fn default_firefox() -> Option<crate::firefox::Discovery> {
@@ -72,6 +74,7 @@ impl Default for ServeOptions {
             port_candidates: None,
             firefox: default_firefox(),
             installed: None,
+            profile_names: None,
         }
     }
 }
@@ -188,6 +191,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
         auto_update: options.auto_update.clone(),
         firefox: options.firefox.clone(),
         installed: options.installed.clone(),
+        profile_names: options.profile_names.clone(),
     })?;
     *relay.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = tools;
     let state = RelayState { port: addr.port(), configured_port: configured, pid: std::process::id(), instance_id: relay.instance_id.clone(), started_at: relay.started_at.clone() };
