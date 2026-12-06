@@ -31,6 +31,7 @@ const TIME_KEYS: &[&str] = &[
     "coalescedFrameCount",
     "droppedFrameCount",
     "achievedSourceFrameRate",
+    "averageFrameRate",
 ];
 /// Keys whose values are byte counts of generated files.
 const BYTE_KEYS: &[&str] = &["bytes"];
