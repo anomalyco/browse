@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{connected, eventually, fake_extension, harness, http, pair_with_token, text, tool};
 use crate::browser::BrowserRef;
+use crate::drivers::DirectPlacement;
 use crate::relay::{DIRECT_TAB_BASE, Relay};
 
 struct FakeCapture;
@@ -191,7 +192,12 @@ pub(super) struct FakeBrowser {
     info: DriverInfo,
     events: broadcast::Sender<BrowserEvent>,
     tabs: Mutex<HashMap<String, Arc<FakeTab>>>,
+    /// Each tab's browser window (`w0` the default one, `w1`... made by `newWindow`).
+    windows: Mutex<HashMap<String, String>>,
     next: AtomicU64,
+    next_window: AtomicU64,
+    /// Whether this driver places windows (`open_placed`, `target_windows`); off simulates one that can't.
+    placement: AtomicBool,
     opened: Mutex<Vec<String>>,
     closed: Mutex<Vec<String>>,
     shutdowns: AtomicUsize,
@@ -205,7 +211,10 @@ impl FakeBrowser {
             info: DriverInfo { id: "bidi+ws".into(), name: "WebDriver BiDi".into(), protocol: "webdriver-bidi".into(), transport: "ws".into(), browser: "firefox 159.0".into() },
             events: broadcast::channel(256).0,
             tabs: Mutex::default(),
+            windows: Mutex::default(),
             next: AtomicU64::new(1),
+            next_window: AtomicU64::new(1),
+            placement: AtomicBool::new(true),
             opened: Mutex::default(),
             closed: Mutex::default(),
             shutdowns: AtomicUsize::new(0),
@@ -214,14 +223,33 @@ impl FakeBrowser {
         })
     }
 
-    fn add(&self) -> String {
+    /// A driver without window placement: `open_placed` says Unsupported and `target_windows` says nothing.
+    pub(super) fn without_windows() -> Arc<Self> {
+        let fake = Self::new();
+        fake.placement.store(false, Ordering::SeqCst);
+        fake
+    }
+
+    /// A tab in `window` (the browser's default window when None).
+    fn add_in(&self, window: Option<&str>) -> String {
         let target = format!("ctx-{}", self.next.fetch_add(1, Ordering::SeqCst));
         self.tabs.lock().unwrap().insert(target.clone(), FakeTab::new(target.clone()));
+        let window = window.unwrap_or("w0").to_string();
+        self.windows.lock().unwrap().insert(target.clone(), window);
         target
+    }
+
+    fn add(&self) -> String {
+        self.add_in(None)
     }
 
     fn tab(&self, target: &str) -> Arc<FakeTab> {
         self.tabs.lock().unwrap()[target].clone()
+    }
+
+    /// The browser window `target` is in.
+    fn window_of(&self, target: &str) -> String {
+        self.windows.lock().unwrap()[target].clone()
     }
 
     fn opened(&self) -> Vec<String> {
@@ -232,9 +260,10 @@ impl FakeBrowser {
         self.closed.lock().unwrap().clone()
     }
 
-    /// A page in `opener` opens a popup (window.open, target=_blank).
+    /// A page in `opener` opens a popup (window.open, target=_blank), in the opener's window.
     fn popup(&self, opener: &str) -> String {
-        let target = self.add();
+        let window = self.window_of(opener);
+        let target = self.add_in(Some(&window));
         let _ = self.events.send(BrowserEvent::TabOpened { target: TargetId::from(target.as_str()), opener: Some(TargetId::from(opener)), url: String::new() });
         target
     }
@@ -253,12 +282,48 @@ impl BrowserDriver for FakeBrowser {
         self.opened.lock().unwrap().push(target.clone());
         Ok(TargetId::from(target))
     }
+    async fn open_placed(&self, url: Option<&str>, opts: &TabOptions, placement: &browse_core::WindowPlacement) -> DriverResult<TargetId> {
+        if !self.placement.load(Ordering::SeqCst) {
+            return match placement {
+                browse_core::WindowPlacement::Default => self.open(url, opts).await,
+                _ => Err(DriverError::Unsupported("window placement")),
+            };
+        }
+        let target = match placement {
+            browse_core::WindowPlacement::Default => self.add(),
+            browse_core::WindowPlacement::NewWindow => {
+                let window = format!("w{}", self.next_window.fetch_add(1, Ordering::SeqCst));
+                self.add_in(Some(&window))
+            }
+            browse_core::WindowPlacement::Beside(reference) => {
+                let Some(window) = self.windows.lock().unwrap().get(reference.as_str()).cloned() else {
+                    return Err(DriverError::Stale);
+                };
+                self.add_in(Some(&window))
+            }
+        };
+        self.opened.lock().unwrap().push(target.clone());
+        Ok(TargetId::from(target))
+    }
+    async fn target_windows(&self, targets: &[TargetId]) -> DriverResult<HashMap<TargetId, String>> {
+        if !self.placement.load(Ordering::SeqCst) {
+            return Ok(HashMap::new());
+        }
+        let tabs = self.tabs.lock().unwrap();
+        let windows = self.windows.lock().unwrap();
+        Ok(windows
+            .iter()
+            .filter(|(target, _)| tabs.contains_key(target.as_str()) && (targets.is_empty() || targets.iter().any(|wanted| wanted.as_str() == target.as_str())))
+            .map(|(target, window)| (TargetId::from(target.as_str()), window.clone()))
+            .collect())
+    }
     async fn close(&self, target: &TargetId) -> DriverResult<()> {
         if self.hang_close.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
         let tab = self.tabs.lock().unwrap().remove(target.as_str());
         let Some(tab) = tab else { return Err(DriverError::Stale) };
+        self.windows.lock().unwrap().remove(target.as_str());
         tab.close();
         self.closed.lock().unwrap().push(target.to_string());
         let _ = self.events.send(BrowserEvent::TabClosed { target: target.clone() });
@@ -321,13 +386,13 @@ async fn a_direct_tab_opens_navigates_and_closes() {
     assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "it was closed with the tabs tool");
 }
 
-/// Window placement is the extension's: a directly driven browser refuses newWindow and windowOf before opening
-/// anything, and a direct tab never keeps them, so its popups don't inherit them.
+/// A driver without window placement (one whose protocol can't place windows) refuses newWindow and windowOf before
+/// opening anything, and a direct tab never keeps them, so its popups don't inherit them.
 #[tokio::test]
-async fn a_direct_browser_refuses_window_placement_and_never_keeps_it() {
+async fn a_direct_browser_without_window_placement_refuses_it_and_never_keeps_it() {
     let h = harness().await;
     let relay = h.handle.relay.clone();
-    let fake = FakeBrowser::new();
+    let fake = FakeBrowser::without_windows();
     let entry = register(&relay, &fake).await;
     let browser = h.handle.browser();
     let refused = browser.open_tab(None, &TabOptions { new_window: true, ..TabOptions::default() }).await.err().unwrap().to_string();
@@ -341,6 +406,103 @@ async fn a_direct_browser_refuses_window_placement_and_never_keeps_it() {
     let kept = relay.create_tab_direct(entry, None, &TabOptions { new_window: true, window_of: Some("x".into()), ..TabOptions::default() }, None, None).await.unwrap();
     let options = relay.st().tabs[&kept].options.clone();
     assert!(!options.new_window && options.window_of.is_none(), "{options:?}");
+}
+
+/// A window-capable direct browser places tabs like the extension: `newWindow` makes a window of the tab's own (not
+/// kept with the tab), a later tab with the same label follows into it, and a label split across windows warns.
+#[tokio::test]
+async fn a_window_capable_direct_browser_opens_windows_and_follows_the_label() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    let entry = register(&relay, &fake).await;
+    let browser = h.handle.browser();
+    let jobs = || TabOptions { group: Some("jobs".into()), ..TabOptions::default() };
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let first = browser.open_tab(None, &TabOptions { new_window: true, ..jobs() }).await.unwrap().tab;
+    assert_eq!(fake.window_of(&target_of(first)), "w1", "newWindow makes a window of its own");
+    assert!(!relay.st().tabs[&first].options.new_window, "the tab doesn't keep newWindow");
+    let second = browser.open_tab(None, &jobs()).await.unwrap().tab;
+    assert_eq!(fake.window_of(&target_of(second)), "w1", "the label's tab follows into the window it made");
+    assert!(relay.st().tabs[&second].warnings.is_empty());
+    let third = browser.open_tab(None, &TabOptions { new_window: true, ..jobs() }).await.unwrap().tab;
+    assert_eq!(fake.window_of(&target_of(third)), "w2");
+    let fourth = browser.open_tab(None, &jobs()).await.unwrap().tab;
+    assert_eq!(fake.window_of(&target_of(fourth)), "w2", "it goes where the label was used last");
+    let (w2, w1) = (entry.window_id("w2"), entry.window_id("w1"));
+    let expected = format!("Tabs labelled `jobs` are in several windows ({w2}, {w1}); this one opened in window {w2}, where the user used one last. If that may be wrong, ask the user which window to use, then open with windowOf set to a tab in it.");
+    assert!(relay.st().tabs[&fourth].warnings.contains(&expected));
+    for tab in [first, second, third, fourth] { browser.close_tab(tab).await.unwrap(); }
+}
+
+/// windowOf opens beside a named direct tab (numeric or chosen id), in that tab's window; a gone tab, another
+/// browser, or both newWindow and windowOf at once are refused.
+#[tokio::test]
+async fn window_of_opens_beside_a_direct_tab() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let browser = h.handle.browser();
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let anchor = relay.create_tab(None, &TabOptions { group: Some("jobs".into()), ..TabOptions::default() }, None, Some("anchor")).await.unwrap();
+    let anchor_window = fake.window_of(&target_of(anchor));
+    let numeric = browser.open_tab(None, &TabOptions { window_of: Some(anchor.to_string()), ..TabOptions::default() }).await.unwrap().tab;
+    assert_eq!(fake.window_of(&target_of(numeric)), anchor_window);
+    let chosen = browser.open_tab(None, &TabOptions { window_of: Some("anchor".into()), ..TabOptions::default() }).await.unwrap().tab;
+    assert_eq!(fake.window_of(&target_of(chosen)), anchor_window);
+    let own = browser.open_tab(None, &TabOptions { new_window: true, ..TabOptions::default() }).await.unwrap().tab;
+    let join = TabOptions { window_of: Some(own.to_string()), ..TabOptions::default() };
+    let joined = browser.open_tab(None, &join).await.unwrap().tab;
+    assert_eq!(fake.window_of(&target_of(joined)), fake.window_of(&target_of(own)));
+    browser.close_tab(own).await.unwrap();
+    assert!(browser.open_tab(None, &join).await.err().unwrap().to_string().contains("gone or in a window tabs can't open in"));
+    assert!(browser.open_tab(None, &TabOptions { window_of: Some(anchor.to_string()), new_window: true, ..TabOptions::default() }).await.err().unwrap().to_string().contains("not both"));
+    assert!(browser.open_tab(None, &TabOptions { window_of: Some(anchor.to_string()), browser: Some("chrome".into()), ..TabOptions::default() }).await.err().unwrap().to_string().contains("another browser"));
+}
+
+/// OPENCODE_BROWSER_AGENT_WINDOW=separate (the override argument here) puts agent tabs in one window of their own,
+/// makes it again when the user closes every tab in it, and stops labels from moving tabs while it is set.
+#[tokio::test]
+async fn the_separate_agent_window_is_shared_and_remade() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    let entry = register(&relay, &fake).await;
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let separate = Some("separate");
+    let first = relay.create_tab_direct_placed(entry.clone(), None, &TabOptions::default(), None, None, DirectPlacement::Auto, separate).await.unwrap();
+    assert_eq!(fake.window_of(&target_of(first)), "w1", "the first agent tab makes the agent window");
+    assert_eq!(entry.agent_window().as_deref(), Some("w1"));
+    let second = relay.create_tab_direct_placed(entry.clone(), None, &TabOptions::default(), None, None, DirectPlacement::Auto, separate).await.unwrap();
+    assert_eq!(fake.window_of(&target_of(second)), "w1", "later tabs join the agent window");
+    relay.close_or_release(first).await.unwrap();
+    relay.close_or_release(second).await.unwrap();
+    let third = relay.create_tab_direct_placed(entry.clone(), None, &TabOptions::default(), None, None, DirectPlacement::Auto, separate).await.unwrap();
+    assert_eq!(fake.window_of(&target_of(third)), "w2", "the agent window is made again when the user closed it");
+    assert_eq!(entry.agent_window().as_deref(), Some("w2"));
+
+    let jobs = TabOptions { group: Some("jobs".into()), ..TabOptions::default() };
+    let labelled = relay.create_tab_direct_placed(entry.clone(), None, &jobs, None, None, DirectPlacement::Auto, separate).await.unwrap();
+    assert_eq!(fake.window_of(&target_of(labelled)), "w2");
+    let current = relay.create_tab_direct_placed(entry.clone(), None, &jobs, None, None, DirectPlacement::Auto, Some("current")).await.unwrap();
+    assert_eq!(fake.window_of(&target_of(current)), "w0", "the label doesn't pull it into the agent window");
+    assert!(relay.st().tabs[&current].warnings.is_empty());
+}
+
+/// The `tabs` tool says which window a directly driven tab is in, on `new` and in the list, as an integer id.
+#[tokio::test]
+async fn tabs_tool_reports_direct_tab_windows() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let opened = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "newWindow": true })).await).unwrap());
+    let tab = opened["tab"].as_i64().unwrap();
+    assert!(opened["window"].as_i64().is_some_and(|window| window >= 1), "tabs new says which window: {opened}");
+    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
+    let row = listed["tabs"].as_array().unwrap().iter().find(|row| row["tab"] == tab).cloned().unwrap_or(Value::Null);
+    assert_eq!(row["window"], opened["window"], "{listed}");
 }
 
 /// Matches Chrome's read-only guard: media emulation is allowed, every other override is refused.

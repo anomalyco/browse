@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use browse_core::{
     CallOptions, CloseReason, DialogKind, DriverError, Evaluated, FrameId, LoadState, PageEvent, Realm, Returns,
-    TabDriver, TargetId, World,
+    TabDriver, TabOptions, TargetId, WindowPlacement, World,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -20,11 +20,24 @@ struct Fake {
     events: Mutex<Option<broadcast::Sender<BiDiEvent>>>,
     sent: Mutex<Vec<(String, Value)>>,
     handler: Handler,
+    tree: Mutex<Value>,
 }
 
 impl Fake {
     fn new(handler: impl Fn(&str, &Value) -> Option<Result<Value, BiDiError>> + Send + Sync + 'static) -> Arc<Fake> {
-        Arc::new(Fake { events: Mutex::new(Some(broadcast::channel(256).0)), sent: Mutex::default(), handler: Box::new(handler) })
+        Arc::new(Fake {
+            events: Mutex::new(Some(broadcast::channel(256).0)),
+            sent: Mutex::default(),
+            handler: Box::new(handler),
+            tree: Mutex::new(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [
+                { "context": "child", "url": "http://b/", "children": [] }
+            ] }])),
+        })
+    }
+
+    /// Replaces the top-level contexts `browsingContext.getTree` reports.
+    fn set_tree(&self, contexts: Value) {
+        *self.tree.lock().unwrap() = contexts;
     }
 
     fn emit(&self, method: &str, params: Value) {
@@ -50,9 +63,7 @@ impl BiDiTransport for Fake {
         match method {
             "session.subscribe" => return Ok(json!({ "subscription": "sub-1" })),
             "browsingContext.getTree" => {
-                return Ok(json!({ "contexts": [{ "context": "top", "url": "http://a/", "parent": null, "children": [
-                    { "context": "child", "url": "http://b/", "children": [] }
-                ] }] }));
+                return Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }));
             }
             _ => {}
         }
@@ -310,6 +321,89 @@ async fn closing_the_last_tab_blanks_it_instead() {
     assert!(fake.sent("browsingContext.close").is_empty());
     BrowserDriver::shutdown(driver.as_ref()).await;
     assert_eq!(fake.sent("session.unsubscribe").len(), 1);
+}
+
+#[tokio::test]
+async fn open_placed_asks_for_the_requested_window() {
+    use browse_core::BrowserDriver;
+    let fake = Fake::new(|method, _| match method {
+        "browsingContext.create" => Some(Ok(json!({ "context": "new" }))),
+        _ => Some(Ok(json!({}))),
+    });
+    let driver = crate::BiDiBrowserDriver::new(driver_info(), fake.clone()).await.unwrap();
+    let opts = TabOptions::default();
+
+    // `open` keeps the browser's default placement.
+    driver.open(None, &opts).await.unwrap();
+    assert_eq!(fake.sent("browsingContext.create")[0], json!({ "type": "tab", "background": true }));
+
+    driver.open_placed(None, &opts, &WindowPlacement::Default).await.unwrap();
+    let created = fake.sent("browsingContext.create");
+    assert_eq!(created[1], json!({ "type": "tab", "background": true }));
+
+    driver.open_placed(None, &opts, &WindowPlacement::NewWindow).await.unwrap();
+    let created = fake.sent("browsingContext.create");
+    assert_eq!(created[2], json!({ "type": "window", "background": true }));
+
+    driver.open_placed(None, &opts, &WindowPlacement::Beside(TargetId::from("reference"))).await.unwrap();
+    let created = fake.sent("browsingContext.create");
+    assert_eq!(created[3], json!({ "type": "tab", "referenceContext": "reference", "background": true }));
+
+    // keep_visible on NewWindow must not call browsingContext.activate (which raises the new window over the user).
+    let visible = TabOptions { keep_visible: true, ..TabOptions::default() };
+    driver.open_placed(None, &visible, &WindowPlacement::NewWindow).await.unwrap();
+    assert!(fake.sent("browsingContext.activate").is_empty());
+}
+
+#[tokio::test]
+async fn open_placed_beside_missing_reference_maps_to_stale() {
+    use browse_core::{BrowserDriver, DriverError};
+    let fake = Fake::new(|method, _| match method {
+        "browsingContext.create" => Some(Err(BiDiError::Command { error: "no such frame".into(), message: "gone".into() })),
+        _ => Some(Ok(json!({}))),
+    });
+    let driver = crate::BiDiBrowserDriver::new(driver_info(), fake).await.unwrap();
+    let err = driver.open_placed(None, &TabOptions::default(), &WindowPlacement::Beside(TargetId::from("gone"))).await.unwrap_err();
+    assert!(matches!(err, DriverError::Stale), "{err:?}");
+}
+
+#[tokio::test]
+async fn target_windows_reports_and_filters_client_windows() {
+    use std::collections::HashMap;
+    use browse_core::BrowserDriver;
+    let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+    fake.set_tree(json!([
+        { "context": "tab-a", "url": "about:blank", "clientWindow": "win-1" },
+        { "context": "tab-b", "url": "about:blank", "clientWindow": "win-2" },
+        // A top-level entry Firefox didn't give a client window is skipped.
+        { "context": "nowin", "url": "about:blank" },
+    ]));
+    let driver = crate::BiDiBrowserDriver::new(driver_info(), fake.clone()).await.unwrap();
+
+    let all = driver.target_windows(&[]).await.unwrap();
+    let expected: HashMap<TargetId, String> = [
+        (TargetId::from("tab-a"), "win-1".to_string()),
+        (TargetId::from("tab-b"), "win-2".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(all, expected);
+    assert_eq!(fake.sent("browsingContext.getTree")[0]["maxDepth"], 0);
+
+    let filtered = driver.target_windows(&[TargetId::from("tab-b")]).await.unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered.get(&TargetId::from("tab-b")).map(String::as_str), Some("win-2"));
+    assert!(!filtered.contains_key(&TargetId::from("tab-a")));
+}
+
+fn driver_info() -> browse_core::DriverInfo {
+    browse_core::DriverInfo {
+        id: "bidi+ws".into(),
+        name: "WebDriver BiDi".into(),
+        protocol: "webdriver-bidi".into(),
+        transport: "ws".into(),
+        browser: "firefox".into(),
+    }
 }
 
 #[tokio::test]
