@@ -120,6 +120,16 @@ export async function relayUngroup<T>(tabId: number, ungroup: () => Promise<T>):
   }
 }
 
+/** Ensures stored tracked tabs have been restored into memory once. */
+export async function ensureRestored() {
+  await restore()
+}
+
+/** Synchronous check after `ensureRestored()` has resolved. */
+export function isTrackedSync(tabId: number) {
+  return tracked.has(tabId)
+}
+
 /** Whether an agent opened this tab (and it hasn't been handed to the user). */
 export async function isTracked(tabId: number) {
   await restore()
@@ -160,8 +170,9 @@ export async function idleMinutes() {
   return idleMinutesSetting((await chrome.storage.local.get(IDLE_MINUTES_KEY))[IDLE_MINUTES_KEY])
 }
 
-/** Agent tabs close one at a time: two closes must not each see the other's tab and leave their window empty. */
+/** Agent tabs close one at a time only when closing could empty a window; otherwise closes run in parallel. */
 const closeSerially = serialQueue()
+const inFlightClosesByWindow = new Map<number, number>()
 
 /**
  * Closes an agent's tab. The last tab of the last window leaves a plain tab (or a normal window, when its own is a
@@ -172,7 +183,29 @@ const closeSerially = serialQueue()
  * window's last tab (closing the window keeps its groups saved), while emptying a group by ungrouping always deletes
  * it.
  */
-export function closeAgentTab(tabId: number): Promise<void> {
+export async function closeAgentTab(tabId: number): Promise<void> {
+  const tab = await withTimeout(chrome.tabs.get(tabId).catch(() => undefined), RESTORE_QUERY_MS)
+  if (tab && tab !== TIMED_OUT) {
+    const windowTabs = await withTimeout(chrome.tabs.query({ windowId: tab.windowId }), RESTORE_QUERY_MS).catch(
+      (): typeof TIMED_OUT => TIMED_OUT,
+    )
+    const inFlight = inFlightClosesByWindow.get(tab.windowId) ?? 0
+    // Guaranteed to leave at least 1 tab open in this window even if every concurrent close finishes: safe in parallel.
+    if (windowTabs !== TIMED_OUT && windowTabs.length - inFlight >= 2) {
+      inFlightClosesByWindow.set(tab.windowId, inFlight + 1)
+      try {
+        const work = closeAgentTabParallel(tabId, tab)
+        void work.catch(() => undefined)
+        const result = await withTimeout(work, CLOSE_TIMEOUT_MS)
+        if (result === TIMED_OUT) throw new Error(`closing tab ${tabId} timed out`)
+        return result
+      } finally {
+        const next = (inFlightClosesByWindow.get(tab.windowId) ?? 1) - 1
+        if (next <= 0) inFlightClosesByWindow.delete(tab.windowId)
+        else inFlightClosesByWindow.set(tab.windowId, next)
+      }
+    }
+  }
   return closeSerially(async () => {
     const work = closeAgentTabNow(tabId)
     // The timeout may win; don't leave a late rejection from the work it gave up on unhandled.
@@ -181,6 +214,27 @@ export function closeAgentTab(tabId: number): Promise<void> {
     if (result === TIMED_OUT) throw new Error(`closing tab ${tabId} timed out`)
     return result
   })
+}
+
+async function closeAgentTabParallel(tabId: number, tab: chrome.tabs.Tab): Promise<void> {
+  let groupId: number | undefined
+  try {
+    if (tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+      const group = await chrome.tabGroups.get(tab.groupId).catch(() => undefined)
+      if (group && ownedGroup(group.title)) {
+        groupId = tab.groupId
+        closing.add(tabId)
+        await chrome.tabs.ungroup(tabId).catch(() => undefined)
+      }
+    }
+    await chrome.tabs.remove(tabId)
+  } catch (error) {
+    if (groupId !== undefined) {
+      await chrome.tabs.group({ tabIds: [tabId], groupId }).catch(() => undefined)
+      closing.delete(tabId)
+    }
+    throw error
+  }
 }
 
 async function closeAgentTabNow(tabId: number): Promise<void> {
@@ -253,6 +307,7 @@ export async function cleanup(options: { minutes?: number } = {}) {
   const now = Date.now()
   const focused = await chrome.windows.getLastFocused().catch(() => undefined)
   const closed: Closed[] = []
+  const eligible: { tabId: number; title: string; idleMinutes: number }[] = []
   for (const [tabId, entry] of Array.from(tracked)) {
     const idle = now - entry.touched
     if (idle < minutes * 60_000) continue
@@ -270,14 +325,17 @@ export async function cleanup(options: { minutes?: number } = {}) {
     if (tab.audible || guards.some((check) => check(tabId))) continue
     // `tabs new` with keepOpen: the tab stays until an agent or the user closes it.
     if (entry.keepOpen) continue
-    const removed = await closeAgentTab(tabId).then(
+    eligible.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: Math.round(idle / 60_000) })
+  }
+  for (const item of eligible) {
+    const removed = await closeAgentTab(item.tabId).then(
       () => true,
       () => false,
     )
     // Keep a tab that failed to close, so a later cleanup retries it.
     if (!removed) continue
-    tracked.delete(tabId)
-    closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: Math.round(idle / 60_000) })
+    tracked.delete(item.tabId)
+    closed.push(item)
   }
   save()
   return closed
@@ -336,7 +394,7 @@ function restore() {
       kept[tabId] = entry
     }
     if (mine !== generation) return
-    await chrome.storage.local.remove(CREATING_KEY).catch(() => undefined)
+    await clearCreating()
     if (mine !== generation) return
     await chrome.storage.local.set({ [STORAGE_KEY]: kept }).catch(() => undefined)
     if (mine !== generation) {
@@ -388,6 +446,12 @@ async function flushed() {
 const CREATING_KEY = "tabCleanupCreating"
 type Creating = { id: string; url: string; after: number; at: number; keepOpen?: boolean }
 let creatingWrites: Promise<unknown> = Promise.resolve()
+
+function clearCreating() {
+  const next = creatingWrites.then(() => chrome.storage.local.remove(CREATING_KEY)).catch(() => undefined)
+  creatingWrites = next
+  return next
+}
 
 /**
  * Notes a tab an agent is about to open, before chrome.tabs.create runs. A service worker that stops while the tab is

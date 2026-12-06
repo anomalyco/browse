@@ -34,7 +34,9 @@ export type Placement = "current" | "separate"
 const SIZE = { width: 1280, height: 900 }
 /** Dia can stall a Chrome call; choosing a window must not eat the relay's tabs.create budget. */
 const WINDOW_QUERY_MS = 2_000
-let queue: Promise<unknown> = Promise.resolve()
+/** Single-flight promises so concurrent opens share one newly created window instead of serializing all tab opens. */
+let creatingAgentWindow: Promise<number> | undefined
+let creatingFallbackWindow: Promise<number> | undefined
 
 type Bounds = { left: number; top: number; width: number; height: number }
 
@@ -126,16 +128,14 @@ async function windowOf(tabId: number) {
 }
 
 /** Opens `url` in the window `tabId` is in, which the agent named: a minimized one too. */
-function openNextTo(url: string, tabId: number, options: { active?: boolean }): Promise<Opened> {
-  return serially(async () => {
-    const found = await windowOf(tabId)
-    if (!found) throw new Error("The tab named for the window is gone or in a window tabs can't open in")
-    return {
-      tab: await chrome.tabs.create({ windowId: found.tab.windowId, url, active: options.active === true }),
-      created: false,
-      rule: "beside",
-    }
-  })
+async function openNextTo(url: string, tabId: number, options: { active?: boolean }): Promise<Opened> {
+  const found = await windowOf(tabId)
+  if (!found) throw new Error("The tab named for the window is gone or in a window tabs can't open in")
+  return {
+    tab: await chrome.tabs.create({ windowId: found.tab.windowId, url, active: options.active === true }),
+    created: false,
+    rule: "beside",
+  }
 }
 
 /**
@@ -144,24 +144,22 @@ function openNextTo(url: string, tabId: number, options: { active?: boolean }): 
  * so moving them moves where the next ones go. `windows` lists every window it could have taken, best first.
  * Undefined when there is no such tab.
  */
-function openBeside(url: string, follow: readonly number[], options: { active?: boolean }): Promise<Opened | undefined> {
-  return serially(async () => {
-    const found = await Promise.all(follow.map(windowOf))
-    const windows = new Map<number, number>()
-    for (const item of found) {
-      if (!item || item.window.state === "minimized") continue
-      windows.set(item.tab.windowId, Math.max(windows.get(item.tab.windowId) ?? 0, item.tab.lastAccessed ?? 0))
-    }
-    const ranked = [...windows].sort((a, b) => b[1] - a[1]).map(([windowId]) => windowId)
-    const windowId = ranked[0]
-    if (windowId === undefined) return undefined
-    return {
-      tab: await chrome.tabs.create({ windowId, url, active: options.active === true }),
-      created: false,
-      rule: "followed" as const,
-      windows: ranked,
-    }
-  })
+async function openBeside(url: string, follow: readonly number[], options: { active?: boolean }): Promise<Opened | undefined> {
+  const found = await Promise.all(follow.map(windowOf))
+  const windows = new Map<number, number>()
+  for (const item of found) {
+    if (!item || item.window.state === "minimized") continue
+    windows.set(item.tab.windowId, Math.max(windows.get(item.tab.windowId) ?? 0, item.tab.lastAccessed ?? 0))
+  }
+  const ranked = [...windows].sort((a, b) => b[1] - a[1]).map(([windowId]) => windowId)
+  const windowId = ranked[0]
+  if (windowId === undefined) return undefined
+  return {
+    tab: await chrome.tabs.create({ windowId, url, active: options.active === true }),
+    created: false,
+    rule: "followed" as const,
+    windows: ranked,
+  }
 }
 
 /** The window each of `tabIds` is in, by tab id; a tab that's gone is left out. */
@@ -178,12 +176,10 @@ export async function windowsOf(tabIds: readonly number[]): Promise<Record<strin
  * Opens `url` in a new window for one task, unfocused and placed beside the user's window like the agent window. It
  * isn't the agent window: the setting and the "separate" window are left as they are.
  */
-export function openInNewWindow(url: string): Promise<Opened> {
-  return serially(async () => {
-    const last = await lastFocused()
-    const window = await create(url, last.status === "window" ? last.window : undefined)
-    return { tab: await firstTab(window), created: true, rule: "new-window", lastFocused: describe(last) }
-  })
+export async function openInNewWindow(url: string): Promise<Opened> {
+  const last = await lastFocused()
+  const window = await create(url, last.status === "window" ? last.window : undefined)
+  return { tab: await firstTab(window), created: true, rule: "new-window", lastFocused: describe(last) }
 }
 
 /**
@@ -191,49 +187,91 @@ export function openInNewWindow(url: string): Promise<Opened> {
  * else the one with their most recently used tab, else the last-focused or any normal window. Without a normal window
  * (only popups or app windows, or none at all) one is made unfocused rather than appearing over what the user is doing.
  */
-export function openInUserWindow(url: string, options: { active?: boolean } = {}): Promise<Opened> {
-  return serially(async () => {
-    const last = await lastFocused()
-    const choice = await chooseWindow(last)
-    const diagnostics = {
-      lastFocused: describe(last),
-      ...(choice.normalWindows === undefined ? {} : { normalWindows: choice.normalWindows }),
+export async function openInUserWindow(url: string, options: { active?: boolean } = {}): Promise<Opened> {
+  const last = await lastFocused()
+  const choice = await chooseWindow(last)
+  const diagnostics = {
+    lastFocused: describe(last),
+    ...(choice.normalWindows === undefined ? {} : { normalWindows: choice.normalWindows }),
+  }
+  if (choice.window?.id !== undefined)
+    return {
+      tab: await chrome.tabs.create({ windowId: choice.window.id, url, active: options.active === true }),
+      created: false,
+      rule: choice.rule,
+      ...diagnostics,
     }
-    if (choice.window?.id !== undefined)
+  if (creatingFallbackWindow) {
+    const windowId = await creatingFallbackWindow.catch(() => undefined)
+    if (windowId !== undefined) {
       return {
-        tab: await chrome.tabs.create({ windowId: choice.window.id, url, active: options.active === true }),
+        tab: await chrome.tabs.create({ windowId, url, active: options.active === true }),
         created: false,
-        rule: choice.rule,
+        rule: "fallback",
         ...diagnostics,
       }
-    const window = await create(url, undefined)
-    return { tab: await firstTab(window), created: true, rule: "created", ...diagnostics }
+    }
+  }
+  let resolveWindow!: (id: number) => void
+  let rejectWindow!: (error: unknown) => void
+  const inflight = new Promise<number>((resolve, reject) => {
+    resolveWindow = resolve
+    rejectWindow = reject
   })
+  creatingFallbackWindow = inflight
+  try {
+    const window = await create(url, undefined)
+    const tab = await firstTab(window)
+    resolveWindow(window!.id!)
+    return { tab, created: true, rule: "created", ...diagnostics }
+  } catch (error) {
+    rejectWindow(error)
+    throw error
+  } finally {
+    if (creatingFallbackWindow === inflight) creatingFallbackWindow = undefined
+  }
 }
 
 /** Opens `url` in a new tab of the agent window, making the window (unfocused) when there is none. */
-export function openTab(url: string, options: { active?: boolean } = {}): Promise<Opened> {
-  return serially(async () => {
-    const windowId = await id()
-    if (windowId !== undefined)
+export async function openTab(url: string, options: { active?: boolean } = {}): Promise<Opened> {
+  const existing = await id()
+  if (existing !== undefined)
+    return {
+      tab: await chrome.tabs.create({ windowId: existing, url, active: options.active === true }),
+      created: false,
+      rule: "separate",
+    }
+  if (creatingAgentWindow) {
+    const windowId = await creatingAgentWindow.catch(() => undefined)
+    if (windowId !== undefined) {
       return {
         tab: await chrome.tabs.create({ windowId, url, active: options.active === true }),
         created: false,
         rule: "separate",
       }
+    }
+  }
+  let resolveWindow!: (id: number) => void
+  let rejectWindow!: (error: unknown) => void
+  const inflight = new Promise<number>((resolve, reject) => {
+    resolveWindow = resolve
+    rejectWindow = reject
+  })
+  creatingAgentWindow = inflight
+  try {
     const last = await lastFocused()
     const window = await create(url, last.status === "window" ? last.window : undefined)
     if (window?.id === undefined) throw new Error("Could not open the agent window")
     await chrome.storage.session.set({ [KEY]: window.id })
-    return { tab: await firstTab(window), created: true, rule: "created" }
-  })
-}
-
-/** One at a time, so concurrent sessions share one new window instead of each making one. */
-function serially<T>(run: () => Promise<T>): Promise<T> {
-  const next = queue.then(run, run)
-  queue = next.catch(() => undefined)
-  return next
+    const tab = await firstTab(window)
+    resolveWindow(window.id)
+    return { tab, created: true, rule: "created" }
+  } catch (error) {
+    rejectWindow(error)
+    throw error
+  } finally {
+    if (creatingAgentWindow === inflight) creatingAgentWindow = undefined
+  }
 }
 
 async function firstTab(window: chrome.windows.Window | undefined) {
@@ -303,10 +341,11 @@ async function populated(window: chrome.windows.Window): Promise<chrome.windows.
 
 /** The window's tabs the user opened: a window holding only an agent's tabs is the agent's, not the user's. */
 async function userTabs(window: chrome.windows.Window) {
+  await TabCleanup.ensureRestored()
   const user: chrome.tabs.Tab[] = []
   for (const tab of window.tabs ?? []) {
     const id = tab.id
-    if (id !== undefined && !(await TabCleanup.isTracked(id))) user.push(tab)
+    if (id !== undefined && !TabCleanup.isTrackedSync(id)) user.push(tab)
   }
   return user
 }

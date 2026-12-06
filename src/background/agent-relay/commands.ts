@@ -12,6 +12,7 @@ import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
 import { HandoffNotice } from "../handoff-notice"
 import { PageScripts } from "../page-scripts"
+import { serialQueue } from "../serial"
 import { TabCleanup } from "../tab-cleanup"
 import { ToolbarNotice } from "../toolbar-notice"
 import { UserSettings } from "../user-settings"
@@ -95,6 +96,16 @@ export function createRelayCommands(
 ) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
   const pageDeliveries = new Map<number, Promise<void>>()
+  /** Per-tab lifecycle queue serializing attach/detach/remove/group/ungroup while keeping sendCommand concurrent. */
+  const tabQueues = new Map<number, ReturnType<typeof serialQueue>>()
+  const perTab = <T>(tabId: number, work: () => Promise<T>): Promise<T> => {
+    let queue = tabQueues.get(tabId)
+    if (!queue) {
+      queue = serialQueue()
+      tabQueues.set(tabId, queue)
+    }
+    return queue(work)
+  }
 
   /**
    * Brings the tab's page (and its handoff notification) up to date with its latest status. Deliveries run one at a
@@ -138,32 +149,36 @@ export function createRelayCommands(
         return {}
       case "debugger.attach": {
         const tabId = number(params, "tabId")
-        TabCleanup.touch(tabId)
-        // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
-        const clicked = ToolbarNotice.take(tabId)
-        try {
-          await DebuggerHub.attach(tabId)
-        } catch (error) {
-          if (clicked) void ToolbarNotice.failed(tabId, error)
-          throw error
-        }
-        if (clicked) void ToolbarNotice.clear(tabId)
-        // Popups adopted while an agent worked in a lent tab weren't tracked by popups.ts; track them once attached.
-        if (params?.agent === true) TabCleanup.track(tabId)
-        else await TabCleanup.setReleased(tabId, false)
-        ctx.relayTabs.add(tabId)
-        ctx.notify()
-        return {}
+        return perTab(tabId, async () => {
+          TabCleanup.touch(tabId)
+          // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
+          const clicked = ToolbarNotice.take(tabId)
+          try {
+            await DebuggerHub.attach(tabId)
+          } catch (error) {
+            if (clicked) void ToolbarNotice.failed(tabId, error)
+            throw error
+          }
+          if (clicked) void ToolbarNotice.clear(tabId)
+          // Popups adopted while an agent worked in a lent tab weren't tracked by popups.ts; track them once attached.
+          if (params?.agent === true) TabCleanup.track(tabId)
+          else await TabCleanup.setReleased(tabId, false)
+          ctx.relayTabs.add(tabId)
+          ctx.notify()
+          return {}
+        })
       }
       case "debugger.detach": {
         const tabId = number(params, "tabId")
-        ctx.forget(tabId)
-        await DebuggerHub.detach(tabId)
-        // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
-        // number of minutes) decides when it closes. Any other detach finishes with the tab.
-        if (params?.release === true) await TabCleanup.setReleased(tabId, true)
-        else await ops.ungroup(tabId, { finished: true })
-        return {}
+        return perTab(tabId, async () => {
+          ctx.forget(tabId)
+          await DebuggerHub.detach(tabId)
+          // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
+          // number of minutes) decides when it closes. Any other detach finishes with the tab.
+          if (params?.release === true) await TabCleanup.setReleased(tabId, true)
+          else await ops.ungroup(tabId, { finished: true })
+          return {}
+        })
       }
       case "debugger.sendCommand":
         TabCleanup.touch(number(params, "tabId"))
@@ -238,26 +253,38 @@ export function createRelayCommands(
               : [],
           ),
         }
-      case "tabs.remove":
-        await TabCleanup.closeAgentTab(number(params, "tabId"))
-        return {}
+      case "tabs.remove": {
+        const tabId = number(params, "tabId")
+        return perTab(tabId, async () => {
+          try {
+            await TabCleanup.closeAgentTab(tabId)
+            return {}
+          } finally {
+            tabQueues.delete(tabId)
+          }
+        })
+      }
       case "tabs.keepOpen":
         TabCleanup.keepOpen(number(params, "tabId"), params?.keepOpen === true)
         return {}
-      case "tabs.group":
-        return {
+      case "tabs.group": {
+        const tabId = number(params, "tabId")
+        return perTab(tabId, async () => ({
           groupId: await ops.group(
-            number(params, "tabId"),
+            tabId,
             typeof params?.sessionId === "string" ? params.sessionId : undefined,
             current,
           ),
-        }
+        }))
+      }
       case "tabs.ungroup": {
         const tabId = number(params, "tabId")
-        // An older relay follows every debugging-bar cancel with this; a tab an agent opened stays grouped and tracked.
-        if (ops.consumeCanceledUngroup(tabId)) return {}
-        await ops.ungroup(tabId)
-        return {}
+        return perTab(tabId, async () => {
+          // An older relay follows every debugging-bar cancel with this; a tab an agent opened stays grouped and tracked.
+          if (ops.consumeCanceledUngroup(tabId)) return {}
+          await ops.ungroup(tabId)
+          return {}
+        })
       }
       case "action.setAttached": {
         const tabId = number(params, "tabId")

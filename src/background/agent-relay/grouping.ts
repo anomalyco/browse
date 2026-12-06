@@ -40,6 +40,15 @@ export function createRelayGrouping(ctx: RelayContext) {
   }
 
   const serially = serialQueue()
+  const sessionQueues = new Map<string, ReturnType<typeof serialQueue>>()
+  const forSession = <T>(key: string, work: () => Promise<T>): Promise<T> => {
+    let queue = sessionQueues.get(key)
+    if (!queue) {
+      queue = serialQueue()
+      sessionQueues.set(key, queue)
+    }
+    return queue(work)
+  }
 
   /** Undoes a group the relay made itself. A tab it is still responsible for keeps its idle tracking. */
   const undoGroup = (tabId: number) => TabCleanup.relayUngroup(tabId, () => chrome.tabs.ungroup(tabId).catch(() => undefined))
@@ -111,34 +120,41 @@ export function createRelayGrouping(ctx: RelayContext) {
     }
     if (mode === "none") return chrome.tabGroups.TAB_GROUP_ID_NONE
     if (mode === "shared") return serially(() => groupShared(tabId, current))
-    const title = groupTitle(sessionId, tab.url)
     const key = sessionId ?? ""
-    await restoreSessionGroups()
-    const known = sessionGroups.get(key)
-    let target = known === undefined ? undefined : await chrome.tabGroups.get(known).catch(() => undefined)
-    // The tab is already in a session group of ours the session has no record of (a worker restart lost it): it is
-    // the session's group, so its other tabs join it rather than a new one.
-    if ((!target || target.windowId !== tab.windowId) && existing && ownedGroup(existing.title) && !sharedGroup(existing.title)) {
-      target = existing
-      setSessionGroup(key, existing.id)
-    }
-    if (target && target.windowId === tab.windowId && ownedGroup(target.title)) {
-      if (tab.groupId !== target.id) await chrome.tabs.group({ tabIds: [tabId], groupId: target.id })
-      if (target.title !== title) await chrome.tabGroups.update(target.id, { title, color: GROUP_COLOR })
-      await AgentGroups.adopt(target.id)
-      return target.id
-    }
-    if (ctx.socket !== current) throw new Error("The relay reconnected while grouping the tab")
-    const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
-    // chrome.tabs.group changes the tab before it resolves, so a stale command undoes its anonymous group.
-    if (ctx.socket !== current) {
-      await undoGroup(tabId)
-      throw new Error("The relay reconnected while grouping the tab")
-    }
-    await chrome.tabGroups.update(groupId, { title, color: GROUP_COLOR })
-    setSessionGroup(key, groupId)
-    await AgentGroups.adopt(groupId)
-    return groupId
+    return forSession(key, async () => {
+      const currentTab = await chrome.tabs.get(tabId)
+      const currentExisting =
+        currentTab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE
+          ? undefined
+          : await chrome.tabGroups.get(currentTab.groupId).catch(() => undefined)
+      const title = groupTitle(sessionId, currentTab.url)
+      await restoreSessionGroups()
+      const known = sessionGroups.get(key)
+      let target = known === undefined ? undefined : await chrome.tabGroups.get(known).catch(() => undefined)
+      // The tab is already in a session group of ours the session has no record of (a worker restart lost it): it is
+      // the session's group, so its other tabs join it rather than a new one.
+      if ((!target || target.windowId !== currentTab.windowId) && currentExisting && ownedGroup(currentExisting.title) && !sharedGroup(currentExisting.title)) {
+        target = currentExisting
+        setSessionGroup(key, currentExisting.id)
+      }
+      if (target && target.windowId === currentTab.windowId && ownedGroup(target.title)) {
+        if (currentTab.groupId !== target.id) await chrome.tabs.group({ tabIds: [tabId], groupId: target.id })
+        if (target.title !== title) await chrome.tabGroups.update(target.id, { title, color: GROUP_COLOR })
+        await AgentGroups.adopt(target.id)
+        return target.id
+      }
+      if (ctx.socket !== current) throw new Error("The relay reconnected while grouping the tab")
+      const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: currentTab.windowId } })
+      // chrome.tabs.group changes the tab before it resolves, so a stale command undoes its anonymous group.
+      if (ctx.socket !== current) {
+        await undoGroup(tabId)
+        throw new Error("The relay reconnected while grouping the tab")
+      }
+      await chrome.tabGroups.update(groupId, { title, color: GROUP_COLOR })
+      setSessionGroup(key, groupId)
+      await AgentGroups.adopt(groupId)
+      return groupId
+    })
   }
 
   /** Auto-named sessions take their group name from the site the agent is on, so it follows navigation. */

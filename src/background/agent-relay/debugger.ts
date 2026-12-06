@@ -63,6 +63,7 @@ export function createRelayDebugger(
     const navigateUrl = method === "Page.navigate" && typeof cdpParams?.url === "string" ? aboutBlankNavigation(cdpParams.url) : undefined
     const sendParams = navigateUrl !== undefined && navigateUrl !== cdpParams?.url ? { ...cdpParams, url: navigateUrl } : cdpParams
     const debuggee = sessionId ? { tabId, sessionId } : { tabId }
+    const startEpoch = DebuggerHub.epoch(tabId)
     const call = async () => {
       const result = await chrome.debugger.sendCommand(debuggee, method, sendParams)
       return isJsonObject(result) ? result : {}
@@ -71,12 +72,15 @@ export function createRelayDebugger(
       return await call()
     } catch (error) {
       if (sessionId === undefined && navigateUrl !== undefined && DETACHED_COMMAND.test(text(error))) return navigateDetached(tabId, error)
-      // Never evict another extension's UI (e.g. 1Password passkey prompt) while waiting on the user.
-      if (!FOREIGN_FRAME.test(text(error)) || isWaiting(tabId)) throw error
+      // Never evict another extension's UI (e.g. 1Password passkey prompt) while waiting on the user,
+      // and never reattach a tab that was intentionally detached while this command was in flight.
+      if (!FOREIGN_FRAME.test(text(error)) || isWaiting(tabId) || DebuggerHub.epoch(tabId) !== startEpoch) throw error
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (DebuggerHub.epoch(tabId) !== startEpoch) throw error
         deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error) })
         await evictForeignFrames(tabId)
         await sleep(45)
+        if (DebuggerHub.epoch(tabId) !== startEpoch) throw error
         if (sessionId === undefined) await reattach(tabId)
         try {
           return await call()

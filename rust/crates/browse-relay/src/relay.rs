@@ -804,6 +804,8 @@ pub struct Relay {
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
     pub(crate) firefox_busy: Mutex<Vec<String>>,
+    /// Per-tab single-flight locks so adopt/inventory/reattach never race `setup_tab` on the same tab.
+    pub(crate) setup_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct RelayConfig {
@@ -903,6 +905,7 @@ impl Relay {
             profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
+            setup_locks: Mutex::new(HashMap::new()),
         }))
     }
 

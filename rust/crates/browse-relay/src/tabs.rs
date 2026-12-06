@@ -189,6 +189,25 @@ impl Relay {
     /// Attaches the debugger (unless it already is), sets the tab up and publishes it.
     pub(crate) async fn setup_tab(self: &Arc<Self>, attach: Attach) -> anyhow::Result<i64> {
         let tab = attach.tab;
+        struct SetupLockGuard<'a> {
+            relay: &'a Relay,
+            tab: i64,
+            lock: Arc<tokio::sync::Mutex<()>>,
+        }
+        impl Drop for SetupLockGuard<'_> {
+            fn drop(&mut self) {
+                let mut locks = self.relay.setup_locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if locks.get(&self.tab).is_some_and(|stored| Arc::ptr_eq(stored, &self.lock) && Arc::strong_count(stored) == 2) {
+                    locks.remove(&self.tab);
+                }
+            }
+        }
+        let setup_lock = {
+            let mut locks = self.setup_locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks.entry(tab).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+        };
+        let _cleanup = SetupLockGuard { relay: self, tab, lock: setup_lock.clone() };
+        let _setup_guard = setup_lock.lock().await;
         let already_attached = attach.already_attached;
         let is_reattached = matches!(attach.kind, AttachKind::Inventory { .. } | AttachKind::Reattach { .. });
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
@@ -201,11 +220,17 @@ impl Relay {
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             self.ext_tab(tab, "debugger.attach", params).await?;
         }
-        self.debugger(tab, None, "Page.enable", json!({}), limit).await?;
-        if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
+        // Pipeline post-attach setup commands in parallel (1 WS/Chrome RTT instead of 3).
+        let (page_enable, focus_emu, info_res) = tokio::join!(
+            self.debugger(tab, None, "Page.enable", json!({}), limit),
+            self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit),
+            self.debugger(tab, None, "Target.getTargetInfo", json!({}), limit),
+        );
+        page_enable?;
+        if let Err(RpcError::Timeout(message)) = focus_emu {
             bail!(message);
         }
-        let info = self.debugger(tab, None, "Target.getTargetInfo", json!({}), limit).await?;
+        let info = info_res?;
         let (target_id, _, url, title) = target_info(&info).context("Target.getTargetInfo did not return targetInfo")?;
         if let AttachKind::Reattach { expect_target: Some(expected), .. } = &attach.kind
             && expected != &target_id
