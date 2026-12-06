@@ -219,7 +219,9 @@ extension from your browser to finish.
   passes that `tab`. Agents use the tab ids they opened or were given, and leave other tabs alone unless you ask.
   Tabs can be opened with options that stick: `group` (the tab group's title, and a handle to close them together),
   `allowedOrigins`, `readOnly`, `keepVisible`, `keepOpen` (never close it as idle) and `browser`. Popups a page opens
-  become agent tabs too.
+  become agent tabs too, with the same options, and so does a new page `execute` opens from a tab
+  (`context.newPage()`); options passed to `newPage` replace the ones it would keep. A read-only tab can't navigate,
+  so a read-only new page opens at the URL of its first `goto`.
 - **Tabs keep their ids, and an agent can name one.** `tabs` with `action: "new"` and an `id` like `work-mail` opens
   that tab once: asking again returns the same tab without navigating it, and every tool takes `work-mail` as `tab`.
   The id lasts while the tab stays open: a relay restart or extension reload keeps it, and a browser restart loses it
