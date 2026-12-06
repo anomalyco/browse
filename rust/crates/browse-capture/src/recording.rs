@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use browse_core::{PageEvent, TabDriver, TabId, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::screencast::{self, Container, Frame, FrameSink, Screencast, WriterMessage, WriterResult};
 use crate::state::{BusyGuard, TaskGuard};
@@ -24,6 +24,8 @@ const MAX_PENDING_FRAMES: usize = 30;
 #[derive(Default)]
 pub(crate) struct RecordingState {
     active: Option<Recording>,
+    /// Present while an expired recording is finishing/transcoding off the lock so status/stop never block on ffmpeg.
+    finishing: Option<watch::Receiver<Option<Value>>>,
     /// The result of a recording that stopped itself (max duration), for the next stop or status.
     ended: Option<Value>,
 }
@@ -340,13 +342,24 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             gone = tab_gone(&mut events) => gone,
         };
         drop(events);
-        let Some(state) = weak.upgrade() else { return };
-        let mut state = state.lock().await;
-        let Some(mut recording) = state.active.take() else { return };
+        let Some(state_lock) = weak.upgrade() else { return };
+        let (mut recording, done_tx) = {
+            let mut state = state_lock.lock().await;
+            let Some(recording) = state.active.take() else { return };
+            let (done_tx, done_rx) = watch::channel(None);
+            state.finishing = Some(done_rx);
+            (recording, done_tx)
+        };
         recording.timer.disarm();
+        // Run writer join + FFMPEG semaphore + transcode completely outside the RecordingState mutex.
         let mut result = finish(recording).await.unwrap_or_else(|error| json!({ "recording": false, "error": format!("{error:#}") }));
         result["endedBecause"] = json!(reason);
-        state.ended = Some(result);
+        {
+            let mut state = state_lock.lock().await;
+            state.finishing = None;
+            state.ended = Some(result.clone());
+        }
+        let _ = done_tx.send(Some(result));
     });
     // .mkv keeps the screencast's device pixels; .webm and .mp4 are scaled to the CSS viewport.
     let (width, height) = match container {
@@ -432,25 +445,48 @@ impl Tool for RecordingTool {
                     "status" => {
                         let capture = state::get(&ctx, target_tab(&args)?).await?;
                         let state = capture.recording.lock().await;
-                        match (&state.active, &state.ended) {
-                            (Some(recording), _) => json_output(&status(recording)),
-                            (None, Some(ended)) => json_output(ended),
-                            (None, None) => json_output(&json!({ "recording": false })),
+                        match (&state.active, &state.finishing, &state.ended) {
+                            (Some(recording), _, _) => json_output(&status(recording)),
+                            (None, Some(_), _) => json_output(&json!({ "recording": false, "finishing": true })),
+                            (None, None, Some(ended)) => json_output(ended),
+                            (None, None, None) => json_output(&json!({ "recording": false })),
                         }
                     }
                     "stop" => {
                         let capture = state::get(&ctx, target_tab(&args)?).await?;
-                        let recording = {
+                        enum StopTarget {
+                            Active(Box<Recording>),
+                            Finishing(watch::Receiver<Option<Value>>),
+                            Ended(Value),
+                        }
+                        let target = {
                             let mut state = capture.recording.lock().await;
-                            match state.active.take() {
-                                Some(recording) => recording,
-                                None => match state.ended.take() {
-                                    Some(ended) => return json_output(&ended),
-                                    None => bail_user!("no recording is running in this tab"),
-                                },
+                            if let Some(recording) = state.active.take() {
+                                StopTarget::Active(Box::new(recording))
+                            } else if let Some(rx) = state.finishing.clone() {
+                                StopTarget::Finishing(rx)
+                            } else if let Some(ended) = state.ended.take() {
+                                StopTarget::Ended(ended)
+                            } else {
+                                bail_user!("no recording is running in this tab");
                             }
                         };
-                        json_output(&finish(recording).await?)
+                        match target {
+                            StopTarget::Active(recording) => json_output(&finish(*recording).await?),
+                            StopTarget::Ended(ended) => json_output(&ended),
+                            StopTarget::Finishing(mut rx) => {
+                                let result = loop {
+                                    if let Some(done) = rx.borrow().clone() {
+                                        break done;
+                                    }
+                                    if rx.changed().await.is_err() {
+                                        break json!({ "recording": false });
+                                    }
+                                };
+                                capture.recording.lock().await.ended = None;
+                                json_output(&result)
+                            }
+                        }
                     }
                     _ => {
                         let capture = state::get(&ctx, target_tab(&args)?).await?;

@@ -93,6 +93,7 @@ pub(crate) struct Shared {
     pub(crate) world_lock: tokio::sync::Mutex<()>,
     pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
     pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
+    pub(crate) console_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Shared {
@@ -150,7 +151,7 @@ impl Shared {
                     .await
                     .map_err(map_cdp_error)?;
                 self.merge_frame_tree(&tree["frameTree"], None, true, None);
-                let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+                let wait_for_debugger = self.network_domain.lock().unwrap().capturing();
                 let _ = self
                     .cdp
                     .send(
@@ -558,7 +559,7 @@ impl Shared {
     async fn wait_for_network_session(&self, session: &str) {
         let mut rx = {
             let guard = self.network_domain.lock().unwrap();
-            if !guard.capture || guard.enabled_sessions.contains(session) {
+            if !guard.capturing() || guard.enabled_sessions.contains(session) {
                 return;
             }
             guard.session_ready.subscribe()
@@ -567,7 +568,7 @@ impl Shared {
             loop {
                 {
                     let guard = self.network_domain.lock().unwrap();
-                    if !guard.capture || guard.enabled_sessions.contains(session) {
+                    if !guard.capturing() || guard.enabled_sessions.contains(session) {
                         return;
                     }
                 }
@@ -628,7 +629,7 @@ impl Shared {
             .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), s)
             .await;
         let tree = self.cdp.send("Page.getFrameTree", json!({}), s).await;
-        let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+        let wait_for_debugger = self.network_domain.lock().unwrap().capturing();
         let _ = self
             .cdp
             .send(
@@ -682,13 +683,26 @@ impl CdpTabDriver {
             world_lock: tokio::sync::Mutex::new(()),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
+            console_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let pump_shared = shared.clone();
         let pump = tokio::spawn(async move {
             loop {
                 match raw_events.recv().await {
                     Ok(event) => pump_shared.handle_cdp_event(event),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let resync = pump_shared.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Ok(tree)) = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                resync.cdp.send("Page.getFrameTree", json!({}), None),
+                            )
+                            .await
+                            {
+                                resync.merge_frame_tree(&tree["frameTree"], None, true, None);
+                            }
+                        });
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1058,7 +1072,7 @@ impl TabDriver for CdpTabDriver {
                     let should_disable = {
                         let mut guard = self.shared.network_domain.lock().unwrap();
                         guard.offline = false;
-                        !guard.capture
+                        !guard.capturing()
                     };
                     if should_disable {
                         let _ = self.shared.cdp.send("Network.disable", json!({}), None).await;
@@ -1104,8 +1118,8 @@ impl TabDriver for CdpTabDriver {
 #[async_trait]
 impl CaptureDriver for CdpTabDriver {
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
-        let wait_for_debugger = self.shared.network_domain.lock().unwrap().capture;
-        console::start(self.shared.cdp.clone(), wait_for_debugger).await
+        let wait_for_debugger = self.shared.network_domain.lock().unwrap().capturing();
+        console::start(self.shared.cdp.clone(), wait_for_debugger, self.shared.console_count.clone()).await
     }
 
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {

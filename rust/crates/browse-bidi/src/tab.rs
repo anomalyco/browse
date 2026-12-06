@@ -820,6 +820,7 @@ impl BiDiTabDriver {
 
 impl Drop for BiDiTabDriver {
     fn drop(&mut self) {
+        self.shared.close(CloseReason::BrowserDisconnected);
         for task in &self.tasks {
             task.abort();
         }

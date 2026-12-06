@@ -93,7 +93,7 @@ impl Drop for PendingGuard<'_> {
 
 /// A WebDriver BiDi session over one WebSocket.
 pub struct BiDiClient {
-    out: mpsc::UnboundedSender<Message>,
+    out: mpsc::Sender<Message>,
     pending: PendingMap,
     next: AtomicU64,
     events: Arc<Mutex<Option<broadcast::Sender<BiDiEvent>>>>,
@@ -153,7 +153,7 @@ impl BiDiClient {
                     DriverError::Refused(format!("could not connect to the WebDriver BiDi endpoint at {url}: {error}"))
                 })?;
         let (mut sink, mut stream) = socket.split();
-        let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
+        let (out, mut outgoing) = mpsc::channel::<Message>(1_024);
         let pending: PendingMap = Arc::default();
         let (events, _) = broadcast::channel(4096);
         let events = Arc::new(Mutex::new(Some(events)));
@@ -263,7 +263,7 @@ impl Drop for BiDiClient {
         if !self.ended.swap(true, Ordering::SeqCst) {
             let id = self.next.fetch_add(1, Ordering::SeqCst);
             let end = json!({ "id": id, "method": "session.end", "params": {} });
-            let _ = self.out.send(Message::text(end.to_string()));
+            let _ = self.out.try_send(Message::text(end.to_string()));
         }
     }
 }
@@ -303,10 +303,22 @@ impl BiDiTransport for BiDiClient {
             return Err(BiDiError::Closed);
         }
         let message = json!({ "id": id, "method": method, "params": params });
-        if self.out.send(Message::text(message.to_string())).is_err() {
+        if self.out.send(Message::text(message.to_string())).await.is_err() {
             return Err(BiDiError::Closed);
         }
-        rx.await.unwrap_or(Err(BiDiError::Closed))
+        let timeout = if matches!(method, "script.evaluate" | "script.callFunction" | "browsingContext.navigate") {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(30)
+        };
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(BiDiError::Closed),
+            Err(_) => Err(BiDiError::Command {
+                error: "timeout".into(),
+                message: format!("WebDriver BiDi command timed out after {} s: {method}", timeout.as_secs()),
+            }),
+        }
     }
 
     fn events(&self) -> broadcast::Receiver<BiDiEvent> {

@@ -32,7 +32,7 @@ pub(crate) fn enable_params() -> Value {
 }
 
 pub(crate) struct NetworkDomain {
-    pub capture: bool,
+    pub capture_count: usize,
     pub offline: bool,
     /// Child sessions whose `Network.enable` finished, so `CdpTabDriver` does not resume a paused child target before
     /// capture is listening on it.
@@ -40,10 +40,16 @@ pub(crate) struct NetworkDomain {
     pub session_ready: watch::Sender<u64>,
 }
 
+impl NetworkDomain {
+    pub(crate) fn capturing(&self) -> bool {
+        self.capture_count > 0
+    }
+}
+
 impl Default for NetworkDomain {
     fn default() -> Self {
         Self {
-            capture: false,
+            capture_count: 0,
             offline: false,
             enabled_sessions: HashSet::new(),
             session_ready: watch::channel(0).0,
@@ -51,29 +57,33 @@ impl Default for NetworkDomain {
     }
 }
 
+type BodySessionEntry = (String, Option<String>, Option<String>);
+const BODY_MAP_GENERATION_CAP: usize = 1_000;
+
+/// Two-generation lookup map for request/response CDP body sessions: rotates instead of wiping all in-flight entries.
 #[derive(Default)]
 pub(crate) struct NetworkBodyMap {
-    /// `event_id` -> `(cdp_request_id, request_session, response_body_session)`
-    sessions: HashMap<String, (String, Option<String>, Option<String>)>,
+    current: HashMap<String, BodySessionEntry>,
+    previous: HashMap<String, BodySessionEntry>,
 }
 
 impl NetworkBodyMap {
     pub(crate) fn record_request(&mut self, event_id: &str, cdp_request_id: &str, session: Option<String>) {
-        if self.sessions.len() > 2_000 {
-            self.sessions.clear();
+        if self.current.len() >= BODY_MAP_GENERATION_CAP {
+            self.previous = std::mem::take(&mut self.current);
         }
-        self.sessions
+        self.current
             .insert(event_id.to_string(), (cdp_request_id.to_string(), session.clone(), session));
     }
 
     pub(crate) fn record_body_session(&mut self, event_id: &str, session: Option<String>) {
-        if let Some(entry) = self.sessions.get_mut(event_id) {
+        if let Some(entry) = self.current.get_mut(event_id).or_else(|| self.previous.get_mut(event_id)) {
             entry.2 = session;
         }
     }
 
     pub(crate) fn lookup(&self, event_id: &str, kind: BodyKind) -> (String, Option<String>) {
-        match self.sessions.get(event_id) {
+        match self.current.get(event_id).or_else(|| self.previous.get(event_id)) {
             Some((cdp_id, req, resp)) => {
                 let session = match kind {
                     BodyKind::Request => req.clone(),
@@ -482,8 +492,10 @@ pub(crate) async fn start(
         .map_err(map_cdp_error)?;
     {
         let mut guard = domain.lock().unwrap();
-        guard.capture = true;
-        guard.enabled_sessions.clear();
+        if guard.capture_count == 0 {
+            guard.enabled_sessions.clear();
+        }
+        guard.capture_count += 1;
     }
 
     let (tx, rx) = mpsc::unbounded_channel::<NetworkEvent>();
@@ -546,20 +558,25 @@ pub(crate) async fn start(
 
     let cleanup = Box::new(move || {
         Box::pin(async move {
-            let should_disable = {
+            let (last_capture, should_disable) = {
                 let mut guard = domain.lock().unwrap();
-                guard.capture = false;
-                guard.enabled_sessions.clear();
-                guard.session_ready.send_modify(|n| *n += 1);
-                !guard.offline
+                guard.capture_count = guard.capture_count.saturating_sub(1);
+                let last = guard.capture_count == 0;
+                if last {
+                    guard.enabled_sessions.clear();
+                    guard.session_ready.send_modify(|n| *n += 1);
+                }
+                (last, last && !guard.offline)
             };
-            let _ = cdp
-                .send(
-                    "Target.setAutoAttach",
-                    json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
-                    None,
-                )
-                .await;
+            if last_capture {
+                let _ = cdp
+                    .send(
+                        "Target.setAutoAttach",
+                        json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                        None,
+                    )
+                    .await;
+            }
             if should_disable {
                 let _ = cdp.send("Network.disable", json!({}), None).await;
             }
@@ -951,7 +968,7 @@ fn handle_event(
                     let _ = cdp.send("Network.enable", enable_params(), Some(&session)).await;
                     {
                         let mut guard = domain.lock().unwrap();
-                        if guard.capture {
+                        if guard.capturing() {
                             guard.enabled_sessions.insert(session);
                             guard.session_ready.send_modify(|n| *n += 1);
                         }

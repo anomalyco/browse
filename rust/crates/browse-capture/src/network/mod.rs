@@ -213,7 +213,8 @@ impl Shared {
                 if !self.matches(&req.url, &req.resource_type, &req.method) {
                     return;
                 }
-                if inner.entries.len() + inner.pending.len() >= MAX_ENTRIES {
+                let in_flight = *self.in_flight.borrow();
+                if inner.entries.len() + inner.pending.len() + in_flight >= MAX_ENTRIES {
                     inner.dropped_entry_count += 1;
                     return;
                 }
@@ -349,12 +350,14 @@ impl Shared {
                 if let Err((reason, truncated)) = body_can_fit(headers, size, limit) {
                     return Some(self.inner.lock().unwrap().budget.omitted(mime.as_deref(), size, reason, truncated));
                 }
-                self.driver
-                    .capture()
-                    .body(&pending.request_id, BodyKind::Request)
-                    .await
-                    .ok()
-                    .flatten()
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.driver.capture().body(&pending.request_id, BodyKind::Request),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
             }
         };
         let mut inner = self.inner.lock().unwrap();

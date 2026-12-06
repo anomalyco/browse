@@ -45,17 +45,28 @@ pub(crate) async fn start(
                     Ok(event) if event.method == "Page.screencastFrame" && event.session_id.is_none() => {
                         next_fallback = tokio::time::Instant::now() + QUIET_GRACE;
                         backoff = interval;
-                        if let Some(id) = event.params.get("sessionId").cloned() {
-                            let ack = task_cdp.clone();
-                            tokio::spawn(async move {
-                                let _ = ack.send("Page.screencastFrameAck", json!({ "sessionId": id }), None).await;
-                            });
-                        }
-                        if let Some(frame) = decode_frame(&event.params, false) {
+                        let ack_id = event.params.get("sessionId").cloned();
+                        let decoded = decode_frame(&event.params, false);
+                        if let Some(frame) = decoded {
                             previous = Some(frame.jpeg.clone());
                             if tx.send(frame).is_err() {
+                                if let Some(id) = ack_id {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(1),
+                                        task_cdp.send("Page.screencastFrameAck", json!({ "sessionId": id }), None),
+                                    )
+                                    .await;
+                                }
                                 break;
                             }
+                        }
+                        // Ack after decode + delivery so Chrome naturally paces frame production to consumer speed.
+                        if let Some(id) = ack_id {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                task_cdp.send("Page.screencastFrameAck", json!({ "sessionId": id }), None),
+                            )
+                            .await;
                         }
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}

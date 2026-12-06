@@ -69,7 +69,12 @@ impl Tracker {
 }
 
 /// `wait_for_debugger` keeps new child targets paused while a network capture needs to enable itself in them first.
-pub(crate) async fn start(cdp: Arc<dyn Cdp>, wait_for_debugger: bool) -> DriverResult<Subscription<ConsoleEvent>> {
+pub(crate) async fn start(
+    cdp: Arc<dyn Cdp>,
+    wait_for_debugger: bool,
+    active_count: Arc<std::sync::atomic::AtomicUsize>,
+) -> DriverResult<Subscription<ConsoleEvent>> {
+    active_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut events = cdp.events();
     let mut tracker = Tracker::default();
     enable(cdp.as_ref(), None).await?;
@@ -129,6 +134,9 @@ pub(crate) async fn start(cdp: Arc<dyn Cdp>, wait_for_debugger: bool) -> DriverR
     });
     let cleanup = Box::new(move || {
         Box::pin(async move {
+            if active_count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 1 {
+                return;
+            }
             let children: Vec<String> = tracker.lock().unwrap().children.keys().cloned().collect();
             for session in std::iter::once(None).chain(children.into_iter().map(Some)) {
                 let _ = cdp.send("Runtime.disable", json!({}), session.as_deref()).await;
