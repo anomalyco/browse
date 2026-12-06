@@ -242,8 +242,15 @@ fn state_reads_the_lock_first_then_the_bidi_server_file() {
     let holder = Holder::start(&profile);
     let pid = holder.child.id();
     assert_eq!(state(&profile), ProfileState::RunningNoBidi { pid: Some(pid) });
-    std::fs::write(profile.join("WebDriverBiDiServer.json"), r#"{"ws_host":"127.0.0.1","ws_port":4444}"#).unwrap();
-    assert_eq!(state(&profile), ProfileState::Listening { url: "ws://127.0.0.1:4444/session".into(), pid: Some(pid) });
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    std::fs::write(profile.join("WebDriverBiDiServer.json"), format!(r#"{{"ws_host":"127.0.0.1","ws_port":{dead_port}}}"#)).unwrap();
+    assert_eq!(state(&profile), ProfileState::RunningNoBidi { pid: Some(pid) }, "a server file left by an earlier run, its port dead");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(profile.join("WebDriverBiDiServer.json"), format!(r#"{{"ws_host":"127.0.0.1","ws_port":{port}}}"#)).unwrap();
+    assert_eq!(state(&profile), ProfileState::Listening { url: format!("ws://127.0.0.1:{port}/session"), pid: Some(pid) });
     assert!(ensure_real_profile_prefs(&profile).is_err(), "prefs.js isn't written while the browser runs");
     holder.release();
     assert_eq!(state(&profile), ProfileState::NotRunning, "the lock went with its holder; the file stayed");
@@ -431,7 +438,9 @@ fn the_next_step_hint_says_what_a_recorded_profile_needs() {
     let holder = Holder::start(&profile);
     let hint = next_step_hint(None, &recorded, &[]).unwrap();
     assert!(hint.contains("Zen is open without remote control") && hint.contains("--relaunch") && hint.contains("--dedicated"), "{hint}");
-    std::fs::write(profile.join("WebDriverBiDiServer.json"), r#"{"ws_host":"127.0.0.1","ws_port":4444}"#).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(profile.join("WebDriverBiDiServer.json"), format!(r#"{{"ws_host":"127.0.0.1","ws_port":{port}}}"#)).unwrap();
     assert_eq!(next_step_hint(None, &recorded, &[]), None);
     let hint = next_step_hint(None, &recorded, &[driver_key(&profile)]).unwrap();
     assert!(hint.contains("another WebDriver BiDi client"), "{hint}");
