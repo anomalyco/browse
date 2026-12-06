@@ -51,11 +51,13 @@ impl Tool for PageTool {
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
         // timeout (each tool's own waits finish well inside this).
         let limit = overall_limit(self.name, &args);
+        let resolved_tab = args.get("tab").and_then(|t| ctx.browser.resolve_tab(t).ok());
+        let timeout_ctx = ctx.clone();
         match tokio::time::timeout(limit, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
             // or being restored, so its wait is inside the same timeout as the call.
             if (INPUT_TOOLS.contains(&self.name) || self.name == "scroll")
-                && let Some(tab) = args.get("tab").and_then(|t| ctx.browser.resolve_tab(t).ok())
+                && let Some(tab) = resolved_tab
             {
                 ctx.check_input(tab, self.name, self.name == "scroll").await?;
             }
@@ -65,11 +67,22 @@ impl Tool for PageTool {
         {
             Ok(Ok(output)) => Ok(output),
             Ok(Err(error)) => Ok(ToolOutput::error(error.to_string())),
-            Err(_) => Ok(ToolOutput::error(format!(
-                "{} did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
-                self.name,
-                limit.as_secs()
-            ))),
+            Err(_) => {
+                if let Some(tab) = resolved_tab {
+                    tokio::spawn(async move {
+                        if let Ok(tab_state) = state::tab(&timeout_ctx, tab).await
+                            && let Some(page) = tab_state.peek_page()
+                        {
+                            page.release().await;
+                        }
+                    });
+                }
+                Ok(ToolOutput::error(format!(
+                    "{} did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
+                    self.name,
+                    limit.as_secs()
+                )))
+            }
         }
     }
 }

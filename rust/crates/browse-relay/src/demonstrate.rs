@@ -161,9 +161,22 @@ impl Recorder {
         if self.driver.evaluate(&realm, &expr, opts).await.is_err() {
             return;
         }
-        self.frames.lock().unwrap().insert(frame);
+        if !self.frames.lock().unwrap().insert(frame.clone()) {
+            return;
+        }
         let recorder = self.clone();
+        let tracked = frame.clone();
         let pump = tokio::spawn(async move {
+            struct FrameGuard {
+                recorder: Arc<Recorder>,
+                frame: FrameId,
+            }
+            impl Drop for FrameGuard {
+                fn drop(&mut self) {
+                    self.recorder.frames.lock().unwrap().remove(&self.frame);
+                }
+            }
+            let _frame_guard = FrameGuard { recorder: recorder.clone(), frame: tracked };
             let take_opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
             loop {
                 let take = format!("({TAKE})({}, 15000)", json!(recorder.id));

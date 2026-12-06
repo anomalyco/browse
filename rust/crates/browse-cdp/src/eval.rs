@@ -1,5 +1,6 @@
 //! Isolated/main-world script evaluation, DOM handle adoption, frame element lookup, and JS error parsing.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use browse_core::{Arg, CallOptions, DocumentId, DriverError, DriverResult, Eval, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
@@ -26,7 +27,25 @@ impl Shared {
                 return Ok((ctx, doc, entry.session.clone()));
             }
         }
-        let _guard = self.world_lock.lock().await;
+        let frame_lock = {
+            let mut locks = self.world_locks.lock().unwrap();
+            locks.entry(frame.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+        };
+        struct LockCleanup<'a> {
+            shared: &'a Shared,
+            frame: FrameId,
+            lock: Arc<tokio::sync::Mutex<()>>,
+        }
+        impl Drop for LockCleanup<'_> {
+            fn drop(&mut self) {
+                let mut locks = self.shared.world_locks.lock().unwrap();
+                if locks.get(&self.frame).is_some_and(|stored| Arc::ptr_eq(stored, &self.lock) && Arc::strong_count(stored) == 2) {
+                    locks.remove(&self.frame);
+                }
+            }
+        }
+        let _cleanup = LockCleanup { shared: self, frame: frame.clone(), lock: frame_lock.clone() };
+        let _guard = frame_lock.lock().await;
         let (doc, session) = {
             let st = self.state.lock().unwrap();
             let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;

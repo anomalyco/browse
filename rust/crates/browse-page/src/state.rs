@@ -92,6 +92,11 @@ impl PageTab {
         self.tab
     }
 
+    /// Returns the already-attached page without triggering an attach (used for best-effort cleanup on timeout).
+    pub fn peek_page(&self) -> Option<Arc<TabPage>> {
+        self.slot.lock().unwrap().as_ref().and_then(|slot| slot.page.get().cloned())
+    }
+
     /// The tab's page model, attached on first use (and again when the driver attachment changed).
     pub async fn page(&self, ctx: &ToolContext) -> Result<Arc<TabPage>> {
         let tab = self.tab;

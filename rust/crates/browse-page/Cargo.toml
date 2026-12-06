@@ -12,10 +12,10 @@ browse-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+futures-util = "0.3"
 regex-lite = "0.1"
 
 [dev-dependencies]
 browse-core = { workspace = true, features = ["testing"] }
 browse-cdp.workspace = true
 tokio-tungstenite = "0.24"
-futures-util = "0.3"

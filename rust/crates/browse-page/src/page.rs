@@ -120,7 +120,7 @@ struct Shared {
 
 pub struct TabPage {
     shared: Arc<Shared>,
-    world_lock: tokio::sync::Mutex<()>,
+    world_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes input on the tab and holds the pointer's human-input state.
     pub input: tokio::sync::Mutex<crate::human::InputState>,
     /// Serializes uploads that click a file chooser, so they don't fight over interception.
@@ -166,7 +166,7 @@ impl TabPage {
         let pump = tokio::spawn(pump(shared.clone(), events));
         let page = Arc::new(TabPage {
             shared: shared.clone(),
-            world_lock: tokio::sync::Mutex::new(()),
+            world_locks: Mutex::new(HashMap::new()),
             input: tokio::sync::Mutex::new(crate::human::InputState::default()),
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
             pump,
@@ -376,7 +376,25 @@ impl TabPage {
         if let Some(cached) = self.cached_helpers(frame) {
             return Ok(cached);
         }
-        let _guard = self.world_lock.lock().await;
+        let frame_lock = {
+            let mut locks = self.world_locks.lock().unwrap();
+            locks.entry(frame.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+        };
+        struct LockCleanup<'a> {
+            page: &'a TabPage,
+            frame: String,
+            lock: Arc<tokio::sync::Mutex<()>>,
+        }
+        impl Drop for LockCleanup<'_> {
+            fn drop(&mut self) {
+                let mut locks = self.page.world_locks.lock().unwrap();
+                if locks.get(&self.frame).is_some_and(|stored| Arc::ptr_eq(stored, &self.lock) && Arc::strong_count(stored) == 2) {
+                    locks.remove(&self.frame);
+                }
+            }
+        }
+        let _cleanup = LockCleanup { page: self, frame: frame.to_string(), lock: frame_lock.clone() };
+        let _guard = frame_lock.lock().await;
         if let Some(cached) = self.cached_helpers(frame) {
             return Ok(cached);
         }
@@ -888,6 +906,7 @@ impl Shared {
         }
         state.frames.remove(id);
         state.worlds.remove(id);
+        state.frame_seq.remove(id);
     }
 
     fn handle(self: &Arc<Self>, event: PageEvent) {

@@ -102,17 +102,22 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
             let timeout = Duration::from_millis(arg_int(args, "timeoutMs", 0, 60_000)?.unwrap_or(5_000) as u64);
             let (page, element, _) =
                 browse_page::resolve_element(ctx, target_tab(args)?, reference.as_deref(), selector.as_deref(), timeout).await?;
-            let mut rect = page.element_rect_in_page(&element).await?;
-            let viewport = page::viewport(page.driver().as_ref()).await?;
-            if outside(&viewport, rect)
-                && rect.2 <= viewport.width
-                && rect.3 <= viewport.height
-                && page.scroll_element_into_view(&element).await.is_ok()
-            {
-                rect = page.element_rect_in_page(&element).await?;
+            let resolved = async {
+                let mut rect = page.element_rect_in_page(&element).await?;
+                let viewport = page::viewport(page.driver().as_ref()).await?;
+                if outside(&viewport, rect)
+                    && rect.2 <= viewport.width
+                    && rect.3 <= viewport.height
+                    && page.scroll_element_into_view(&element).await.is_ok()
+                {
+                    rect = page.element_rect_in_page(&element).await?;
+                }
+                let (x, y, w, h) = rect;
+                anyhow::Ok((page.tab(), page.driver().clone(), Region::Clip(x, y, w, h)))
             }
-            let (x, y, w, h) = rect;
-            Ok((page.tab(), page.driver().clone(), Region::Clip(x, y, w, h)))
+            .await;
+            page.release().await;
+            resolved
         }
         region => {
             let tab = target_tab(args)?;

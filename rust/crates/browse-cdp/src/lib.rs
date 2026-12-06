@@ -90,7 +90,7 @@ pub(crate) struct Shared {
     /// Serializes file chooser interception transitions across the tab and its child sessions.
     pub(crate) file_chooser_lock: tokio::sync::Mutex<()>,
     pub(crate) page_init: tokio::sync::OnceCell<()>,
-    pub(crate) world_lock: tokio::sync::Mutex<()>,
+    pub(crate) world_locks: Mutex<HashMap<FrameId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
     pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
 }
@@ -679,7 +679,7 @@ impl CdpTabDriver {
             file_chooser_watch,
             file_chooser_lock: tokio::sync::Mutex::new(()),
             page_init: tokio::sync::OnceCell::new(),
-            world_lock: tokio::sync::Mutex::new(()),
+            world_locks: Mutex::new(HashMap::new()),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
         });

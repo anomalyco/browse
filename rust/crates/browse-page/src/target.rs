@@ -188,6 +188,18 @@ pub async fn resolve(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, opti
     Ok(Resolved { element, label })
 }
 
+async fn poll_wait(page: &TabPage, attempt: &mut u32) {
+    let ms = match *attempt {
+        0 => 15,
+        1 => 30,
+        2 => 60,
+        _ => POLL.as_millis() as u64,
+    };
+    *attempt = attempt.saturating_add(1);
+    let mut rx = page.subscribe();
+    let _ = tokio::time::timeout(Duration::from_millis(ms), rx.changed()).await;
+}
+
 async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options: ResolveOptions) -> Result<Element> {
     let normalized = id.strip_prefix('@').unwrap_or(id).to_string();
     if let Some((seq, playwright_ref)) = parse_aria_ref(&normalized) {
@@ -225,6 +237,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
     let started = Instant::now();
     let mut first_miss: Option<Instant> = None;
     let mut hidden;
+    let mut attempt = 0u32;
     loop {
         page.ensure_no_dialog()?;
         let result = page
@@ -267,7 +280,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 .await?;
             return Err(missing(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
         }
-        tokio::time::sleep(POLL).await;
+        poll_wait(page, &mut attempt).await;
     }
 }
 
@@ -288,6 +301,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
     }
     let frame = page.frame_by_seq(seq).ok_or_else(|| detached_frame(format!("Aria ref {id} was captured in an iframe that is gone; call snapshot again")))?;
     let deadline = Instant::now() + options.timeout.min(if options.act { STALE_GRACE } else { options.timeout });
+    let mut attempt = 0u32;
     loop {
         page.ensure_no_dialog()?;
         match page.call_element_result(&frame, "ariaRef", vec![v(playwright_ref)], true).await? {
@@ -297,7 +311,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
         if Instant::now() >= deadline {
             return Err(missing(format!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again")));
         }
-        tokio::time::sleep(POLL).await;
+        poll_wait(page, &mut attempt).await;
     }
 }
 
@@ -341,6 +355,7 @@ pub async fn selector_frame(page: &Arc<TabPage>, selector: &str, timeout: Durati
 }
 
 async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, deadline: Instant, timeout: Duration, tab_state: Option<&PageTab>) -> Result<Element> {
+    let mut attempt = 0u32;
     loop {
         page.ensure_no_dialog()?;
         match page.call_element_result(frame, "query", vec![v(part), v(true)], true).await {
@@ -368,7 +383,7 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
             let hint = near_misses(page, frame, part, tab_state).await;
             return Err(missing(format!("No element matches selector {full:?} (waited {} ms){hint}", timeout.as_millis())));
         }
-        tokio::time::sleep(POLL).await;
+        poll_wait(page, &mut attempt).await;
     }
 }
 

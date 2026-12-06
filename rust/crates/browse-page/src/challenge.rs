@@ -65,8 +65,11 @@ pub struct Outcome {
     pub recommendation: &'static str,
 }
 
-fn re(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("challenge pattern")
+macro_rules! rx {
+    ($pattern:expr) => {{
+        static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new($pattern).expect("challenge pattern"));
+        &*RE
+    }};
 }
 
 fn short(probe: &Probe) -> bool {
@@ -91,39 +94,33 @@ pub fn classify(probe: &Probe) -> Option<Detection> {
     let host = host_of(&probe.url);
     let has = |selector: &str| probe.selectors.iter().any(|s| s == selector);
     let visible = |selector: &str| probe.visible_selectors.iter().any(|s| s == selector);
-    let frame = |pattern: &str| {
-        let regex = re(pattern);
-        probe.frame_urls.iter().find(|url| regex.is_match(url)).cloned()
-    };
-    let script = |pattern: &str| {
-        let regex = re(pattern);
-        probe.script_srcs.iter().find(|src| regex.is_match(src)).cloned()
-    };
+    let frame = |regex: &Regex| probe.frame_urls.iter().find(|url| regex.is_match(url)).cloned();
+    let script = |regex: &Regex| probe.script_srcs.iter().find(|src| regex.is_match(src)).cloned();
     let d = |vendor, kind, signal: String| Some(Detection { vendor, kind, signal });
 
     // Cloudflare
-    if re("sorry, you have been blocked").is_match(&text) && (has("#cf-error-details") || text.contains("cloudflare")) {
+    if rx!("sorry, you have been blocked").is_match(&text) && (has("#cf-error-details") || text.contains("cloudflare")) {
         return d("cloudflare", "block", "text: Sorry, you have been blocked".into());
     }
-    let interstitial = re(r"^just a moment\b|^attention required! \| cloudflare|^checking your browser|^un instant|^einen moment").is_match(&title)
+    let interstitial = rx!(r"^just a moment\b|^attention required! \| cloudflare|^checking your browser|^un instant|^einen moment").is_match(&title)
         || has("#challenge-form")
         || has("#challenge-running")
         || has("#cf-challenge-running")
         || has("#challenge-stage");
-    let turnstile = frame(r"^https://challenges\.cloudflare\.com/.*(turnstile|challenge-platform)");
+    let turnstile = frame(rx!(r"^https://challenges\.cloudflare\.com/.*(turnstile|challenge-platform)"));
     if interstitial || (turnstile.is_some() && short(probe)) {
-        let widget = visible(".cf-turnstile") || re("verify you are human by completing|click to verify|confirm you are human").is_match(&text);
+        let widget = visible(".cf-turnstile") || rx!("verify you are human by completing|click to verify|confirm you are human").is_match(&text);
         let found = if interstitial { signal(format!("title: {}", probe.title.trim())) } else { signal(format!("iframe {}", turnstile.unwrap_or_default())) };
         return d("cloudflare", if widget { "interactive" } else { "non-interactive" }, found);
     }
 
     // PerimeterX / HUMAN
-    if has("#px-captcha") || has("#px-captcha-wrapper") || has("[id^='px-captcha']") || re("press (?:&|and) hold").is_match(&text) {
+    if has("#px-captcha") || has("#px-captcha-wrapper") || has("[id^='px-captcha']") || rx!("press (?:&|and) hold").is_match(&text) {
         return d("perimeterx", "interactive", if has("#px-captcha") { "element #px-captcha".into() } else { "text: Press & Hold".into() });
     }
 
     // DataDome
-    let datadome = frame(r"captcha-delivery\.com");
+    let datadome = frame(rx!(r"captcha-delivery\.com"));
     if datadome.is_some() || has("#ddv1-captcha-container") {
         let non_interactive = datadome.as_deref().map(|url| url.contains("/interstitial/")).unwrap_or(false);
         let found = match &datadome {
@@ -135,18 +132,18 @@ pub fn classify(probe: &Probe) -> Option<Detection> {
 
     // Akamai Bot Manager
     if has("#sec-if-cpt-container") || has("#sec-cpt-if") || has("#sec-text-if") {
-        let interactive = visible("#sec-cpt-if") && re("verify|press|slide|captcha").is_match(&text);
+        let interactive = visible("#sec-cpt-if") && rx!("verify|press|slide|captcha").is_match(&text);
         return d("akamai", if interactive { "interactive" } else { "non-interactive" }, "element #sec-if-cpt-container".into());
     }
-    if title == "access denied" && text.contains("you don't have permission to access") && re(r"reference #?\d").is_match(&text) {
+    if title == "access denied" && text.contains("you don't have permission to access") && rx!(r"reference #?\d").is_match(&text) {
         return d("akamai", "block", "title: Access Denied (Akamai reference)".into());
     }
 
     // Imperva / Incapsula
-    let incapsula = frame("_Incapsula_Resource").or_else(|| script("_Incapsula_Resource"));
+    let incapsula = frame(rx!("_Incapsula_Resource")).or_else(|| script(rx!("_Incapsula_Resource")));
     if incapsula.is_some() || has("#main-iframe[src*='_Incapsula_Resource']") {
-        let captcha = re("captcha|verify you are human|i am human").is_match(&text) || frame("hcaptcha|recaptcha").is_some();
-        if re("request unsuccessful|incapsula incident id").is_match(&text) && !captcha {
+        let captcha = rx!("captcha|verify you are human|i am human").is_match(&text) || frame(rx!("hcaptcha|recaptcha")).is_some();
+        if rx!("request unsuccessful|incapsula incident id").is_match(&text) && !captcha {
             return d("imperva", "block", "text: Request unsuccessful (Incapsula)".into());
         }
         return d("imperva", if captcha { "interactive" } else { "non-interactive" }, signal(format!("resource {}", incapsula.unwrap_or_else(|| "_Incapsula_Resource".into()))));
@@ -159,17 +156,17 @@ pub fn classify(probe: &Probe) -> Option<Detection> {
     if has("awswaf-captcha") || has("#captcha-container awswaf-captcha") {
         return d("aws-waf", "interactive", "element awswaf-captcha".into());
     }
-    if let Some(src) = script(r"\.awswaf\.com/")
+    if let Some(src) = script(rx!(r"\.awswaf\.com/"))
         && short(probe) && (has("#challenge-container") || probe.text_length < 300) {
             return d("aws-waf", "non-interactive", signal(format!("script {src}")));
         }
 
     // Captcha walls: a page that is mostly a reCAPTCHA or hCaptcha widget.
     if short(probe) {
-        let recaptcha = frame(r"^https://www\.(?:google|recaptcha)\.(?:com|net)/recaptcha/(?:api2|enterprise)/anchor");
-        let hcaptcha = frame(r"^https://(?:newassets\.|assets\.)?hcaptcha\.com/captcha/");
-        let wall = re("verify you are (?:a )?human|are you a robot|not a robot|unusual traffic|security check|complete the captcha|captcha").is_match(&text)
-            || re("captcha|security check|verify").is_match(&title);
+        let recaptcha = frame(rx!(r"^https://www\.(?:google|recaptcha)\.(?:com|net)/recaptcha/(?:api2|enterprise)/anchor"));
+        let hcaptcha = frame(rx!(r"^https://(?:newassets\.|assets\.)?hcaptcha\.com/captcha/"));
+        let wall = rx!("verify you are (?:a )?human|are you a robot|not a robot|unusual traffic|security check|complete the captcha|captcha").is_match(&text)
+            || rx!("captcha|security check|verify").is_match(&title);
         if let (Some(url), true) = (&hcaptcha, wall) {
             return d("hcaptcha", "interactive", signal(format!("iframe {url}")));
         }
@@ -183,15 +180,15 @@ pub fn classify(probe: &Probe) -> Option<Detection> {
 
     // Generic block and verification pages, short pages only.
     if short(probe) {
-        if re("^(?:access denied|403 forbidden|forbidden|blocked|request blocked|you have been blocked)$").is_match(&title)
-            || re(r"^(?:access to this page has been denied|access denied)\b").is_match(text.trim())
+        if rx!("^(?:access denied|403 forbidden|forbidden|blocked|request blocked|you have been blocked)$").is_match(&title)
+            || rx!(r"^(?:access to this page has been denied|access denied)\b").is_match(text.trim())
         {
             let shown = if probe.title.trim().is_empty() { text.trim().chars().take(60).collect::<String>() } else { probe.title.trim().to_string() };
             return d("generic", "block", signal(format!("title: {shown}")));
         }
         let both = format!("{title}\n{text}");
-        if re(r"verify (?:that )?you are (?:a )?human|confirm you are (?:a )?human|are you a robot\?|pardon our interruption|please verify you are a human|\bbot (?:check|detection)\b").is_match(&both) {
-            let found = re(r"verify[^.\n]*human|confirm[^.\n]*human|are you a robot|pardon our interruption|\bbot (?:check|detection)\b")
+        if rx!(r"verify (?:that )?you are (?:a )?human|confirm you are (?:a )?human|are you a robot\?|pardon our interruption|please verify you are a human|\bbot (?:check|detection)\b").is_match(&both) {
+            let found = rx!(r"verify[^.\n]*human|confirm[^.\n]*human|are you a robot|pardon our interruption|\bbot (?:check|detection)\b")
                 .find(&both)
                 .map(|m| m.as_str().to_string())
                 .unwrap_or_else(|| "verification".into());

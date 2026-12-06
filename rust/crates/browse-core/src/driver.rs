@@ -110,23 +110,28 @@ pub fn order_frames<K, T, V>(
 where
     K: Eq + std::hash::Hash + Ord + Clone,
 {
-    let mut out = Vec::new();
+    let mut children_by_parent: std::collections::HashMap<&K, Vec<K>> = std::collections::HashMap::new();
+    for (id, entry) in frames {
+        if let Some(parent) = parent_of(entry) {
+            children_by_parent.entry(parent).or_default().push(id.clone());
+        }
+    }
+    for list in children_by_parent.values_mut() {
+        list.sort();
+        list.reverse();
+    }
+    let mut out = Vec::with_capacity(frames.len());
     let mut stack = vec![root];
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::with_capacity(frames.len());
     while let Some(id) = stack.pop() {
         if !seen.insert(id.clone()) {
             continue;
         }
         if let Some(entry) = frames.get(&id) {
             out.push(extract(entry));
-            let mut children: Vec<K> = frames
-                .iter()
-                .filter(|(_, candidate)| parent_of(candidate) == Some(&id))
-                .map(|(k, _)| k.clone())
-                .collect();
-            children.sort();
-            children.reverse();
-            stack.extend(children);
+            if let Some(children) = children_by_parent.get(&id) {
+                stack.extend(children.iter().cloned());
+            }
         }
     }
     out

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -409,6 +410,7 @@ fn table_header(lines: &[String], index: usize) -> Option<usize> {
 struct FrameNode {
     frame: Option<String>,
     capture: Capture,
+    rendered: Option<RenderedCapture>,
     children: HashMap<usize, FrameNode>,
     note: Option<String>,
     generation: u64,
@@ -416,7 +418,7 @@ struct FrameNode {
 
 impl FrameNode {
     fn note(note: String) -> FrameNode {
-        FrameNode { frame: None, capture: Capture::default(), children: HashMap::new(), note: Some(note), generation: 0 }
+        FrameNode { frame: None, capture: Capture::default(), rendered: None, children: HashMap::new(), note: Some(note), generation: 0 }
     }
 
     fn count(&self) -> usize {
@@ -461,6 +463,8 @@ async fn with_deadline<T>(deadline: Instant, future: impl std::future::Future<Ou
     }
 }
 
+const MAX_CONCURRENT_FRAMES: usize = 4;
+
 async fn capture_frames<'a>(
     page: &'a Arc<TabPage>,
     frame: &'a str,
@@ -471,6 +475,7 @@ async fn capture_frames<'a>(
     depth: usize,
 ) -> HashMap<usize, FrameNode> {
     let mut frames = HashMap::new();
+    let mut jobs = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let Some(selector) = entry.selector.as_ref().filter(|_| entry.iframe) else { continue };
         if depth > MAX_FRAME_DEPTH {
@@ -494,35 +499,52 @@ async fn capture_frames<'a>(
         let timeout = frame_timeout(remaining, budget.frames.min(ahead));
         let frame_deadline = deadline.min(Instant::now() + Duration::from_millis(timeout));
         budget.frames -= 1;
-        let child = with_deadline(frame_deadline, async {
-            let found = page.call_element_result(frame, "first", vec![v(selector)], selector.contains(" >> ")).await?;
-            match found {
-                ElementOr::Element(element) => page.content_frame(&element, Duration::from_millis(timeout)).await,
-                ElementOr::Status(_) => bail!("gone"),
-            }
+        let page_owned = Arc::clone(page);
+        let frame_owned = frame.to_string();
+        let selector_owned = selector.clone();
+        jobs.push((index, page_owned, frame_owned, selector_owned, settings.child(entry.depth), timeout, frame_deadline));
+    }
+    // Capture sibling iframes concurrently (bounded to 4) while collecting in exact DOM index order.
+    let results = stream::iter(jobs)
+        .map(|(index, page, frame, selector, child_settings, timeout, frame_deadline)| async move {
+            let child = with_deadline(frame_deadline, async {
+                let found = page.call_element_result(&frame, "first", vec![v(&selector)], selector.contains(" >> ")).await?;
+                match found {
+                    ElementOr::Element(element) => page.content_frame(&element, Duration::from_millis(timeout)).await,
+                    ElementOr::Status(_) => bail!("gone"),
+                }
+            })
+            .await;
+            let Ok(child) = child else {
+                return (index, None, child_settings, frame_deadline, Err(anyhow!("gone")));
+            };
+            let generation = page.frame(&child).map(|f| f.generation).unwrap_or(0);
+            let captured = with_deadline(frame_deadline, async {
+                let value = page.call_value(&child, "capture", vec![v(child_settings.to_json())], false).await?;
+                serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
+            })
+            .await;
+            (index, Some((child, generation)), child_settings, frame_deadline, captured)
         })
+        .buffered(MAX_CONCURRENT_FRAMES)
+        .collect::<Vec<_>>()
         .await;
-        let Ok(child) = child else {
+    for (index, resolved, child_settings, frame_deadline, captured) in results {
+        let Some((child, generation)) = resolved else {
             frames.insert(index, FrameNode::note("content not captured (the iframe is gone or has no frame attached)".into()));
             continue;
         };
-        let generation = page.frame(&child).map(|f| f.generation).unwrap_or(0);
-        let child_settings = settings.child(entry.depth);
-        let captured = with_deadline(frame_deadline, async {
-            let value = page.call_value(&child, "capture", vec![v(child_settings.to_json())], false).await?;
-            serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
-        })
-        .await;
         match captured {
             Ok(capture) => {
                 budget.items = (budget.items - capture.entries.len() as i64).max(0);
+                let rendered = render_capture(&capture);
                 let children = Box::pin(capture_frames(page, &child, &capture.entries, &child_settings, frame_deadline, budget, depth + 1)).await;
-                frames.insert(index, FrameNode { frame: Some(child), capture, children, note: None, generation });
+                frames.insert(index, FrameNode { frame: Some(child), capture, rendered: Some(rendered), children, note: None, generation });
             }
             Err(error) => {
                 frames.insert(
                     index,
-                    FrameNode { frame: Some(child), capture: Capture::default(), children: HashMap::new(), note: Some(format!("content not captured ({})", frame_failure_note(&error.to_string()))), generation },
+                    FrameNode { frame: Some(child), capture: Capture::default(), rendered: None, children: HashMap::new(), note: Some(format!("content not captured ({})", frame_failure_note(&error.to_string()))), generation },
                 );
             }
         }
@@ -795,7 +817,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             }
             let key = refs.frame_key(frame);
             frame_objects.insert(key.clone(), (frame.clone(), node.generation));
-            let child = render_capture(&node.capture);
+            let Some(child) = node.rendered.as_ref() else { return };
             for (index, entry) in child.entries.iter().enumerate() {
                 if *remaining <= 0 {
                     entries.push(RenderedEntry { prefix: format!("{indentation}- ... frame content truncated (maxItems reached)"), ..Default::default() });
@@ -1026,26 +1048,33 @@ fn aria_frame<'a>(
         let mut json = snapshot["json"].clone();
         let depths = snapshot["iframeDepths"].as_object().cloned().unwrap_or_default();
         let iframe_refs: Vec<String> = snapshot["iframeRefs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        let shown: Vec<&String> = iframe_refs.iter().filter(|r| depths.contains_key(*r)).collect();
-        let mut children: HashMap<String, Value> = HashMap::new();
-        for (index, reference) in shown.iter().enumerate() {
-            let reference = (*reference).clone();
-            // The iframe element and its label; cheap, so it gets a short floor past the deadline.
-            let label_deadline = deadline.max(Instant::now() + Duration::from_millis(300));
-            let element = with_deadline(label_deadline, async {
-                match page.call_element_result(frame, "ariaRef", vec![v(&reference)], true).await? {
-                    ElementOr::Element(element) => Ok(element),
-                    ElementOr::Status(_) => bail!("gone"),
-                }
+        let shown: Vec<String> = iframe_refs.iter().filter(|r| depths.contains_key(*r)).cloned().collect();
+        // Resolve sibling iframe elements and labels in parallel (preserving exact DOM order).
+        let label_deadline = deadline.max(Instant::now() + Duration::from_millis(300));
+        let label_jobs: Vec<_> = shown.iter().map(|r| (Arc::clone(page), frame.to_string(), r.clone())).collect();
+        let resolved_labels = stream::iter(label_jobs)
+            .map(|(page, frame, reference)| async move {
+                let element = with_deadline(label_deadline, async {
+                    match page.call_element_result(&frame, "ariaRef", vec![v(&reference)], true).await? {
+                        ElementOr::Element(element) => Ok(element),
+                        ElementOr::Status(_) => bail!("gone"),
+                    }
+                })
+                .await
+                .ok();
+                let info = match &element {
+                    Some(element) => with_deadline(label_deadline, page.call_element(element, "iframeInfo", vec![], true)).await.unwrap_or(Value::Null),
+                    None => Value::Null,
+                };
+                let name = info["name"].as_str().unwrap_or("frame").to_string();
+                let src = info["src"].as_str().unwrap_or_default().to_string();
+                (reference, element, name, src)
             })
-            .await
-            .ok();
-            let info = match &element {
-                Some(element) => with_deadline(label_deadline, page.call_element(element, "iframeInfo", vec![], true)).await.unwrap_or(Value::Null),
-                None => Value::Null,
-            };
-            let name = info["name"].as_str().unwrap_or("frame").to_string();
-            let src = info["src"].as_str().unwrap_or_default().to_string();
+            .buffered(MAX_CONCURRENT_FRAMES)
+            .collect::<Vec<_>>()
+            .await;
+        let mut children: HashMap<String, Value> = HashMap::new();
+        for (index, (reference, element, name, src)) in resolved_labels.into_iter().enumerate() {
             let note = |frames: &mut AriaFrames, note: Option<String>| {
                 frames.labels.insert(reference.clone(), (name.clone(), src.clone(), note));
             };
