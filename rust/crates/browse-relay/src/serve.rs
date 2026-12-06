@@ -893,14 +893,19 @@ async fn housekeeping(relay: Arc<Relay>) {
     let keepalive = std::env::var("OPENCODE_BROWSER_KEEPALIVE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20_000);
     let started = Instant::now();
     let (mut last_ping, mut last_reap, mut last_orphans, mut last_memory) = (started, started, started, started);
+    let reaping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
         interval.tick().await;
         let now = Instant::now();
         if keepalive > 0 && now - last_ping >= Duration::from_millis(keepalive) {
             last_ping = now;
-            let pairings = crate::pairing::read_browser_pairings(&relay.paths);
-            let legacy = crate::pairing::legacy_pairing_code(&relay.paths).is_some();
+            let paths = relay.paths.clone();
+            let (pairings, legacy) = tokio::task::spawn_blocking(move || {
+                (crate::pairing::read_browser_pairings(&paths), crate::pairing::legacy_pairing_code(&paths).is_some())
+            })
+            .await
+            .unwrap_or_default();
             let revoked: Vec<_> = relay.st().links.iter().filter(|l| !legacy && !pairings.contains_key(&l.key)).cloned().collect();
             for link in revoked {
                 rlog!("extension.revoked", browser = link.id.clone());
@@ -919,7 +924,14 @@ async fn housekeeping(relay: Arc<Relay>) {
         }
         if now - last_reap >= Duration::from_secs(60) {
             last_reap = now;
-            reap_idle(&relay, relay.idle_tab_ttl).await;
+            if !reaping.swap(true, Ordering::SeqCst) {
+                let relay = relay.clone();
+                let reaping = reaping.clone();
+                tokio::spawn(async move {
+                    reap_idle(&relay, relay.idle_tab_ttl).await;
+                    reaping.store(false, Ordering::SeqCst);
+                });
+            }
         }
         if now - last_orphans >= Duration::from_secs(5) {
             last_orphans = now;

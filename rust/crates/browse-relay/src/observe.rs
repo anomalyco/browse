@@ -16,14 +16,14 @@ use crate::tabs::real_url;
 
 impl Relay {
     /// A `debugger.event`: keep the tab's picture current, then hand the event to the tab's subscribers.
-    pub fn debugger_event(self: &Arc<Self>, tab: i64, params: &Value) {
+    pub fn debugger_event(self: &Arc<Self>, tab: i64, params: &mut Value) {
         let method = params.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-        let event_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        let event_params = params.get_mut("params").map(Value::take).unwrap_or_else(|| json!({}));
         let source = params.get("sessionId").and_then(Value::as_str).map(str::to_string);
         let mut follow_up: Vec<(Option<String>, &'static str, Value)> = Vec::new();
         let mut committed: Option<String> = None;
         let mut crashed = false;
-        {
+        let to_broadcast = {
             let mut st = self.st();
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
             let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
@@ -115,11 +115,18 @@ impl Relay {
                 }
                 _ => {}
             }
+            (ext.events.clone(), synthetic, forward)
+        };
+        let needs_nav = source.is_none()
+            && matches!(method.as_str(), "Page.frameNavigated" | "Page.frameRequestedNavigation" | "Page.frameStartedNavigating" | "Network.responseReceived");
+        let nav_params = needs_nav.then(|| event_params.clone());
+        {
+            let (events_tx, synthetic, forward) = to_broadcast;
             for event in synthetic {
-                let _ = ext.events.send(event);
+                let _ = events_tx.send(event);
             }
             if forward {
-                let _ = ext.events.send(CdpEvent { method: method.clone(), params: event_params.clone(), session_id: source.clone() });
+                let _ = events_tx.send(CdpEvent { method: method.clone(), params: event_params, session_id: source.clone() });
             }
         }
         return_follow_up(self, tab, follow_up);
@@ -136,8 +143,8 @@ impl Relay {
             }
             self.refresh_presentation(tab, false);
         }
-        if source.is_none() {
-            self.observe_navigation(tab, &method, &event_params, committed);
+        if let Some(nav_params) = nav_params {
+            self.observe_navigation(tab, &method, &nav_params, committed);
         }
     }
 

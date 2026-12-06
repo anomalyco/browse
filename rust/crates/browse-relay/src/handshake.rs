@@ -74,12 +74,13 @@ struct Handshake {
     peer: SocketAddr,
     origin: Option<String>,
     challenge: Option<Challenge>,
-    out: mpsc::UnboundedSender<Message>,
+    out: mpsc::Sender<Message>,
+    ctrl_out: mpsc::Sender<Message>,
 }
 
 impl Handshake {
     fn send(&self, value: Value) {
-        let _ = self.out.send(Message::Text(value.to_string().into()));
+        let _ = self.out.try_send(Message::Text(value.to_string().into()));
     }
 
     fn refused(&self) {
@@ -297,6 +298,7 @@ impl Handshake {
                     local,
                 },
                 self.out.clone(),
+                self.ctrl_out.clone(),
                 relay.timeouts.clone(),
             ));
             let replaced = st.links.iter().find(|l| l.key == key).cloned();
@@ -322,14 +324,29 @@ impl Handshake {
 }
 
 /// Serves one extension WebSocket until it closes.
+const OUTBOUND_DATA_CAPACITY: usize = 1_024;
+const OUTBOUND_CTRL_CAPACITY: usize = 64;
+const INBOUND_CDP_CAPACITY: usize = 4_096;
+
 pub async fn run<S>(relay: Arc<Relay>, ws: WebSocketStream<S>, peer: SocketAddr, origin: Option<String>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = ws.split();
-    let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
+    let (out, mut data_rx) = mpsc::channel::<Message>(OUTBOUND_DATA_CAPACITY);
+    let (ctrl_out, mut ctrl_rx) = mpsc::channel::<Message>(OUTBOUND_CTRL_CAPACITY);
+    // Priority control lane ensures Ping/Pong/Close never sit behind large outbound payloads.
     let writer = tokio::spawn(async move {
-        while let Some(message) = outgoing.recv().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                msg = ctrl_rx.recv() => match msg {
+                    Some(msg) => Some(msg),
+                    None => data_rx.recv().await,
+                },
+                msg = data_rx.recv() => msg,
+            };
+            let Some(message) = next else { break };
             let closing = matches!(message, Message::Close(_));
             if sink.send(message).await.is_err() || closing {
                 break;
@@ -338,8 +355,9 @@ where
         let _ = sink.close().await;
     });
     let mut lookup = Some(tokio::spawn(computer_name(peer)));
-    let mut handshake = Handshake { relay: relay.clone(), peer, origin, challenge: None, out: out.clone() };
+    let mut handshake = Handshake { relay: relay.clone(), peer, origin, challenge: None, out: out.clone(), ctrl_out: ctrl_out.clone() };
     let mut link: Option<Arc<Link>> = None;
+    let mut event_dispatcher: Option<(mpsc::UnboundedSender<Value>, mpsc::Sender<Value>, tokio::task::JoinHandle<()>)> = None;
     let deadline = tokio::time::sleep(PRE_AUTH_TIMEOUT);
     tokio::pin!(deadline);
     let mut close_reason = String::from("closed");
@@ -351,11 +369,11 @@ where
             next = stream.next() => next,
             _ = &mut deadline, if link.is_none() => {
                 rlog!("extension.rejected", reason = "handshake timeout");
-                let _ = out.send(close_frame(1008, "Handshake timed out"));
+                let _ = ctrl_out.try_send(close_frame(1008, "Handshake timed out"));
                 break;
             }
             _ = &mut stopped => {
-                let _ = out.send(close_frame(1001, "Relay closed"));
+                let _ = ctrl_out.try_send(close_frame(1001, "Relay closed"));
                 break;
             }
             _ = async { link.as_ref().expect("checked").closing.notified().await }, if link.is_some() => {
@@ -367,16 +385,33 @@ where
         match message {
             Message::Text(text) => {
                 if let Some(link) = &link {
-                    crate::extension::handle(&relay, link, &text);
+                    let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
+                    if !message.is_object() {
+                        continue;
+                    }
+                    // Fast-path RPC responses directly on the reader task so event floods never head-of-line block replies.
+                    if message.get("id").is_some_and(Value::is_number) && message.get("method").is_none() {
+                        link.handle_response(&message);
+                        continue;
+                    }
+                    if let Some((lifecycle_tx, cdp_tx, _)) = &event_dispatcher {
+                        if message.get("method").and_then(Value::as_str) == Some("debugger.event") {
+                            if cdp_tx.try_send(message).is_err() {
+                                rlog!("extension.event.dropped", browser = link.id.clone(), reason = "dispatcher_backpressure");
+                            }
+                        } else {
+                            let _ = lifecycle_tx.send(message);
+                        }
+                    }
                     continue;
                 }
                 if text.len() > MAX_PRE_AUTH_BYTES {
                     rlog!("extension.rejected", reason = "message too large before pairing", bytes = text.len());
-                    let _ = out.send(close_frame(1009, "Message too large before pairing"));
+                    let _ = ctrl_out.try_send(close_frame(1009, "Message too large before pairing"));
                     break;
                 }
                 let Ok(message) = serde_json::from_str::<Value>(&text) else {
-                    let _ = out.send(close_frame(4002, "Extension hello required"));
+                    let _ = ctrl_out.try_send(close_frame(4002, "Extension hello required"));
                     break;
                 };
                 match handshake.step(message) {
@@ -392,13 +427,32 @@ where
                         let paths = relay.paths.clone();
                         let id = accepted.id.clone();
                         let name = accepted.name.clone();
+                        let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded_channel::<Value>();
+                        let (cdp_tx, mut cdp_rx) = mpsc::channel::<Value>(INBOUND_CDP_CAPACITY);
+                        let disp_relay = relay.clone();
+                        let disp_link = accepted.clone();
+                        let disp_task = tokio::spawn(async move {
+                            loop {
+                                let next = tokio::select! {
+                                    biased;
+                                    ev = lifecycle_rx.recv() => match ev {
+                                        Some(ev) => Some(ev),
+                                        None => cdp_rx.recv().await,
+                                    },
+                                    ev = cdp_rx.recv() => ev,
+                                };
+                                let Some(ev) = next else { break };
+                                crate::extension::handle_event(&disp_relay, &disp_link, ev);
+                            }
+                        });
+                        event_dispatcher = Some((lifecycle_tx, cdp_tx, disp_task));
                         link = Some(accepted);
                         // File sync (FlushFileBuffers on Windows) runs off the async worker thread.
                         let _ = tokio::task::spawn_blocking(move || pairing::touch_browser_pairing(&paths, &key, &id, &name)).await;
                         relay.browsers_changed();
                     }
                     Err(Closing(code, reason)) => {
-                        let _ = out.send(close_frame(code, &reason));
+                        let _ = ctrl_out.try_send(close_frame(code, &reason));
                         break;
                     }
                 }
@@ -406,7 +460,7 @@ where
             Message::Binary(bytes) => {
                 if link.is_none() {
                     let reason = if bytes.len() > MAX_PRE_AUTH_BYTES { (1009, "Message too large before pairing") } else { (4002, "Extension hello required") };
-                    let _ = out.send(close_frame(reason.0, reason.1));
+                    let _ = ctrl_out.try_send(close_frame(reason.0, reason.1));
                     break;
                 }
             }
@@ -422,10 +476,15 @@ where
             _ => {}
         }
     }
+    if let Some((lifecycle_tx, cdp_tx, disp_task)) = event_dispatcher {
+        drop(lifecycle_tx);
+        drop(cdp_tx);
+        disp_task.abort();
+    }
     if let Some(link) = link {
         relay.link_closed(&link, &close_reason);
     }
-    let _ = out.send(close_frame(1000, ""));
+    let _ = ctrl_out.try_send(close_frame(1000, ""));
     drop(handshake);
     drop(out);
     let mut writer = writer;

@@ -23,6 +23,7 @@ use crate::protocol::NOT_CONNECTED;
 use crate::registry::{PersistedTab, RunningCall};
 
 pub type AutoUpdateStatus = Arc<dyn Fn() -> Value + Send + Sync>;
+pub(crate) type EventRoutes = HashMap<(String, i64), (i64, broadcast::Sender<CdpEvent>)>;
 
 /// Who a tab belongs to: browse opened it for agents (Relay), or the user lent it (User) and gets it back on close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -804,6 +805,8 @@ pub struct Relay {
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
     pub(crate) firefox_busy: Mutex<Vec<String>>,
+    /// Read-mostly data-plane map `(link_key, local_tab) -> (relay_tab, events)` so steady-state CDP events bypass `state`.
+    pub(crate) event_routes: RwLock<EventRoutes>,
 }
 
 pub struct RelayConfig {
@@ -903,6 +906,7 @@ impl Relay {
             profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
+            event_routes: RwLock::new(HashMap::new()),
         }))
     }
 

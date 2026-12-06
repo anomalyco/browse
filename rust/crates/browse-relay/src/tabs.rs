@@ -249,6 +249,8 @@ impl Relay {
                 }
                 _ => (broadcast::channel(EVENT_BUFFER).0, None, None, state.unwrap_or_default(), HashSet::new(), Vec::new()),
             };
+            let local_tab = st.local_tab_id(tab);
+            let route_events = events.clone();
             st.tabs.insert(
                 tab,
                 Tab {
@@ -277,6 +279,9 @@ impl Relay {
             );
             st.reconnect_owners.remove(&target_id);
             st.restorable.remove(&target_id);
+            if let Some(local) = local_tab {
+                self.event_routes.write().unwrap_or_else(|p| p.into_inner()).insert((link.key.clone(), local), (tab, route_events));
+            }
         }
         self.schedule_persist();
         self.ext_best_effort(tab, "action.setAttached", json!({ "attached": true }));
@@ -338,10 +343,13 @@ impl Relay {
             if let Some(mut handoff) = st.handoffs.remove(&tab) {
                 handoff.done.take().map(|done| done.send("closed"));
             }
-            if let Some(removed) = &removed
-                && !st.reconnect_owners.contains_key(&removed.target_id)
-            {
-                st.remember_gone(tab, removed.chosen.clone(), lost_reason(reason).to_string(), removed.state.clone());
+            if let Some(removed) = &removed {
+                if let Some(local) = st.local_tab_id(tab) {
+                    self.event_routes.write().unwrap_or_else(|p| p.into_inner()).remove(&(removed.link_key.clone(), local));
+                }
+                if !st.reconnect_owners.contains_key(&removed.target_id) {
+                    st.remember_gone(tab, removed.chosen.clone(), lost_reason(reason).to_string(), removed.state.clone());
+                }
             }
             removed
         };

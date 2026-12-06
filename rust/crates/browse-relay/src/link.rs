@@ -88,7 +88,8 @@ pub struct Link {
     pub capabilities: HashSet<String>,
     pub local: bool,
     pub connected_at: u64,
-    out: mpsc::UnboundedSender<Message>,
+    out: mpsc::Sender<Message>,
+    ctrl_out: mpsc::Sender<Message>,
     timeouts: Timeouts,
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
@@ -128,7 +129,7 @@ pub struct LinkInfo {
 }
 
 impl Link {
-    pub fn new(info: LinkInfo, out: mpsc::UnboundedSender<Message>, timeouts: Timeouts) -> Self {
+    pub fn new(info: LinkInfo, out: mpsc::Sender<Message>, ctrl_out: mpsc::Sender<Message>, timeouts: Timeouts) -> Self {
         Self {
             key: info.key,
             id: info.id,
@@ -142,6 +143,7 @@ impl Link {
             local: info.local,
             connected_at: browse_core::time::now_ms(),
             out,
+            ctrl_out,
             timeouts,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -223,7 +225,7 @@ impl Link {
     }
 
     pub fn send_raw(&self, value: &Value) {
-        let _ = self.out.send(Message::Text(value.to_string().into()));
+        let _ = self.out.try_send(Message::Text(value.to_string().into()));
     }
 
     /// The relay ends the link: it stops counting as connected now, and the socket's loop drops it without waiting
@@ -232,7 +234,7 @@ impl Link {
         if !self.closed.swap(true, Ordering::SeqCst) {
             rlog!("extension.closing", browser = self.id.clone(), code = code, reason = reason);
         }
-        let _ = self.out.send(Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() })));
+        let _ = self.ctrl_out.try_send(Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() })));
         self.closing.notify_one();
     }
 
@@ -309,7 +311,7 @@ impl Link {
         if !params.is_null() {
             message["params"] = params;
         }
-        if self.out.send(Message::Text(message.to_string().into())).is_err() {
+        if self.out.send(Message::Text(message.to_string().into())).await.is_err() {
             self.pending.lock().unwrap().remove(&id);
             if ping {
                 self.pings.fetch_sub(1, Ordering::SeqCst);
@@ -355,7 +357,7 @@ impl Link {
             let notified = link.pong.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let _ = link.out.send(Message::Ping(Vec::new().into()));
+            let _ = link.ctrl_out.try_send(Message::Ping(Vec::new().into()));
             let answered = tokio::time::timeout(link.timeouts.liveness, notified).await.is_ok();
             link.probing.store(false, Ordering::SeqCst);
             if !answered {
