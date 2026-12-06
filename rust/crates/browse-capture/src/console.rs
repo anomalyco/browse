@@ -190,8 +190,8 @@ impl Tool for ConsoleTool {
                 CSP violations and failed resource loads (with a source); browse's own scripts are left out. start \
                 begins capturing (earlier messages are not included); read returns buffered entries {seq, type, \
                 text, source, target, url, line} oldest first and by default removes the ones it returned; stop ends \
-                the capture. The buffer keeps the newest 1000 entries. If the tab closes the capture ends and read \
-                says so."
+                the capture. The buffer keeps the newest 1000 entries. If the tab closes, or Chrome detaches browse from \
+                it and browse attaches again, the capture ends and read says so."
                 .into(),
             input_schema: json!({
                 "type": "object",

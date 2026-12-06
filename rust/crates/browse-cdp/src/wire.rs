@@ -28,6 +28,10 @@ pub struct CdpEvent {
     pub session_id: Option<String>,
 }
 
+/// An event the relay puts on a tab's stream when it attaches the debugger to the same page again: the new
+/// attachment has no domains enabled, so subscriptions that relied on them end with `CloseReason::Reattached`.
+pub const DEBUGGER_REATTACHED: &str = "Browse.debuggerReattached";
+
 /// One tab's raw Chrome DevTools Protocol pipe.
 #[async_trait]
 pub trait Cdp: Send + Sync {

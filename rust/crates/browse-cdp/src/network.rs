@@ -510,6 +510,7 @@ pub(crate) async fn start(
                                 break CloseReason::Detached(reason);
                             }
                             "Inspector.targetCrashed" | "Target.targetCrashed" => break CloseReason::Crashed,
+                            crate::wire::DEBUGGER_REATTACHED => break CloseReason::Reattached,
                             _ => {}
                         }
                     }

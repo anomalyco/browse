@@ -142,6 +142,9 @@ pub enum CloseReason {
     Crashed,
     Detached(String),
     BrowserDisconnected,
+    /// Chrome detached the debugger from the tab and browse attached it again (another extension's frame in the
+    /// page, say). The page stays, but the new attachment starts with nothing enabled, so events in between are lost.
+    Reattached,
 }
 
 impl fmt::Display for CloseReason {
@@ -151,6 +154,10 @@ impl fmt::Display for CloseReason {
             CloseReason::Crashed => write!(f, "its tab crashed"),
             CloseReason::Detached(reason) => write!(f, "its tab went away ({reason})"),
             CloseReason::BrowserDisconnected => write!(f, "the browser disconnected"),
+            CloseReason::Reattached => write!(
+                f,
+                "Chrome detached browse from its tab and browse attached again (often another extension's popup in the page), so anything after that was missed"
+            ),
         }
     }
 }

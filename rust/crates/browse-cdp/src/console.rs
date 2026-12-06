@@ -172,6 +172,7 @@ fn close_reason(event: &CdpEvent) -> Option<CloseReason> {
                 .to_string(),
         )),
         "Inspector.targetCrashed" | "Target.targetCrashed" => Some(CloseReason::Crashed),
+        crate::wire::DEBUGGER_REATTACHED => Some(CloseReason::Reattached),
         _ => None,
     }
 }
