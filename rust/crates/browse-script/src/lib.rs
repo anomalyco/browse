@@ -125,15 +125,19 @@ impl Tool for ExecuteTool {
             if saved.len() > MAX_STATE {
                 warnings.push(format!("state is {} KB as JSON, more than the {} KB kept between calls, so this call's changes to it were dropped", saved.len() / 1024, MAX_STATE / 1024));
             } else {
-                match (&mut held, ended_on) {
-                    (Some(guard), Some(on)) if Some(on) == tab => **guard = saved,
-                    // `page` opened its tab during the run: the state goes with that tab.
-                    (_, Some(on)) => {
-                        if let Ok(slot) = state_slot(&ctx, on).await {
-                            *slot.lock().await = saved;
+                match (held.take(), ended_on) {
+                    (Some(mut guard), Some(on)) if Some(on) == tab => *guard = saved,
+                    // Drop the starting tab's lock before locking a different tab so cross-tab executes
+                    // (Tab A -> B vs Tab B -> A) can never AB-BA deadlock or hang past timeoutMs.
+                    (maybe_held, Some(on)) => {
+                        drop(maybe_held);
+                        if let Ok(slot) = state_slot(&ctx, on).await
+                            && let Ok(mut guard) = tokio::time::timeout(std::time::Duration::from_millis(250), slot.lock()).await
+                        {
+                            *guard = saved;
                         }
                     }
-                    _ => {}
+                    (maybe_held, None) => drop(maybe_held),
                 }
             }
         }
