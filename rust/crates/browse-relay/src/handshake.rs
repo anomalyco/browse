@@ -317,7 +317,6 @@ impl Handshake {
             protocol = link.protocol.version,
             generation = link.generation,
         );
-        pairing::touch_browser_pairing(&relay.paths, &key, &link.id, &link.name);
         relay.browsers_changed();
         link
     }
@@ -390,7 +389,13 @@ where
                         };
                         let brand = local_brand(&relay, &peer, &hello).await;
                         let profile = local_profile(&relay, &peer, &hello).await;
-                        link = Some(handshake.accept(&hello, key, computer, brand, profile));
+                        let accepted = handshake.accept(&hello, key.clone(), computer, brand, profile);
+                        // File sync (FlushFileBuffers on Windows) runs off the async worker thread.
+                        let paths = relay.paths.clone();
+                        let id = accepted.id.clone();
+                        let name = accepted.name.clone();
+                        let _ = tokio::task::spawn_blocking(move || pairing::touch_browser_pairing(&paths, &key, &id, &name)).await;
+                        link = Some(accepted);
                     }
                     Err(Closing(code, reason)) => {
                         let _ = out.send(close_frame(code, &reason));

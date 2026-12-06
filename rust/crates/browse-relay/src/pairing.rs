@@ -3,9 +3,9 @@
 //! it once over ephemeral ECDH for a token of its own, then proves the token with HMACs over fresh nonces on every
 //! connection.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use hmac::{Hmac, Mac};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -27,13 +27,19 @@ pub const MAX_PAIRING_FAILURES: u32 = 5;
 const MAX_PENDING_CODES: usize = 5;
 
 /// The pairing files are one JSON map (or list) each, changed by reading it, editing it and writing it back. Two
-/// changes at once (a second browser pairing while the first is being recorded, an extension spending a code while
-/// another is minted) would otherwise each write a map missing the other's change: the lost browser is then refused
-/// on its next connection. All changes take this lock, and this one covers both files.
-static PAIRING_WRITES: Mutex<()> = Mutex::new(());
+/// changes at once on the same data directory (a second browser pairing while the first is being recorded, an
+/// extension spending a code while another is minted) would otherwise each write a map missing the other's change:
+/// the lost browser is then refused on its next connection. Locking per data directory keeps concurrent relays
+/// (and parallel tests in separate temp directories) from serializing behind each other's disk flushes.
+static PAIRING_WRITES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn pairing_writes() -> std::sync::MutexGuard<'static, ()> {
-    PAIRING_WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn pairing_write_lock(paths: &Paths) -> Arc<Mutex<()>> {
+    PAIRING_WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(paths.data.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -108,11 +114,14 @@ fn write_pending(paths: &Paths, pending: &PendingCodes) -> std::io::Result<()> {
 
 /// A new single-use code, valid for `ttl_ms`; only its slow hash is stored. The oldest pending codes go past five.
 pub fn mint_pairing_code(paths: &Paths, ttl_ms: u64, receipt: Option<&str>) -> std::io::Result<String> {
-    let _writes = pairing_writes();
-    let now = now_ms();
+    // Derive the slow PBKDF2 key outside the write lock so other pairing writes don't queue behind 100k hashes.
     let code: String = random_bytes::<CODE_LENGTH>().iter().map(|b| CROCKFORD[(b & 31) as usize] as char).collect();
+    let key = pairing_code_key(&code);
+    let lock = pairing_write_lock(paths);
+    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = now_ms();
     let mut pending = read_pending(paths, now);
-    pending.codes.push(PendingCode { key: pairing_code_key(&code), expires_at: now + ttl_ms, receipt: receipt.map(str::to_string) });
+    pending.codes.push(PendingCode { key, expires_at: now + ttl_ms, receipt: receipt.map(str::to_string) });
     let skip = pending.codes.len().saturating_sub(MAX_PENDING_CODES);
     let codes = pending.codes.split_off(skip);
     write_pending(paths, &PendingCodes { codes, failures: 0 })?;
@@ -125,7 +134,8 @@ pub fn pending_code_keys(paths: &Paths) -> Vec<String> {
 
 /// Uses up a code an extension proved; the failure count starts over. Returns its receipt.
 pub fn consume_pairing_code(paths: &Paths, key: &str) -> Option<String> {
-    let _writes = pairing_writes();
+    let lock = pairing_write_lock(paths);
+    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let pending = read_pending(paths, now_ms());
     let receipt = pending.codes.iter().find(|entry| entry.key == key).and_then(|entry| entry.receipt.clone());
     let codes = pending.codes.into_iter().filter(|entry| entry.key != key).collect();
@@ -135,7 +145,8 @@ pub fn consume_pairing_code(paths: &Paths, key: &str) -> Option<String> {
 
 /// Counts a wrong code; at the limit every pending code is thrown away. Returns whether that happened.
 pub fn record_pairing_failure(paths: &Paths) -> bool {
-    let _writes = pairing_writes();
+    let lock = pairing_write_lock(paths);
+    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let pending = read_pending(paths, now_ms());
     let failures = pending.failures + 1;
     let exhausted = failures >= MAX_PAIRING_FAILURES;
@@ -197,7 +208,8 @@ pub fn new_browser_token() -> String {
 
 /// A token for the browser with this profile key (the given one, or a new one), replacing any it had.
 pub fn issue_browser_token(paths: &Paths, key: &str, token: Option<String>, receipt: Option<String>) -> std::io::Result<String> {
-    let _writes = pairing_writes();
+    let lock = pairing_write_lock(paths);
+    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let token = token.unwrap_or_else(new_browser_token);
     let mut pairings = read_browser_pairings(paths);
     pairings.insert(key.to_string(), BrowserPairing { token: token.clone(), paired_at: now_ms(), receipt, last_seen: None, id: None, name: None });
@@ -206,7 +218,8 @@ pub fn issue_browser_token(paths: &Paths, key: &str, token: Option<String>, rece
 }
 
 pub fn touch_browser_pairing(paths: &Paths, key: &str, id: &str, name: &str) {
-    let _writes = pairing_writes();
+    let lock = pairing_write_lock(paths);
+    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut pairings = read_browser_pairings(paths);
     if let Some(entry) = pairings.get_mut(key) {
         entry.last_seen = Some(now_ms());
@@ -218,7 +231,8 @@ pub fn touch_browser_pairing(paths: &Paths, key: &str, id: &str, name: &str) {
 
 /// Deletes a browser's token; true when it had one.
 pub fn revoke_browser_token(paths: &Paths, key: &str) -> std::io::Result<bool> {
-    let _writes = pairing_writes();
+    let lock = pairing_write_lock(paths);
+    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut pairings = read_browser_pairings(paths);
     if pairings.remove(key).is_none() {
         return Ok(false);
@@ -390,5 +404,17 @@ mod tests {
             assert_eq!(pairings.get(&key).map(|p| p.token.as_str()), Some(token.as_str()), "{key} was lost");
         }
         let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn pairing_write_locks_are_isolated_per_data_dir() {
+        let a = temp_paths();
+        let b = temp_paths();
+        let lock_a = pairing_write_lock(&a);
+        let lock_b = pairing_write_lock(&b);
+        assert!(Arc::ptr_eq(&lock_a, &pairing_write_lock(&a)));
+        assert!(!Arc::ptr_eq(&lock_a, &lock_b));
+        let _held = lock_a.lock().unwrap();
+        assert!(lock_b.try_lock().is_ok(), "a lock on one data dir must not block another");
     }
 }
