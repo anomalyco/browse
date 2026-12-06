@@ -440,10 +440,11 @@
 
     async goto(url, options = {}) {
       const args = { url: String(url), waitUntil: waitUntil(options.waitUntil), timeout: options.timeout ?? this._navigationTimeout, referrer: options.referer }
-      // A page without a tab opens one on its first navigation.
-      const result = await tool("navigate", this._hasTab() ? this._args(args) : clean(args))
+      // A page without a tab opens one on its first navigation (with the options newPage kept for it, if any).
+      const result = await tool("navigate", this._hasTab() ? this._args(args) : clean({ ...this._openWith, ...args }))
       if (!this._hasTab() && result && typeof result.tab === "number") {
         this._closed = false
+        this._openWith = undefined
         this._tab = result.tab
         pages.set(result.tab, this)
       }
@@ -592,6 +593,8 @@
     }
     async close() {
       if (!this._hasTab()) return
+      // newPage() after this still keeps the closed tab's options.
+      if (this === defaultPage) closedOptions = await tabOptions(this._tab)
       await tool("tabs", { action: "close", tab: this._tab })
       pages.delete(this._tab)
       // A closed page has no tab; a later goto opens a new one.
@@ -649,9 +652,45 @@
   }
   defaultPage = config.tab === null || config.tab === undefined ? new Page(undefined) : pageFor(config.tab)
 
+  // The options a tab keeps (and its popups inherit); a new page from a run in a tab gets them too.
+  const keptOptions = ["group", "allowedOrigins", "readOnly", "keepVisible", "keepOpen", "browser"]
+  // The options of `page`'s tab when page.close() closed it (null if it was already gone), so a later newPage()
+  // still keeps them; {} while `page` never had a tab.
+  let closedOptions = {}
+  /** A listed tab's kept options; null when it isn't listed. */
+  async function tabOptions(tab) {
+    const list = (await tool("tabs", {})).tabs || []
+    const own = list.find((t) => t.tab === tab)
+    if (!own) return null
+    const options = {}
+    for (const key of keptOptions) if (own[key] !== undefined && own[key] !== null) options[key] = own[key]
+    return options
+  }
+  /** The options of the tab this execute works in; null when that tab is gone. */
+  async function inheritedOptions() {
+    if (defaultPage._hasTab()) return tabOptions(defaultPage._tab)
+    return closedOptions
+  }
+
   const contextObject = {
-    async newPage() {
-      const opened = await tool("tabs", { action: "new" })
+    /** A new tab with the options of the tab this execute works in (its group, allowlist, read-only, browser...),
+     *  like a popup it opened; options given here replace those. A read-only page opens on its first goto(url),
+     *  since a read-only tab can't navigate. */
+    async newPage(options) {
+      const explicit = options !== undefined && options !== null
+      options = options || {}
+      const given = {}
+      for (const key of [...keptOptions, "newWindow", "windowOf"]) if (options[key] !== undefined) given[key] = options[key]
+      const inherited = await inheritedOptions()
+      // Without its tab's options a new page could escape them: open one only with options given (even {}).
+      if (inherited === null && !explicit) throw makeError("context.newPage(): page's tab is gone, so its options are unknown. Pass the options to use ({} for none): context.newPage({ allowedOrigins, group })")
+      const settings = { ...(inherited || {}), ...given }
+      if (settings.readOnly) {
+        const page = new Page(undefined)
+        page._openWith = settings
+        return page
+      }
+      const opened = await tool("tabs", { action: "new", ...settings })
       return pageFor(opened.tab)
     },
     /** The tabs this execute works in, and the popups they opened. */
@@ -682,7 +721,7 @@
   }
   const browserObject = {
     contexts() { return [contextObject] },
-    newPage() { return contextObject.newPage() },
+    newPage(options) { return contextObject.newPage(options) },
     newContext() { unsupported("browser.newContext()", "there is one context, the user's browser; open tabs with context.newPage()") },
     async close() { warn("browser.close() does nothing: the browser is the user's") },
     isConnected() { return true },
