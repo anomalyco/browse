@@ -508,31 +508,35 @@ mod tests {
     #[test]
     fn scoped_detects_exec_into_target_and_rejects_script_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
-        let env_bin = browse_core::sys::on_path("env").expect("env on PATH");
         let sleep_bin = browse_core::sys::on_path("sleep").expect("sleep on PATH");
-        let false_bin = browse_core::sys::on_path("false").expect("false on PATH");
+        // Use this test binary as a distinct-inode target for negative cases: on distros with
+        // multi-call coreutils (e.g. uutils/busybox), `sleep` and `false` share one inode.
+        let self_bin = std::env::current_exe().expect("current_exe");
+        let dir = std::env::temp_dir().join(format!("browse-scope-test-{}", browse_core::rand::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. Success: launcher (`env`) execs into `sleep` (positive dev+ino match).
-        let mut ok_cmd = Command::new(&env_bin);
-        ok_cmd.arg(&sleep_bin).arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // 1. Success: shell launcher execs into `sleep` (distinct inode -> positive dev+ino match).
+        let exec_script = dir.join("exec-sleep");
+        std::fs::write(&exec_script, format!("#!/bin/sh\nexec '{}' 30\n", sleep_bin.display())).unwrap();
+        std::fs::set_permissions(&exec_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ok_cmd = Command::new(&exec_script);
+        ok_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = scoped(ok_cmd, &sleep_bin, Duration::from_secs(2)).expect("exec into target detected");
         let _ = child.kill();
         let _ = child.wait();
 
         // 2. Script launcher that fails late: exe is /bin/sh (not the launcher AND not the target), so must return None.
-        let dir = std::env::temp_dir().join(format!("browse-scope-test-{}", browse_core::rand::random_hex(6)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("fake-systemd-run");
-        std::fs::write(&script, "#!/bin/sh\nsleep 0.15\nexit 1\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut script_cmd = Command::new(&script);
+        let fail_script = dir.join("fake-systemd-run");
+        std::fs::write(&fail_script, "#!/bin/sh\nsleep 0.15\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut script_cmd = Command::new(&fail_script);
         script_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        assert!(scoped(script_cmd, &sleep_bin, Duration::from_secs(2)).is_none(), "failing script must not look started");
+        assert!(scoped(script_cmd, &self_bin, Duration::from_secs(2)).is_none(), "failing script must not look started");
 
-        // 3. Timeout: launcher never execs target, gets killed and reaped cleanly.
+        // 3. Timeout: launcher (`sleep`) never execs target (`self_bin`), gets killed and reaped cleanly.
         let mut slow_cmd = Command::new(&sleep_bin);
         slow_cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        assert!(scoped(slow_cmd, &false_bin, Duration::from_millis(100)).is_none(), "timed-out launcher falls back");
+        assert!(scoped(slow_cmd, &self_bin, Duration::from_millis(100)).is_none(), "timed-out launcher falls back");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
