@@ -492,6 +492,9 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
                 }
             }
         };
+        // Clean up now, not after the drain: a tab the debugger was attached to again lives on, and a late
+        // `Network.disable` would switch off a capture started on it in the meantime.
+        drop(sub);
         end_with_tab(weak, listener, reason).await;
         None
     });
@@ -597,8 +600,9 @@ impl Tool for NetworkTool {
                 exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. JSON, form \
                 and multipart bodies are returned as text (≤1 MB each, 25 MB per capture); other bodies (HTML, \
                 scripts, CSS, images, ...) are never fetched and only described {mimeType, size, omitted}, since they \
-                can't be checked for credentials. If the tab closes the capture ends and the next stop still returns \
-                what it captured, with endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all \
+                can't be checked for credentials. If the tab closes, or Chrome detaches browse from it and browse \
+                attaches again, the capture ends and the next stop still returns what it captured, with \
+                endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all \
                 cookie values, secret-named query/fragment/JSON/form fields, token-like path segments, and known values \
                 where they reappear in URLs, headers and JSON bodies (inside JSON bodies a value under 16 characters is \
                 matched only if it came from a password or one-time-code field, or from a secret-named URL query or \

@@ -627,3 +627,44 @@ async fn a_link_the_relay_closes_is_dropped_even_if_the_extension_never_answers(
     assert_eq!(relay.extension_status()["connected"], false);
     drop(socket);
 }
+
+/// Chrome drops the debugger (another extension's frame in the page) and the extension attaches it again: the new
+/// attachment has nothing enabled, so the relay tells the tab's listeners, and a running network capture ends with
+/// that reason instead of staying active and seeing nothing.
+#[tokio::test]
+async fn a_renewed_debugger_ends_the_tabs_network_capture() {
+    let (h, _seen, events) = connected("profile-renew-capture", 57).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let mut raw = browser.cdp(tab).await.unwrap().events();
+    let driver = browser.tab_driver(tab).await.unwrap();
+    let mut capture = driver.capture().network(browse_core::NetworkOptions { bodies: false }).await.unwrap();
+
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
+    let announced = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = raw.recv().await.unwrap();
+            if event.method == browse_cdp::DEBUGGER_REATTACHED {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the relay announces the reattach");
+    assert!(announced.session_id.is_none());
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match capture.recv().await {
+                Some(browse_core::NetworkEvent::Closed(reason)) => return Some(reason),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("the capture ends");
+    assert_eq!(ended, Some(browse_core::CloseReason::Reattached));
+    eventually("the tab to be set up again", || relay.st().tabs.contains_key(&tab)).await;
+}

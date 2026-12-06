@@ -194,6 +194,9 @@ impl Relay {
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
         let limit = Some(if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
+        if matches!(attach.kind, AttachKind::Reattach { .. }) {
+            self.announce_reattach(tab);
+        }
         if !already_attached {
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             self.ext_tab(tab, "debugger.attach", params).await?;
@@ -291,6 +294,15 @@ impl Relay {
         self.refresh_presentation(tab, true);
         rlog!("target.attached", tabId = tab, owner = owner.name());
         Ok(tab)
+    }
+
+    /// Tells what listens to a tab's events that its debugger is being attached again: the new attachment starts with
+    /// no domains enabled, so a network or console capture would otherwise stay active and silently see nothing.
+    fn announce_reattach(&self, tab: i64) {
+        let st = self.st();
+        let Some(ext) = st.tabs.get(&tab).and_then(Tab::extension) else { return };
+        let event = browse_cdp::CdpEvent { method: browse_cdp::DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None };
+        let _ = ext.events.send(event);
     }
 
     /// Who owned a tab before it was announced again: the same browser's reconnect, or (only for a tab the extension

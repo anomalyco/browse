@@ -20,7 +20,7 @@ mod raster;
 mod screencast;
 pub mod wire;
 
-pub use wire::{Cdp, CdpError, CdpEvent};
+pub use wire::{Cdp, CdpError, CdpEvent, DEBUGGER_REATTACHED};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
