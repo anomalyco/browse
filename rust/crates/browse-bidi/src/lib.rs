@@ -20,12 +20,13 @@ mod tab;
 mod transport;
 mod value;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use browse_core::{
-    BrowserDriver, BrowserEvent, DriverError, DriverInfo, DriverResult, TabDriver, TabOptions, TargetId,
+    BrowserDriver, BrowserEvent, DriverError, DriverInfo, DriverResult, TabDriver, TabOptions, TargetId, WindowPlacement,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -197,20 +198,38 @@ impl BrowserDriver for BiDiBrowserDriver {
     }
 
     async fn open(&self, url: Option<&str>, opts: &TabOptions) -> DriverResult<TargetId> {
+        self.open_placed(url, opts, &WindowPlacement::Default).await
+    }
+
+    async fn open_placed(&self, url: Option<&str>, opts: &TabOptions, placement: &WindowPlacement) -> DriverResult<TargetId> {
         // Created in the background, then activated (briefly): a foreground create waits for the window to take focus,
         // which a Firefox without the recommended remote prefs (a real profile, remote.prefs.recommended off) may never
         // report while headless.
-        let created = self
-            .transport
-            .send("browsingContext.create", json!({ "type": "tab", "background": true }))
-            .await
-            .map_err(map_error)?;
+        let params = match placement {
+            WindowPlacement::Default => json!({ "type": "tab", "background": true }),
+            WindowPlacement::NewWindow => json!({ "type": "window", "background": true }),
+            WindowPlacement::Beside(reference) => {
+                json!({ "type": "tab", "referenceContext": reference.as_str(), "background": true })
+            }
+        };
+        let created = self.transport.send("browsingContext.create", params).await.map_err(|error| {
+            // A vanished referenceContext makes Firefox answer "no such frame" or "invalid argument": report it as
+            // Stale so callers can distinguish a gone reference from a protocol failure.
+            if matches!(placement, WindowPlacement::Beside(_))
+                && matches!(error.code(), Some("no such frame" | "invalid argument"))
+            {
+                return DriverError::Stale;
+            }
+            map_error(error)
+        })?;
         let context = created
             .get("context")
             .and_then(Value::as_str)
             .ok_or_else(|| DriverError::Protocol("browsingContext.create returned no context".into()))?
             .to_string();
-        if opts.keep_visible {
+        // A sole tab in a brand-new window is already active in its window; activating it would raise that window over
+        // the user's, contradicting background `newWindow`.
+        if opts.keep_visible && !matches!(placement, WindowPlacement::NewWindow) {
             let _ = tokio::time::timeout(ACTIVATE_WAIT, self.transport.send("browsingContext.activate", json!({ "context": context }))).await;
         }
         if let Some(url) = url {
@@ -222,6 +241,25 @@ impl BrowserDriver for BiDiBrowserDriver {
             });
         }
         Ok(TargetId::from(context))
+    }
+
+    async fn target_windows(&self, targets: &[TargetId]) -> DriverResult<HashMap<TargetId, String>> {
+        let tree = self.transport.send("browsingContext.getTree", json!({ "maxDepth": 0 })).await.map_err(map_error)?;
+        let contexts = tree.get("contexts").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut windows = HashMap::new();
+        for context in contexts {
+            let Some(id) = context.get("context").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let Some(window) = context.get("clientWindow").and_then(Value::as_str).filter(|window| !window.is_empty()) else {
+                continue;
+            };
+            if !targets.is_empty() && !targets.iter().any(|target| target.as_str() == id) {
+                continue;
+            }
+            windows.insert(TargetId::from(id), window.to_string());
+        }
+        Ok(windows)
     }
 
     async fn close(&self, target: &TargetId) -> DriverResult<()> {

@@ -152,6 +152,9 @@ While browse drives Firefox, Firefox shows a robot icon in the address bar and p
 Both Chrome (extension) and Firefox (BiDi) can be connected at the same time; pass `browser` to `navigate` or `tabs new`
 (from `status`) to pick one.
 
+`newWindow`, `windowOf`, labelled tabs following their label's window, and `OPENCODE_BROWSER_AGENT_WINDOW=separate`
+(agent tabs in a window of their own) work in Firefox-family browsers too.
+
 ### Browser on another computer
 
 When your agent runs on one machine and your browser on another (over Tailscale, say), browse runs next to the agent

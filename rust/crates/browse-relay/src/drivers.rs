@@ -2,14 +2,14 @@
 //! Firefox) registered with `POST /drivers/connect`, its agent tabs (opened, observed, guarded and closed through the
 //! driver), and its teardown.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use browse_core::{
     BrowserDriver, BrowserEvent, CallOptions, CloseReason, DriverError, Evaluated, GuardedTabDriver, LoadState, PageEvent, Realm, Returns,
-    TabDriver, TabOptions, TargetId, World,
+    TabDriver, TabOptions, TargetId, WindowPlacement, World,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -57,6 +57,68 @@ fn entry_json(entry: &DriverEntry) -> Value {
 
 fn is_entry(tab: &Tab, entry: &Arc<DriverEntry>) -> bool {
     tab.direct().is_some_and(|d| Arc::ptr_eq(&d.entry, entry))
+}
+
+/// Where a directly driven browser puts a new tab: a window of its own, beside a tab the agent named, or wherever the
+/// label's tabs and the agent window setting put it (the extension's `newWindow`, `windowOf` and `follow`).
+#[derive(Debug, Clone)]
+pub enum DirectPlacement {
+    Auto,
+    NewWindow,
+    Beside(TargetId),
+}
+
+/// What opening a tab in a direct browser made: where it went (when the browser said, for `tabs`), and a message for
+/// the agent (its label's tabs split across windows).
+struct DirectOpened {
+    target: TargetId,
+    window: Option<String>,
+    warning: Option<String>,
+}
+
+/// Why an explicit window request can't be met: the browser's driver has no window placement.
+const DIRECT_NO_WINDOWS: &str = "newWindow and windowOf need window placement, which this directly driven browser doesn't support; open the tab without them.";
+
+/// The reference tab (or its window) went away as the new tab was opening.
+const DIRECT_REF_GONE: &str = "The tab named for the window is gone or in a window tabs can't open in";
+
+/// Whether an error says the reference context for a placement vanished right as the tab was opening.
+fn placement_gone(error: &DriverError) -> bool {
+    match error {
+        DriverError::Stale | DriverError::Closed(_) => true,
+        DriverError::Protocol(message) | DriverError::Refused(message) => {
+            let message = message.to_lowercase();
+            message.contains("no such frame") || message.contains("no such window")
+        }
+        _ => false,
+    }
+}
+
+/// The refusal or failure an agent sees when a direct browser won't open a tab where it was asked to.
+fn window_error(entry: &DriverEntry, error: DriverError) -> anyhow::Error {
+    match error {
+        DriverError::Unsupported(_) => anyhow!("{DIRECT_NO_WINDOWS}"),
+        error => anyhow!("Couldn't open a tab in {}: {error}", entry.name),
+    }
+}
+
+/// How long a single `open_placed` call may hold `open_lock` in separate-window mode.
+const OPEN_WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Each live top-level target's window in a directly driven browser: `None` when the browser errored or didn't answer
+/// within 2 s, `Some(map)` when it answered cleanly.
+pub(crate) async fn direct_target_windows(entry: &DriverEntry, targets: &[TargetId]) -> Option<HashMap<TargetId, String>> {
+    match tokio::time::timeout(Duration::from_secs(2), entry.driver.target_windows(targets)).await {
+        Ok(Ok(windows)) => Some(windows),
+        _ => None,
+    }
+}
+
+/// The warning a direct tab gets when its label's tabs are in several windows (the extension's words).
+fn split_warning(entry: &DriverEntry, group: &str, windows: &[String]) -> String {
+    let list = windows.iter().map(|window| entry.window_id(window).to_string()).collect::<Vec<_>>().join(", ");
+    let into = windows.first().map(|window| format!(" window {}", entry.window_id(window))).unwrap_or_default();
+    format!("Tabs labelled `{group}` are in several windows ({list}); this one opened in{into}, where the user used one last. If that may be wrong, ask the user which window to use, then open with windowOf set to a tab in it.")
 }
 
 impl Relay {
@@ -111,10 +173,26 @@ impl Relay {
         opener: Option<i64>,
         chosen: Option<&str>,
     ) -> anyhow::Result<i64> {
+        self.create_tab_direct_placed(entry, url, options, opener, chosen, DirectPlacement::Auto, crate::settings::agent_window_override()).await
+    }
+
+    /// `create_tab_direct` with an explicit placement: a window of its own, beside a tab the agent named, or wherever
+    /// the label's tabs and the agent window setting put it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_tab_direct_placed(
+        self: &Arc<Self>,
+        entry: Arc<DriverEntry>,
+        url: Option<&str>,
+        options: &TabOptions,
+        opener: Option<i64>,
+        chosen: Option<&str>,
+        placement: DirectPlacement,
+        override_window: Option<&str>,
+    ) -> anyhow::Result<i64> {
         let url = url.map(str::trim).filter(|u| !u.is_empty() && *u != "about:blank");
         let mut options = Self::normalize_options(options)?;
         options.browser = None;
-        // Window placement is the extension's; the tab (and its popups) never keep a one-off request.
+        // Window placement is this one tab's request: the tab (and its popups) never keep it.
         options.new_window = false;
         options.window_of = None;
         if let Some(url) = url {
@@ -131,7 +209,8 @@ impl Relay {
         if !entry.connected() {
             bail!("Browser '{}' disconnected.", entry.id);
         }
-        let target = entry.driver.open(None, &options).await.map_err(|error| anyhow!("Couldn't open a tab in {}: {error}", entry.name))?;
+        let opened = self.open_direct_placed(&entry, &options, placement, override_window).await?;
+        let target = opened.target;
         let raw = match entry.driver.attach(&target).await {
             Ok(raw) => raw,
             Err(error) => {
@@ -140,7 +219,18 @@ impl Relay {
             }
         };
         let tab = self.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), opener, chosen.map(str::to_string), false).await;
-        rlog!("tab.created", tabId = tab, browser = entry.id.clone(), group = options.group.clone());
+        if let Some(warning) = opened.warning
+            && let Some(entry) = self.st().tabs.get_mut(&tab)
+        {
+            entry.add_warning(warning);
+        }
+        rlog!(
+            "tab.created",
+            tabId = tab,
+            browser = entry.id.clone(),
+            group = options.group.clone(),
+            window = opened.window.as_deref().map(|window| entry.window_id(window)),
+        );
         let Some(url) = url else { return Ok(tab) };
         let main = {
             let st = self.st();
@@ -182,6 +272,154 @@ impl Relay {
         }
         refresh_title(self, tab).await;
         Ok(tab)
+    }
+
+    /// A tab's direct browser and target id, when it is attached and driven directly.
+    pub(crate) fn direct_tab_of(&self, tab: i64) -> Option<(Arc<DriverEntry>, String)> {
+        let st = self.st();
+        let entry = st.tabs.get(&tab).filter(|tab| !tab.closing)?;
+        let direct = entry.direct()?;
+        Some((direct.entry.clone(), entry.target_id.clone()))
+    }
+
+    /// Opens a tab in `entry` at `placement`, with the extension's precedence (`window.ts` open()): an explicit window
+    /// first, then the label's tabs, then the agent window setting.
+    async fn open_direct_placed(
+        self: &Arc<Self>,
+        entry: &Arc<DriverEntry>,
+        options: &TabOptions,
+        placement: DirectPlacement,
+        override_window: Option<&str>,
+    ) -> anyhow::Result<DirectOpened> {
+        match placement {
+            // A window of its own: not the agent window, so the setting stays as it is.
+            DirectPlacement::NewWindow => {
+                let target = entry.driver.open_placed(None, options, &WindowPlacement::NewWindow).await.map_err(|error| window_error(entry, error))?;
+                Ok(DirectOpened { target, window: None, warning: None })
+            }
+            // Beside the tab the agent named: its window, exactly.
+            DirectPlacement::Beside(reference) => {
+                let opened = entry.driver.open_placed(None, options, &WindowPlacement::Beside(reference)).await;
+                let target = opened.map_err(|error| if placement_gone(&error) { anyhow!("{DIRECT_REF_GONE}") } else { window_error(entry, error) })?;
+                Ok(DirectOpened { target, window: None, warning: None })
+            }
+            DirectPlacement::Auto => match override_window {
+                Some("separate") => self.open_direct_separate(entry, options).await,
+                // The setting fixes placement, so the label doesn't move the tab: the browser's own window.
+                Some("current") => {
+                    let target = entry.driver.open(None, options).await.map_err(|error| anyhow!("Couldn't open a tab in {}: {error}", entry.name))?;
+                    Ok(DirectOpened { target, window: None, warning: None })
+                }
+                _ => self.open_direct_followed(entry, options).await,
+            },
+        }
+    }
+
+    /// The "separate" setting: agent tabs in one window of their own, made once and made again when the user closes it.
+    /// `open_lock` is held from choosing the window to recording it, so two tabs opened at once don't make two windows.
+    async fn open_direct_separate(self: &Arc<Self>, entry: &Arc<DriverEntry>, options: &TabOptions) -> anyhow::Result<DirectOpened> {
+        let _guard = entry.open_lock.lock().await;
+        if let Some(window) = entry.agent_window() {
+            // Only remake the separate window when the browser actually answered and confirmed it's gone: a slow or
+            // failed getTree must not orphan the existing agent window by opening another one.
+            let Some(live) = direct_target_windows(entry, &[]).await else {
+                let target = tokio::time::timeout(OPEN_WINDOW_TIMEOUT, entry.driver.open(None, options))
+                    .await
+                    .map_err(|_| anyhow!("Opening a tab in {} timed out", entry.name))?
+                    .map_err(|error| anyhow!("Couldn't open a tab in {}: {error}", entry.name))?;
+                return Ok(DirectOpened { target, window: None, warning: None });
+            };
+            let registered = |target: &TargetId| {
+                self.st().tabs.values().any(|tab| is_entry(tab, entry) && tab.target_id == target.as_str() && !tab.closing)
+            };
+            let reference = live
+                .iter()
+                .filter(|(_, client)| **client == window)
+                .map(|(target, _)| (*target).clone())
+                .find(|target| registered(target))
+                .or_else(|| live.iter().find(|(_, client)| **client == window).map(|(target, _)| (*target).clone()));
+            if let Some(reference) = reference {
+                let opened = tokio::time::timeout(OPEN_WINDOW_TIMEOUT, entry.driver.open_placed(None, options, &WindowPlacement::Beside(reference)))
+                    .await
+                    .map_err(|_| anyhow!("Opening a tab in {} timed out", entry.name))?;
+                match opened {
+                    Ok(target) => return Ok(DirectOpened { target, window: Some(window), warning: None }),
+                    Err(DriverError::Unsupported(_)) => {}
+                    // The agent window's last tab went away as we opened: make the window again, below.
+                    Err(error) if placement_gone(&error) => {}
+                    Err(error) => bail!("Couldn't open a tab in {}: {error}", entry.name),
+                }
+            }
+        }
+        let created = tokio::time::timeout(OPEN_WINDOW_TIMEOUT, entry.driver.open_placed(None, options, &WindowPlacement::NewWindow))
+            .await
+            .map_err(|_| anyhow!("Opening a window in {} timed out", entry.name))?;
+        let target = match created {
+            Ok(target) => target,
+            Err(DriverError::Unsupported(_)) => {
+                // No window placement in this driver: the tab goes wherever the browser puts it.
+                entry.set_agent_window(None);
+                let target = entry.driver.open(None, options).await.map_err(|error| anyhow!("Couldn't open a tab in {}: {error}", entry.name))?;
+                return Ok(DirectOpened { target, window: None, warning: None });
+            }
+            Err(error) => bail!("Couldn't open a tab in {}: {error}", entry.name),
+        };
+        let mut window = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if let Some(found) = direct_target_windows(entry, std::slice::from_ref(&target)).await.and_then(|mut map| map.remove(&target)) {
+                window = Some(found);
+                break;
+            }
+        }
+        entry.set_agent_window(window.clone());
+        Ok(DirectOpened { target, window, warning: None })
+    }
+
+    /// No explicit placement and no window override: a labelled tab goes beside where its label's tabs are (the one
+    /// used last), and the rest go in the browser's own window.
+    async fn open_direct_followed(self: &Arc<Self>, entry: &Arc<DriverEntry>, options: &TabOptions) -> anyhow::Result<DirectOpened> {
+        let labelled: Vec<(TargetId, Instant)> = match options.group.as_deref() {
+            Some(group) => {
+                let mut tabs: Vec<(TargetId, Instant)> = {
+                    let st = self.st();
+                    st.tabs
+                        .values()
+                        .filter(|tab| !tab.closing && tab.options.group.as_deref() == Some(group) && is_entry(tab, entry))
+                        .map(|tab| (TargetId::from(tab.target_id.as_str()), tab.last_used))
+                        .collect()
+                };
+                tabs.sort_by_key(|a| std::cmp::Reverse(a.1));
+                tabs
+            }
+            None => Vec::new(),
+        };
+        if !labelled.is_empty() {
+            let targets: Vec<TargetId> = labelled.iter().map(|(target, _)| (*target).clone()).collect();
+            let windows = direct_target_windows(entry, &targets).await.unwrap_or_default();
+            let live: Vec<(&TargetId, &String)> =
+                labelled.iter().filter_map(|(target, _)| windows.get(target).map(|window| (target, window))).collect();
+            if let Some((best, best_window)) = live.first().copied() {
+                let mut distinct: Vec<String> = Vec::new();
+                for (_, window) in &live {
+                    if !distinct.iter().any(|seen| seen == *window) {
+                        distinct.push((*window).clone());
+                    }
+                }
+                let warning = (distinct.len() > 1).then(|| split_warning(entry, options.group.as_deref().unwrap_or_default(), &distinct));
+                match entry.driver.open_placed(None, options, &WindowPlacement::Beside((*best).clone())).await {
+                    Ok(target) => return Ok(DirectOpened { target, window: Some((*best_window).clone()), warning }),
+                    // The browser can't place windows, or the tab it should sit beside went away: open where it can.
+                    Err(DriverError::Unsupported(_)) => {}
+                    Err(error) if placement_gone(&error) => {}
+                    Err(error) => bail!("Couldn't open a tab in {}: {error}", entry.name),
+                }
+            }
+        }
+        let target = entry.driver.open(None, options).await.map_err(|error| anyhow!("Couldn't open a tab in {}: {error}", entry.name))?;
+        Ok(DirectOpened { target, window: None, warning: None })
     }
 
     /// A new direct tab failed: close it in the browser and forget it.

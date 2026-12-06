@@ -5,7 +5,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use browse_core::{BrowserDriver, BrowserEvent, DriverError, PageEvent, TabOptions};
+use browse_core::{BrowserDriver, BrowserEvent, DriverError, PageEvent, TabOptions, WindowPlacement};
 use serde_json::json;
 use support::{Harness, ref_of};
 
@@ -689,6 +689,53 @@ async fn tools_work_with_a_real_profiles_prefs() {
     assert!(png.starts_with(b"\x89PNG"), "a PNG");
     assert_eq!(h.eval_main("typeof Services").await, "undefined", "pages still can't reach chrome privileges");
     h.finish().await;
+}
+
+/// `NewWindow` opens a window of its own, `Beside` lands in an existing tab's window, and neither leaks a tab.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn window_placement_opens_and_groups_tabs() {
+    let h = harness!();
+
+    let initial_window = client_window(&h.driver, &h.target).await;
+
+    let first = h
+        .driver
+        .open_placed(Some("about:blank"), &TabOptions::default(), &WindowPlacement::NewWindow)
+        .await
+        .unwrap();
+    let first_window = client_window(&h.driver, &first).await;
+    assert_ne!(first_window, initial_window, "NewWindow opens a window of its own");
+
+    let beside = h
+        .driver
+        .open_placed(Some("about:blank"), &TabOptions::default(), &WindowPlacement::Beside(first.clone()))
+        .await
+        .unwrap();
+    let beside_window = client_window(&h.driver, &beside).await;
+    assert_eq!(beside_window, first_window, "Beside lands in the reference tab's window");
+
+    // Both tabs close cleanly; the harness tab remains, so Firefox stays up.
+    h.driver.close(&beside).await.unwrap();
+    h.driver.close(&first).await.unwrap();
+    let remaining = h.driver.target_windows(&[]).await.unwrap();
+    assert!(!remaining.contains_key(&first), "{remaining:?}");
+    assert!(!remaining.contains_key(&beside), "{remaining:?}");
+    assert!(remaining.contains_key(&h.target), "{remaining:?}");
+    h.finish().await;
+}
+
+/// The client window `target` lives in, waiting briefly for Firefox to report it.
+async fn client_window(driver: &browse_bidi::BiDiBrowserDriver, target: &browse_core::TargetId) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(window) = driver.target_windows(std::slice::from_ref(target)).await.unwrap().remove(target) {
+                return window;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the tab reports a client window")
 }
 
 /// `quit` closes the browser itself (`browser.close`), not just the session.
