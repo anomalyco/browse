@@ -144,6 +144,7 @@ fn status(recording: &Recording) -> Value {
         "format": recording.container.name(),
         "startedAt": recording.started_at,
         "durationMs": elapsed.as_millis() as u64,
+        "elapsedMs": elapsed.as_millis() as u64,
         "frameRate": recording.frame_rate,
         "quality": sink.quality(elapsed),
     })
@@ -208,10 +209,7 @@ async fn finish(mut recording: Recording) -> anyhow::Result<Value> {
         return Err(error);
     }
     let size = std::fs::metadata(&recording.path).map(|meta| meta.len()).unwrap_or(0);
-    let (width, height) = match recording.container {
-        Container::Mkv => written.pixel_size.unwrap_or(recording.size),
-        _ => recording.size,
-    };
+    let output = output_properties(recording.container, recording.frame_rate, recording.size, &written);
     Ok(json!({
         "recording": false,
         "tab": recording.tab,
@@ -219,13 +217,46 @@ async fn finish(mut recording: Recording) -> anyhow::Result<Value> {
         "format": recording.container.name(),
         "mimeType": recording.container.mime(),
         "bytes": size,
-        "durationMs": duration.as_millis() as u64,
-        "width": width,
-        "height": height,
+        "durationMs": output.duration_ms,
+        "elapsedMs": duration.as_millis() as u64,
+        "width": output.width,
+        "height": output.height,
         "frameRate": recording.frame_rate,
-        "frameCount": written.frames,
+        "frameCount": output.frames,
+        "averageFrameRate": output.average_frame_rate(),
         "quality": quality,
     }))
+}
+
+/// What the finished file holds, as a decoder sees it.
+#[derive(Debug, PartialEq)]
+struct OutputProperties {
+    width: u32,
+    height: u32,
+    frames: u64,
+    duration_ms: u64,
+}
+
+impl OutputProperties {
+    fn average_frame_rate(&self) -> f64 {
+        (self.frames as f64 * 1_000.0 / self.duration_ms.max(1) as f64 * 10.0).round() / 10.0
+    }
+}
+
+/// .mkv keeps the written MJPEG frames, their timing and the first frame's pixel size. .webm and .mp4 are resampled by
+/// ffmpeg to a constant frame rate and cropped to the CSS viewport size measured at start.
+fn output_properties(container: Container, frame_rate: u32, size: (u32, u32), written: &WriterResult) -> OutputProperties {
+    match container {
+        Container::Mkv => {
+            let (width, height) = written.pixel_size.unwrap_or(size);
+            OutputProperties { width, height, frames: written.frames, duration_ms: written.end_ms }
+        }
+        _ => {
+            let frames = screencast::transcoded_frames(written.end_ms, frame_rate);
+            let fps = frame_rate as u64;
+            OutputProperties { width: size.0, height: size.1, frames, duration_ms: (frames * 1_000 + fps / 2) / fps }
+        }
+    }
 }
 
 async fn cancel(mut recording: Recording) {
@@ -352,6 +383,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
         "frameRate": frame_rate,
         "width": width,
         "height": height,
+        "sizeEstimated": container == Container::Mkv,
     });
     recording_state.ended = None;
     recording_state.active = Some(recording);
@@ -369,8 +401,10 @@ impl Tool for RecordingTool {
                 page; the tab doesn't need focus). One recording per tab. start begins recording to path: .mkv \
                 writes MJPEG Matroska directly at device resolution (no ffmpeg needed; plays in VLC/mpv/ffmpeg, not \
                 browsers), .webm (VP8) or .mp4 (H.264) are transcoded with ffmpeg at CSS viewport size when it stops. \
-                status reports duration and frame counters; stop finishes the file and returns {path, bytes, \
-                durationMs, width, height, frameCount, quality}; cancel discards it. A recording stops itself after \
+                For .mkv, start's width/height are an estimate (sizeEstimated). status reports elapsedMs (wall \
+                clock so far) and capture counters. stop finishes the file and returns what it holds {path, bytes, \
+                durationMs, width, height, frameCount, averageFrameRate}, plus frameRate (requested), elapsedMs \
+                (wall clock) and quality (capture counters, not the file); cancel discards it. A recording stops itself after \
                 maxDurationMs or when its tab closes; the next stop or status returns its result with endedBecause."
                 .into(),
             input_schema: json!({
@@ -386,7 +420,7 @@ impl Tool for RecordingTool {
                 "required": ["tab", "action"],
                 "additionalProperties": false
             }),
-            output_schema: Some(browse_core::output_schema(serde_json::json!({ "recording": { "type": "boolean" }, "path": { "type": "string", "description": "The video file, once stopped" }, "durationMs": { "type": "integer" }, "frameCount": { "type": "integer" }, "format": { "type": "string" } }), &[])),
+            output_schema: Some(browse_core::output_schema(serde_json::json!({ "recording": { "type": "boolean" }, "path": { "type": "string", "description": "The video file, once stopped" }, "durationMs": { "type": "integer", "description": "stop: the file's duration; status: same as elapsedMs" }, "elapsedMs": { "type": "integer", "description": "Wall-clock time since start" }, "frameCount": { "type": "integer", "description": "stop: frames in the file" }, "averageFrameRate": { "type": "number", "description": "stop: the file's frames per second" }, "width": { "type": "integer", "description": "Video width in pixels; on stop, the file's" }, "height": { "type": "integer", "description": "Video height in pixels; on stop, the file's" }, "sizeEstimated": { "type": "boolean", "description": "start: width/height may differ from the file's (.mkv)" }, "format": { "type": "string" } }), &[])),
         }
     }
 
@@ -436,5 +470,93 @@ impl Tool for RecordingTool {
             .await,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jpeg(width: u16, height: u16, shade: u8) -> Arc<Vec<u8>> {
+        let mut jpeg = Vec::new();
+        let pixels: Vec<u8> = std::iter::repeat_n([shade, 64, 255 - shade], width as usize * height as usize).flatten().collect();
+        jpeg_encoder::Encoder::new(&mut jpeg, 80).encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb).unwrap();
+        Arc::new(jpeg)
+    }
+
+    /// ffprobe's (width, height, frames, duration in ms) of a video file.
+    fn probe(path: &std::path::Path) -> (u32, u32, u64, u64) {
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames"])
+            .args(["-show_entries", "stream=width,height,nb_read_frames:format=duration", "-of", "default=noprint_wrappers=1"])
+            .arg(path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{text}")).to_string();
+        let duration = (field("duration").parse::<f64>().unwrap() * 1_000.0).round() as u64;
+        (field("width").parse().unwrap(), field("height").parse().unwrap(), field("nb_read_frames").parse().unwrap(), duration)
+    }
+
+    #[tokio::test]
+    async fn stop_reports_what_the_file_holds() {
+        let has = |tool: &str| std::process::Command::new(tool).arg("-version").output().is_ok_and(|out| out.status.success());
+        if !has("ffmpeg") || !has("ffprobe") {
+            eprintln!("skipping: no ffmpeg/ffprobe");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("browse-capture-recording-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let roots = vec![std::fs::canonicalize(&root).unwrap()];
+        for (name, frame_rate) in [("clip.webm", 5u32), ("clip.mp4", 30)] {
+            let path = files::output_path(&roots, name, "t").unwrap();
+            let container = Container::from_path(&path).unwrap();
+            let mkv = files::partial_path(&path, "mkv");
+            let file = files::create_new(&roots, &mkv, "t").unwrap();
+            // A sparse fallback-style timeline over 3 s, with the viewport growing halfway through.
+            let (tx, rx) = sync_channel(MAX_PENDING_FRAMES);
+            let writer = std::thread::spawn(move || screencast::write_mkv(file, rx));
+            let mut sink = Sink {
+                started: Instant::now(),
+                frame_rate,
+                last: None,
+                tx: Some(tx),
+                source_frames: 0,
+                encoded_frames: 0,
+                coalesced_frames: 0,
+                dropped_frames: 0,
+                fallback_frames: 0,
+                surface_width: None,
+                source_size: None,
+            };
+            let fps = frame_rate as u64;
+            let end = 3 * fps;
+            let numbers = [0, end / 7, end / 3, end / 2, end * 4 / 5];
+            for (index, pair) in numbers.windows(2).enumerate() {
+                let frame = if index < 2 { jpeg(64, 48, index as u8 * 60) } else { jpeg(80, 60, index as u8 * 60) };
+                sink.write(frame, pair[0], pair[1]);
+            }
+            sink.write(jpeg(80, 60, 255), numbers[4], end);
+            drop(sink);
+            let written = writer.join().unwrap().unwrap();
+
+            let mkv_props = output_properties(Container::Mkv, frame_rate, (64, 48), &written);
+            assert_eq!(probe(&mkv), (mkv_props.width, mkv_props.height, mkv_props.frames, mkv_props.duration_ms), "mkv");
+
+            screencast::finalize_output(&roots, &mkv, &path, container, frame_rate, (64, 48), Some(64.0)).await.unwrap();
+            let props = output_properties(container, frame_rate, (64, 48), &written);
+            let (width, height, frames, duration_ms) = probe(&path);
+            assert_eq!((width, height, frames), (props.width, props.height, props.frames), "{name}");
+            assert_eq!(frames, end, "{name}");
+            assert!(duration_ms.abs_diff(props.duration_ms) <= 1_000 / fps, "{name}: {duration_ms} vs {}", props.duration_ms);
+            assert_eq!(props.average_frame_rate(), frame_rate as f64, "{name}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

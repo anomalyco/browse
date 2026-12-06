@@ -176,7 +176,15 @@ pub(crate) async fn check_encoder(container: Container) -> anyhow::Result<()> {
 
 pub(crate) struct WriterResult {
     pub frames: u64,
+    /// Where the last frame stops showing.
+    pub end_ms: u64,
     pub pixel_size: Option<(u32, u32)>,
+}
+
+/// The frames in a .webm or .mp4: ffmpeg resamples the MJPEG timeline, which ends at `end_ms`, to a constant
+/// `frame_rate`.
+pub(crate) fn transcoded_frames(end_ms: u64, frame_rate: u32) -> u64 {
+    ((end_ms * frame_rate as u64 + 500) / 1_000).max(1)
 }
 
 pub(crate) enum WriterMessage {
@@ -202,10 +210,10 @@ pub(crate) fn write_mkv(
         }
     }
     let Some(writer) = writer else { return Err(std::io::Error::other("no video frames were captured")) };
-    let frames = writer.frames();
+    let (frames, end_ms) = (writer.frames(), writer.end_ms());
     let file = writer.finish()?;
     file.into_inner().map_err(|error| error.into_error())?.sync_all()?;
-    Ok(WriterResult { frames, pixel_size })
+    Ok(WriterResult { frames, end_ms, pixel_size })
 }
 
 pub(crate) async fn finalize_output(

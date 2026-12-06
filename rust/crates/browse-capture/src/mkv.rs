@@ -166,6 +166,11 @@ impl<W: Write + Seek> MjpegWriter<W> {
         self.frames
     }
 
+    /// Where the last frame stops showing: the file's duration.
+    pub fn end_ms(&self) -> u64 {
+        self.end_ms
+    }
+
     /// Fills in the segment size and duration and returns the output.
     pub fn finish(mut self) -> std::io::Result<W> {
         let end = self.out.stream_position()?;
