@@ -165,7 +165,8 @@ pub fn current_exe() -> anyhow::Result<std::path::PathBuf> {
 
 const ENV_NAMES: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TEMP", "TMP", "LANG", "LANGUAGE", "TZ", "XDG_DATA_HOME",
-    "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_BIN_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY",
+    "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_BIN_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY", "WAYLAND_DISPLAY",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "SYSTEMROOT", "SYSTEMDRIVE",
     "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
     "PROGRAMFILES(X86)", "HOMEDRIVE", "HOMEPATH", "USERNAME",
@@ -182,8 +183,34 @@ pub fn start() -> anyhow::Result<()> {
 
 /// Starts `<executable> serve` detached, with only the environment it needs (never the agent's API keys).
 pub fn start_from(executable: &std::path::Path) -> anyhow::Result<()> {
-    let mut command = Command::new(executable);
-    command.arg("serve").env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    if let Some(systemd_run) = systemd_run()
+        && let Some(child) = start_in_scope(&systemd_run, executable)
+    {
+        reap(child);
+        return Ok(());
+    }
+    let mut command = relay_command(executable);
+    command.arg("serve");
+    detach(&mut command);
+    let child = spawn(&mut command).context("failed to start the browse relay")?;
+    reap(child);
+    Ok(())
+}
+
+/// Reaps a detached relay child when it eventually exits, so a long-lived caller (`browse mcp`) doesn't leave a
+/// zombie process that `kill(pid, 0)` would still count as alive.
+fn reap(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new().name("relay-reap".into()).spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+/// `program` with stdio closed and the relay's environment: the allowlist, `OPENCODE_BROWSER_*`, locale and the package
+/// managers' settings.
+fn relay_command(program: &std::path::Path) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     for (name, value) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_uppercase();
         // The package managers' own settings, for a global install's updates.
@@ -194,15 +221,62 @@ pub fn start_from(executable: &std::path::Path) -> anyhow::Result<()> {
     }
     // Started by browse, not a person in a terminal: it may restart itself onto an update (serve.rs).
     command.env("OPENCODE_BROWSER_MANAGED_RELAY", "1");
+    command
+}
+
+/// `systemd-run` when this is a systemd machine. A process group doesn't leave the caller's cgroup, so when systemd
+/// stops the scope an agent runs in (desktop apps start each agent session in its own), the relay would go with it.
+#[cfg(target_os = "linux")]
+fn systemd_run() -> Option<std::path::PathBuf> {
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return None;
+    }
+    browse_core::sys::on_path("systemd-run")
+}
+
+/// Starts the relay in a transient scope of its own under the user's systemd, so it outlives the caller's scope.
+/// `systemd-run --scope` creates the scope and then execs the relay in place; None when it exited (or hung) before
+/// that, e.g. with no user systemd or session bus, and the caller then starts the relay directly.
+#[cfg(target_os = "linux")]
+fn start_in_scope(systemd_run: &std::path::Path, executable: &std::path::Path) -> Option<std::process::Child> {
+    let mut command = relay_command(systemd_run);
+    command.args(["--user", "--scope", "--collect", "--quiet", "--description=browse relay", "--"]).arg(executable).arg("serve");
     detach(&mut command);
-    spawn(&mut command).context("failed to start the browse relay")?;
-    Ok(())
+    scoped(command, executable, Duration::from_secs(3))
+}
+
+/// Spawns a launcher command that must `exec` into `target` within `timeout`. Matches `/proc/<pid>/exe` positively by
+/// `(dev, ino)` against `target` so a script wrapper (whose exe is `/bin/sh`, not the launcher) never counts as
+/// started before it actually execs the relay.
+#[cfg(target_os = "linux")]
+fn scoped(mut command: Command, target: &std::path::Path, timeout: Duration) -> Option<std::process::Child> {
+    use std::os::unix::fs::MetadataExt;
+    let wanted = std::fs::metadata(target).ok()?;
+    let is_target = |meta: std::fs::Metadata| meta.dev() == wanted.dev() && meta.ino() == wanted.ino();
+    let mut child = command.spawn().ok()?;
+    let exe = format!("/proc/{}/exe", child.id());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if std::fs::metadata(&exe).is_ok_and(is_target) {
+            return Some(child);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 #[cfg(unix)]
 fn detach(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    // Its own process group, so a terminal's Ctrl+C or an agent's exit doesn't take the relay with it.
+    // Its own process group, so a terminal's Ctrl+C or an agent's exit doesn't take the relay with it. On Linux,
+    // start_in_scope also takes it out of the caller's systemd scope.
     command.process_group(0);
 }
 
@@ -419,6 +493,52 @@ mod tests {
 
     fn browse(body: &[u8]) -> bool {
         matches!(answer(200, body), Answer::Browse(_))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scope_that_cant_be_created_falls_back_to_a_direct_start() {
+        let false_bin = browse_core::sys::on_path("false").expect("false on PATH");
+        let true_bin = browse_core::sys::on_path("true").expect("true on PATH");
+        // systemd-run exits with an error before it execs the relay: no user systemd or session bus.
+        assert!(start_in_scope(&false_bin, &true_bin).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_detects_exec_into_target_and_rejects_script_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let sleep_bin = browse_core::sys::on_path("sleep").expect("sleep on PATH");
+        // Use this test binary as a distinct-inode target for negative cases: on distros with
+        // multi-call coreutils (e.g. uutils/busybox), `sleep` and `false` share one inode.
+        let self_bin = std::env::current_exe().expect("current_exe");
+        let dir = std::env::temp_dir().join(format!("browse-scope-test-{}", browse_core::rand::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Success: shell launcher execs into `sleep` (distinct inode -> positive dev+ino match).
+        let exec_script = dir.join("exec-sleep");
+        std::fs::write(&exec_script, format!("#!/bin/sh\nexec '{}' 30\n", sleep_bin.display())).unwrap();
+        std::fs::set_permissions(&exec_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ok_cmd = Command::new(&exec_script);
+        ok_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = scoped(ok_cmd, &sleep_bin, Duration::from_secs(2)).expect("exec into target detected");
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // 2. Script launcher that fails late: exe is /bin/sh (not the launcher AND not the target), so must return None.
+        let fail_script = dir.join("fake-systemd-run");
+        std::fs::write(&fail_script, "#!/bin/sh\nsleep 0.15\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut script_cmd = Command::new(&fail_script);
+        script_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        assert!(scoped(script_cmd, &self_bin, Duration::from_secs(2)).is_none(), "failing script must not look started");
+
+        // 3. Timeout: launcher (`sleep`) never execs target (`self_bin`), gets killed and reaped cleanly.
+        let mut slow_cmd = Command::new(&sleep_bin);
+        slow_cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        assert!(scoped(slow_cmd, &self_bin, Duration::from_millis(100)).is_none(), "timed-out launcher falls back");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
