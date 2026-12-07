@@ -8,13 +8,20 @@ import { serialQueue } from "./serial"
 
 const attached = new Set<number>()
 const pending = new Map<number, Promise<void>>()
+/** Counts each tab's detaches, so an attach that was still settling when one happened doesn't mark the tab attached. */
+const detaches = new Map<number, number>()
 const RELAY_KEY = "agentRelayAttached"
 
-/** Attaches the debugger to the tab; a tab this worker already attached is left as it is. */
+/** Attaches the debugger to the tab; a tab this worker already attached, and still holds, is left as it is. */
 export async function attach(tabId: number) {
-  if (attached.has(tabId)) return
+  if (attached.has(tabId)) {
+    // The set can outlive the attachment without onDetach saying so; trusting it made every later attach a no-op.
+    if (await ownedByUs(tabId)) return
+    attached.delete(tabId)
+  }
   const inflight = pending.get(tabId)
   if (inflight) return inflight
+  const generation = detaches.get(tabId) ?? 0
   const attaching = chrome.debugger
     .attach({ tabId }, "1.3")
     .catch(async (error: unknown) => {
@@ -27,7 +34,8 @@ export async function attach(tabId: number) {
         )
     })
     .then(() => {
-      attached.add(tabId)
+      // Detached while this attach settled: the tab isn't ours anymore.
+      if ((detaches.get(tabId) ?? 0) === generation) attached.add(tabId)
     })
     .finally(() => pending.delete(tabId))
   pending.set(tabId, attaching)
@@ -38,7 +46,10 @@ export async function attach(tabId: number) {
 /** Detaches the debugger from the tab; the tab's debugger does not need to be attached by this call. */
 export async function detach(tabId: number) {
   attached.delete(tabId)
+  detaches.set(tabId, (detaches.get(tabId) ?? 0) + 1)
   void persist()
+  // Let an attach in flight land first, so Chrome's detach comes after it instead of leaving it attached.
+  await pending.get(tabId)?.catch(() => undefined)
   await chrome.debugger.detach({ tabId }).catch(() => undefined)
 }
 

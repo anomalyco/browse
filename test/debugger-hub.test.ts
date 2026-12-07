@@ -115,3 +115,30 @@ describe("relay attachments across a worker restart", () => {
     await DebuggerHub.detach(same.id)
   })
 })
+
+describe("an attachment the extension's memory still lists", () => {
+  test("is attached again once Chrome no longer holds it, instead of reporting success", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/stale", active: false })
+    await DebuggerHub.attach(tab.id)
+    // Chrome dropped the attachment without onDetach reaching the extension.
+    attached.delete(tab.id)
+    calls.length = 0
+    await DebuggerHub.attach(tab.id)
+    expect(calls).toEqual([`attach ${tab.id}`])
+    expect(attached.has(tab.id)).toBe(true)
+    await DebuggerHub.detach(tab.id)
+  })
+
+  test("a detach during an attach in flight leaves the tab detached, in memory and in Chrome", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/racing", active: false })
+    const attaching = DebuggerHub.attach(tab.id)
+    await DebuggerHub.detach(tab.id)
+    await attaching
+    expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
+    expect(attached.has(tab.id)).toBe(false)
+    // The next attach really attaches.
+    await DebuggerHub.attach(tab.id)
+    expect(attached.has(tab.id)).toBe(true)
+    await DebuggerHub.detach(tab.id)
+  })
+})
