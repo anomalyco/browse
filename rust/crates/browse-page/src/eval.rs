@@ -174,8 +174,10 @@ pub async fn run(page: &Arc<TabPage>, target: &Target, compile: Option<String>, 
         };
         let value = match outcome {
             Err(details) => {
-                // The expression form didn't compile, so nothing ran: run the code as statements.
-                if details.is_compile_syntax_error && !block {
+                // The expression form didn't compile, so nothing ran: run the code as statements. A SyntaxError
+                // without frames can also be thrown at run time (response.json(), Error.stackTraceLimit = 0), so
+                // confirm the expression form really doesn't compile before running anything again.
+                if details.is_compile_syntax_error && !block && compiles(page, &compile, &expression_body(expression)).await != Some(true) {
                     block = true;
                     body = match last_expression_body(page, &compile, expression).await {
                         Some(body) => body,

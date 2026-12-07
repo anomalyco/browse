@@ -46,6 +46,10 @@ async fn warm_eval_is_one_round_trip() {
     let error = h.err("eval", json!({ "expression": "window.runs = (window.runs || 0) + 1, JSON.parse('{')" })).await;
     assert!(error.starts_with("SyntaxError"), "{error}");
     assert_eq!(h.ok("eval", json!({ "expression": "window.runs" })).await, "1");
+    // Nor is a SyntaxError thrown at run time without any stack frames.
+    let error = h.err("eval", json!({ "expression": "window.runs2 = (window.runs2 || 0) + 1, (() => { const e = new SyntaxError('boom'); e.stack = 'SyntaxError: boom'; throw e })()" })).await;
+    assert!(error.starts_with("SyntaxError: boom"), "{error}");
+    assert_eq!(h.ok("eval", json!({ "expression": "window.runs2" })).await, "1");
     let error = h.err("eval", json!({ "expression": "1 +* 2" })).await;
     assert_eq!(error, "SyntaxError: Unexpected token '*' (at line 1:4 of the eval code)");
 }
