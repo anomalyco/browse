@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::human::{self, Point};
 use crate::input::Input;
-use crate::page::{Element, TabPage, v};
+use crate::page::{Arg, Element, TabPage, v};
 use crate::state::PageTab;
 use crate::target::{self, Resolved, ResolveOptions, Spec};
 
@@ -44,6 +44,56 @@ impl From<anyhow::Error> for Prepare {
     }
 }
 
+/// What a helpers check answers when only Playwright's InjectedScript decides (helpers.js NEEDS_INJECTED).
+const NEEDS_INJECTED: &str = "injected";
+
+/// Calls a helpers method that checks natively, without Playwright's 325 KB InjectedScript, and answers
+/// NEEDS_INJECTED (itself, or as its `state`) for the few cases only the script decides: then it loads the script
+/// and asks again with the "injected" engine, as it always does with `BROWSE_ACTIONS_INJECTED=always`.
+pub(crate) async fn call_checked(page: &Arc<TabPage>, element: &Element, method: &str, args: Vec<Arg>) -> Result<Value> {
+    if !target::injected_always() {
+        let mut native = args.clone();
+        native.push(v("native"));
+        let value = page.call_element(element, method, native, false).await?;
+        if value.as_str() != Some(NEEDS_INJECTED) && value["state"].as_str() != Some(NEEDS_INJECTED) {
+            return Ok(value);
+        }
+    }
+    let mut injected = args;
+    injected.push(v("injected"));
+    page.call_element(element, method, injected, true).await
+}
+
+/// "ok", "notconnected", or the first missing state (visible, enabled, editable, stable).
+pub(crate) async fn check_states(page: &Arc<TabPage>, element: &Element, states: &[&str]) -> Result<String> {
+    Ok(call_checked(page, element, "checkStates", vec![v(states)]).await?.as_str().unwrap_or("ok").to_string())
+}
+
+fn position_value(position: Option<Point>) -> Value {
+    position.map_or(Value::Null, |p| json!({ "x": p.x, "y": p.y }))
+}
+
+fn position_arg(position: Option<Point>) -> Arg {
+    v(position_value(position))
+}
+
+/// Checks the states, scrolls the element into view and picks its point: one helpers.locate call, or, with human
+/// input in the main frame (which first scrolls toward the element in wheel flicks), the separate steps. Returns the
+/// state ("ok", "notconnected" or the first missing one) and, when it is "ok", clickPoint's answer.
+async fn located(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Element, states: &[&str], position: Option<Point>) -> Result<(String, Value)> {
+    if input.human() && element.frame == page.main_frame() {
+        let state = if states.is_empty() { "ok".to_string() } else { check_states(page, element, states).await? };
+        if state != "ok" {
+            return Ok((state, Value::Null));
+        }
+        scroll_into_view(page, input, element).await?;
+        return Ok((state, page.call_element(element, "clickPoint", vec![position_arg(position)], false).await?));
+    }
+    let options = json!({ "states": states, "scroll": true, "position": position_value(position) });
+    let mut answer = call_checked(page, element, "locate", vec![v(options)]).await?;
+    Ok((answer["state"].as_str().unwrap_or("ok").to_string(), answer["point"].take()))
+}
+
 /// Resolves the target and returns it with the page point to send input to.
 pub async fn locate(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, options: PointerOptions) -> Result<(Resolved, Point)> {
     let deadline = Instant::now() + options.timeout;
@@ -73,28 +123,60 @@ fn describe(resolved: &Resolved, spec: &Spec) -> String {
     if resolved.label.is_empty() { spec.label() } else { format!("{} ({})", resolved.label, spec.label()) }
 }
 
-/// Fails when input at the element's click point would reach something else: the same "Can't reach" check and
-/// message as click, for callers that write to a field without clicking it (fill on text fields). Scrolls the
-/// element into view and hit-tests the point; it waits for nothing else, the caller having waited for visible,
-/// enabled and editable. When the element detaches or re-renders it resolves the spec again and checks the new
-/// element, until the deadline, and returns the element it checked, which is the one to write to. force does no
-/// check and just returns the element.
-pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<Resolved> {
+/// Waits until the field is visible, enabled and editable, then fails when input at its click point would reach
+/// something else: the same "Can't reach" check and message as click, for callers that write to a field without
+/// clicking it (fill on text fields). One helpers.locate call checks the states, scrolls the field into view and
+/// picks the point; the hit test follows. When the field detaches or re-renders after its states held, it resolves
+/// the spec again and checks the new element's point, until the deadline, and returns the element it checked, which
+/// is the one to write to. force checks nothing and returns the field.
+pub async fn ensure_editable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, field: Resolved, deadline: Instant, force: bool) -> Result<Resolved> {
+    if force {
+        return Ok(field);
+    }
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let mut resolved = field;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
-        let resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: remaining, act: true }).await?;
-        if force {
-            return Ok(resolved);
-        }
-        let options = PointerOptions { timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
-        match reach(page, input, &resolved, deadline, options, false).await {
-            Ok(_) => return Ok(resolved),
-            Err(Prepare::Detached) if Instant::now() < deadline => {
+        let (state, point) = located(page, input, &resolved.element, &["visible", "enabled", "editable"], None).await?;
+        match state.as_str() {
+            "ok" => {}
+            "notconnected" => bail!("{} was removed from the page; take a new snapshot", resolved.label),
+            missing => {
+                if Instant::now() >= deadline {
+                    let reason = match missing {
+                        "visible" => "is not visible",
+                        "enabled" => "is disabled",
+                        "editable" => "is read-only",
+                        other => other,
+                    };
+                    bail!("{} {reason}; waited {} ms", if resolved.label.is_empty() { "the field" } else { &resolved.label }, timeout.as_millis());
+                }
                 tokio::time::sleep(RETRY).await;
                 continue;
             }
-            Err(Prepare::Detached) => bail!("{} kept re-rendering or detaching from the page; take a new snapshot and retry", describe(&resolved, spec)),
-            Err(Prepare::Failed(error)) => return Err(error),
+        }
+        let mut point = Some(point);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
+            let options = PointerOptions { timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
+            let reached = match point.take() {
+                Some(point) => Ok(point),
+                None => located(page, input, &resolved.element, &[], None).await.map(|(_, point)| point).map_err(Prepare::from),
+            };
+            match reached {
+                Ok(point) => match reach(page, input, &resolved, deadline, options, false, point).await {
+                    Ok(_) => return Ok(resolved),
+                    Err(Prepare::Failed(error)) => return Err(error),
+                    Err(Prepare::Detached) => {}
+                },
+                Err(Prepare::Failed(error)) => return Err(error),
+                Err(Prepare::Detached) => {}
+            }
+            if Instant::now() >= deadline {
+                bail!("{} kept re-rendering or detaching from the page; take a new snapshot and retry", describe(&resolved, spec));
+            }
+            tokio::time::sleep(RETRY).await;
+            let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
+            resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: remaining, act: true }).await?;
         }
     }
 }
@@ -102,51 +184,49 @@ pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &
 async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions) -> std::result::Result<Point, Prepare> {
     let element = &resolved.element;
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
-    if !options.force {
-        let states: Vec<&str> = if options.enabled { vec!["visible", "enabled", "stable"] } else { vec!["visible", "stable"] };
-        loop {
-            let state = page.call_element(element, "checkStates", vec![v(&states)], true).await?;
-            match state.as_str().unwrap_or("ok") {
-                "ok" => break,
-                "notconnected" => return Err(Prepare::Detached),
-                missing => {
-                    if Instant::now() >= deadline {
-                        let reason = match missing {
-                            "visible" => "is not visible",
-                            "enabled" => "is disabled",
-                            "editable" => "is not editable",
-                            "stable" => "keeps moving (it is animating)",
-                            other => other,
-                        };
-                        return Err(Prepare::Failed(anyhow!("{name} {reason}; waited {} ms", options.timeout.as_millis())));
-                    }
-                    tokio::time::sleep(RETRY).await;
+    let states: &[&str] = if options.force { &[] } else if options.enabled { &["visible", "enabled", "stable"] } else { &["visible", "stable"] };
+    let point = loop {
+        let (state, point) = located(page, input, element, states, options.position).await?;
+        match state.as_str() {
+            "ok" => break point,
+            "notconnected" => return Err(Prepare::Detached),
+            missing => {
+                if Instant::now() >= deadline {
+                    let reason = match missing {
+                        "visible" => "is not visible",
+                        "enabled" => "is disabled",
+                        "editable" => "is not editable",
+                        "stable" => "keeps moving (it is animating)",
+                        other => other,
+                    };
+                    return Err(Prepare::Failed(anyhow!("{name} {reason}; waited {} ms", options.timeout.as_millis())));
                 }
+                tokio::time::sleep(RETRY).await;
             }
         }
-    }
-    match reach(page, input, resolved, deadline, options, true).await? {
+    };
+    match reach(page, input, resolved, deadline, options, true, point).await? {
         Some(point) => Ok(point),
         None => Err(Prepare::Failed(anyhow!("{name} has no visible box to click"))),
     }
 }
 
-/// Scrolls the element into view, picks a point in it and checks that nothing covers that point, retrying a fade or
-/// a shift until the deadline. Returns None when it has no box to hit-test; wait_for_point says whether to retry
-/// that until the deadline or answer at once. No state waits: the states are prepare's job.
-async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions, wait_for_point: bool) -> std::result::Result<Option<Point>, Prepare> {
+/// Takes the element's point (clickPoint's answer, the element already scrolled into view), translates it to the
+/// page and checks that nothing covers it, retrying a fade or a shift until the deadline. Returns None when it has no
+/// box to hit-test; wait_for_point says whether to retry that until the deadline or answer at once. No state waits:
+/// the states are prepare's job. The hit test is its own call, after the scroll, as layout can move in between.
+async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions, wait_for_point: bool, mut point: Value) -> std::result::Result<Option<Point>, Prepare> {
     let element = &resolved.element;
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
-    scroll_into_view(page, input, element).await?;
     let mut hit_attempts = 0;
     loop {
-        let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
         if point.is_null() {
             if !wait_for_point || Instant::now() >= deadline || options.force {
                 return Ok(None);
             }
             tokio::time::sleep(RETRY).await;
             scroll_into_view(page, input, element).await?;
+            point = page.call_element(element, "clickPoint", vec![position_arg(options.position)], false).await?;
             continue;
         }
         let local = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
@@ -171,11 +251,12 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }
+        point = page.call_element(element, "clickPoint", vec![position_arg(options.position)], false).await?;
     }
 }
 
 async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
-    let result = page.call_element(element, "hitTest", vec![v(local.x), v(local.y)], true).await?;
+    let result = call_checked(page, element, "hitTest", vec![v(local.x), v(local.y)]).await?;
     match result.as_str() {
         Some("done") => {}
         Some("notconnected") => bail!("The element's document changed while checking it"),
@@ -184,7 +265,7 @@ async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &
     }
     // An overlay in a parent document can cover the whole iframe.
     for (owner, point) in chain {
-        let result = page.call_element(owner, "hitTest", vec![v(point.x), v(point.y)], true).await?;
+        let result = call_checked(page, owner, "hitTest", vec![v(point.x), v(point.y)]).await?;
         if let Some(cover) = result.as_str().filter(|r| *r != "done" && *r != "notconnected") {
             return Ok(Some(cover.to_string()));
         }
@@ -263,33 +344,6 @@ pub async fn release_modifiers(input: &mut Input<'_>, held: &[crate::input::KeyD
         input.key_up(def).await?;
     }
     Ok(())
-}
-
-/// Waits until the element is visible, enabled and editable.
-pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: Instant, force: bool) -> Result<()> {
-    if force {
-        return Ok(());
-    }
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    loop {
-        let state = page.call_element(&resolved.element, "checkStates", vec![v(["visible", "enabled", "editable"])], true).await?;
-        match state.as_str().unwrap_or("ok") {
-            "ok" => return Ok(()),
-            "notconnected" => bail!("{} was removed from the page; take a new snapshot", resolved.label),
-            missing => {
-                if Instant::now() >= deadline {
-                    let reason = match missing {
-                        "visible" => "is not visible",
-                        "enabled" => "is disabled",
-                        "editable" => "is read-only",
-                        other => other,
-                    };
-                    bail!("{} {reason}; waited {} ms", if resolved.label.is_empty() { "the field" } else { &resolved.label }, timeout.as_millis());
-                }
-                tokio::time::sleep(RETRY).await;
-            }
-        }
-    }
 }
 
 pub fn point_arg(args: &Value) -> Option<Point> {

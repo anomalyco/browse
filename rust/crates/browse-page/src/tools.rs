@@ -519,11 +519,10 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 bail!("{} is not a checkbox; pass value instead of checked", label);
             }
             let deadline = Instant::now() + timeout;
-            actions::wait_editable(&c.page, &resolved, deadline, force).await?;
-            let resolved = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
+            let resolved = actions::ensure_editable(&c.page, &c.tab_state, input, &field.spec, resolved, deadline, force).await?;
             let label = target_label(&field.spec, &resolved.label);
             let text = field.value.clone().unwrap_or_default();
-            let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+            let state = actions::call_checked(&c.page, &resolved.element, "fill", vec![v(&text)]).await?;
             match state.as_str() {
                 Some("needsinput") => {
                     // Input goes to whatever has focus: make sure that is the field.
@@ -539,7 +538,7 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
                 _ => {}
             }
-            let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+            let secret = c.page.call_element(&resolved.element, "isSecret", vec![], false).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
             if secret {
                 return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
             }

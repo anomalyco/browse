@@ -148,6 +148,42 @@ pub fn frame_parts(selector: &str) -> Vec<String> {
     parts
 }
 
+/// `BROWSE_ACTIONS_INJECTED=always`: locate, check and hit-test with Playwright's InjectedScript, as before native
+/// actionability (the rollback switch).
+pub(crate) fn injected_always() -> bool {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var("BROWSE_ACTIONS_INJECTED").is_ok_and(|value| value.trim().eq_ignore_ascii_case("always")))
+}
+
+/// Playwright's own CSS pseudo-classes, which the browser's querySelectorAll doesn't know.
+const PLAYWRIGHT_PSEUDO: &[&str] = &["has-text", "text", "text-is", "text-matches", "visible", "nth-match", "light", "right-of", "left-of", "above", "below", "near", "scope"];
+
+/// Whether a selector part (normalized, within one frame) is plain CSS, which the browser's querySelectorAll answers
+/// as Playwright's CSS engine does (helpers.queryCss checks the rest: shadow roots, several matches, parse errors).
+/// Playwright syntax goes to the InjectedScript: `>>` chains, `engine=` parts (`text=`, `role=`, `internal:…`,
+/// `nth=`), xpath, quoted text, and Playwright's pseudo-classes (`:has-text(`, `:nth-match(`, `:visible`, …).
+pub fn is_plain_css(selector: &str) -> bool {
+    let selector = selector.trim();
+    if selector.is_empty() || selector.contains(">>") || selector.contains('|') || selector.contains('&') || selector.contains("::") {
+        return false;
+    }
+    if selector.starts_with("//") || selector.starts_with("..") || selector.starts_with(['"', '\'', '(', '`']) {
+        return false;
+    }
+    // Playwright reads `name=…` as a selector engine whenever the name is an engine-like word.
+    if let Some(eq) = selector.find('=') {
+        let name = selector[..eq].trim();
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-+:*".contains(c)) {
+            return false;
+        }
+    }
+    !selector.match_indices(':').any(|(at, _)| {
+        let name: String = selector[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        let name = name.to_ascii_lowercase();
+        name.starts_with('-') || name.starts_with("internal") || PLAYWRIGHT_PSEUDO.contains(&name.as_str())
+    })
+}
+
 /// Whether a query failed because of the selector itself (parse errors from the selector engines).
 fn is_selector_error(message: &str) -> bool {
     ["not a valid selector", "Unknown engine", "Malformed", "SyntaxError", "Unexpected token", "Unexpected end", "Unsupported", "Invalid selector", "Error while parsing selector", "Expected "]
@@ -340,10 +376,23 @@ pub async fn selector_frame(page: &Arc<TabPage>, selector: &str, timeout: Durati
     Ok((frame, parts.last().cloned().unwrap_or_default()))
 }
 
+/// One query for a selector part: plain CSS natively (helpers.queryCss), falling back to Playwright's engine where
+/// only it answers; everything else with the engine.
+async fn query(page: &Arc<TabPage>, frame: &str, part: &str, native: bool) -> Result<ElementOr> {
+    if native {
+        match page.call_element_result(frame, "queryCss", vec![v(part), v(true)], false).await? {
+            ElementOr::Status(status) if status == "injected" => {}
+            found => return Ok(found),
+        }
+    }
+    page.call_element_result(frame, "query", vec![v(part), v(true)], true).await
+}
+
 async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, deadline: Instant, timeout: Duration, tab_state: Option<&PageTab>) -> Result<Element> {
+    let native = !injected_always() && is_plain_css(part);
     loop {
         page.ensure_no_dialog()?;
-        match page.call_element_result(frame, "query", vec![v(part), v(true)], true).await {
+        match query(page, frame, part, native).await {
             Ok(ElementOr::Element(element)) => return Ok(element),
             Ok(ElementOr::Status(status)) => {
                 if let Some(error) = selector_error(full, &status) {
@@ -365,7 +414,8 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
             }
         }
         if Instant::now() >= deadline {
-            let hint = near_misses(page, frame, part, tab_state).await;
+            // Near misses compare roles and names, which plain CSS doesn't ask for.
+            let hint = if native { String::new() } else { near_misses(page, frame, part, tab_state).await };
             return Err(missing(format!("No element matches selector {full:?} (waited {} ms){hint}", timeout.as_millis())));
         }
         tokio::time::sleep(POLL).await;
@@ -452,6 +502,53 @@ mod tests {
         assert_eq!(normalize_selector("form >> placeholder=\"Search\"s"), "form >> internal:attr=[placeholder=\"Search\"s]");
         assert_eq!(normalize_selector("testid=save"), "internal:testid=[data-testid=\"save\"s]");
         assert_eq!(normalize_selector("role=button[name=\"Save\"]"), "role=button[name=\"Save\"]");
+    }
+
+    #[test]
+    fn plain_css_classifier() {
+        for css in ["button", "#save", ".a .b > c", "input[name=email]", "a[href=\"/next\"]", "li:nth-child(2)", "div:not(.x)", "form:has(input)", "button:first-of-type", "[data-testid=save]", "*", "input:checked"] {
+            assert!(is_plain_css(css), "{css} is plain CSS");
+        }
+        let playwright = [
+            "text=Save",
+            "role=button[name=\"Save\"]",
+            "internal:label=\"Email\"i",
+            "internal:attr=[placeholder=\"Search\"s]",
+            "#a >> nth=0",
+            "form >> button",
+            "css=button",
+            "id=save",
+            "data-testid=save",
+            "//div",
+            "..",
+            "(//button)[1]",
+            "\"Save\"",
+            "'Save'",
+            "button:has-text(\"Save\")",
+            "button:text(\"Save\")",
+            "button:text-is(\"Save\")",
+            "a:text-matches(\"x\", \"i\")",
+            "button:visible",
+            ":nth-match(button, 2)",
+            "div:light(.x)",
+            "input:right-of(:text(\"Name\"))",
+            "button:near(#x)",
+            "div:above(#x)",
+            "div:below(#x)",
+            "div:left-of(#x)",
+            ":scope > div",
+            "svg|rect",
+            "&.x",
+            "p::before",
+            "",
+            "  ",
+        ];
+        for selector in playwright {
+            assert!(!is_plain_css(selector), "{selector:?} is Playwright syntax");
+        }
+        for alias in ["label=Email", "placeholder=Search", "testid=save", "alt=Logo", "title=Close"] {
+            assert!(!is_plain_css(&normalize_selector(alias)), "{alias} normalizes to an internal engine");
+        }
     }
 
     #[test]

@@ -88,9 +88,192 @@
     return { x: r.left, y: r.top, width: r.width, height: r.height }
   }
 
+  // Native actionability: what Playwright's InjectedScript answers (retarget, elementState, expectHitTarget, fill), for
+  // the cases it decides without the 325 KB script. NEEDS_INJECTED marks a case only the script decides (ARIA role
+  // computation, a hit target's description, CSS its engine reads differently); the caller loads it and asks again.
+  // tests/actionability.rs checks every fixture element against the vendored script.
+  const NEEDS_INJECTED = "injected"
+  const stackless = (message) => {
+    const error = new Error(message)
+    delete error.stack
+    return error
+  }
+  const safeTagName = (element) => {
+    const tagName = element.tagName
+    if (typeof tagName === "string") {
+      const first = tagName.charCodeAt(0)
+      return first >= 97 && first <= 122 ? tagName.toUpperCase() : tagName
+    }
+    if (element instanceof HTMLFormElement) return "FORM"
+    return element.tagName.toUpperCase()
+  }
+  const parentOrHost = (element) => {
+    if (element.parentElement) return element.parentElement
+    if (!element.parentNode) return undefined
+    if (element.parentNode.nodeType === 11 && element.parentNode.host) return element.parentNode.host
+    return undefined
+  }
+  const retarget = (node, behavior) => {
+    let element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement
+    if (!element) return null
+    if (behavior === "none") return element
+    if (!element.matches("input, textarea, select") && !element.isContentEditable) {
+      const closest = behavior === "button-link" ? "button, [role=button], a, [role=link]" : "button, [role=button], [role=checkbox], [role=radio]"
+      element = element.closest(closest) || element
+    }
+    if (behavior === "follow-label" && !element.matches("a, input, textarea, button, select, [role=link], [role=button], [role=checkbox], [role=radio]") && !element.isContentEditable) {
+      const label = element.closest("label")
+      if (label && label.control) element = label.control
+    }
+    return element
+  }
+  const textNodeVisible = (node) => {
+    const range = node.ownerDocument.createRange()
+    range.selectNode(node)
+    const rect = range.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  }
+  const elementVisible = (element) => {
+    const view = element.ownerDocument && element.ownerDocument.defaultView
+    const style = view ? view.getComputedStyle(element) : undefined
+    if (!style) return true
+    if (style.display === "contents") {
+      for (let child = element.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 1 && elementVisible(child)) return true
+        if (child.nodeType === 3 && textNodeVisible(child)) return true
+      }
+      return false
+    }
+    if (Element.prototype.checkVisibility) {
+      if (!element.checkVisibility()) return false
+    } else {
+      const details = element.closest("details,summary")
+      if (details !== element && details?.nodeName === "DETAILS" && !details.open) return false
+    }
+    if (style.visibility !== "visible") return false
+    const rect = element.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  }
+  const nativelyDisabled = (element) => {
+    const tag = safeTagName(element)
+    if (!["BUTTON", "INPUT", "SELECT", "TEXTAREA", "OPTION", "OPTGROUP"].includes(tag)) return false
+    if (element.hasAttribute("disabled")) return true
+    if (tag === "OPTION" && element.closest("OPTGROUP[DISABLED]")) return true
+    const fieldset = element.closest("FIELDSET[DISABLED]")
+    if (!fieldset) return false
+    const legend = fieldset.querySelector(":scope > LEGEND")
+    return !legend || !legend.contains(element)
+  }
+  // true, false, or NEEDS_INJECTED when aria-disabled applies only for some roles.
+  const disabledState = (element) => {
+    if (nativelyDisabled(element)) return true
+    let chain = false
+    for (let current = element; current; current = parentOrHost(current)) {
+      const attribute = (current.getAttribute("aria-disabled") || "").toLowerCase()
+      if (attribute === "true" || attribute === "false") {
+        chain = attribute === "true"
+        break
+      }
+    }
+    if (!chain) return false
+    // Implicit roles that take aria-disabled, without computing any other role.
+    if (!element.hasAttribute("role") && safeTagName(element) === "BUTTON") return true
+    if (!element.hasAttribute("role") && safeTagName(element) === "A" && element.hasAttribute("href")) return true
+    return NEEDS_INJECTED
+  }
+  // true, false, "error" (Playwright throws), or NEEDS_INJECTED when aria-readonly applies only for some roles.
+  const readonlyState = (element) => {
+    const tag = safeTagName(element)
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return element.hasAttribute("readonly")
+    // The tags whose implicit role (listbox, gridcell, column or row header) takes aria-readonly.
+    if (element.hasAttribute("role") || ["DATALIST", "TD", "TH"].includes(tag)) return NEEDS_INJECTED
+    if (element.isContentEditable) return false
+    return "error"
+  }
+  // Playwright's elementState(node, state).matches, "notconnected", or NEEDS_INJECTED.
+  const nativeState = (node, state) => {
+    const element = retarget(node, state === "visible" || state === "hidden" ? "none" : "follow-label")
+    if (!element || !element.isConnected) return state === "hidden" ? true : "notconnected"
+    if (state === "visible") return elementVisible(element)
+    if (state === "hidden") return !elementVisible(element)
+    if (state === "enabled" || state === "disabled") {
+      const disabled = disabledState(element)
+      if (disabled === NEEDS_INJECTED) return disabled
+      return state === "enabled" ? !disabled : disabled
+    }
+    if (state === "editable") {
+      const disabled = disabledState(element)
+      const readonly = readonlyState(element)
+      if (disabled === NEEDS_INJECTED || readonly === NEEDS_INJECTED) return NEEDS_INJECTED
+      if (readonly === "error") throw stackless("Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]")
+      return !disabled && !readonly
+    }
+    return NEEDS_INJECTED
+  }
+  const shadowOrDocument = (element) => {
+    let node = element
+    while (node.parentNode) node = node.parentNode
+    return node.nodeType === 11 || node.nodeType === 9 ? node : undefined
+  }
+  // Whether input at the point reaches target: the "done" half of Playwright's expectHitTarget.
+  const hitsTarget = (x, y, target) => {
+    const roots = []
+    for (let parent = target; parent;) {
+      const root = shadowOrDocument(parent)
+      if (!root) break
+      roots.push(root)
+      if (root.nodeType === 9) break
+      parent = root.host
+    }
+    let hit
+    for (let index = roots.length - 1; index >= 0; index--) {
+      const root = roots[index]
+      const elements = root.elementsFromPoint(x, y)
+      const single = root.elementFromPoint(x, y)
+      if (single && elements[0] && parentOrHost(single) === elements[0] && getComputedStyle(single)?.display === "contents") elements.unshift(single)
+      if (elements[0] && elements[0].shadowRoot === root && elements[1] === single) elements.shift()
+      const inner = elements[0]
+      if (!inner) break
+      hit = inner
+      if (index && inner !== roots[index - 1].host) break
+    }
+    while (hit && hit !== target) hit = hit.assignedSlot ?? parentOrHost(hit)
+    return hit === target
+  }
+  // Playwright's selectText, for fill.
+  const selectAll = (element) => {
+    if (element.nodeName.toLowerCase() === "input") {
+      element.select()
+      element.focus()
+      return
+    }
+    if (element.nodeName.toLowerCase() === "textarea") {
+      element.selectionStart = 0
+      element.selectionEnd = element.value.length
+      element.focus()
+      return
+    }
+    element.focus()
+    const range = element.ownerDocument.createRange()
+    range.selectNodeContents(element)
+    const selection = element.ownerDocument.defaultView.getSelection()
+    if (selection) {
+      selection.removeAllRanges()
+      selection.addRange(range)
+    }
+  }
+  // Playwright's CSS engine pierces open shadow roots; the browser's querySelectorAll doesn't.
+  const hasShadowRoots = () => {
+    const walker = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT)
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.shadowRoot) return true
+    }
+    return false
+  }
+
   return {
     inj: undefined,
-
+    epoch: 0,
     // Compact snapshot capture (today's snapshot()).
     capture(settings) {
       return capture(settings)
@@ -134,6 +317,20 @@
         return `multiple:${matches.length}:${previews.join("\n")}`
       }
       return matches[0]
+    },
+    // A plain CSS selector (target.rs classifies it) without the selector engine: the element, "none", or
+    // NEEDS_INJECTED when only the engine answers as it would (open shadow roots, which its CSS engine pierces;
+    // several matches, whose previews it writes; a selector the browser rejects, whose error it words).
+    queryCss(selector, strict) {
+      if (this.inj) return this.query(selector, strict)
+      let matches
+      try {
+        matches = document.querySelectorAll(selector)
+      } catch {
+        return NEEDS_INJECTED
+      }
+      if (hasShadowRoots() || (strict && matches.length > 1)) return NEEDS_INJECTED
+      return matches[0] ?? "none"
     },
     count(selector) {
       return this.queryAll(selector).length
@@ -425,16 +622,23 @@
     },
 
     // Actionability. "ok", "notconnected", or the first missing state: "visible", "enabled", "editable", "stable".
-    async checkStates(element, states) {
+    // Native unless engine is "injected"; a state only the InjectedScript decides uses it when it is loaded and
+    // answers NEEDS_INJECTED when it isn't.
+    async checkStates(element, states, engine) {
       if (!element.isConnected) return "notconnected"
       for (const state of states) {
         if (state === "stable") continue
-        const result = this.inj.elementState(element, state)
-        if (result.received === "error:notconnected") return "notconnected"
-        if (!result.matches) return state
+        let result = engine === "injected" ? NEEDS_INJECTED : nativeState(element, state)
+        if (result === NEEDS_INJECTED) {
+          if (!this.inj) return NEEDS_INJECTED
+          const answer = this.inj.elementState(element, state)
+          result = answer.received === "error:notconnected" ? "notconnected" : answer.matches
+        }
+        if (result === "notconnected") return "notconnected"
+        if (!result) return state
       }
       if (states.includes("stable")) {
-        const target = this.inj.retarget(element, "no-follow-label")
+        const target = retarget(element, "no-follow-label")
         if (!target) return "notconnected"
         let last = rectOf(target)
         for (let count = 0; count < 2; count++) {
@@ -446,6 +650,19 @@
         }
       }
       return "ok"
+    },
+    // Actionability in one call: checkStates (none: "ok", even detached), then, when it answers "ok", scrollIntoView
+    // when options.scroll is set and clickPoint at options.position. { state, point, inViewport, states, epoch }:
+    // point is clickPoint's answer (null without a box, or when a state is missing); epoch counts locate calls in
+    // this world.
+    async locate(element, options, engine) {
+      const states = options.states ?? []
+      const state = states.length ? await this.checkStates(element, states, engine) : "ok"
+      const epoch = ++this.epoch
+      if (state !== "ok") return { state, point: null, inViewport: false, states, epoch }
+      if (options.scroll) await this.scrollIntoView(element)
+      const point = this.clickPoint(element, options.position ?? null)
+      return { state, point, inViewport: point ? point.inViewport : false, states, epoch }
     },
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
     async scrollIntoView(element) {
@@ -476,19 +693,22 @@
     rect(element) {
       return rectOf(element)
     },
-    // "done" or a description of the element that would receive the click instead.
-    hitTest(element, x, y) {
-      const target = this.inj.retarget(element, "button-link")
+    // "done" or a description of the element that would receive the click instead. Native unless engine is
+    // "injected"; describing what covers the point takes the InjectedScript: NEEDS_INJECTED when it isn't loaded.
+    hitTest(element, x, y, engine) {
+      const target = retarget(element, "button-link")
       if (!target || !target.isConnected) return "notconnected"
-      const result = this.inj.expectHitTarget({ x, y }, target)
-      if (result === "done") return "done"
+      if (engine !== "injected" && hitsTarget(x, y, target)) return "done"
       // A <label> for this control placed over it (a floating label): clicking the label focuses or activates the
       // control, so it is not covering it. Look in the element's own root, shadow DOM included.
       const root = element.getRootNode()
       const hit = root && typeof root.elementFromPoint === "function" ? root.elementFromPoint(x, y) : null
       const label = hit && typeof hit.closest === "function" ? hit.closest("label") : null
-      if (label && label.control && (label.control === target || label.control === element)) return "done"
-      return result.hitTargetDescription
+      const labelled = !!(label && label.control && (label.control === target || label.control === element))
+      if (engine !== "injected" && labelled) return "done"
+      if (engine !== "injected" && !this.inj) return NEEDS_INJECTED
+      const result = this.inj.expectHitTarget({ x, y }, target)
+      return result === "done" || labelled ? "done" : result.hitTargetDescription
     },
     // Where an iframe's document starts, in its parent's viewport.
     frameOffset(element) {
@@ -504,8 +724,39 @@
     },
 
     // Input preparation.
-    fill(element, value) {
-      return this.inj.fill(element, value)
+    // Playwright's fill: "done" when it set the value, "needsinput" when the text is selected for typing over.
+    // Native unless engine is "injected".
+    fill(node, value, engine) {
+      if (engine === "injected") return this.inj.fill(node, value)
+      const element = retarget(node, "follow-label")
+      if (!element) return "error:notconnected"
+      if (element.nodeName.toLowerCase() === "input") {
+        const input = element
+        const type = input.type.toLowerCase()
+        const setValue = new Set(["color", "date", "time", "datetime-local", "month", "range", "week"])
+        const typeInto = new Set(["", "email", "number", "password", "search", "tel", "text", "url"])
+        if (!typeInto.has(type) && !setValue.has(type)) throw stackless(`Input of type "${type}" cannot be filled`)
+        if (type === "number") {
+          value = value.trim()
+          if (isNaN(Number(value))) throw stackless("Cannot type text into input[type=number]")
+        }
+        if (type === "color") value = value.toLowerCase()
+        if (setValue.has(type)) {
+          value = value.trim()
+          input.focus()
+          input.value = value
+          if (input.value !== value) throw stackless("Malformed value")
+          element.dispatchEvent(new Event("input", { bubbles: true, composed: true }))
+          element.dispatchEvent(new Event("change", { bubbles: true }))
+          return "done"
+        }
+      } else if (element.nodeName.toLowerCase() === "textarea") {
+        // Typed into below.
+      } else if (!element.isContentEditable) {
+        throw stackless("Element is not an <input>, <textarea> or [contenteditable] element")
+      }
+      selectAll(element)
+      return "needsinput"
     },
     focus(element) {
       return this.inj.focusNode(element, true)
@@ -541,7 +792,7 @@
     },
     // Whether a fill result may show the value: not for passwords and one-time codes.
     isSecret(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
+      const target = retarget(element, "follow-label") || element
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
     },
