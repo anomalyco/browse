@@ -668,3 +668,81 @@ async fn a_renewed_debugger_ends_the_tabs_network_capture() {
     assert_eq!(ended, Some(browse_core::CloseReason::Reattached));
     eventually("the tab to be set up again", || relay.st().tabs.contains_key(&tab)).await;
 }
+
+/// A tab another extension's frame blocks stays blocked while the frame is there, even when the browser answers a
+/// command, and a command Chrome never answers then fails within seconds with the popup message instead of running
+/// into a tool's deadline (snapshot's 10 s).
+#[tokio::test]
+async fn a_blocked_tab_that_stops_answering_fails_fast_with_the_popup_message() {
+    let (h, _seen, events) = connected("profile-protected-hang", 760).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+    let page = |method: &str, params: Value| json!({ "method": "debugger.event", "params": { "tabId": tab, "method": method, "params": params } });
+    events.send(page("Page.frameAttached", json!({ "frameId": "PM", "parentFrameId": "T760" }))).unwrap();
+    events.send(page("Page.frameNavigated", json!({ "frame": { "id": "PM", "parentId": "T760", "url": "chrome-extension://manager/menu.html" } }))).unwrap();
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
+
+    relay.debugger(tab, None, "Target.getTargetInfo", json!({}), None).await.unwrap();
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui), "the frame is still there");
+
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(8), cdp.send("Hang.method", json!({}), None)).await.expect("fails on its own").unwrap_err();
+    assert!(error.to_string().contains("Another extension's popup"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+/// Chrome detaches the debugger for another extension's popup and the probe after it is refused for that popup: the
+/// tab stays, blocked, and is attached again by itself once the popup goes.
+#[tokio::test]
+async fn a_detach_blocked_by_another_extension_reattaches_once_the_popup_goes() {
+    let answers = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-detach-blocked", 770, answers.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    {
+        let mut answers = answers.lock().unwrap();
+        answers.queued.entry(tab).or_default().push_back("!protected".into());
+        answers.refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+    }
+    let enables = seen.cdp("Page.enable").len();
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed" } })).unwrap();
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
+
+    answers.lock().unwrap().refuse = None;
+    eventually_within("the tab to be attached again", Duration::from_secs(5), || {
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)
+    })
+    .await;
+    assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");
+}
+
+/// A handoff nobody waits on any more (its call is gone) still attaches again the tab Chrome detached during it.
+#[tokio::test]
+async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
+    let (h, seen, _events) = connected("profile-handoff-orphan", 780).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    {
+        let mut st = relay.st();
+        let target_id = st.tabs.get(&tab).unwrap().target_id.clone();
+        if let Some(ext) = st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
+            ext.detached_during_handoff = true;
+        }
+        let (done, waiting) = tokio::sync::oneshot::channel();
+        drop(waiting);
+        st.handoffs.insert(
+            tab,
+            crate::relay::Handoff { id: "orphan".into(), tab, target_id, message: "Sign in".into(), started_at: String::new(), pid: Some(1), done: Some(done) },
+        );
+    }
+    let enables = seen.cdp("Page.enable").len();
+    relay.finish_client_handoffs(1);
+    eventually_within("the tab to be attached again", Duration::from_secs(5), || {
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.detached_during_handoff)
+    })
+    .await;
+}

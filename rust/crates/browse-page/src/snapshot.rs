@@ -17,6 +17,8 @@ use crate::target;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const RETRY_DELAY: Duration = Duration::from_millis(25);
+/// Retries a capture makes after its frame is gone from the page's frames, before giving up.
+const MAX_GONE_RETRIES: u32 = 8;
 /// Iframe documents captured per snapshot: room for a checkout with a payment and a 3-D Secure frame.
 pub const MAX_FRAMES: usize = 8;
 /// Frames nested in frames.
@@ -593,10 +595,15 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
     })
 }
 
-async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, deadline: Instant, diff: bool) -> Result<Capture> {
-    let main = page.main_frame();
+/// Captures `scope`; a capture of the main frame follows it when its id changes (the debugger was attached again),
+/// and `scope.frame` is then the frame captured.
+async fn capture_main(page: &Arc<TabPage>, scope: &mut Scope, settings: &Settings, deadline: Instant, diff: bool) -> Result<Capture> {
+    let follows_main = scope.frame == page.main_frame();
     let mut attempts = 0;
+    let mut gone = 0;
     loop {
+        let main = page.main_frame();
+        let frame = if follows_main { main.clone() } else { scope.frame.clone() };
         let start_generation = page.frame(&main).map(|f| f.generation);
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
@@ -608,7 +615,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                     unrooted.root_role = None;
                     unrooted.root_name = None;
                     let value = page
-                        .call_value(&scope.frame, "captureRef", vec![v(id), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
+                        .call_value(&frame, "captureRef", vec![v(id), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
                         .await?;
                     match value["refStatus"].as_str() {
                         Some(status) if status.starts_with("multiple:") => bail!("within {id} now matches several elements; call snapshot again for fresh refs"),
@@ -617,7 +624,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                         None => value,
                     }
                 }
-                _ => page.call_value(&scope.frame, "capture", vec![v(settings.to_json())], false).await?,
+                _ => page.call_value(&frame, "capture", vec![v(settings.to_json())], false).await?,
             };
             serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
         })
@@ -635,9 +642,10 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                 }
                 if capture.needs_settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
                     attempts += 1;
-                    let _ = with_deadline(deadline, page.call_value(&scope.frame, "quiet", vec![v(120), v(550)], false)).await;
+                    let _ = with_deadline(deadline, page.call_value(&frame, "quiet", vec![v(120), v(550)], false)).await;
                     continue;
                 }
+                scope.frame = frame;
                 return Ok(capture);
             }
             Err(error) => {
@@ -647,13 +655,23 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                     let selector = target::normalize_selector(settings.root_selector.as_deref().unwrap());
                     let mut unrooted = settings.clone();
                     unrooted.root_selector = None;
-                    let value = with_deadline(deadline, page.call_value(&scope.frame, "captureSelector", vec![v(&selector), v(unrooted.to_json())], true)).await?;
+                    let value = with_deadline(deadline, page.call_value(&frame, "captureSelector", vec![v(&selector), v(unrooted.to_json())], true)).await?;
                     if value.is_null() {
                         bail!("snapshot within {selector:?} matched nothing");
                     }
+                    scope.frame = frame;
                     return serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"));
                 }
                 if (is_stale(&error) || message.contains("navigated or re-rendered")) && !diff && Instant::now() + RETRY_DELAY < deadline {
+                    let _ = with_deadline(deadline, page.refresh_frames()).await;
+                    // A frame that stays gone isn't coming back: say so instead of retrying until the deadline.
+                    let next = if follows_main { page.main_frame() } else { scope.frame.clone() };
+                    if page.frame(&next).is_none() {
+                        gone += 1;
+                        if gone >= MAX_GONE_RETRIES {
+                            bail!("Page navigated while snapshot was capturing; call snapshot again");
+                        }
+                    }
                     tokio::time::sleep(RETRY_DELAY).await;
                     continue;
                 }
@@ -698,7 +716,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     if options.diff && options.delta {
         bail!("snapshot accepts either diff or delta, not both");
     }
-    let scope = resolve_scope(page, tab_state, options).await?;
+    let mut scope = resolve_scope(page, tab_state, options).await?;
     let max_items = options.max_items;
     let deadline = Instant::now() + Duration::from_millis(options.timeout_ms);
     let (root_selector, root_role, root_name) = match &scope.settings_root {
@@ -746,11 +764,11 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             }
         }
     }
-    let main_frame = page.main_frame();
     if !options.diff {
         settle_recent_navigation(page, deadline).await;
     }
-    let capture = capture_main(page, &scope, &settings, deadline, options.diff).await?;
+    let capture = capture_main(page, &mut scope, &settings, deadline, options.diff).await?;
+    let main_frame = page.main_frame();
 
     let main = render_capture(&capture);
     let mut budget = Budget { frames: MAX_FRAMES, items: (max_items - main.entries.len() as i64).max(0), skipped_budget: 0, skipped_deadline: 0, skipped_items: 0 };

@@ -1034,9 +1034,10 @@ impl Relay {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     match self.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(INVENTORY_TIMEOUT)).await {
                         Ok(_) => return,
+                        // Keep the tab, and keep attaching again in the background until the popup goes.
                         Err(RpcError::ProtectedUi(_)) => {
                             rlog!("debugger.detached.kept", tabId = tab, reason = "protected-ui");
-                            return;
+                            break;
                         }
                         Err(RpcError::Unattachable(_)) => break,
                         Err(_) if !self.st().tabs.contains_key(&tab) => return,

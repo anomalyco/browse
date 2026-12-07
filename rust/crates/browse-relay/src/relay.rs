@@ -1038,6 +1038,10 @@ impl Relay {
             None => link.call("debugger.sendCommand", wire, None).await,
         };
         match &result {
+            // Behind another extension's popup Chrome can stop answering at all; say why rather than time out.
+            Err(RpcError::Timeout(_)) if self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui) => {
+                return Err(RpcError::ProtectedUi(protected_ui_message(tab)));
+            }
             Err(RpcError::Remote(message)) if missing_tab(message) => self.me().forget_missing_tab(tab, method),
             Err(RpcError::Remote(message)) if message.starts_with(NAVIGATE_DETACHED) => {
                 let url = message[NAVIGATE_DETACHED.len()..].to_string();
@@ -1077,7 +1081,8 @@ impl Relay {
             }
             Ok(_) if session.is_none() => {
                 if let Some(ext) = self.st().tabs.get_mut(&tab).and_then(Tab::extension_mut) {
-                    if std::mem::replace(&mut ext.protected_ui, false) {
+                    // A foreign frame still in the page keeps the tab blocked, whatever the browser answered.
+                    if ext.protected_frames.is_empty() && std::mem::replace(&mut ext.protected_ui, false) {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = false);
                     }
                     ext.unattachable = false;

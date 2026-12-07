@@ -13,9 +13,12 @@ const foreign = new Set<number>()
 /** Tabs whose browser target answers Target.getTargetInfo, but whose renderer is wedged (Page.getLayoutMetrics hangs). */
 const wedged = new Set<number>()
 let slowGet = false
+/** Tabs whose attach Chrome never answers (another extension's UI took the tab over). */
+const hung = new Set<number>()
 Object.assign((stub.chrome as unknown as { debugger: object }).debugger, {
   async attach({ tabId }: { tabId: number }) {
     calls.push(`attach ${tabId}`)
+    if (hung.has(tabId)) return await new Promise(() => {})
     if (attached.has(tabId) || foreign.has(tabId)) throw new Error("Another debugger is already attached to the tab")
     attached.add(tabId)
     wedged.delete(tabId)
@@ -52,6 +55,7 @@ beforeEach(async () => {
   attached.clear()
   foreign.clear()
   wedged.clear()
+  hung.clear()
   slowGet = false
   await stub.chrome.storage.local.remove("agentRelayAttached")
   window = (await stub.chrome.windows.create({ url: "https://user.example/", focused: true })).id
@@ -78,6 +82,17 @@ describe("relay attachments across a worker restart", () => {
     foreign.add(tab.id)
     await expect(DebuggerHub.attach(tab.id)).rejects.toThrow("Another debugger (DevTools or another extension)")
     expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
+  })
+
+  test("an attach Chrome never answers fails in time, and the next attach tries again", async () => {
+    const tab = await stub.chrome.tabs.create({ windowId: window, url: "https://example.com/hung", active: false })
+    hung.add(tab.id)
+    await expect(DebuggerHub.attach(tab.id, 20)).rejects.toThrow("Could not attach to this tab: attaching timed out")
+    expect(DebuggerHub.attachedTabs()).not.toContain(tab.id)
+    hung.delete(tab.id)
+    await DebuggerHub.attach(tab.id, 20)
+    expect(DebuggerHub.attachedTabs()).toContain(tab.id)
+    await DebuggerHub.detach(tab.id)
   })
 
   test("a new worker adopts an inherited attachment that answers, whatever page the tab shows now", async () => {

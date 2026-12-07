@@ -2,6 +2,7 @@
 //! sessionId), after the relay's guardrails and the tab's allowlist; events come from the tab's broadcast.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent};
@@ -10,7 +11,11 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::link::RpcError;
-use crate::relay::Relay;
+use crate::relay::{Relay, Tab};
+
+/// How long a command waits on a tab another extension's popup blocks: well under a tool's own deadline (snapshot's
+/// 10 s), so the caller hears about the popup instead of a timeout.
+const PROTECTED_UI_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct TabCdp {
     pub relay: Arc<Relay>,
@@ -96,7 +101,10 @@ impl Cdp for TabCdp {
             params
         };
         let auto_attach = method == "Target.setAutoAttach" && session_id.is_none() && params["autoAttach"] == true;
-        let result = self.relay.debugger(self.tab, session_id, method, params, None).await.map_err(cdp_error)?;
+        // A tab another extension's popup blocks may never answer: fail fast so the caller hears why.
+        let protected = self.relay.st().tabs.get(&self.tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui);
+        let timeout = protected.then_some(PROTECTED_UI_TIMEOUT);
+        let result = self.relay.debugger(self.tab, session_id, method, params, timeout).await.map_err(cdp_error)?;
         if auto_attach {
             self.replay_children();
         }
