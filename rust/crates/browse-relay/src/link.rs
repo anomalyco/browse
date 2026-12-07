@@ -323,27 +323,35 @@ impl Link {
         if ping {
             self.pings.fetch_add(1, Ordering::SeqCst);
         }
+        /// Frees the pending slot and the ping count however the call ends, including when its task is aborted mid-await.
+        struct PendingGuard<'a> {
+            link: &'a Link,
+            id: u64,
+            ping: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.link.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+                if self.ping {
+                    self.link.pings.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let guard = PendingGuard { link: self, id, ping };
         let replies = self.replies.load(Ordering::SeqCst);
         let mut message = json!({ "id": id, "method": method });
         if !params.is_null() {
             message["params"] = params;
         }
         if self.out.send(Message::Text(message.to_string().into())).is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            if ping {
-                self.pings.fetch_sub(1, Ordering::SeqCst);
-            }
             return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
         }
         let outcome = tokio::time::timeout(limit, receive).await;
-        if ping {
-            self.pings.fetch_sub(1, Ordering::SeqCst);
-        }
+        drop(guard);
         match outcome {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(RpcError::Closed("Extension disconnected".into())),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
                 if ping {
                     let since = *self.unanswered_since.lock().unwrap().get_or_insert_with(Instant::now);
                     if since.elapsed() >= self.timeouts.wedged_after {
@@ -400,10 +408,8 @@ impl Link {
 mod tests {
     use super::*;
 
-    /// A link to a fake extension announcing `capabilities` that answers every command with `answer`.
-    fn link(capabilities: &[&str], answer: Value) -> (Arc<Link>, Arc<Mutex<Vec<Value>>>) {
-        let (out, mut sent) = mpsc::unbounded_channel::<Message>();
-        let info = LinkInfo {
+    fn info(capabilities: &[&str]) -> LinkInfo {
+        LinkInfo {
             key: "k".into(),
             id: "chrome".into(),
             name: "Chrome".into(),
@@ -414,8 +420,13 @@ mod tests {
             protocol: protocol::compatibility(Some(&json!(protocol::EXTENSION_PROTOCOL_VERSION))),
             capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
             local: true,
-        };
-        let link = Arc::new(Link::new(info, out, Timeouts::from_env()));
+        }
+    }
+
+    /// A link to a fake extension announcing `capabilities` that answers every command with `answer`.
+    fn link(capabilities: &[&str], answer: Value) -> (Arc<Link>, Arc<Mutex<Vec<Value>>>) {
+        let (out, mut sent) = mpsc::unbounded_channel::<Message>();
+        let link = Arc::new(Link::new(info(capabilities), out, Timeouts::from_env()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (answering, recorded) = (link.clone(), seen.clone());
         tokio::spawn(async move {
@@ -451,6 +462,23 @@ mod tests {
         let (link, _) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": true, "quiet": false, "inflight": 2, "sinceLastMs": 40 }));
         let answer = link.net_quiet(5, QUIET, Duration::from_millis(400)).await.unwrap().unwrap();
         assert_eq!(answer, NetQuiet { quiet: false, inflight: 2, since_last: Duration::from_millis(40) });
+    }
+
+    /// An aborted call (its HTTP client went away) frees its pending slot and ping count at once.
+    #[tokio::test]
+    async fn an_aborted_call_frees_its_slot() {
+        let (out, _sent) = mpsc::unbounded_channel::<Message>();
+        let link = Arc::new(Link::new(info(&[]), out, Timeouts::from_env()));
+        let waiting = link.clone();
+        let call = tokio::spawn(async move { waiting.call("ping", Value::Null, Some(Duration::from_secs(60))).await });
+        while !link.ping_pending() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(link.pending.lock().unwrap().len(), 1);
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(link.pending.lock().unwrap().is_empty());
+        assert!(!link.ping_pending());
     }
 
     #[test]

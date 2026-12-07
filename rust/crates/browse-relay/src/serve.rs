@@ -713,9 +713,31 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
         tool.call(context, arguments).await
     })))));
-    relay.call_started(id, task.abort_handle(), client_pid, key);
+    let abort = task.abort_handle();
+    relay.call_started(id, abort.clone(), client_pid, key);
     let _ = start_tx.send(());
+
+    /// If Hyper drops this route future (e.g. client TCP disconnect) before the tool completes, abort the spawned tool
+    /// task immediately and release its call/inflight entries instead of waiting for `sweep_clients`.
+    struct CallAbortGuard {
+        relay: Arc<Relay>,
+        id: u64,
+        abort: tokio::task::AbortHandle,
+        armed: bool,
+    }
+    impl Drop for CallAbortGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.abort.abort();
+                self.relay.st().calls.stopped.remove(&self.id);
+                let _ = self.relay.call_finished(self.id);
+                self.relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+            }
+        }
+    }
+    let mut call_guard = CallAbortGuard { relay: relay.clone(), id, abort, armed: true };
     let outcome = task.await;
+    call_guard.armed = false;
     let stopped = relay.st().calls.stopped.remove(&id);
     let used = relay.call_finished(id);
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
