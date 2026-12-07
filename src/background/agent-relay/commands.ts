@@ -23,7 +23,6 @@ import {
   relayAutoUpdate,
   serialize,
   sessionName,
-  sleep,
   SLOW_CDP,
   text,
   TIMED_OUT,
@@ -42,18 +41,47 @@ const CREATE_BUDGET_MS = 12_000
 const LOADING_WAIT_MS = 10_000
 /** A get that never settles gets one short slice; the loop checks the deadline between them. */
 const TAB_GET_SLICE_MS = 250
+/** The tab's load events end the wait; this poll only backs them up (an event Chrome never sends, or a stalled read). */
+const LOAD_POLL_MS = 250
 async function waitUntilLoaded(tabId: number, log: AgentRelayLog, deadline: number) {
   const untilDeadline = Math.min(Date.now() + LOADING_WAIT_MS, deadline)
-  while (Date.now() < untilDeadline) {
-    const tab = await withTimeout(
-      chrome.tabs.get(tabId).catch(() => undefined),
-      Math.min(TAB_GET_SLICE_MS, untilDeadline - Date.now()),
-    )
-    if (tab === TIMED_OUT) continue
-    if (!tab || tab.status !== "loading") return
-    await sleep(100)
+  // Listen before the first read: a load that finishes while the read is in flight would otherwise go unseen.
+  let loaded = false
+  let wake = () => {}
+  const done = () => {
+    loaded = true
+    wake()
   }
-  log.add("tabs.create.loadingTimeout", { tabId })
+  const onUpdated = (id: number, change: { status?: string }) => {
+    if (id === tabId && change.status === "complete") done()
+  }
+  const onCompleted = (details: { tabId: number; frameId: number }) => {
+    if (details.tabId === tabId && details.frameId === 0) done()
+  }
+  chrome.tabs.onUpdated.addListener(onUpdated)
+  chrome.webNavigation.onCompleted.addListener(onCompleted)
+  try {
+    while (!loaded && Date.now() < untilDeadline) {
+      const tab = await withTimeout(
+        chrome.tabs.get(tabId).catch(() => undefined),
+        Math.min(TAB_GET_SLICE_MS, untilDeadline - Date.now()),
+      )
+      if (loaded) return
+      if (tab === TIMED_OUT) continue
+      if (!tab || tab.status !== "loading") return
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(0, Math.min(LOAD_POLL_MS, untilDeadline - Date.now())))
+        wake = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+      })
+    }
+    if (!loaded) log.add("tabs.create.loadingTimeout", { tabId })
+  } finally {
+    chrome.tabs.onUpdated.removeListener(onUpdated)
+    chrome.webNavigation.onCompleted.removeListener(onCompleted)
+  }
 }
 
 /** Pages whose address the relay may see: another extension's page or the browser's own stay as it last knew them. */

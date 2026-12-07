@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test"
 import type { JsonObject } from "../../src/agent-relay/protocol"
-import { installChrome } from "../chrome-stub"
+import { installChrome, type StubEvent } from "../chrome-stub"
 import { installFakeRelaySocket } from "../relay-stub"
 
 // The relay attaches a debugger as soon as tabs.create answers; Vivaldi then never answers commands on a tab that was
@@ -48,6 +48,7 @@ let status: "loading" | "complete" | undefined
 let getsFail = false
 let getsHang = false
 let gets = 0
+const webNavigation = (stub.chrome as unknown as { webNavigation: { onCompleted: StubEvent } }).webNavigation
 stub.chrome.tabs.create = async (options) => Object.assign(await realCreate(options), { status })
 stub.chrome.tabs.get = async (id) => {
   gets++
@@ -66,6 +67,60 @@ test("tabs.create waits while an about:blank tab is loading and answers once it 
   status = "complete"
   const result = await answerFor(id)
   expect(typeof result.tabId).toBe("number")
+})
+
+test("tabs.create answers on a load event that fires while its read is in flight, without reading again", async () => {
+  // The read answers "loading" from before the load finished; the listener is already in place, so the event that
+  // arrives during the read still ends the wait (a poll alone would keep reading until the 250 ms backstop).
+  const tabsApi = stub.chrome.tabs as unknown as { onUpdated: StubEvent }
+  for (const fire of [
+    (tabId: number) => tabsApi.onUpdated.emit(tabId, { status: "complete" }, { id: tabId, status: "complete" }),
+    (tabId: number) => webNavigation.onCompleted.emit({ tabId, frameId: 0, url: "about:blank" }),
+  ]) {
+    status = "loading"
+    gets = 0
+    let created: number | undefined
+    const createLoading = stub.chrome.tabs.create
+    stub.chrome.tabs.create = async (options) => {
+      const tab = await createLoading(options)
+      created = tab.id
+      return tab
+    }
+    const getLoading = stub.chrome.tabs.get
+    stub.chrome.tabs.get = async (id) => {
+      const tab = await getLoading(id)
+      fire(id)
+      return tab
+    }
+    try {
+      const started = performance.now()
+      const result = await answerFor(command("tabs.create", { url: "about:blank", active: false }))
+      expect(result.tabId).toBe(created)
+      expect(gets).toBe(1)
+      expect(performance.now() - started).toBeLessThan(200)
+    } finally {
+      stub.chrome.tabs.create = createLoading
+      stub.chrome.tabs.get = getLoading
+    }
+  }
+})
+
+test("tabs.create waits past a subframe's load and answers on the main frame's", async () => {
+  status = "loading"
+  gets = 0
+  const id = command("tabs.create", { url: "about:blank", active: false })
+  await until(() => gets > 0)
+  const tabId = [...stub.state.tabs.keys()].at(-1)!
+  webNavigation.onCompleted.emit({ tabId, frameId: 7, url: "about:blank" })
+  webNavigation.onCompleted.emit({ tabId: tabId + 1, frameId: 0, url: "about:blank" })
+  await Bun.sleep(100)
+  expect(replyFor(id)).toBeUndefined()
+  const started = performance.now()
+  webNavigation.onCompleted.emit({ tabId, frameId: 0, url: "about:blank" })
+  const result = await answerFor(id)
+  expect(result.tabId).toBe(tabId)
+  expect(performance.now() - started).toBeLessThan(200)
+  expect(webNavigation.onCompleted.listeners).toHaveLength(0)
 })
 
 test("tabs.create with a real URL answers without waiting", async () => {
