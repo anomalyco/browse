@@ -6,12 +6,16 @@ type Listener = (...args: any[]) => unknown
 
 export class StubEvent {
   readonly listeners: Listener[] = []
-  addListener(listener: Listener) {
+  /** The filter each listener was added with (webRequest's `{urls, tabId, types}`), for tests to check and apply. */
+  readonly filters = new Map<Listener, unknown>()
+  addListener(listener: Listener, filter?: unknown) {
     this.listeners.push(listener)
+    if (filter !== undefined) this.filters.set(listener, filter)
   }
   removeListener(listener: Listener) {
     const index = this.listeners.indexOf(listener)
     if (index !== -1) this.listeners.splice(index, 1)
+    if (!this.listeners.includes(listener)) this.filters.delete(listener)
   }
   hasListener(listener: Listener) {
     return this.listeners.includes(listener)

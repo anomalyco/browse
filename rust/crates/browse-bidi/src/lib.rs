@@ -16,6 +16,7 @@
 mod capture;
 mod image;
 mod input;
+mod quiet;
 mod tab;
 mod transport;
 mod value;

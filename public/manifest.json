@@ -33,6 +33,7 @@
     "storage",
     "alarms",
     "webNavigation",
+    "webRequest",
     "scripting",
     "notifications"
   ],

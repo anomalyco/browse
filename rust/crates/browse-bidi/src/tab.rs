@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use browse_core::{
     Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragOutcome, DriverError,
     DriverResult, Emulation, Eval, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
-    NavigationError, NavigationErrorKind, NavigationId, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
+    NavigationError, NavigationErrorKind, NavigationId, NetQuiet, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
     RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId, Viewport, World,
 };
 use serde_json::{Value, json};
@@ -146,6 +146,7 @@ pub(crate) struct State {
     pub frame_elements: HashMap<(FrameId, DocumentId), HashMap<FrameId, String>>,
     inflight: HashMap<String, Instant>,
     idle: Idle,
+    net: crate::quiet::NetActivity,
 }
 
 impl State {
@@ -190,6 +191,8 @@ pub(crate) struct Shared {
     pub input: Mutex<crate::input::InputState>,
     pub network: tokio::sync::Mutex<crate::capture::NetworkSubscriptions>,
     subscription: Mutex<Option<String>>,
+    /// Bumped when a counted request finishes, the top document commits or the tab closes: wakes `network_quiet`.
+    net_wake: watch::Sender<u64>,
 }
 
 impl Shared {
@@ -203,6 +206,10 @@ impl Shared {
 
     fn bump(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn wake_net(&self) {
+        self.net_wake.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Whether `context` is this tab's top-level context or one of its frames.
@@ -321,6 +328,7 @@ impl Shared {
         }
         self.emit(PageEvent::Closed(reason));
         self.bump();
+        self.wake_net();
     }
 
     fn handle(self: &Arc<Self>, event: BiDiEvent) {
@@ -424,8 +432,14 @@ impl Shared {
                     for child in &children {
                         state.remove_tree(child);
                     }
+                    if context == self.top {
+                        state.net.committed(Instant::now());
+                    }
                     (document, children)
                 };
+                if context == self.top {
+                    self.wake_net();
+                }
                 tokio::spawn(self.clone().mark(context.clone(), document));
                 for child in children {
                     self.emit(PageEvent::FrameDetached(child));
@@ -528,12 +542,20 @@ impl Shared {
                 let id = str_of(&params["request"], "request").to_string();
                 let mut state = self.state.lock().unwrap();
                 if state.frames.contains_key(&context) && !id.is_empty() {
+                    state.net.started(&id, str_of(&params["request"], "destination"), Instant::now());
                     state.inflight.insert(id, Instant::now());
                 }
             }
             "network.responseCompleted" | "network.fetchError" => {
                 let id = str_of(&params["request"], "request");
-                self.state.lock().unwrap().inflight.remove(id);
+                let counted = {
+                    let mut state = self.state.lock().unwrap();
+                    state.inflight.remove(id);
+                    state.net.finished(id, Instant::now())
+                };
+                if counted {
+                    self.wake_net();
+                }
             }
             _ => {}
         }
@@ -749,6 +771,7 @@ impl BiDiTabDriver {
             input: Mutex::new(crate::input::InputState::default()),
             network: tokio::sync::Mutex::new(crate::capture::NetworkSubscriptions::default()),
             subscription: Mutex::new(subscription),
+            net_wake: watch::channel(0).0,
         });
         let initial: Vec<(FrameId, DocumentId)> =
             shared.state.lock().unwrap().frames.values().map(|e| (e.frame.id.clone(), e.frame.document)).collect();
@@ -1315,6 +1338,28 @@ impl TabDriver for BiDiTabDriver {
                 .await
             }
             Emulation::Touch(_) => Err(DriverError::Unsupported("touch emulation")),
+        }
+    }
+
+    async fn network_quiet(&self, quiet: Duration, max: Duration) -> DriverResult<NetQuiet> {
+        let deadline = Instant::now() + max;
+        let mut wake = self.shared.net_wake.subscribe();
+        loop {
+            wake.mark_unchanged();
+            let (answer, next) = {
+                let mut state = self.shared.state.lock().unwrap();
+                if let Some(reason) = state.closed.clone() {
+                    return Err(DriverError::Closed(reason));
+                }
+                state.net.status(Instant::now(), quiet)
+            };
+            if answer.quiet || Instant::now() >= deadline {
+                return Ok(answer);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(next.min(deadline).into()) => {}
+                _ = wake.changed() => {}
+            }
         }
     }
 

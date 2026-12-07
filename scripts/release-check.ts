@@ -52,6 +52,7 @@ const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
   ["extensionCapabilityTabWindows", extensionProtocol.extensionCapabilityTabWindows, "CAPABILITY_TAB_WINDOWS"],
   ["extensionCapabilityKeepOpen", extensionProtocol.extensionCapabilityKeepOpen, "CAPABILITY_KEEP_OPEN"],
   ["extensionCapabilityTabPages", extensionProtocol.extensionCapabilityTabPages, "CAPABILITY_TAB_PAGES"],
+  ["extensionCapabilityNetQuiet", extensionProtocol.extensionCapabilityNetQuiet, "CAPABILITY_NET_QUIET"],
   ["unpackedExtensionId", extensionProtocol.unpackedExtensionId, "UNPACKED_EXTENSION_ID"],
   ["unpackedReloadAdvice", extensionProtocol.unpackedReloadAdvice, "UNPACKED_RELOAD_ADVICE"],
   ["defaultRelayPort", extensionProtocol.defaultRelayPort, "DEFAULT_PORT"],
