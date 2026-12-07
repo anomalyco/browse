@@ -242,30 +242,60 @@ function frameDocument(element: Element): Document | null {
   }
 }
 
-/** What an overlay's shadow root may hold besides the foreign frames themselves: styles and empty wrappers. */
+/** What an overlay's shadow root may hold besides the foreign frames themselves: styles and inert wrappers. */
 const OVERLAY_WRAPPER = /^(div|span|style)$/i
+const INERT_ROLE = /^(presentation|none)$/i
+const INTERACTIVE_ATTR = /^(tabindex|aria-label|aria-labelledby|aria-description|title|contenteditable|draggable)$/i
+
+function isInertOverlayElement(element: Element): boolean {
+  for (const name of element.getAttributeNames()) {
+    const lower = name.toLowerCase()
+    if (lower === "role") {
+      if (!INERT_ROLE.test((element.getAttribute(name) ?? "").trim())) return false
+      continue
+    }
+    if (lower.startsWith("on") || INTERACTIVE_ATTR.test(lower)) return false
+  }
+  return true
+}
 
 /**
- * A host that only exists to hold another extension's overlay: no light-DOM children, and a shadow root holding
- * nothing but foreign frames, styles and wrappers around them (no text, no other element, no shadow root of its own).
- * Removing it (not just its frame) leaves no empty top-layer box over the page, and the extension sees its host gone
- * and builds a fresh one next time. Anything else in the root may be the site's, so then only the frame goes.
+ * A host that only exists to hold another extension's overlay: no light-DOM children, no interactive/accessible
+ * attributes, and a shadow root holding nothing but foreign frames, styles and inert wrappers that actually contain
+ * those frames (no text, no empty icon siblings, no other element, no nested shadow root). Removing it leaves no empty
+ * top-layer box over the page, and the extension builds a fresh host next time. Anything else in the root may be the
+ * site's, so then only the frame goes.
  */
 function isOverlayHost(shadowHost: Element, shadow: ShadowRoot, isForeignFrame: (element: Element) => boolean): boolean {
   if (shadowHost === host || shadowHost === edge) return false
   if ((shadowHost.childNodes?.length ?? 0) > 0) return false
-  const overlayOnly = (node: Node): boolean =>
-    Array.from(node.childNodes ?? []).every((child) => {
+  if (!isInertOverlayElement(shadowHost)) return false
+  const inspect = (node: Node): { ok: boolean; hasFrame: boolean } => {
+    let hasFrame = false
+    for (const child of Array.from(node.childNodes ?? [])) {
       // Comments say nothing; text is something the site shows.
-      if (child.nodeType === 8) return true
-      if (child.nodeType === 3) return !child.textContent?.trim()
-      if (child.nodeType !== 1) return false
+      if (child.nodeType === 8) continue
+      if (child.nodeType === 3) {
+        if (child.textContent?.trim()) return { ok: false, hasFrame: false }
+        continue
+      }
+      if (child.nodeType !== 1) return { ok: false, hasFrame: false }
       const element = child as Element
-      if (isForeignFrame(element)) return true
-      if (!OVERLAY_WRAPPER.test(element.tagName) || shadowOf(element)) return false
-      return element.tagName.toLowerCase() === "style" || overlayOnly(element)
-    })
-  return overlayOnly(shadow)
+      if (isForeignFrame(element)) {
+        hasFrame = true
+        continue
+      }
+      if (!OVERLAY_WRAPPER.test(element.tagName) || shadowOf(element)) return { ok: false, hasFrame: false }
+      if (element.tagName.toLowerCase() === "style") continue
+      if (!isInertOverlayElement(element)) return { ok: false, hasFrame: false }
+      const inner = inspect(element)
+      if (!inner.ok || !inner.hasFrame) return { ok: false, hasFrame: false }
+      hasFrame = true
+    }
+    return { ok: true, hasFrame }
+  }
+  const result = inspect(shadow)
+  return result.ok && result.hasFrame
 }
 
 /**

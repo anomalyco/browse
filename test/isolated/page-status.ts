@@ -531,9 +531,21 @@ describe("foreign frames", () => {
     }
     const nested = new HTMLElement("SITE-PRICE")
     nested.attachShadow({ mode: "closed" }).append(new Text("$12"))
+    const iconButton = new HTMLElement("DIV")
+    iconButton.setAttribute("role", "button")
+    iconButton.setAttribute("aria-label", "Pay")
+    iconButton.setAttribute("tabindex", "0")
+    const interactiveWrap = new HTMLElement("DIV")
+    interactiveWrap.setAttribute("role", "button")
+    interactiveWrap.setAttribute("aria-label", "Pay")
+    interactiveWrap.setAttribute("tabindex", "0")
+    const emptyCssIcon = new HTMLElement("SPAN")
+    emptyCssIcon.className = "pay-icon"
     const widgets = [
       [new HTMLElement("BUTTON")],
       [new HTMLElement("A")],
+      [iconButton],
+      [emptyCssIcon],
       [wrap(new HTMLElement("SPAN"), wrap(new Text("Pay with card")))],
       [frame("https://js.payments.example/card.html")],
       [wrap(nested)],
@@ -541,15 +553,19 @@ describe("foreign frames", () => {
       const extension = frame(`chrome-extension://ggg/${index}.html`)
       return { extension, host: closedHost(`SITE-PAY-${index}`, [...content, wrap(extension)] as HTMLElement[]) }
     })
+    const wrappedExt = frame("chrome-extension://ggg/wrapped.html")
+    interactiveWrap.append(wrappedExt)
+    const wrappedWidget = { extension: wrappedExt, host: closedHost("SITE-PAY-WRAP", [interactiveWrap]) }
+    const allWidgets = [...widgets, wrappedWidget]
     try {
-      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: widgets.length })
-      for (const { extension, host: widget } of widgets) {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: allWidgets.length })
+      for (const { extension, host: widget } of allWidgets) {
         expect(document.documentElement.contains(widget)).toBe(true)
         expect(widget.closedShadow!.contains(extension)).toBe(false)
         expect(widget.closedShadow!.children.length).toBeGreaterThan(0)
       }
     } finally {
-      for (const { host: widget } of widgets) widget.remove()
+      for (const { host: widget } of allWidgets) widget.remove()
     }
   })
 

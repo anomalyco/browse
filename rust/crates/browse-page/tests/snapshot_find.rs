@@ -140,3 +140,41 @@ async fn a_find_snapshot_leaves_earlier_refs_on_their_elements() {
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
     assert!(title.contains("original"), "{buy} now clicks {title}");
 }
+
+/// If an earlier ref's element was removed and two lookalikes exist, an unrelated find snapshot keeps the disconnected
+/// WeakRef so refResolve still rejects the ambiguous replacement instead of clicking the first lookalike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_find_snapshot_keeps_replacement_ambiguity_for_removed_refs() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/replaced",
+        r#"<!doctype html><title>Store</title><h1>Store</h1><a href="/help">Help</a><div id="list"><button>Buy</button></div><div id="other"></div>"#,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    let full = h.ok("snapshot", json!({})).await;
+    let buy = ref_of(&full, r#"button "Buy""#);
+    // Hold a page reference so GC cannot collect the removed node before the check.
+    h.ok(
+        "eval",
+        json!({
+            "expression": r#"(() => {
+                window.__removed = document.querySelector('#list button');
+                window.__removed.remove();
+                for (const [id, tag] of [['list', 'wrong1'], ['other', 'wrong2']]) {
+                    const b = document.createElement('button');
+                    b.textContent = 'Buy';
+                    b.onclick = () => { document.title = tag; };
+                    document.getElementById(id).replaceChildren(b);
+                }
+                return 1;
+            })()"#
+        }),
+    )
+    .await;
+    let found = h.ok("snapshot", json!({ "find": "Help", "context": 0 })).await;
+    assert!(found.contains(r#"link "Help" [ref="#), "{found}");
+    let err = h.err("click", json!({ "ref": buy })).await;
+    assert!(err.contains("now matches 2 elements"), "expected ambiguity error: {err}");
+    let title = h.ok("eval", json!({ "expression": "document.title" })).await;
+    assert!(!title.contains("wrong"), "clicked a lookalike after find: title={title}");
+}

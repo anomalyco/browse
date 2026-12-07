@@ -209,7 +209,8 @@
     rememberRefs(refs, merge) {
       const kept = new Map()
       for (const [id, ref] of merge ? this.refElements ?? [] : []) {
-        if (ref.deref()?.isConnected) kept.set(id, ref)
+        // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
+        if (ref.deref()) kept.set(id, ref)
       }
       this.refElements = kept
       for (const ref of refs) {
