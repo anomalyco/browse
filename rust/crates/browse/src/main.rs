@@ -110,6 +110,9 @@ RUNNING
   serve                       Run the relay in the foreground (agents start it on demand)
   restart                     Restart the relay with this terminal's environment; agent tabs stay open
   mcp                         The MCP server agents run (stdio)
+    --tools <plain|execute|all>
+                              The tools this agent gets: plain tools, `execute` (plus status and tabs) or both
+                              (default: plain for OpenCode, execute for others; OPENCODE_BROWSER_TOOLS overrides)
   tools                       List the browser tools
   show [tab] [--json]         Bring a tab waiting on you (a handoff) to the front; with no tab, the only one waiting
   <tool> [value]... [--arg value]...
@@ -165,7 +168,7 @@ fn main() {
             Ok(0)
         }
         "serve" => serve::run(),
-        "mcp" => mcp::run().map(|_| 0),
+        "mcp" => mcp::run(rest).map(|_| 0),
         "install" => install::install(rest),
         "uninstall" => install::uninstall(rest),
         "set" => remote::command(rest),

@@ -454,6 +454,8 @@ pub struct ToolCallRequest {
 }
 
 pub const CLIENT_HEADER: &str = "OpenCode-Browser-Client";
+/// The tools an MCP client asked for (`browse mcp --tools plain|execute|all`); OPENCODE_BROWSER_TOOLS on the relay wins.
+pub const TOOLS_HEADER: &str = "OpenCode-Browser-Tools";
 pub const CALL_HEADER: &str = "OpenCode-Browser-Call";
 
 #[cfg(test)]

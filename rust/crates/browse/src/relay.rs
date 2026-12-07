@@ -366,14 +366,17 @@ fn authorized(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u
     }
 }
 
-/// The header naming the MCP client, when there is one: the relay decides its tools and instructions by it.
-fn client_header(client: Option<&str>) -> Vec<(&'static str, &str)> {
-    client.map(|name| vec![(browse_core::CLIENT_HEADER, name)]).unwrap_or_default()
+/// The header naming the MCP client, when there is one, and the tools it asked for (`browse mcp --tools`): the relay
+/// decides its tools and instructions by them.
+fn client_header<'a>(client: Option<&'a str>, requested: Option<&'a str>) -> Vec<(&'static str, &'a str)> {
+    let mut headers: Vec<_> = client.map(|name| (browse_core::CLIENT_HEADER, name)).into_iter().collect();
+    headers.extend(requested.map(|surface| (browse_core::TOOLS_HEADER, surface)));
+    headers
 }
 
-/// The tools the relay offers `client` (every tool for None, the CLI).
-pub fn tools(client: Option<&str>) -> anyhow::Result<Vec<ToolSpec>> {
-    Ok(serde_json::from_value(authorized("GET", "/tools", &client_header(client), None, Some(Duration::from_secs(30)))?)?)
+/// The tools the relay offers `client` (every tool for None, the CLI), given the tools it asked for.
+pub fn tools(client: Option<&str>, requested: Option<&str>) -> anyhow::Result<Vec<ToolSpec>> {
+    Ok(serde_json::from_value(authorized("GET", "/tools", &client_header(client, requested), None, Some(Duration::from_secs(30)))?)?)
 }
 
 pub fn call(request: &ToolCallRequest, client: Option<&str>) -> anyhow::Result<ToolOutput> {
@@ -383,7 +386,7 @@ pub fn call(request: &ToolCallRequest, client: Option<&str>) -> anyhow::Result<T
 /// [call], with a key for the call (browse_core::CALL_HEADER) that [cancel] can stop it by.
 pub fn call_keyed(request: &ToolCallRequest, client: Option<&str>, key: Option<&str>) -> anyhow::Result<ToolOutput> {
     let body = serde_json::to_vec(request)?;
-    let mut headers = client_header(client);
+    let mut headers = client_header(client, None);
     if let Some(key) = key {
         headers.push((browse_core::CALL_HEADER, key));
     }
@@ -397,13 +400,16 @@ pub fn cancel(key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The MCP instructions for `client`: the running relay's, else this build's, without starting a relay.
-pub fn instructions(client: &str) -> String {
+/// The MCP instructions for `client` (with the tools it asked for): the running relay's, else this build's, without
+/// starting a relay.
+pub fn instructions(client: &str, requested: Option<&str>) -> String {
     let running = match probe() {
-        Probe::Running(_) => authorized("GET", "/instructions", &client_header(Some(client)), None, Some(Duration::from_secs(10))).ok(),
+        Probe::Running(_) => authorized("GET", "/instructions", &client_header(Some(client), requested), None, Some(Duration::from_secs(10))).ok(),
         _ => None,
     };
-    running.and_then(|v| v["instructions"].as_str().map(str::to_string)).unwrap_or_else(|| browse_relay::surface::instructions(client).to_string())
+    running
+        .and_then(|v| v["instructions"].as_str().map(str::to_string))
+        .unwrap_or_else(|| browse_relay::surface::instructions(client, requested).to_string())
 }
 
 /// The extension's state (`connected`, `pairingState`, `nextStep`, browsers, tabs) when a relay is running.
@@ -457,12 +463,13 @@ pub fn local_specs() -> Vec<ToolSpec> {
     local_tools().iter().map(|tool| tool.spec()).collect()
 }
 
-/// A running relay's tools for `client` (authoritative), else this build's, without starting a relay.
-pub fn specs(client: Option<&str>) -> Vec<ToolSpec> {
+/// A running relay's tools for `client` (authoritative), else this build's, without starting a relay. `requested` is
+/// the tools the client asked for (`browse mcp --tools`).
+pub fn specs(client: Option<&str>, requested: Option<&str>) -> Vec<ToolSpec> {
     // Without a relay no browser says which Labs features are on: they're off.
-    let local = || browse_relay::surface::labs(browse_relay::surface::tools(client, local_specs()), |_| false);
+    let local = || browse_relay::surface::labs(browse_relay::surface::tools(client, requested, local_specs()), |_| false);
     match probe() {
-        Probe::Running(_) => tools(client).unwrap_or_else(|_| local()),
+        Probe::Running(_) => tools(client, requested).unwrap_or_else(|_| local()),
         _ => local(),
     }
 }
@@ -470,7 +477,7 @@ pub fn specs(client: Option<&str>) -> Vec<ToolSpec> {
 /// [specs] for the CLI, with the Labs tools a tool list leaves out while they're off: a CLI call still reaches the
 /// tool, which says how to turn its feature on.
 pub fn cli_specs() -> Vec<ToolSpec> {
-    with_labs(specs(None), local_specs())
+    with_labs(specs(None, None), local_specs())
 }
 
 fn with_labs(mut specs: Vec<ToolSpec>, local: Vec<ToolSpec>) -> Vec<ToolSpec> {

@@ -279,8 +279,10 @@ extension from your browser to finish.
 ## Tools
 
 OpenCode, which composes tools in code mode, gets the plain tools. Every other MCP client gets `execute`, `status` and
-`tabs`; `execute` runs JavaScript that can call all of them. The relay decides by the client's name
-(`OPENCODE_BROWSER_TOOLS=plain|execute|all` on the relay overrides it).
+`tabs`; `execute` runs JavaScript that can call all of them. The relay decides by the client's name. To pick for one
+agent, add `--tools plain`, `--tools execute` or `--tools all` after `mcp` in its browse entry (`browse mcp --tools
+plain`), say for a client with its own code mode; `browse install` keeps the flag when it updates the entry, and
+`OPENCODE_BROWSER_TOOLS=plain|execute|all` on the relay overrides it for every client.
 
 | Tool | What it does |
 | --- | --- |
@@ -391,7 +393,7 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 | `OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS=30000` | How long the relay waits for the extension to answer a command |
 | `OPENCODE_BROWSER_PING_TIMEOUT_MS=10000` | How long a ping may go unanswered before the browser counts as asleep |
 | `OPENCODE_BROWSER_PORT=20000` | Pin the relay's port, with no fallback. The extension finds only browse's own ports (19988, 19990–19997) by itself, so enter `localhost:<port>` as its relay address when you pair. Running `browse install` with it set writes it into each agent's MCP entry, so agents start `browse mcp` on it (dsh and Mistral Vibe need it added by hand); install never removes a port it wrote, so stop pinning by deleting it or re-running install with the new port |
-| `OPENCODE_BROWSER_TOOLS=plain\|execute\|all` | Which tools every client gets |
+| `OPENCODE_BROWSER_TOOLS=plain\|execute\|all` | Which tools every client gets, over each agent's `browse mcp --tools` |
 
 ## Troubleshooting
 

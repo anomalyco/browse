@@ -287,14 +287,30 @@ pub fn command_line(server: &Value) -> Vec<String> {
     }
 }
 
+/// The flags after `mcp` in an entry's command line, when everything after it is a flag `browse mcp` takes
+/// (`--tools <surface>` or `--tools=<surface>`): the user's, kept when an install updates the entry.
+pub fn mcp_flags(line: &[String]) -> Option<&[String]> {
+    let flags = |mut rest: &[String]| {
+        while let Some((first, tail)) = rest.split_first() {
+            rest = match first.as_str() {
+                "--tools" if !tail.is_empty() => &tail[1..],
+                flag if flag.starts_with("--tools=") => tail,
+                _ => return false,
+            };
+        }
+        true
+    };
+    let at = (0..line.len()).find(|&at| line[at] == "mcp" && flags(&line[at + 1..]))?;
+    Some(&line[at + 1..])
+}
+
 /// Whether a server entry runs a browse MCP server some install wrote: `<browse> mcp`, `node <.../cli.mjs> mcp` or
-/// `npx @opencode/browse mcp`.
+/// `npx @opencode/browse mcp`, maybe with `mcp`'s flags after it.
 pub fn owned(server: &Value) -> bool {
     let line = command_line(server);
-    if line.len() < 2 || line.last().map(String::as_str) != Some("mcp") {
-        return false;
-    }
-    line[..line.len() - 1].iter().any(|part| {
+    let Some(flags) = mcp_flags(&line) else { return false };
+    let program = &line[..line.len() - flags.len() - 1];
+    !program.is_empty() && program.iter().any(|part| {
         let name = Path::new(part).file_name().and_then(|n| n.to_str()).unwrap_or_default();
         ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs", "opencode-browser"].contains(&name) || part.starts_with("@opencode/browse")
     })
@@ -378,6 +394,18 @@ fn merged(current: Option<&Value>, expected: &Value) -> Value {
     server
 }
 
+/// `expected` with the flags the user gave `mcp` in `current` (`--tools plain`) after its `mcp`.
+fn with_flags(expected: &Value, current: &Value) -> Value {
+    let line = command_line(current);
+    let flags = mcp_flags(&line).unwrap_or_default();
+    let mut expected = expected.clone();
+    let list = if expected.get("args").is_some() { expected.get_mut("args") } else { expected.get_mut("command") };
+    if let Some(Value::Array(list)) = list {
+        list.extend(flags.iter().cloned().map(Value::String));
+    }
+    expected
+}
+
 /// What an add or remove does to an entry that's there, and the new entry (None to remove it, or to leave it).
 pub(crate) fn decide(current: Option<&Value>, expected: &Value, remove: bool) -> (Edit, Option<Option<Value>>) {
     match (current, remove) {
@@ -386,7 +414,7 @@ pub(crate) fn decide(current: Option<&Value>, expected: &Value, remove: bool) ->
         (Some(_), true) => (Edit::Removed, Some(None)),
         (None, false) => (Edit::Added, Some(Some(expected.clone()))),
         (Some(c), false) => {
-            let server = merged(Some(c), expected);
+            let server = merged(Some(c), &with_flags(expected, c));
             if &server == c { (Edit::Unchanged, None) } else { (Edit::Updated, Some(Some(server))) }
         }
     }
@@ -908,6 +936,34 @@ mod tests {
         assert!(owned(&json!({ "cmd": "browse", "args": ["mcp"] })));
         assert!(!owned(&json!({ "command": "playwright-mcp", "args": [] })));
         assert!(!owned(&json!({ "command": "browse", "args": ["serve"] })));
+        assert!(owned(&json!({ "command": "/bin/browse", "args": ["mcp", "--tools", "plain"] })));
+        assert!(owned(&json!({ "type": "local", "command": ["browse", "mcp", "--tools=execute"] })));
+        assert!(!owned(&json!({ "command": "/bin/browse", "args": ["mcp", "--tools"] })), "a flag without its value");
+        assert!(!owned(&json!({ "command": "/bin/browse", "args": ["mcp", "--verbose"] })));
+        assert!(!owned(&json!({ "command": "mcp", "args": [] })));
+    }
+
+    #[test]
+    fn an_update_keeps_the_users_mcp_flags() {
+        let dir = temp("mcp-flags");
+        let claude = loc("claude", dir.join("claude.json"));
+        std::fs::write(&claude.file, r#"{"mcpServers":{"browse":{"type":"stdio","command":"/old/browse","args":["mcp","--tools","plain"]}}}"#).unwrap();
+        assert_eq!(edit(&claude, &command("/bin/browse"), false, None).unwrap(), Edit::Updated);
+        let server = current(&claude).unwrap();
+        assert_eq!(server["command"], "/bin/browse");
+        assert_eq!(server["args"], json!(["mcp", "--tools", "plain"]));
+        assert_eq!(edit(&claude, &command("/bin/browse"), false, None).unwrap(), Edit::Unchanged);
+        assert_eq!(edit(&claude, &command("/bin/browse"), true, None).unwrap(), Edit::Removed);
+        let codex = loc("codex", dir.join("codex/config.toml"));
+        std::fs::create_dir_all(codex.file.parent().unwrap()).unwrap();
+        std::fs::write(&codex.file, "[mcp_servers.browse]\ncommand = \"/old/browse\"\nargs = [\"mcp\", \"--tools=plain\"]\n").unwrap();
+        assert_eq!(edit(&codex, &command("/bin/browse"), false, None).unwrap(), Edit::Updated);
+        assert_eq!(current(&codex).unwrap()["args"], json!(["mcp", "--tools=plain"]));
+        let kilo = loc("kilo", dir.join("kilo.json"));
+        std::fs::write(&kilo.file, r#"{"mcp":{"browse":{"type":"local","command":["/old/browse","mcp","--tools","execute"]}}}"#).unwrap();
+        assert_eq!(edit(&kilo, &command("/bin/browse"), false, None).unwrap(), Edit::Updated);
+        assert_eq!(current(&kilo).unwrap()["command"], json!(["/bin/browse", "mcp", "--tools", "execute"]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

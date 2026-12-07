@@ -1,8 +1,9 @@
 //! `browse mcp`: a stdio MCP server (newline-delimited JSON-RPC 2.0) that forwards to the relay and nothing more. It
 //! speaks both protocol eras: a pre-2026 client opens with `initialize` (the newest revision it offers), and a
 //! 2026-07-28 client skips the handshake, probes with `server/discover` and then sends the per-request `_meta` envelope
-//! on every call. It passes the client's `clientInfo.name` along (browse_core::CLIENT_HEADER), and the relay decides
-//! the tools and instructions that client gets.
+//! on every call. It passes the client's `clientInfo.name` along (browse_core::CLIENT_HEADER), and the tools it was
+//! started with `--tools plain|execute|all` for (browse_core::TOOLS_HEADER), and the relay decides the tools and
+//! instructions that client gets.
 //!
 //! A pooled server can serve several agent sessions of a client at once. Tabs are addressed by the ids the relay hands
 //! out, so a call works with any tab id or group label it was given.
@@ -49,7 +50,31 @@ struct Pending {
     cancelled: bool,
 }
 
-pub fn run() -> anyhow::Result<()> {
+/// The surface `browse mcp --tools <plain|execute|all>` (or `--tools=<...>`) asks for, lowercased. Other arguments are
+/// left alone, as they always were.
+fn requested_tools(args: &[String]) -> anyhow::Result<Option<String>> {
+    let mut requested = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.strip_prefix("--tools") {
+            Some("") => args.next().map(String::as_str),
+            Some(rest) => match rest.strip_prefix('=') {
+                Some(value) => Some(value),
+                None => continue,
+            },
+            None => continue,
+        };
+        match value.and_then(browse_relay::surface::Surface::parse) {
+            Some(_) => requested = value.map(|v| v.trim().to_ascii_lowercase()),
+            None => anyhow::bail!("--tools takes plain, execute or all"),
+        }
+    }
+    Ok(requested)
+}
+
+pub fn run(args: &[String]) -> anyhow::Result<()> {
+    let requested = requested_tools(args)?;
+    let tools = requested.as_deref();
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let running = Arc::new(Running::default());
     let noted = Arc::new(AtomicBool::new(false));
@@ -113,7 +138,7 @@ pub fn run() -> anyhow::Result<()> {
                     "serverInfo": {"name": "browse", "version": VERSION},
                 });
                 if !skills {
-                    result["instructions"] = json!(relay::instructions(&client));
+                    result["instructions"] = json!(relay::instructions(&client, tools));
                 }
                 reply(&out, id, result);
             }
@@ -130,13 +155,13 @@ pub fn run() -> anyhow::Result<()> {
                     "_meta": { META_SERVER: {"name": "browse", "version": VERSION} },
                 });
                 if !skills {
-                    result["instructions"] = json!(relay::instructions(&client));
+                    result["instructions"] = json!(relay::instructions(&client, tools));
                 }
                 reply(&out, id, result);
             }
             "ping" => reply(&out, id, if modern { json!({ "resultType": "complete" }) } else { json!({}) }),
             "tools/list" => {
-                let tools = relay::specs(Some(&client));
+                let tools = relay::specs(Some(&client), tools);
                 reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
             "tools/call" => {
@@ -175,19 +200,19 @@ pub fn run() -> anyhow::Result<()> {
             }
             "resources/read" => match params.get("uri").and_then(Value::as_str) {
                 Some(SKILL_URI) if skills => {
-                    let text = frozen(&mut skill, &client, || skill_file(&client)).to_string();
+                    let text = frozen(&mut skill, &client, || skill_file(&client, tools)).to_string();
                     let result = json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": text }] });
                     reply(&out, id, if modern { cached(result) } else { result });
                 }
                 uri => unknown(&out, id, uri),
             },
             "skills/list" if skills => {
-                let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client)));
+                let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client, tools)));
                 reply(&out, id, listed(json!({ "skills": [entry] })));
             }
             "skills/get" if skills => match params.get("uri").and_then(Value::as_str) {
                 Some(SKILL_URI) => {
-                    let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client)));
+                    let entry = skill_entry(frozen(&mut skill, &client, || skill_file(&client, tools)));
                     reply(&out, id, cached(json!({ "skill": entry })));
                 }
                 uri => unknown(&out, id, uri),
@@ -215,11 +240,11 @@ fn capabilities(tools: Value, skills: bool) -> Value {
 }
 
 /// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
-fn skill_file(client: &str) -> String {
+fn skill_file(client: &str, tools: Option<&str>) -> String {
     format!(
         "---\nname: browse\ndescription: {}\n---\n\n{}\n",
         serde_json::to_string(SKILL_DESCRIPTION).expect("skill description is a valid JSON string"),
-        relay::instructions(client).trim_end()
+        relay::instructions(client, tools).trim_end()
     )
 }
 
@@ -301,6 +326,17 @@ fn write(out: &Mutex<std::io::Stdout>, message: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_flag_picks_the_surface() {
+        let args = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        assert_eq!(requested_tools(&args(&[])).unwrap(), None);
+        assert_eq!(requested_tools(&args(&["--tools", "plain"])).unwrap().as_deref(), Some("plain"));
+        assert_eq!(requested_tools(&args(&["--tools=Execute"])).unwrap().as_deref(), Some("execute"));
+        assert_eq!(requested_tools(&args(&["--other", "--tools", "all"])).unwrap().as_deref(), Some("all"));
+        assert!(requested_tools(&args(&["--tools"])).is_err());
+        assert!(requested_tools(&args(&["--tools", "some"])).is_err());
+    }
 
     #[test]
     fn modern_lists_carry_the_era_fields() {
