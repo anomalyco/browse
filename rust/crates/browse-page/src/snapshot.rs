@@ -29,6 +29,9 @@ const MAX_FRAME_TIMEOUT_MS: u64 = 1_000;
 /// it looks much further than the lines a snapshot shows.
 const MAX_FIND_CANDIDATES: i64 = 20_000;
 const MAX_FIND_CANDIDATES_CHILD: i64 = 5_000;
+/// In the error of a command the debugger detached under, which the extension didn't send again because it may have
+/// run (INTERRUPTED_COMMAND in the extension's wire.ts). A capture only reads the page, so it can go again.
+const INTERRUPTED_COMMAND: &str = "was cut off when another extension's UI took the debugger";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -704,7 +707,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &mut Scope, settings: &Setting
                     scope.frame = frame;
                     return serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"));
                 }
-                if (is_stale(&error) || message.contains("navigated or re-rendered")) && !diff && Instant::now() + RETRY_DELAY < deadline {
+                if (is_stale(&error) || message.contains("navigated or re-rendered") || message.contains(INTERRUPTED_COMMAND)) && !diff && Instant::now() + RETRY_DELAY < deadline {
                     let _ = with_deadline(deadline, page.refresh_frames()).await;
                     // A frame that stays gone isn't coming back: say so instead of retrying until the deadline.
                     let next = if follows_main { page.main_frame() } else { scope.frame.clone() };

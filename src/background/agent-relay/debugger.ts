@@ -2,12 +2,18 @@ import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { DebuggerHub } from "../debugger-hub"
 import { PageScripts } from "../page-scripts"
 import type { RelayContext } from "./context"
-import { DETACHED_COMMAND, FOREIGN_FRAME, NAVIGATE_DETACHED, number, sleep, string, text, withTimeout } from "./wire"
+import { DETACHED_COMMAND, FOREIGN_FRAME, INTERRUPTED_COMMAND, NAVIGATE_DETACHED, number, sleep, string, text, withTimeout } from "./wire"
 
 /** How long eviction waits on the page: a wedged frame must not hold up recovery. */
 const EVICT_TIMEOUT = 1_500
 /** A failed reattach the relay should hear about instead of a bare detach: a foreign frame, or a page Chrome keeps it out of. */
 const ATTACH_REFUSED = /Cannot access a chrome-extension:\/\/ URL|Cannot attach to this target/i
+/**
+ * Commands that change nothing in the page, so running one twice is harmless: a detach loses a command's answer, not
+ * proof that Chrome didn't run it, and only these are sent again after one. A script, input, or navigation may already
+ * have submitted a form or clicked something.
+ */
+const REPLAYABLE = /^\w+\.(enable|disable|get[A-Z]\w*|describeNode|captureScreenshot|createIsolatedWorld|setLifecycleEventsEnabled|setAutoAttach)$/
 
 /** A chrome.debugger command waiting on Chrome, which drops its callback when the debugger detaches. */
 type Inflight = { sessionId?: string; reject: (error: Error) => void }
@@ -152,11 +158,15 @@ export function createRelayDebugger(
         await sleep(45)
         if ((detachReasons.get(tabId) ?? "target_closed") !== "target_closed") throw error
       }
+      // Chrome refuses a command on a foreign frame before running it, so that one can always go again.
+      const replay = foreign || REPLAYABLE.test(method)
       let refused: unknown
       for (let attempt = 0; attempt < (detached ? 1 : 2); attempt++) {
-        deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error) })
+        deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error), replay })
         const recovery = await recoverTab(tabId)
         if (!recovery.ok && ATTACH_REFUSED.test(text(recovery.error))) refused = recovery.error
+        // The tab is attached again (or why it can't be is known); whether the command ran is the caller's to find out.
+        if (!replay) throw refused ?? (recovery.ok ? new Error(`${method} ${INTERRUPTED_COMMAND}`) : error)
         try {
           return await call()
         } catch (retryError) {

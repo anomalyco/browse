@@ -391,7 +391,7 @@ test("eviction injects the page script into a tab without it, and never waits on
   }
 })
 
-test("a command the debugger detaches under (an autofill menu taking focus) evicts, reattaches and retries once", async () => {
+test("a command the debugger detaches under (an autofill menu taking focus) evicts and reattaches, and only a read-only one runs again", async () => {
   const debuggerApi = (stub.chrome as unknown as {
     debugger: {
       attach: (debuggee: unknown, version: string) => Promise<void>
@@ -401,13 +401,18 @@ test("a command the debugger detaches under (an autofill menu taking focus) evic
   const realAttach = debuggerApi.attach
   const realSend = debuggerApi.sendCommand
   let calls = 0
+  let attaches = 0
+  /** What the page did: a submit Chrome ran before the detach lost its answer. */
+  let submitted = 0
   let refuse = false
   debuggerApi.attach = async (debuggee, version) => {
+    attaches++
     if (refuse) throw new Error("Cannot access a chrome-extension:// URL of different extension")
     return realAttach(debuggee, version)
   }
   debuggerApi.sendCommand = async (_debuggee, method) => {
     if (method === "Target.getTargetInfo") return {}
+    if (method === "Runtime.callFunctionOn") submitted++
     if (++calls === 1 || refuse) throw new Error("Detached while handling command.")
     return { result: { value: "filled" } }
   }
@@ -425,9 +430,20 @@ test("a command the debugger detaches under (an autofill menu taking focus) evic
   const tab = await stub.chrome.tabs.create({ url: "https://shop.example/checkout" })
   const fill = () => debuggerOps.sendCommand({ tabId: tab.id!, method: "Runtime.callFunctionOn", params: { functionDeclaration: "f" } })
   try {
-    expect(await fill()).toEqual({ result: { value: "filled" } })
+    // A script may already have submitted the form: it isn't run again, and the error says it may have run.
+    const before = attaches
+    await expect(fill()).rejects.toThrow("Runtime.callFunctionOn was cut off when another extension's UI took the debugger")
+    expect(submitted).toBe(1)
+    expect(calls).toBe(1)
     expect(messages).toEqual([{ action: "evict-extension-frames" }])
+    expect(attaches).toBe(before + 1)
+
+    // A read-only command goes again once browse is back.
+    calls = 0
+    await DebuggerHub.detach(tab.id!)
+    expect(await debuggerOps.sendCommand({ tabId: tab.id!, method: "Page.getFrameTree", params: {} })).toEqual({ result: { value: "filled" } })
     expect(calls).toBe(2)
+    expect(submitted).toBe(1)
 
     // A child session's detach is the relay's to handle: no recovery.
     calls = 0
