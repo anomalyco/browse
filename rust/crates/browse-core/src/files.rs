@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, RwLock};
 
 use crate::bail_user;
 pub use os::{create_private_dir, ensure_private_dir};
@@ -287,17 +287,19 @@ pub fn private_for_paths(path: &str) -> bool {
         .is_some_and(|meta| meta.is_dir() && !os::shared(&meta))
 }
 
-static FILES_DIRECTORIES: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> = LazyLock::new(Mutex::default);
+static FILES_DIRECTORIES: LazyLock<RwLock<HashMap<PathBuf, PathBuf>>> = LazyLock::new(RwLock::default);
 
 /// This process's private folder for relative paths inside `base`, made 0700 on first use.
 fn files_directory(base: &Path) -> anyhow::Result<PathBuf> {
-    let mut directories = FILES_DIRECTORIES.lock().unwrap();
-    if let Some(directory) = directories.get(base) {
-        let meta = std::fs::symlink_metadata(directory)?;
-        if meta.is_dir() && !meta.file_type().is_symlink() && os::is_private_dir_mode(&meta) {
-            return Ok(directory.clone());
-        }
-        bail_user!("the private files folder {} must be an owned 0700 directory, not a symlink", directory.display());
+    // A cached folder is re-checked outside the lock, so concurrent file operations don't queue behind each stat.
+    let cached = FILES_DIRECTORIES.read().unwrap_or_else(|p| p.into_inner()).get(base).cloned();
+    if let Some(directory) = cached {
+        return still_private(directory);
+    }
+    let mut directories = FILES_DIRECTORIES.write().unwrap_or_else(|p| p.into_inner());
+    if let Some(directory) = directories.get(base).cloned() {
+        drop(directories);
+        return still_private(directory);
     }
     os::prune_stale(base, FILES_DIRECTORY_PREFIX);
     for _ in 0..16 {
@@ -313,6 +315,15 @@ fn files_directory(base: &Path) -> anyhow::Result<PathBuf> {
         }
     }
     bail_user!("could not create a private files folder in {}", base.display())
+}
+
+/// `directory` if it is still an owned 0700 directory rather than a symlink.
+fn still_private(directory: PathBuf) -> anyhow::Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(&directory)?;
+    if meta.is_dir() && !meta.file_type().is_symlink() && os::is_private_dir_mode(&meta) {
+        return Ok(directory);
+    }
+    bail_user!("the private files folder {} must be an owned 0700 directory, not a symlink", directory.display());
 }
 
 /// `raw` as an absolute, lexically normalized path; relative paths go to the first root or its private files folder.
@@ -582,7 +593,7 @@ mod tests {
         let error = output_path(&roots, "x.png", "t").unwrap_err().to_string();
         assert!(error.contains("sticky bit"), "{error}");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        FILES_DIRECTORIES.lock().unwrap().remove(&root);
+        FILES_DIRECTORIES.write().unwrap().remove(&root);
         std::fs::remove_dir_all(root).unwrap();
     }
 

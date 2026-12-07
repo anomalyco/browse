@@ -119,12 +119,20 @@ impl Tool for PdfTool {
                     bail_user!("{LAB_OFF}");
                 }
                 let options = options(&args)?;
-                let Some(raw) = arg_str(&args, "path")? else { bail_user!("pass path: where to save the PDF") };
-                let path = files::output_path(&ctx.file_roots, raw, "pdf path")?;
+                let Some(raw) = arg_str(&args, "path")?.map(str::to_string) else { bail_user!("pass path: where to save the PDF") };
+                let roots = ctx.file_roots.clone();
+                let path = tokio::task::spawn_blocking(move || files::output_path(&roots, &raw, "pdf path"))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("pdf path check failed: {e}"))??;
                 let driver = ctx.browser.tab_driver(tab).await?;
                 let bytes = driver.print_pdf(options).await?;
-                files::write(&ctx.file_roots, &path, &bytes, "pdf path")?;
-                crate::json_output(&json!({ "path": path, "bytes": bytes.len() }))
+                let len = bytes.len();
+                let roots = ctx.file_roots.clone();
+                let write_path = path.clone();
+                tokio::task::spawn_blocking(move || files::write(&roots, &write_path, &bytes, "pdf path"))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("pdf write failed: {e}"))??;
+                crate::json_output(&json!({ "path": path, "bytes": len }))
             }
             .await,
         )
