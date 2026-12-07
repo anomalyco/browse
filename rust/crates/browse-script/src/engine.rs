@@ -5,9 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
@@ -21,7 +20,11 @@ const PRELUDE: &str = include_str!("prelude.js");
 pub const CPU_SLICE: Duration = Duration::from_secs(2);
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const STACK_LIMIT: usize = 1024 * 1024;
-const THREAD_STACK: usize = 8 * 1024 * 1024;
+const THREAD_STACK: usize = 2 * 1024 * 1024;
+/// Up to 4 warm worker threads stay alive briefly to avoid per-call OS thread creation & QuickJS Runtime cold start.
+const MAX_IDLE_WORKERS: usize = 4;
+const WORKER_IDLE_TTL: Duration = Duration::from_secs(30);
+const RUNTIME_REUSE_LIMIT: i64 = 16 * 1024 * 1024;
 /// The globals the code gets, in the order of the wrapper's parameters (the prelude returns them in this order).
 pub const GLOBALS: &[&str] = &[
     "console", "browser", "context", "page", "state", "browse", "files", "snapshot", "ariaSnapshot", "ref", "handoff", "demonstrate",
@@ -59,12 +62,57 @@ pub struct Finished {
     pub state: Option<String>,
 }
 
+struct Work {
+    job: Job,
+    host: UnboundedSender<ToHost>,
+    settles: mpsc::Receiver<Settle>,
+    cancel: Arc<AtomicBool>,
+}
+
+static WORKER_POOL: LazyLock<Mutex<Vec<mpsc::Sender<Work>>>> = LazyLock::new(Mutex::default);
+
 pub fn spawn(job: Job, host: UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>, cancel: Arc<AtomicBool>) -> std::io::Result<()> {
+    let mut work = Work { job, host, settles, cancel };
+    loop {
+        let idle = WORKER_POOL.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let Some(tx) = idle else { break };
+        match tx.send(work) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::SendError(returned)) => work = returned,
+        }
+    }
     std::thread::Builder::new().name("browse-execute".into()).stack_size(THREAD_STACK).spawn(move || {
-        let finished = run(job, &host, settles, &cancel);
-        let _ = host.send(ToHost::Done(finished));
+        worker_loop(work);
     })?;
     Ok(())
+}
+
+fn worker_loop(first: Work) {
+    let mut runtime: Option<Runtime> = None;
+    let mut current = first;
+    loop {
+        let Work { job, host, settles, cancel } = current;
+        let finished = run_on(&mut runtime, job, &host, settles, &cancel);
+        let _ = host.send(ToHost::Done(finished));
+        // Park this thread briefly for reuse if the pool has room.
+        let (tx, rx) = mpsc::channel::<Work>();
+        let parked = {
+            let mut pool = WORKER_POOL.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < MAX_IDLE_WORKERS {
+                pool.push(tx);
+                true
+            } else {
+                false
+            }
+        };
+        if !parked {
+            return;
+        }
+        match rx.recv_timeout(WORKER_IDLE_TTL) {
+            Ok(next) => current = next,
+            Err(_) => return,
+        }
+    }
 }
 
 struct Shared {
@@ -117,10 +165,30 @@ fn stopped(message: impl Into<String>) -> Finished {
     Finished { report: None, stopped: Some(message.into()), state: None }
 }
 
-fn run(job: Job, host: &UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>, cancel: &Arc<AtomicBool>) -> Finished {
-    let Ok(runtime) = Runtime::new() else { return stopped("could not start the JavaScript engine") };
+fn run_on(cached_runtime: &mut Option<Runtime>, job: Job, host: &UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>, cancel: &Arc<AtomicBool>) -> Finished {
+    let runtime = match cached_runtime.take() {
+        Some(rt) => rt,
+        None => match Runtime::new() {
+            Ok(rt) => rt,
+            Err(_) => return stopped("could not start the JavaScript engine"),
+        },
+    };
     runtime.set_memory_limit(MEMORY_LIMIT);
     runtime.set_max_stack_size(STACK_LIMIT);
+    let finished = run_in_runtime(&runtime, job, host, settles, cancel);
+    // Clear per-run callbacks and recycle the runtime only after a clean, low-memory run.
+    runtime.set_interrupt_handler(None);
+    runtime.set_host_promise_rejection_tracker(None);
+    if finished.stopped.is_none() {
+        runtime.run_gc();
+        if runtime.memory_usage().memory_used_size <= RUNTIME_REUSE_LIMIT {
+            *cached_runtime = Some(runtime);
+        }
+    }
+    finished
+}
+
+fn run_in_runtime(runtime: &Runtime, job: Job, host: &UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>, cancel: &Arc<AtomicBool>) -> Finished {
     let slice = Rc::new(Cell::new(Instant::now()));
     let over = Rc::new(Cell::new(false));
     // While the state is saved after a cancel, only the CPU slice applies.
@@ -128,7 +196,7 @@ fn run(job: Job, host: &UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>
     {
         let (slice, over, cancel, saving) = (slice.clone(), over.clone(), cancel.clone(), saving.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            if cancel.load(Ordering::Relaxed) && !saving.get() {
+            if cancel.load(Ordering::Acquire) && !saving.get() {
                 return true;
             }
             if slice.get().elapsed() > CPU_SLICE {
@@ -138,7 +206,8 @@ fn run(job: Job, host: &UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>
             false
         })));
     }
-    let Ok(context) = Context::full(&runtime) else { return stopped("could not start the JavaScript engine") };
+    // Always construct a fresh Context so global/prototype mutations never leak between runs.
+    let Ok(context) = Context::full(runtime) else { return stopped("could not start the JavaScript engine") };
     let shared = Rc::new(Shared {
         host: host.clone(),
         cancel: cancel.clone(),
@@ -204,7 +273,7 @@ fn run(job: Job, host: &UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>
     loop {
         slice.set(Instant::now());
         loop {
-            if over.get() || cancel.load(Ordering::Relaxed) {
+            if over.get() || cancel.load(Ordering::Acquire) {
                 break;
             }
             match runtime.execute_pending_job() {
@@ -214,7 +283,7 @@ fn run(job: Job, host: &UnboundedSender<ToHost>, settles: mpsc::Receiver<Settle>
                 Err(_) => continue,
             }
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Finished { report: None, stopped: Some("cancelled".into()), state: save_state(&context) };
         }
         if over.get() {
