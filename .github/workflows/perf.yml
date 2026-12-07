@@ -40,7 +40,7 @@ jobs:
       - name: Install Rust and Chrome for Testing
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
-          chrome=$(npx -y @puppeteer/browsers@2 install "chrome@$CFT_VERSION" --path "$RUNNER_TEMP/cft" --format '{{path}}' | tail -1)
+          chrome=$(npx -y @puppeteer/browsers@2.13.2 install "chrome@$CFT_VERSION" --path "$RUNNER_TEMP/cft" --format '{{path}}' | tail -1)
           test -x "$chrome" && echo "BROWSE_PERF_CHROME=$chrome" >> "$GITHUB_ENV"
           # Ubuntu 24.04 blocks the unprivileged user namespaces Chrome's sandbox needs.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
