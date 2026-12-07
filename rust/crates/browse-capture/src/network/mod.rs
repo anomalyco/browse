@@ -539,32 +539,41 @@ async fn end_with_tab(weak: Weak<state::CaptureState>, shared: Arc<Shared>, reas
     active.stop_tx.take();
     active.events_task.take();
     let entries = active.shared.drain(&format!("the capture ended before the request completed: {reason}")).await;
-    let mut result = stop_result(&active, &entries);
+    let mut result = stop_result(&active, entries).await;
     result["endedBecause"] = json!(reason);
     network.ended = Some(reason);
     network.ended_result = Some(result);
 }
 
-fn stop_result(active: &Active, entries: &[CapturedEntry]) -> Value {
-    let (redacted, omissions) = finish(entries);
-    let inner = active.shared.inner.lock().unwrap();
-    let mut result = json!({
-        "active": false,
-        "tab": active.tab,
-        "startedAt": active.started_at,
-        "stoppedAt": crate::now_iso(),
-        "entryCount": redacted.len(),
-        "responseCount": redacted.iter().filter(|entry| entry.response.is_some()).count(),
-        "failureCount": redacted.iter().filter(|entry| entry.failure.is_some()).count(),
-        "capturedBodyBytes": inner.budget.captured_body_bytes,
-        "truncatedBodyCount": inner.budget.truncated_body_count + omissions,
-        "droppedEntryCount": inner.dropped_entry_count,
-    });
-    if inner.missed_event_count > 0 {
-        result["missedEventCount"] = json!(inner.missed_event_count);
-    }
-    result["exchanges"] = json!(redacted);
-    result
+async fn stop_result(active: &Active, entries: Vec<CapturedEntry>) -> Value {
+    let tab = active.tab;
+    let started_at = active.started_at.clone();
+    let (captured_body_bytes, truncated_body_count, dropped_entry_count, missed_event_count) = {
+        let inner = active.shared.inner.lock().unwrap();
+        (inner.budget.captured_body_bytes, inner.budget.truncated_body_count, inner.dropped_entry_count, inner.missed_event_count)
+    };
+    tokio::task::spawn_blocking(move || {
+        let (redacted, omissions) = finish(&entries);
+        let mut result = json!({
+            "active": false,
+            "tab": tab,
+            "startedAt": started_at,
+            "stoppedAt": crate::now_iso(),
+            "entryCount": redacted.len(),
+            "responseCount": redacted.iter().filter(|entry| entry.response.is_some()).count(),
+            "failureCount": redacted.iter().filter(|entry| entry.failure.is_some()).count(),
+            "capturedBodyBytes": captured_body_bytes,
+            "truncatedBodyCount": truncated_body_count + omissions,
+            "droppedEntryCount": dropped_entry_count,
+        });
+        if missed_event_count > 0 {
+            result["missedEventCount"] = json!(missed_event_count);
+        }
+        result["exchanges"] = json!(redacted);
+        result
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "active": false, "tab": tab }))
 }
 
 async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
@@ -585,7 +594,8 @@ async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     if let Some(sub) = sub {
         sub.stop().await;
     }
-    json_output(&stop_result(&active, &entries))
+    let result = stop_result(&active, entries).await;
+    json_output(&result)
 }
 
 pub(crate) struct NetworkTool;

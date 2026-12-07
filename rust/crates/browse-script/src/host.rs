@@ -299,7 +299,13 @@ impl Host {
                     Err("no such image".into())
                 }
             }
-            "files" => files::run(&self.ctx.file_roots, &payload).map_err(|e| format!("{e:#}")),
+            "files" => {
+                let roots = self.ctx.file_roots.clone();
+                tokio::task::spawn_blocking(move || files::run(&roots, &payload))
+                    .await
+                    .map_err(|e| format!("file operation failed: {e}"))?
+                    .map_err(|e| format!("{e:#}"))
+            }
             other => Err(format!("unknown operation {other}")),
         }
     }
