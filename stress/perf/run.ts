@@ -181,8 +181,7 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
   },
 }
 
-let current: Stack | undefined
-for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { void (current?.stop() ?? Promise.resolve()).finally(() => process.exit(130)) })
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { void Stack.stopAll().finally(() => process.exit(130)) })
 
 const chrome = args.chrome ?? findChrome()
 let chromeVersion = ""
@@ -190,7 +189,7 @@ async function measure(variant: { bin: string; ext: string }, label: string): Pr
   log(`${label}: starting ${variant.bin} + ${variant.ext}`)
   // One retry: a fresh profile's extension occasionally never connects, which is a harness flake, not a result.
   const start = () => Stack.start(variant.bin, variant.ext, chrome)
-  const stack = (current = await start().catch((error) => (log(`${label}: ${(error as Error).message}, retrying`), start())))
+  const stack = await start().catch((error) => (log(`${label}: ${(error as Error).message}, retrying`), start()))
   chromeVersion = stack.chromeVersion
   const metrics: Metrics = {}
   const failures: string[] = []
@@ -203,7 +202,6 @@ async function measure(variant: { bin: string; ext: string }, label: string): Pr
     }
   } finally {
     await stack.stop()
-    current = undefined
   }
   return { metrics, failures }
 }
@@ -225,11 +223,12 @@ try {
       failures.push(...res.failures.map((f) => `${label}: ${f}`))
     }
   }
-  for (const metric of Object.keys(headRuns[0] ?? {})) {
-    const h = median(headRuns.map((x) => x[metric]!).filter(Number.isFinite))
+  const agg = (runs: Metrics[], m: string) => { const v = runs.map((x) => x[m]!).filter(Number.isFinite); return !v.length ? Number.NaN : /\.(errors|timeouts)$/.test(m) ? Math.max(...v) : m === "first.network.minItems" ? Math.min(...v) : median(v) }
+  for (const metric of new Set([...headRuns, ...baseRuns].flatMap(Object.keys))) {
+    const h = agg(headRuns, metric)
     const row: Row = { metric, head: h, verdict: "" }
     if (base) {
-      row.base = median(baseRuns.map((x) => x[metric]!).filter(Number.isFinite))
+      row.base = agg(baseRuns, metric)
       row.ratio = median(headRuns.map((x, i) => x[metric]! / baseRuns[i]?.[metric]!).filter(Number.isFinite))
       if (/^(core\.\w+|first\.\w+)\.p50$/.test(metric) && row.ratio > 1.15 && h - row.base > 15) row.verdict = "regression"
       if (metric === "scale.16.loopsPerSec" && row.ratio < 0.85) row.verdict = "regression"

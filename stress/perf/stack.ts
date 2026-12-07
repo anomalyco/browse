@@ -53,15 +53,18 @@ export class Stack {
   port = 0
   relayPid = 0
   chromeVersion = ""
+  private static active = new Set<Stack>()
+  static stopAll = () => Promise.all([...Stack.active].map((s) => s.stop()))
+  private stopping?: Promise<void>
   private token = ""
   private children: ChildProcess[] = []
-
   bin = ""
   ext = ""
   chrome = ""
 
   static async start(bin: string, ext: string, chrome: string): Promise<Stack> {
     const stack = Object.assign(new Stack(), { bin, ext, chrome })
+    Stack.active.add(stack)
     try { await stack.boot() } catch (error) { await stack.stop(); throw error }
     return stack
   }
@@ -69,6 +72,7 @@ export class Stack {
   url(p: string) { return this.fixtures.url(p) }
 
   private spawnLogged(cmd: string, args: string[], log: string, env?: NodeJS.ProcessEnv) {
+    if (this.stopping) throw new Error("stack stopped")
     const fd = fs.openSync(path.join(this.runDir, log), "a")
     const child = spawn(cmd, args, { env, stdio: ["ignore", fd, fd], detached: true })
     this.children.push(child)
@@ -146,7 +150,7 @@ export class Stack {
     return Math.round(time.split(":").map(Number).reduce((acc, part) => acc * 60 + (part || 0), 0) * 1000)
   }
 
-  async stop() {
+  stop() { return (this.stopping ??= (async () => {
     const alive = () => this.children.filter((c) => c.exitCode === null && c.signalCode === null)
     for (const child of alive()) try { process.kill(-child.pid!, "SIGTERM") } catch {}
     const deadline = now() + 5_000
@@ -154,5 +158,6 @@ export class Stack {
     for (const child of this.children) try { process.kill(-child.pid!, "SIGKILL") } catch {}
     await this.fixtures?.close().catch(() => undefined)
     if (!process.env.BROWSE_PERF_KEEP_RUN) fs.rmSync(this.runDir, { recursive: true, force: true })
-  }
+    Stack.active.delete(this)
+  })()) }
 }
