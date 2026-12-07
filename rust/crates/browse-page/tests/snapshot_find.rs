@@ -52,6 +52,9 @@ async fn find_reaches_controls_past_max_items() {
     assert!(found.contains("roduct 299"), "context comes from the page around the match:\n{found}");
 
     let human = ref_of(&found, "checkbox \"I am human\"");
+    // find matches the line as it renders, its ref included.
+    let by_ref = h.ok("snapshot", json!({ "within": "body", "find": format!("/ref={human}\\b/"), "context": 0 })).await;
+    assert!(by_ref.starts_with("1 matching snapshot line:") && by_ref.contains("I am human"), "{by_ref}");
     h.json("click", json!({ "ref": human })).await;
     assert_eq!(h.ok("eval", json!({ "expression": "document.getElementById('continueCheck').checked" })).await, "true");
 
@@ -87,4 +90,53 @@ async fn find_in_a_long_table_keeps_its_header_row() {
     assert!(found.contains("row \"Name | Value\""), "{found}");
     assert!(found.contains("row \"Row 2400 | 0\""), "{found}");
     assert!(!found.contains("Row 2399"), "{found}");
+    // And its indentation: the row sits under the table.
+    let indented = h.ok("snapshot", json!({ "find": "/^ +- row \"Row 2400 /", "context": 0, "maxItems": 20 })).await;
+    assert!(indented.starts_with("1 matching snapshot line:"), "{indented}");
+}
+
+/// A pattern that backtracks exponentially in JavaScript is matched by browse's linear-time engine, never in the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backtracking_find_pattern_never_freezes_the_page() {
+    let h = harness!(false);
+    let url = h.server.page("/aaa", &format!("<!doctype html><title>A</title><button>{}!</button>", "a".repeat(40)));
+    h.ok("navigate", json!({ "url": url })).await;
+    let found = tokio::time::timeout(std::time::Duration::from_secs(5), h.ok("snapshot", json!({ "find": "/(a+)+$/" }))).await.expect("find finishes");
+    assert!(found.starts_with("No snapshot lines matched /(a+)+$/."), "{found}");
+    assert_eq!(h.ok("eval", json!({ "expression": "1 + 1" })).await, "2");
+}
+
+/// However small maxItems is, a match in an iframe takes its place before the lines around it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_in_an_iframe_survives_a_small_max_items() {
+    let h = harness!(false);
+    h.server.page("/pay", r#"<!doctype html><h2>Card details</h2><a href="/terms">Terms</a><button onclick="parent.document.title='paid'">Pay now</button>"#);
+    let url = h.server.page("/checkout", r#"<!doctype html><title>Checkout</title><h1>Checkout</h1><iframe title="Payment" src="/pay"></iframe>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    for max_items in [1, 3] {
+        let found = h.ok("snapshot", json!({ "find": "Pay now", "maxItems": max_items })).await;
+        assert!(found.starts_with("1 matching snapshot line:"), "maxItems {max_items}: {found}");
+        assert!(found.contains("button \"Pay now\" [ref="), "maxItems {max_items}: {found}");
+    }
+    let found = h.ok("snapshot", json!({ "find": "Pay now", "maxItems": 1 })).await;
+    h.json("click", json!({ "ref": ref_of(&found, "button \"Pay now\"") })).await;
+    assert!(h.ok("eval", json!({ "expression": "document.title" })).await.contains("paid"));
+}
+
+/// A find snapshot that doesn't show an element leaves its earlier ref on that element, even after a lookalike went
+/// in before it and took over its positional selector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_find_snapshot_leaves_earlier_refs_on_their_elements() {
+    let h = harness!(false);
+    let url = h.server.page("/lookalike", r#"<!doctype html><title>Store</title><h1>Store</h1><a href="/help">Help</a><div id="list"><button onclick="document.title='original'">Buy</button></div>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    let full = h.ok("snapshot", json!({})).await;
+    let buy = ref_of(&full, "button \"Buy\"");
+    h.ok("eval", json!({ "expression": "document.getElementById('list').insertAdjacentHTML('afterbegin', '<button onclick=\"document.title=\\'lookalike\\'\">Buy</button>'), 1" })).await;
+    // It shows (and gives the page) a ref of its own, but not the button's.
+    let found = h.ok("snapshot", json!({ "find": "Help", "context": 0 })).await;
+    assert!(found.contains("link \"Help\" [ref=") && !found.contains("button"), "{found}");
+    h.json("click", json!({ "ref": buy })).await;
+    let title = h.ok("eval", json!({ "expression": "document.title" })).await;
+    assert!(title.contains("original"), "{buy} now clicks {title}");
 }
