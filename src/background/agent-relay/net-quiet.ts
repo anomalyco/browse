@@ -142,8 +142,9 @@ export function createNetQuiet(input: { isAgentTab: (tabId: number) => boolean; 
     listen(state, tabId)
   }
 
-  /** Whether `tabId` is quiet: no request younger than STALE_MS in flight, none started or finished for `quietMs`. */
-  const query = (tabId: number, quietMs: number, maxMs: number): Promise<NetQuietAnswer> => {
+  /** Whether `tabId` is quiet: no request younger than STALE_MS in flight, none started or finished for `quietMs`.
+   * `disarm`: the caller is done with this document, so stop watching the tab if it answers with none in flight. */
+  const query = (tabId: number, quietMs: number, maxMs: number, disarmIdle = false): Promise<NetQuietAnswer> => {
     const state = tabs.get(tabId)
     if (!state) return Promise.resolve({ armed: false })
     return new Promise((resolve) => {
@@ -151,7 +152,10 @@ export function createNetQuiet(input: { isAgentTab: (tabId: number) => boolean; 
         quietMs: Math.max(0, quietMs),
         deadline: clock.now() + Math.max(0, maxMs),
         timer: undefined,
-        resolve,
+        resolve: (answer) => {
+          if (disarmIdle && answer.armed && answer.inflight === 0 && tabs.get(tabId) === state) disarm(tabId, false)
+          resolve(answer)
+        },
       }
       state.waiters.add(waiter)
       check(state, waiter)

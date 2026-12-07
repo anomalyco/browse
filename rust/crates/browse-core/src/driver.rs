@@ -976,8 +976,9 @@ pub trait TabDriver: Send + Sync {
     /// Waits up to `max` for the tab's network to go quiet: no request younger than 1 s in flight (main frame,
     /// frames, scripts, fetch/XHR) and none started or finished for `quiet`. Answers at once when it already is;
     /// at `max`, answers with `quiet: false`. `Unsupported` when the driver can't tell (an older extension, or a
-    /// document past the extension's watch window), so callers keep their own wait.
-    async fn network_quiet(&self, _quiet: Duration, _max: Duration) -> DriverResult<NetQuiet> {
+    /// document past the extension's watch window), so callers keep their own wait. `disarm`: the caller is done
+    /// with this document, so a driver that watches requests only for this signal may stop once it answers idle.
+    async fn network_quiet(&self, _quiet: Duration, _max: Duration, _disarm: bool) -> DriverResult<NetQuiet> {
         Err(DriverError::Unsupported("network_quiet"))
     }
 
@@ -1085,7 +1086,7 @@ guarded_tab_driver! {
         async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image>;
         async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()>;
         async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>>;
-        async fn network_quiet(&self, quiet: Duration, max: Duration) -> DriverResult<NetQuiet>;
+        async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: bool) -> DriverResult<NetQuiet>;
     }
     write {
         "reload"   => async fn reload(&self, bypass_cache: bool) -> DriverResult<()>;

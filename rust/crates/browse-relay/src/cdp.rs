@@ -105,10 +105,10 @@ impl Cdp for TabCdp {
     }
 
     /// The extension's per-tab request tracker (`net.quiet`), when it announced `net-quiet` and is watching the tab.
-    async fn network_quiet(&self, quiet: Duration, max: Duration) -> Result<Option<NetQuiet>, CdpError> {
+    async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: bool) -> Result<Option<NetQuiet>, CdpError> {
         let found = self.relay.st().browser_tab(self.tab);
         let Some((link, local)) = found else { return Err(CdpError::Disconnected) };
-        link.net_quiet(local, quiet, max).await.map_err(cdp_error)
+        link.net_quiet(local, quiet, max, disarm).await.map_err(cdp_error)
     }
 
     fn events(&self) -> broadcast::Receiver<CdpEvent> {

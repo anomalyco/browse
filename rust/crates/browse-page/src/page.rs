@@ -125,6 +125,8 @@ pub struct TabPage {
     pub input: tokio::sync::Mutex<crate::human::InputState>,
     /// Serializes uploads that click a file chooser, so they don't fight over interception.
     pub file_chooser: Arc<tokio::sync::Mutex<()>>,
+    /// The main document a snapshot last settled on (settle.rs): later snapshots of it don't wait again.
+    pub(crate) settled: Mutex<Option<u64>>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -169,6 +171,7 @@ impl TabPage {
             world_lock: tokio::sync::Mutex::new(()),
             input: tokio::sync::Mutex::new(crate::human::InputState::default()),
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
+            settled: Mutex::new(None),
             pump,
         });
         let frames = driver.frames().await.map_err(driver_error)?;

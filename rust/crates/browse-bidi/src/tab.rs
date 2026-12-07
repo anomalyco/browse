@@ -1341,7 +1341,7 @@ impl TabDriver for BiDiTabDriver {
         }
     }
 
-    async fn network_quiet(&self, quiet: Duration, max: Duration) -> DriverResult<NetQuiet> {
+    async fn network_quiet(&self, quiet: Duration, max: Duration, _disarm: bool) -> DriverResult<NetQuiet> {
         let deadline = Instant::now() + max;
         let mut wake = self.shared.net_wake.subscribe();
         loop {

@@ -276,6 +276,7 @@ export function createRelayCommands(
           number(params, "tabId"),
           typeof params?.quietMs === "number" ? params.quietMs : 0,
           typeof params?.maxMs === "number" ? Math.min(params.maxMs, NET_QUIET_MAX_MS) : 0,
+          params?.disarm === true,
         )
       case "tabs.remove":
         await TabCleanup.closeAgentTab(number(params, "tabId"))

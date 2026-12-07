@@ -373,13 +373,14 @@ impl Link {
     }
 
     /// Asks the extension whether tab `local` (the browser's own id) went network-quiet (`net.quiet`). `None` when
-    /// it can't tell: an extension without `net-quiet`, or a tab it isn't watching (`{armed: false}`).
-    pub async fn net_quiet(self: &Arc<Self>, local: i64, quiet: Duration, max: Duration) -> Result<Option<NetQuiet>, RpcError> {
+    /// it can't tell: an extension without `net-quiet`, or a tab it isn't watching (`{armed: false}`). `disarm`: it
+    /// stops watching the tab once it answers idle.
+    pub async fn net_quiet(self: &Arc<Self>, local: i64, quiet: Duration, max: Duration, disarm: bool) -> Result<Option<NetQuiet>, RpcError> {
         if !self.supports(protocol::CAPABILITY_NET_QUIET) {
             return Ok(None);
         }
         let max = max.min(NET_QUIET_MAX);
-        let params = json!({ "tabId": local, "quietMs": quiet.as_millis() as u64, "maxMs": max.as_millis() as u64 });
+        let params = json!({ "tabId": local, "quietMs": quiet.as_millis() as u64, "maxMs": max.as_millis() as u64, "disarm": disarm });
         let answer = self.call("net.quiet", params, Some(max + NET_QUIET_SLACK)).await?;
         Ok(net_quiet_answer(&answer))
     }
@@ -444,23 +445,23 @@ mod tests {
     #[tokio::test]
     async fn net_quiet_needs_the_capability() {
         let (link, seen) = link(&[protocol::CAPABILITY_TAB_PAGES], json!({ "armed": true, "quiet": true }));
-        assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(1)).await, Ok(None));
+        assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(1), false).await, Ok(None));
         assert!(seen.lock().unwrap().is_empty(), "an older extension is never asked");
     }
 
     #[tokio::test]
     async fn an_unarmed_tab_cant_tell() {
         let (link, seen) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": false }));
-        assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(60)).await, Ok(None));
+        assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(60), true).await, Ok(None));
         let sent = seen.lock().unwrap()[0].clone();
         assert_eq!(sent["method"], "net.quiet");
-        assert_eq!(sent["params"], json!({ "tabId": 5, "quietMs": 120, "maxMs": 10_000 }), "the wait is capped");
+        assert_eq!(sent["params"], json!({ "tabId": 5, "quietMs": 120, "maxMs": 10_000, "disarm": true }), "the wait is capped");
     }
 
     #[tokio::test]
     async fn an_armed_tab_answers() {
         let (link, _) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": true, "quiet": false, "inflight": 2, "sinceLastMs": 40 }));
-        let answer = link.net_quiet(5, QUIET, Duration::from_millis(400)).await.unwrap().unwrap();
+        let answer = link.net_quiet(5, QUIET, Duration::from_millis(400), false).await.unwrap().unwrap();
         assert_eq!(answer, NetQuiet { quiet: false, inflight: 2, since_last: Duration::from_millis(40) });
     }
 

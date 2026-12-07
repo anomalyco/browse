@@ -41,7 +41,7 @@ pub trait Cdp: Send + Sync {
     fn events(&self) -> broadcast::Receiver<CdpEvent>;
     /// The tab's network-quiet signal (`TabDriver::network_quiet`), when the transport has one outside CDP (the
     /// extension's observe-only request tracker); `Ok(None)` when it can't tell.
-    async fn network_quiet(&self, _quiet: Duration, _max: Duration) -> Result<Option<NetQuiet>, CdpError> {
+    async fn network_quiet(&self, _quiet: Duration, _max: Duration, _disarm: bool) -> Result<Option<NetQuiet>, CdpError> {
         Ok(None)
     }
 }

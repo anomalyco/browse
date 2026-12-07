@@ -1097,8 +1097,8 @@ impl TabDriver for CdpTabDriver {
             .map_err(|error| DriverError::Protocol(format!("invalid PDF data: {error}")))
     }
 
-    async fn network_quiet(&self, quiet: Duration, max: Duration) -> DriverResult<NetQuiet> {
-        match self.shared.cdp.network_quiet(quiet, max).await.map_err(map_cdp_error)? {
+    async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: bool) -> DriverResult<NetQuiet> {
+        match self.shared.cdp.network_quiet(quiet, max, disarm).await.map_err(map_cdp_error)? {
             Some(answer) => Ok(answer),
             None => Err(DriverError::Unsupported("network_quiet")),
         }
@@ -1228,7 +1228,7 @@ mod tests {
         fn events(&self) -> broadcast::Receiver<CdpEvent> {
             self.events.subscribe()
         }
-        async fn network_quiet(&self, _: Duration, _: Duration) -> Result<Option<NetQuiet>, CdpError> {
+        async fn network_quiet(&self, _: Duration, _: Duration, _: bool) -> Result<Option<NetQuiet>, CdpError> {
             Ok(self.answer)
         }
     }
@@ -1237,11 +1237,11 @@ mod tests {
     async fn network_quiet_comes_from_the_transport_or_is_unsupported() {
         let plain = CdpTabDriver::new(Arc::new(DialogCdp { events: broadcast::channel(16).0 }));
         let quiet = Duration::from_millis(120);
-        assert!(matches!(plain.network_quiet(quiet, quiet).await, Err(DriverError::Unsupported("network_quiet"))));
+        assert!(matches!(plain.network_quiet(quiet, quiet, false).await, Err(DriverError::Unsupported("network_quiet"))));
         let unarmed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: None }));
-        assert!(matches!(unarmed.network_quiet(quiet, quiet).await, Err(DriverError::Unsupported(_))));
+        assert!(matches!(unarmed.network_quiet(quiet, quiet, false).await, Err(DriverError::Unsupported(_))));
         let answer = NetQuiet { quiet: true, inflight: 0, since_last: quiet };
         let armed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: Some(answer) }));
-        assert_eq!(armed.network_quiet(quiet, quiet).await.unwrap(), answer);
+        assert_eq!(armed.network_quiet(quiet, quiet, false).await.unwrap(), answer);
     }
 }
