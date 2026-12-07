@@ -78,8 +78,11 @@ pub(crate) struct DriverState {
     pub(crate) file_chooser_generation: u64,
     /// Whether `Closed` terminal event has already been emitted.
     pub(crate) closed: bool,
-    /// The relay attached the debugger to the page again: the frame tree and lifecycle events need setting up anew.
-    pub(crate) reattached: bool,
+    /// Counts the relay attaching the debugger to the page again: each needs the frame tree and lifecycle events set up
+    /// anew.
+    pub(crate) reattach_generation: u64,
+    /// The newest reattach the driver finished catching up with.
+    pub(crate) recovered_generation: u64,
 }
 
 pub(crate) struct Shared {
@@ -171,29 +174,43 @@ impl Shared {
             })
             .await
             .copied()?;
-        if self.state.lock().unwrap().reattached {
+        // A reattach counts as handled only once every step of catching up succeeded: a caller canceled partway (a
+        // snapshot's deadline) or failed leaves it for the next, and other callers wait on the lock instead of going
+        // ahead of an unfinished catch-up.
+        if self.pending_reattach().is_some() {
             let _guard = self.reattach_lock.lock().await;
-            if std::mem::take(&mut self.state.lock().unwrap().reattached) {
-                // The new attachment has Page enabled again (by the relay), but nothing else the driver set up.
-                let _ = self
-                    .cdp
-                    .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
-                    .await;
-                if let Err(error) = self.reconcile_frame_tree().await {
-                    self.state.lock().unwrap().reattached = true;
-                    return Err(error);
-                }
-                let wait_for_debugger = self.network_domain.lock().unwrap().capture;
-                let _ = self
-                    .cdp
-                    .send(
-                        "Target.setAutoAttach",
-                        json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
-                        None,
-                    )
-                    .await;
+            if let Some(generation) = self.pending_reattach() {
+                self.catch_up_after_reattach().await?;
+                // A reattach that came while catching up stays pending.
+                let mut st = self.state.lock().unwrap();
+                st.recovered_generation = st.recovered_generation.max(generation);
             }
         }
+        Ok(())
+    }
+
+    /// The newest reattach the driver hasn't caught up with, if any.
+    fn pending_reattach(&self) -> Option<u64> {
+        let st = self.state.lock().unwrap();
+        (st.reattach_generation > st.recovered_generation).then_some(st.reattach_generation)
+    }
+
+    /// Sets up what the driver needs on a new attachment: it has Page enabled again (by the relay), but nothing else.
+    async fn catch_up_after_reattach(&self) -> DriverResult<()> {
+        self.cdp
+            .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
+            .await
+            .map_err(map_cdp_error)?;
+        self.reconcile_frame_tree().await?;
+        let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+        self.cdp
+            .send(
+                "Target.setAutoAttach",
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
+                None,
+            )
+            .await
+            .map_err(map_cdp_error)?;
         Ok(())
     }
 
@@ -620,7 +637,7 @@ impl Shared {
                     for id in &ids {
                         Self::remove_frame_tree(&mut st, id);
                     }
-                    st.reattached = true;
+                    st.reattach_generation += 1;
                     ids
                 };
                 for id in removed {
@@ -1265,15 +1282,41 @@ mod tests {
         assert!(matches!(driver.answer_dialog(true, None).await, Err(DriverError::NoDialog)));
     }
 
-    /// Answers like a page whose main frame is `main`.
+    /// Answers like a page whose main frame is `main`. A method named in `gate` waits for `open`, and one named in
+    /// `fail` fails, as a command can while another extension's UI holds the tab.
     struct TreeCdp {
         events: broadcast::Sender<CdpEvent>,
         main: Mutex<String>,
+        gate: Mutex<Option<&'static str>>,
+        fail: Mutex<Option<&'static str>>,
+        entered: std::sync::atomic::AtomicUsize,
+        open: tokio::sync::Notify,
+    }
+
+    impl TreeCdp {
+        fn new() -> Arc<Self> {
+            Arc::new(TreeCdp {
+                events: broadcast::channel(16).0,
+                main: Mutex::new("A".into()),
+                gate: Mutex::new(None),
+                fail: Mutex::new(None),
+                entered: Default::default(),
+                open: tokio::sync::Notify::new(),
+            })
+        }
     }
 
     #[async_trait]
     impl Cdp for TreeCdp {
         async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            if *self.gate.lock().unwrap() == Some(method) {
+                let opened = self.open.notified();
+                self.entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                opened.await;
+            }
+            if *self.fail.lock().unwrap() == Some(method) {
+                return Err(CdpError::Protocol(format!("{method} failed")));
+            }
             match method {
                 "Page.getFrameTree" => {
                     let main = self.main.lock().unwrap().clone();
@@ -1287,28 +1330,43 @@ mod tests {
         }
     }
 
+    /// Sends the relay's reattach event and waits until the driver has counted `generation` of them.
+    async fn reattach(driver: &CdpTabDriver, cdp: &TreeCdp, generation: u64) {
+        cdp.events.send(CdpEvent { method: DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None }).unwrap();
+        for _ in 0..200 {
+            if driver.shared.state.lock().unwrap().reattach_generation >= generation {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the driver never saw reattach {generation}");
+    }
+
+    fn pending(driver: &CdpTabDriver) -> bool {
+        driver.shared.pending_reattach().is_some()
+    }
+
+    async fn main_frame(driver: &CdpTabDriver) -> String {
+        driver.frames().await.unwrap()[0].id.as_str().to_string()
+    }
+
     /// After the relay attaches the debugger again, the driver drops the old attachment's worlds and reads the frame
     /// tree again, reporting a main frame that changed meanwhile.
     #[tokio::test]
     async fn a_reattach_drops_old_worlds_and_reads_the_frame_tree_again() {
-        let cdp = Arc::new(TreeCdp { events: broadcast::channel(16).0, main: Mutex::new("A".into()) });
+        let cdp = TreeCdp::new();
         let driver = CdpTabDriver::new(cdp.clone());
         let mut events = driver.events();
-        assert_eq!(driver.frames().await.unwrap()[0].id, FrameId::from("A"));
+        assert_eq!(main_frame(&driver).await, "A");
         driver.shared.state.lock().unwrap().isolated_worlds.insert((FrameId::from("A"), DocumentId(1)), 7);
 
         *cdp.main.lock().unwrap() = "B".into();
-        cdp.events.send(CdpEvent { method: DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None }).unwrap();
-        for _ in 0..200 {
-            if driver.shared.state.lock().unwrap().reattached {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        reattach(&driver, &cdp, 1).await;
         assert!(driver.shared.state.lock().unwrap().isolated_worlds.is_empty());
 
         let frames = driver.frames().await.unwrap();
         assert_eq!(frames.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["B"]);
+        assert!(!pending(&driver));
         let mut seen = Vec::new();
         while let Ok(event) = events.try_recv() {
             seen.push(match event {
@@ -1319,5 +1377,82 @@ mod tests {
             });
         }
         assert_eq!(seen, vec!["detached A", "attached B", "committed B"]);
+    }
+
+    /// A caller canceled at any step of catching up (a snapshot's deadline) leaves the reattach for the next caller.
+    #[tokio::test]
+    async fn a_catch_up_canceled_at_any_step_is_finished_by_the_next_call() {
+        for step in ["Page.setLifecycleEventsEnabled", "Page.getFrameTree", "Target.setAutoAttach"] {
+            let cdp = TreeCdp::new();
+            let driver = CdpTabDriver::new(cdp.clone());
+            assert_eq!(main_frame(&driver).await, "A");
+            *cdp.main.lock().unwrap() = "B".into();
+            reattach(&driver, &cdp, 1).await;
+
+            *cdp.gate.lock().unwrap() = Some(step);
+            assert!(tokio::time::timeout(Duration::from_millis(30), driver.frames()).await.is_err(), "{step} holds the call");
+            assert_eq!(cdp.entered.load(std::sync::atomic::Ordering::SeqCst), 1, "{step}");
+            assert!(pending(&driver), "canceled at {step}, the reattach is still pending");
+
+            *cdp.gate.lock().unwrap() = None;
+            assert_eq!(main_frame(&driver).await, "B", "{step}");
+            assert!(!pending(&driver), "{step}");
+        }
+    }
+
+    /// A step that fails (auto-attach refused) leaves the reattach pending, and the error reaches the caller.
+    #[tokio::test]
+    async fn a_failed_catch_up_step_leaves_the_reattach_pending() {
+        for step in ["Page.setLifecycleEventsEnabled", "Page.getFrameTree", "Target.setAutoAttach"] {
+            let cdp = TreeCdp::new();
+            let driver = CdpTabDriver::new(cdp.clone());
+            assert_eq!(main_frame(&driver).await, "A");
+            reattach(&driver, &cdp, 1).await;
+            *cdp.fail.lock().unwrap() = Some(step);
+            assert!(driver.frames().await.is_err(), "{step}");
+            assert!(pending(&driver), "{step}");
+            *cdp.fail.lock().unwrap() = None;
+            driver.frames().await.unwrap();
+            assert!(!pending(&driver), "{step}");
+        }
+    }
+
+    /// Callers during a catch-up wait for it instead of going ahead on the old frames, and a reattach that comes
+    /// meanwhile is caught up with on the next call.
+    #[tokio::test]
+    async fn callers_wait_for_a_catch_up_and_a_newer_reattach_stays_pending() {
+        let cdp = TreeCdp::new();
+        let driver = Arc::new(CdpTabDriver::new(cdp.clone()));
+        assert_eq!(main_frame(&driver).await, "A");
+        *cdp.main.lock().unwrap() = "B".into();
+        reattach(&driver, &cdp, 1).await;
+
+        *cdp.gate.lock().unwrap() = Some("Page.getFrameTree");
+        let first = tokio::spawn({
+            let driver = driver.clone();
+            async move { main_frame(&driver).await }
+        });
+        for _ in 0..200 {
+            if cdp.entered.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(cdp.entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let second = tokio::spawn({
+            let driver = driver.clone();
+            async move { main_frame(&driver).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!second.is_finished(), "the second caller waits for the catch-up");
+
+        reattach(&driver, &cdp, 2).await;
+        *cdp.gate.lock().unwrap() = None;
+        cdp.open.notify_waiters();
+        assert_eq!(first.await.unwrap(), "B");
+        assert_eq!(second.await.unwrap(), "B");
+        // The second caller caught up with the reattach that came while the first was catching up.
+        assert!(!pending(&driver));
+        assert_eq!(driver.shared.state.lock().unwrap().recovered_generation, 2);
     }
 }
