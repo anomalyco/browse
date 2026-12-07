@@ -90,20 +90,34 @@
 
   return {
     inj: undefined,
+    // Snapshot ref bindings, in this world only and invisible to the page: for each of the last 4 captures, a WeakRef
+    // to the element behind each entry with a selector, indexed by the entry's slot. A ref keeps meaning the element
+    // it was captured from even when a lookalike is inserted before it.
+    captureSeq: 0,
+    captures: new Map(),
+    bound(run) {
+      const slots = []
+      const result = run((element) => slots.push(new WeakRef(element)) - 1)
+      const seq = ++this.captureSeq
+      this.captures.set(seq, slots)
+      this.captures.delete(seq - 4)
+      result.captureSeq = seq
+      return result
+    },
 
     // Compact snapshot capture (today's snapshot()).
     capture(settings) {
-      return capture(settings)
+      return this.bound((bind) => capture({ ...settings, bind }))
     },
     captureWithin(element, settings) {
-      return capture(element, settings)
+      return this.bound((bind) => capture(element, { ...settings, bind }))
     },
     // A within root given as a snapshot ref, resolved as actions resolve it (selector chains through shadow roots
     // included). { refStatus } when it doesn't resolve to one element.
-    captureRef(id, role, name, selector, settings) {
-      const found = this.refResolve(id, role, name, selector)
+    captureRef(bound, role, name, selector, settings) {
+      const found = this.refResolve(bound, role, name, selector)
       if (typeof found === "string") return { refStatus: found }
-      return capture(found, settings)
+      return this.captureWithin(found, settings)
     },
     // A within root given as a Playwright selector: the only match, else the first visible one with a note, as the
     // CSS path in capture does. null when nothing matches.
@@ -112,7 +126,7 @@
       if (matches.length === 0) return null
       const visible = (element) => element.checkVisibility?.({ visibilityProperty: true }) ?? true
       const root = matches.length === 1 ? matches[0] : (matches.find(visible) ?? matches[0])
-      const result = capture(root, settings)
+      const result = this.captureWithin(root, settings)
       if (matches.length > 1) {
         const which = visible(root) ? "the first visible one" : "the first (none is visible)"
         result.notes = [`within "${selector}" matched ${matches.length} elements; showing ${which}`, ...(result.notes || [])]
@@ -138,10 +152,10 @@
     count(selector) {
       return this.queryAll(selector).length
     },
-    // What the page has instead, for a selector that matched nothing: { role, items: [{ role, name, ref }] } with up
-    // to 5 elements of the selector's role (closest name first), or with the selector's name or text on other roles
-    // when the role has none. ref is the last snapshot's ref for the element, if it had one. null when the selector
-    // names no role or text to compare (CSS, xpath, test ids).
+    // What the page has instead, for a selector that matched nothing: { role, items: [{ role, name, bound }] } with
+    // up to 5 elements of the selector's role (closest name first), or with the selector's name or text on other roles
+    // when the role has none. bound is the element's [captureSeq, slot] from the latest capture that had it, which
+    // names its snapshot ref. null when the selector names no role or text to compare (CSS, xpath, test ids).
     nearMisses(selector) {
       const parts = this.inj.parseSelector(selector).parts
       const last = parts[parts.length - 1]
@@ -150,16 +164,18 @@
       if (!target) return null
       const naming = createNaming()
       const refs = new Map()
-      for (const [id, ref] of this.refElements ?? []) {
-        const element = ref.deref()
-        if (element && element.isConnected) refs.set(element, id)
+      for (const [seq, slots] of this.captures) {
+        slots.forEach((ref, slot) => {
+          const element = ref.deref()
+          if (element && element.isConnected) refs.set(element, [seq, slot])
+        })
       }
-      const describe = (element, role, distance) => ({ role, name: naming.identityNameFor(element, role) || "", ref: refs.get(element) ?? null, distance })
+      const describe = (element, role, distance) => ({ role, name: naming.identityNameFor(element, role) || "", bound: refs.get(element) ?? null, distance })
       const want = target.name == null ? null : textKey(target.name)
       const rank = (list) => list
         .sort((a, b) => a.distance - b.distance)
         .slice(0, 5)
-        .map(({ role, name, ref }) => ({ role, name, ref }))
+        .map(({ role, name, bound }) => ({ role, name, bound }))
       if (target.role) {
         let sameRole = []
         try {
@@ -187,7 +203,7 @@
         const name = naming.identityNameFor(element, role) || ""
         if (!name) continue
         const distance = nameDistance(want, textKey(name))
-        if (distance <= Math.max(1, Math.floor(want.length / 3))) close.push({ role, name, ref: refs.get(element) ?? null, distance })
+        if (distance <= Math.max(1, Math.floor(want.length / 3))) close.push({ role, name, bound: refs.get(element) ?? null, distance })
       }
       return { role: target.role, items: rank(close) }
     },
@@ -203,24 +219,12 @@
         : sameRole.filter((element) => !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
       return { naming, sameRole, matches }
     },
-    // Remembers the element behind each ref of a snapshot (weakly, in this world only, invisible to the page), so a
-    // ref keeps meaning that element even when a lookalike is inserted before it.
-    rememberRefs(refs) {
-      this.refElements = new Map()
-      for (const ref of refs) {
-        try {
-          const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
-          if (matches.length === 1) this.refElements.set(ref.id, new WeakRef(matches[0]))
-        } catch {}
-      }
-      return this.refElements.size
-    },
     // The element, "hidden" (a match exists but is hidden), "none", or "multiple:<count>:<preview>\n<preview>" when
-    // browse can't tell which element the ref meant. The remembered element wins while it is in the page; only when
-    // it is gone does the ref fall back to its role, name and selector.
-    refResolve(id, role, name, selector) {
+    // browse can't tell which element the ref meant. The element the ref was captured from (bound: [captureSeq, slot])
+    // wins while it is in the page; only when it is gone does the ref fall back to its role, name and selector.
+    refResolve(bound, role, name, selector) {
       const naming = createNaming()
-      const remembered = this.refElements?.get(id)?.deref()
+      const remembered = bound ? this.captures.get(bound[0])?.[bound[1]]?.deref() : undefined
       if (remembered && remembered.isConnected) {
         if (role == null) return remembered
         if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"

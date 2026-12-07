@@ -17,7 +17,13 @@ pub struct RefTarget {
     pub name: Option<String>,
     /// Set when the element is inside an iframe: the frame and its document generation when the ref was captured.
     pub frame: Option<(String, u64)>,
+    /// The capture the ref came from in its frame and the element's slot in it: the ref resolves to that element
+    /// while it is in the page, and falls back to selector, role and name once it is gone.
+    pub bound: Option<Bound>,
 }
+
+/// A captured element in its frame's helpers: `(captureSeq, slot)`.
+pub type Bound = (u64, u32);
 
 #[derive(Debug, Clone)]
 pub struct Baseline {

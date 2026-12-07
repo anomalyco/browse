@@ -57,6 +57,8 @@ export type SnapshotEntry = {
   /** The capture root, rendered as an entry of its own; its descendants sit at least one level below it. */
   readonly root?: boolean
   readonly priority: number
+  /** What `settings.bind` returned for the entry's element, when the capture was given one. */
+  readonly slot?: number
 }
 
 /** Where a snapshot ref lives: the session page or the frame it was captured in. */
@@ -119,6 +121,11 @@ export type SnapshotCaptureSettings = {
   readonly rootName: string | undefined
   /** Set for a `within` selector, never for a ref: report an ambiguous or empty root in the snapshot output. */
   readonly reportRootFallback?: boolean
+  /**
+   * In-page only (browse's Rust helpers): called with the element behind each selected entry with a selector; the
+   * number it returns becomes that entry's `slot`, so a ref can resolve to the captured element itself.
+   */
+  readonly bind?: (element: Element) => number
 }
 
 export type SnapshotCaptureResult = {

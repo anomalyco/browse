@@ -228,7 +228,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
     loop {
         page.ensure_no_dialog()?;
         let result = page
-            .call_element_result(&frame, "refResolve", vec![v(&normalized), v(&role), v(&name), v(&target.selector)], injected)
+            .call_element_result(&frame, "refResolve", vec![v(target.bound), v(&role), v(&name), v(&target.selector)], injected)
             .await?;
         match result {
             ElementOr::Element(element) => return Ok(element),
@@ -382,8 +382,8 @@ struct NearMisses {
 struct NearMiss {
     role: String,
     name: String,
-    #[serde(rename = "ref")]
-    ref_id: Option<String>,
+    /// The element's binding in a recent capture of the frame, which names its snapshot ref.
+    bound: Option<crate::state::Bound>,
 }
 
 /// What the frame has instead of the selector's match, as a suffix for the no-match error: the closest elements of
@@ -393,28 +393,29 @@ async fn near_misses(page: &Arc<TabPage>, frame: &str, part: &str, tab_state: Op
     let lookup = page.call_value(frame, "nearMisses", vec![v(part)], true);
     let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(2), lookup).await else { return String::new() };
     let Ok(Some(found)) = serde_json::from_value::<Option<NearMisses>>(value) else { return String::new() };
-    let current_ref = |id: &str| -> bool {
-        let Some(tab_state) = tab_state else { return false };
+    // The current ref bound to the element in this frame, if any.
+    let current_ref = |bound: crate::state::Bound| -> Option<String> {
+        let tab_state = tab_state?;
         let refs = tab_state.refs.lock().unwrap();
         if refs.tab != Some(page.tab()) || refs.document != page.frame(&page.main_frame()).map(|f| f.generation) {
-            return false;
+            return None;
         }
-        match refs.selectors.get(id).map(|target| &target.frame) {
-            Some(None) => frame == page.main_frame(),
-            Some(Some((owner, generation))) => owner == frame && page.frame(owner).map(|f| f.generation) == Some(*generation),
-            None => false,
-        }
+        let in_frame = |target: &crate::state::RefTarget| match &target.frame {
+            None => frame == page.main_frame(),
+            Some((owner, generation)) => owner == frame && page.frame(owner).map(|f| f.generation) == Some(*generation),
+        };
+        refs.selectors.iter().find(|(_, target)| target.bound == Some(bound) && in_frame(target)).map(|(id, _)| id.clone())
     };
     format_near_misses(&found, if frame == page.main_frame() { "page" } else { "frame" }, current_ref)
 }
 
-fn format_near_misses(found: &NearMisses, place: &str, current_ref: impl Fn(&str) -> bool) -> String {
+fn format_near_misses(found: &NearMisses, place: &str, current_ref: impl Fn(crate::state::Bound) -> Option<String>) -> String {
     let lines: Vec<String> = found
         .items
         .iter()
         .map(|item| {
             let name = if item.name.is_empty() { String::new() } else { format!(" {:?}", truncate(&item.name, 80)) };
-            let reference = item.ref_id.as_deref().filter(|id| current_ref(id)).map(|id| format!(" [ref={id}]")).unwrap_or_default();
+            let reference = item.bound.and_then(&current_ref).map(|id| format!(" [ref={id}]")).unwrap_or_default();
             format!("  - {}{name}{reference}", item.role)
         })
         .collect();

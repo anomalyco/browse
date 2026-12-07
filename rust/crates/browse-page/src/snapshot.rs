@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use browse_core::LoadState;
 use crate::page::{Element, ElementOr, TabPage, is_stale, v};
-use crate::state::{AriaRefs, Baseline, PageTab, RefTarget};
+use crate::state::{AriaRefs, Baseline, Bound, PageTab, RefTarget};
 use crate::target;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
@@ -44,6 +44,8 @@ pub struct Entry {
     pub iframe: bool,
     #[serde(default)]
     pub root: bool,
+    /// The element's slot in its capture's bindings (see `Capture::capture_seq`).
+    pub slot: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -56,6 +58,8 @@ pub struct Capture {
     pub needs_settle: bool,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Which capture of its frame this was; with an entry's slot, it names the captured element.
+    pub capture_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -67,6 +71,7 @@ pub struct RenderedEntry {
     pub identity_name: Option<String>,
     pub ref_id: Option<String>,
     pub frame_key: Option<String>,
+    pub bound: Option<Bound>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -209,6 +214,7 @@ fn render_capture(capture: &Capture) -> RenderedCapture {
             identity_name: entry.identity_name.clone(),
             ref_id: None,
             frame_key: None,
+            bound: capture.capture_seq.zip(entry.slot),
         })
         .collect();
     RenderedCapture { entries, depths }
@@ -537,8 +543,8 @@ struct Scope {
     signature: Value,
     /// The frame of a ref root and its generation, so refs registered under it stay bound to that document.
     owner_generation: u64,
-    /// A ref root: its id, captured from the element the ref resolves to.
-    ref_root: Option<String>,
+    /// A ref root: its id and binding, captured from the element the ref resolves to.
+    ref_root: Option<(String, Option<Bound>)>,
 }
 
 async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<Scope> {
@@ -569,7 +575,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
             report_fallback: false,
             signature: json!({ "kind": "ref", "selector": target.selector, "role": target.role, "name": target.name }),
             owner_generation: generation,
-            ref_root: Some(id),
+            ref_root: Some((id, target.bound)),
         });
     }
     if target::parse_aria_ref(&within).is_some() {
@@ -600,7 +606,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
         let start_generation = page.frame(&main).map(|f| f.generation);
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
-                (Some(id), Some((selector, role, name))) => {
+                (Some((id, bound)), Some((selector, role, name))) => {
                     let checked_role = role.as_deref().filter(|r| target::aria_role(r)).map(str::to_string);
                     let checked_name = if checked_role.is_some() { name.clone() } else { None };
                     let mut unrooted = settings.clone();
@@ -608,7 +614,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                     unrooted.root_role = None;
                     unrooted.root_name = None;
                     let value = page
-                        .call_value(&scope.frame, "captureRef", vec![v(id), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
+                        .call_value(&scope.frame, "captureRef", vec![v(bound), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
                         .await?;
                     match value["refStatus"].as_str() {
                         Some(status) if status.starts_with("multiple:") => bail!("within {id} now matches several elements; call snapshot again for fresh refs"),
@@ -764,7 +770,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         && scope.frame == main_frame
         && matches!(tokio::time::timeout(Duration::from_secs(1), page.call_value(&main_frame, "frameInfo", vec![], false)).await, Ok(Ok(info)) if info["contentType"] == "application/pdf");
     // The registry lock never lives across an await.
-    let (rendered, compatible_previous, use_diff, remember) = {
+    let (rendered, compatible_previous, use_diff) = {
         let mut refs_guard = tab_state.refs.lock().unwrap();
         let refs = &mut *refs_guard;
         let mut entries: Vec<RenderedEntry> = Vec::new();
@@ -873,7 +879,6 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             .collect();
         refs.next_ref = next_ref;
         let root_owner = if scope.frame == main_frame { None } else { Some((scope.frame.clone(), scope.owner_generation)) };
-        let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
         refs.selectors.clear();
         for entry in &rendered {
             let (Some(id), Some(selector), Some(role)) = (&entry.ref_id, &entry.selector, &entry.role) else { continue };
@@ -881,12 +886,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                 Some(key) => frame_objects.get(key).cloned(),
                 None => root_owner.clone(),
             };
-            // As target::resolve_ref checks it: role and name only for roles getByRole knows.
-            let checked_role = target::aria_role(role).then(|| role.clone());
-            let checked_name = if checked_role.is_some() { entry.identity_name.clone() } else { None };
-            let frame = owner.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| main_frame.clone());
-            remember.entry(frame).or_default().push(json!({ "id": id, "role": checked_role, "name": checked_name, "selector": selector }));
-            refs.selectors.insert(id.clone(), RefTarget { selector: selector.clone(), role: role.clone(), name: entry.identity_name.clone(), frame: owner });
+            refs.selectors.insert(id.clone(), RefTarget { selector: selector.clone(), role: role.clone(), name: entry.identity_name.clone(), frame: owner, bound: entry.bound });
         }
         refs.tab = Some(page.tab());
         refs.document = Some(document);
@@ -898,12 +898,8 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         if !settings.expand_navigation {
             refs.baseline = Some(latest);
         }
-        (rendered, compatible_previous, use_diff, remember)
+        (rendered, compatible_previous, use_diff)
     };
-    for (frame, list) in remember {
-        let injected = list.iter().any(|r| r["selector"].as_str().map(|s| s.contains(" >> ")).unwrap_or(false));
-        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list)], injected)).await;
-    }
 
     if !use_diff {
         let mut notes = capture.notes.clone();
@@ -1179,6 +1175,23 @@ mod tests {
         assert_eq!(rendered.entries[2].role.as_deref(), Some("label"));
         assert_eq!(format_line(&rendered.entries[0], None), "- list \"Items\" [2 items]");
         assert_eq!(format_line(&rendered.entries[1], Some("e3")), "  - link \"One \\\"1\\\"\" [ref=e3]");
+        // Without a capture sequence (the CLI's capture), entries carry no binding.
+        assert_eq!(rendered.entries[1].bound, None);
+    }
+
+    #[test]
+    fn entries_carry_their_capture_binding() {
+        let capture: Capture = serde_json::from_value(json!({
+            "captureSeq": 7,
+            "entries": [
+                { "depth": 0, "role": "heading", "name": "Title", "priority": 1 },
+                { "depth": 0, "role": "button", "name": "Go", "selector": "#go", "slot": 0, "priority": 1 }
+            ]
+        }))
+        .unwrap();
+        let rendered = render_capture(&capture);
+        assert_eq!(rendered.entries[0].bound, None);
+        assert_eq!(rendered.entries[1].bound, Some((7, 0)));
     }
 
     #[test]

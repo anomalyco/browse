@@ -942,6 +942,7 @@ const captureSnapshotInBrowser = (
         : frameElement
         ? { selector: frameSelector(frameElement), iframe: true }
         : {}),
+      ...(settings.bind && (interactiveElement ?? frameElement) ? { slot: settings.bind((interactiveElement ?? frameElement)!) } : {}),
     }))
   const needsSettle = Boolean(
     !settings.rootSelector &&
