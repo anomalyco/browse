@@ -1058,11 +1058,73 @@ return ((rootOrSettings, locatorSettings, naming) => {
       }
     }
   }
-  const selected = entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry: { interactiveElement, frameElement, ...rest } }) => ({
+  const finish = ({ interactiveElement, frameElement, ...rest }) => ({
     ...rest,
     ...interactiveElement ? { selector: cssPath(interactiveElement) } : frameElement ? { selector: frameSelector(frameElement), iframe: !0 } : {}
-  })), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
-    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
+  }), found = (() => {
+    if (settings.findPattern === void 0)
+      return;
+    let matches;
+    if (settings.findFlags !== void 0)
+      try {
+        const regex = new RegExp(settings.findPattern, settings.findFlags.replace(/[gy]/g, ""));
+        matches = (line) => regex.test(line);
+      } catch {
+        return;
+      }
+    else {
+      const needle = settings.findPattern.toLowerCase();
+      matches = (line) => line.toLowerCase().includes(needle);
+    }
+    const lineOf = (entry) => `- ${entry.role}${entry.unnamed ? "" : ` "${quote(entry.name)}"`}${entry.details ? ` [${entry.details}]` : ""}`, matched = entries.flatMap((entry, index) => matches(lineOf(entry)) ? [index] : []), matchedSet = new Set(matched), context = Math.max(0, Math.min(10, Math.floor(settings.findContext ?? 2))), byKey = new Map(entries.flatMap((entry, index) => entry.key ? [[entry.key, index]] : [])), keep = new Set, keepWithParents = (index) => {
+      if (keep.has(index))
+        return;
+      keep.add(index);
+      for (const key of entries[index].parentKeys ?? []) {
+        const parent = byKey.get(key);
+        if (parent !== void 0)
+          keepWithParents(parent);
+      }
+    }, around = (index) => {
+      for (let near = Math.max(0, index - context);near <= Math.min(entries.length - 1, index + context); near++)
+        keepWithParents(near);
+    };
+    for (const index of matched.slice(0, settings.maxItems)) {
+      around(index);
+      if (entries[index].role !== "row")
+        continue;
+      for (let table = index - 1;table >= 0; table--) {
+        if (entries[table].role !== "table")
+          continue;
+        keepWithParents(table);
+        if (entries[table + 1]?.role === "row")
+          keepWithParents(table + 1);
+        break;
+      }
+    }
+    let frames = 0;
+    for (const [index, entry] of entries.entries()) {
+      if (!entry.frameElement || frames++ >= 8)
+        continue;
+      keepWithParents(index);
+      if (matchedSet.has(index))
+        around(index);
+    }
+    const kept = [];
+    for (let index = 0;index < entries.length; index++) {
+      if (keep.has(index)) {
+        kept.push(finish(entries[index]));
+        continue;
+      }
+      let end = index, depth = entries[index].depth;
+      while (end + 1 < entries.length && !keep.has(end + 1))
+        depth = Math.min(depth, entries[++end].depth);
+      kept.push({ depth, role: "", name: "", priority: 0, gap: !0 });
+      index = end;
+    }
+    return { entries: kept, truncated: truncated || matched.length > settings.maxItems };
+  })(), selected = found?.entries ?? entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), wasTruncated = found ? found.truncated : truncated || selected.length < entries.length, needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
+    if (settings.interactive || wasTruncated || coveringElements.has(root))
       return;
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {
       const display = styleOf(element).display;
@@ -1109,7 +1171,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
   })(), notes = [...rootNote ? [rootNote] : [], ...scopeNote ? [scopeNote] : [], ...textNote ? [textNote] : []];
   return {
     entries: selected,
-    truncated: truncated || selected.length < entries.length,
+    truncated: wasTruncated,
     ...needsSettle ? { needsSettle: !0 } : {},
     ...notes.length > 0 ? { notes } : {}
   };

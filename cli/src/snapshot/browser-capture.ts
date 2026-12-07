@@ -930,19 +930,88 @@ const captureSnapshotInBrowser = (
       }
     }
   }
-  const selected: BrowserEntry[] = entries
+  const finish = ({ interactiveElement, frameElement, ...rest }: PendingEntry): BrowserEntry => ({
+    ...rest,
+    ...(interactiveElement
+      ? { selector: cssPath(interactiveElement) }
+      : frameElement
+      ? { selector: frameSelector(frameElement), iframe: true }
+      : {}),
+  })
+  // With find, keep the entries whose line matches (and what their lines need around them) wherever they are in the
+  // page, instead of the first maxItems by priority, which a long page fills before reaching them.
+  const found = (() => {
+    if (settings.findPattern === undefined) return undefined
+    let matches: (line: string) => boolean
+    if (settings.findFlags !== undefined) {
+      try {
+        const regex = new RegExp(settings.findPattern, settings.findFlags.replace(/[gy]/g, ""))
+        matches = (line) => regex.test(line)
+      } catch {
+        return undefined
+      }
+    } else {
+      const needle = settings.findPattern.toLowerCase()
+      matches = (line) => line.toLowerCase().includes(needle)
+    }
+    const lineOf = (entry: PendingEntry) =>
+      `- ${entry.role}${entry.unnamed ? "" : ` "${quote(entry.name)}"`}${entry.details ? ` [${entry.details}]` : ""}`
+    const matched = entries.flatMap((entry, index) => (matches(lineOf(entry)) ? [index] : []))
+    const matchedSet = new Set(matched)
+    const context = Math.max(0, Math.min(10, Math.floor(settings.findContext ?? 2)))
+    const byKey = new Map(entries.flatMap((entry, index) => (entry.key ? [[entry.key, index] as const] : [])))
+    const keep = new Set<number>()
+    // Structural parents set a line's indentation.
+    const keepWithParents = (index: number) => {
+      if (keep.has(index)) return
+      keep.add(index)
+      for (const key of entries[index]!.parentKeys ?? []) {
+        const parent = byKey.get(key)
+        if (parent !== undefined) keepWithParents(parent)
+      }
+    }
+    const around = (index: number) => {
+      for (let near = Math.max(0, index - context); near <= Math.min(entries.length - 1, index + context); near++) keepWithParents(near)
+    }
+    for (const index of matched.slice(0, settings.maxItems)) {
+      around(index)
+      // A row keeps its table and the table's header row, which names its values.
+      if (entries[index]!.role !== "row") continue
+      for (let table = index - 1; table >= 0; table--) {
+        if (entries[table]!.role !== "table") continue
+        keepWithParents(table)
+        if (entries[table + 1]?.role === "row") keepWithParents(table + 1)
+        break
+      }
+    }
+    // Frames are captured separately, so matches inside them need their frame line.
+    let frames = 0
+    for (const [index, entry] of entries.entries()) {
+      if (!entry.frameElement || frames++ >= 8) continue
+      keepWithParents(index)
+      if (matchedSet.has(index)) around(index)
+    }
+    const kept: BrowserEntry[] = []
+    for (let index = 0; index < entries.length; index++) {
+      if (keep.has(index)) {
+        kept.push(finish(entries[index]!))
+        continue
+      }
+      let end = index
+      let depth = entries[index]!.depth
+      while (end + 1 < entries.length && !keep.has(end + 1)) depth = Math.min(depth, entries[++end]!.depth)
+      kept.push({ depth, role: "", name: "", priority: 0, gap: true })
+      index = end
+    }
+    return { entries: kept, truncated: truncated || matched.length > settings.maxItems }
+  })()
+  const selected: BrowserEntry[] = found?.entries ?? entries
     .map((entry, index) => ({ entry, index }))
     .sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index)
     .slice(0, settings.maxItems)
     .sort((left, right) => left.index - right.index)
-    .map(({ entry: { interactiveElement, frameElement, ...rest } }) => ({
-      ...rest,
-      ...(interactiveElement
-        ? { selector: cssPath(interactiveElement) }
-        : frameElement
-        ? { selector: frameSelector(frameElement), iframe: true }
-        : {}),
-    }))
+    .map(({ entry }) => finish(entry))
+  const wasTruncated = found ? found.truncated : truncated || selected.length < entries.length
   const needsSettle = Boolean(
     !settings.rootSelector &&
     typeof MutationObserver !== "undefined" &&
@@ -956,7 +1025,7 @@ const captureSnapshotInBrowser = (
   // match for some text isn't read as the page not having it. A truncated or controls-only snapshot already says
   // it isn't the whole page.
   const textNote = (() => {
-    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
+    if (settings.interactive || wasTruncated || coveringElements.has(root)) return undefined
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"])
     const isInline = (element: Element): boolean => {
       const display = styleOf(element).display
@@ -1007,7 +1076,7 @@ const captureSnapshotInBrowser = (
   const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : []), ...(textNote ? [textNote] : [])]
   return {
     entries: selected,
-    truncated: truncated || selected.length < entries.length,
+    truncated: wasTruncated,
     ...(needsSettle ? { needsSettle: true } : {}),
     ...(notes.length > 0 ? { notes } : {}),
   }

@@ -56,6 +56,8 @@ export type SnapshotEntry = {
   readonly iframe?: boolean
   /** The capture root, rendered as an entry of its own; its descendants sit at least one level below it. */
   readonly root?: boolean
+  /** Stands for entries a find capture left out: no line of its own, and find's context never crosses it. */
+  readonly gap?: boolean
   readonly priority: number
 }
 
@@ -119,6 +121,15 @@ export type SnapshotCaptureSettings = {
   readonly rootName: string | undefined
   /** Set for a `within` selector, never for a ref: report an ambiguous or empty root in the snapshot output. */
   readonly reportRootFallback?: boolean
+  /**
+   * A find query, matched against each entry's line before `maxItems` cuts the list: a regex source with
+   * `findFlags`, or literal text (case-insensitive) without. Only the matches, their context and what the lines
+   * around them need are returned, so a match late in a long page isn't cut.
+   */
+  readonly findPattern?: string
+  readonly findFlags?: string
+  /** Entries kept on each side of a match (0 to 10, default 2). */
+  readonly findContext?: number
 }
 
 export type SnapshotCaptureResult = {
