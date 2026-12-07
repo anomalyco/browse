@@ -2,10 +2,11 @@
 //! sessionId), after the relay's guardrails and the tab's allowlist; events come from the tab's broadcast.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent};
-use browse_core::TabId;
+use browse_core::{NetQuiet, TabId};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -101,6 +102,13 @@ impl Cdp for TabCdp {
             self.replay_children();
         }
         Ok(crate::guardrails::scope_result(method, result, &|| self.page_urls()))
+    }
+
+    /// The extension's per-tab request tracker (`net.quiet`), when it announced `net-quiet` and is watching the tab.
+    async fn network_quiet(&self, quiet: Duration, max: Duration) -> Result<Option<NetQuiet>, CdpError> {
+        let found = self.relay.st().browser_tab(self.tab);
+        let Some((link, local)) = found else { return Err(CdpError::Disconnected) };
+        link.net_quiet(local, quiet, max).await.map_err(cdp_error)
     }
 
     fn events(&self) -> broadcast::Receiver<CdpEvent> {
