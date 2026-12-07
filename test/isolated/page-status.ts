@@ -24,6 +24,12 @@ class FakeEventTarget {
 class Node extends FakeEventTarget {
   parent: Node | undefined
   readonly children: Node[] = []
+  get nodeType(): number {
+    return 0
+  }
+  get childNodes() {
+    return this.children
+  }
   get isConnected(): boolean {
     return this instanceof Document || (this.parent?.isConnected ?? false)
   }
@@ -42,7 +48,7 @@ class Node extends FakeEventTarget {
   }
   querySelectorAll(): Element[] {
     // The script walks the page for foreign frames; return every element below this node.
-    return this.children.flatMap((child) => [...(child instanceof Element ? [child] : []), ...child.querySelectorAll()])
+    return this.children.flatMap((child) => [...(child.nodeType === 1 ? [child as Element] : []), ...child.querySelectorAll()])
   }
 }
 
@@ -85,8 +91,8 @@ class Element extends Node {
   constructor(readonly tagName: string) {
     super()
   }
-  get childNodes() {
-    return this.children
+  override get nodeType() {
+    return 1
   }
   getAttribute(name: string) {
     return this.attributes.get(name) ?? null
@@ -125,6 +131,7 @@ class Element extends Node {
   }
   attachShadow({ mode }: { mode: string }) {
     const shadow = new ShadowRoot(mode)
+    shadow.host = this
     this.shadowRoot = mode === "open" ? shadow : null
     if (mode === "closed") this.closedShadow = shadow
     shadows.push(shadow)
@@ -139,8 +146,12 @@ class HTMLDialogElement extends HTMLElement {
 
 class ShadowRoot extends Node {
   private readonly byId = new Map<string, Element>()
+  host: Element | null = null
   constructor(readonly mode: string) {
     super()
+  }
+  override get nodeType() {
+    return 11
   }
   set innerHTML(html: string) {
     // Elements with an id are all the card looks up.
@@ -163,8 +174,21 @@ class Document extends Node {
     super()
     this.append(this.documentElement)
   }
+  override get nodeType() {
+    return 9
+  }
   createElement(tag: string) {
     return new HTMLElement(tag.toUpperCase())
+  }
+}
+
+/** A text node: what a site shows as words. */
+class Text extends Node {
+  constructor(readonly textContent: string) {
+    super()
+  }
+  override get nodeType() {
+    return 3
   }
 }
 
@@ -398,6 +422,27 @@ describe("retop", () => {
   })
 })
 
+/** This window's prototypes copied into another realm: the same behaviour, but none of this window's classes. */
+const realmCopies = new Map<object, object>()
+function copyPrototype(prototype: object | null): object | null {
+  if (prototype === null || prototype === Object.prototype) return prototype
+  let copy = realmCopies.get(prototype)
+  if (!copy) {
+    copy = Object.create(copyPrototype(Object.getPrototypeOf(prototype))) as object
+    Object.defineProperties(copy, Object.getOwnPropertyDescriptors(prototype))
+    realmCopies.set(prototype, copy)
+  }
+  return copy
+}
+/** Moves `node`, what's under it and their shadow roots into that realm, as a same-origin frame's document is. */
+function intoOwnRealm(node: Node) {
+  const element = node.nodeType === 1 ? (node as Element) : undefined
+  const shadow = element?.shadowRoot ?? element?.closedShadow
+  Object.setPrototypeOf(node, copyPrototype(Object.getPrototypeOf(node)))
+  for (const child of node.children) intoOwnRealm(child)
+  if (shadow) intoOwnRealm(shadow)
+}
+
 describe("foreign frames", () => {
   /** A frame or host another extension (or the page, as a decoy) put in the DOM. */
   function decoy(tag: string, attributes: Record<string, string> = {}) {
@@ -475,6 +520,76 @@ describe("foreign frames", () => {
     } finally {
       ;(stub.chrome as { dom?: unknown }).dom = dom
       menu.remove()
+    }
+  })
+
+  test("a foreign frame inside a site's widget goes alone: buttons, links, text, site frames and nested components keep the host", () => {
+    const wrap = (...children: Node[]) => {
+      const element = new HTMLElement("DIV")
+      for (const child of children) element.append(child)
+      return element
+    }
+    const nested = new HTMLElement("SITE-PRICE")
+    nested.attachShadow({ mode: "closed" }).append(new Text("$12"))
+    const widgets = [
+      [new HTMLElement("BUTTON")],
+      [new HTMLElement("A")],
+      [wrap(new HTMLElement("SPAN"), wrap(new Text("Pay with card")))],
+      [frame("https://js.payments.example/card.html")],
+      [wrap(nested)],
+    ].map((content, index) => {
+      const extension = frame(`chrome-extension://ggg/${index}.html`)
+      return { extension, host: closedHost(`SITE-PAY-${index}`, [...content, wrap(extension)] as HTMLElement[]) }
+    })
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: widgets.length })
+      for (const { extension, host: widget } of widgets) {
+        expect(document.documentElement.contains(widget)).toBe(true)
+        expect(widget.closedShadow!.contains(extension)).toBe(false)
+        expect(widget.closedShadow!.children.length).toBeGreaterThan(0)
+      }
+    } finally {
+      for (const { host: widget } of widgets) widget.remove()
+    }
+  })
+
+  test("an overlay of styles and empty wrappers around the frame still goes with its host", () => {
+    const shell = new HTMLElement("DIV")
+    shell.append(new Text("  "))
+    shell.append(frame("chrome-extension://hhh/menu.html"))
+    const menu = closedHost("X-FILL-MENU-9C2B", [new HTMLElement("STYLE"), shell])
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(document.documentElement.contains(menu)).toBe(false)
+    } finally {
+      menu.remove()
+    }
+  })
+
+  test("in a same-origin frame, whose nodes come from another realm, an overlay goes and the site's widget stays", () => {
+    const inner = new Document()
+    const overlay = new HTMLElement("X-FILL-MENU-4D1E")
+    const overlayFrame = frame("chrome-extension://iii/menu.html")
+    overlay.attachShadow({ mode: "closed" }).append(overlayFrame)
+    const widget = new HTMLElement("SITE-CHECKOUT")
+    const pay = new HTMLElement("BUTTON")
+    const extension = frame("chrome-extension://iii/fill.html")
+    const widgetShadow = widget.attachShadow({ mode: "closed" })
+    for (const child of [pay, frame("https://js.payments.example/card.html"), extension]) widgetShadow.append(child)
+    inner.documentElement.append(overlay)
+    inner.documentElement.append(widget)
+    intoOwnRealm(inner)
+    expect(widgetShadow instanceof ShadowRoot || overlay instanceof HTMLElement).toBe(false)
+    const outer = decoy("IFRAME", { src: "https://bank.example/frame.html" })
+    ;(outer as unknown as { contentDocument: unknown }).contentDocument = inner
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 2 })
+      expect(inner.documentElement.contains(overlay)).toBe(false)
+      expect(inner.documentElement.contains(widget)).toBe(true)
+      expect(widgetShadow.contains(extension)).toBe(false)
+      expect(widgetShadow.contains(pay)).toBe(true)
+    } finally {
+      outer.remove()
     }
   })
 

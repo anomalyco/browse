@@ -190,10 +190,11 @@ function raise() {
  * block, top z-index styles, all `!important`. browse's own popover host is a plain `div`, so it never matches.
  */
 function isBitwardenInlineMenu(element: Element, tag: string): boolean {
-  if (!(element instanceof HTMLElement) || !tag.includes("-")) return false
+  // Not `instanceof HTMLElement`: an element in a same-origin frame comes from that frame's realm.
+  if (!("style" in element) || !tag.includes("-")) return false
   if (element.shadowRoot || element.childNodes.length > 0 || element.id || element.className) return false
   if (element.getAttribute("popover") !== "manual") return false
-  const style = element.style
+  const style = (element as HTMLElement).style
   const important = (name: string, value: string) =>
     style.getPropertyValue(name) === value && style.getPropertyPriority(name) === "important"
   return (
@@ -214,13 +215,21 @@ function isBitwardenInlineMenu(element: Element, tag: string): boolean {
 function shadowOf(element: Element): ShadowRoot | null {
   if (element === host || element === edge) return null
   if (element.shadowRoot) return element.shadowRoot
-  if (!(element instanceof HTMLElement)) return null
   try {
-    const closed: unknown = chrome.dom?.openOrClosedShadowRoot?.(element)
-    return closed instanceof ShadowRoot ? closed : null
+    // Chrome throws for an element that can't host a shadow root.
+    const closed: unknown = chrome.dom?.openOrClosedShadowRoot?.(element as HTMLElement)
+    return isShadowRoot(closed) ? closed : null
   } catch {
     return null
   }
+}
+
+/**
+ * A shadow root from any realm: one inside a same-origin frame isn't `instanceof` this window's ShadowRoot, so the
+ * node itself is asked.
+ */
+function isShadowRoot(value: unknown): value is ShadowRoot {
+  return typeof value === "object" && value !== null && (value as { nodeType?: unknown }).nodeType === 11 && "host" in value
 }
 
 /** A same-origin frame's document, or null (cross-origin frames throw or give null). */
@@ -233,17 +242,30 @@ function frameDocument(element: Element): Document | null {
   }
 }
 
-const SITE_CONTENT = /^(input|textarea|select|form|main|article|section|h[1-6]|p)$/i
+/** What an overlay's shadow root may hold besides the foreign frames themselves: styles and empty wrappers. */
+const OVERLAY_WRAPPER = /^(div|span|style)$/i
 
 /**
- * A host that only exists to hold another extension's overlay: no light-DOM children and nothing in its shadow root
- * a site would show (fields, forms, text). Removing it (not just its frame) leaves no empty top-layer box over the
- * page, and the extension sees its host gone and builds a fresh one next time.
+ * A host that only exists to hold another extension's overlay: no light-DOM children, and a shadow root holding
+ * nothing but foreign frames, styles and wrappers around them (no text, no other element, no shadow root of its own).
+ * Removing it (not just its frame) leaves no empty top-layer box over the page, and the extension sees its host gone
+ * and builds a fresh one next time. Anything else in the root may be the site's, so then only the frame goes.
  */
-function isOverlayHost(shadowHost: Element, shadow: ShadowRoot): boolean {
+function isOverlayHost(shadowHost: Element, shadow: ShadowRoot, isForeignFrame: (element: Element) => boolean): boolean {
   if (shadowHost === host || shadowHost === edge) return false
   if ((shadowHost.childNodes?.length ?? 0) > 0) return false
-  return !Array.from(shadow.querySelectorAll("*")).some((element) => SITE_CONTENT.test(element.tagName))
+  const overlayOnly = (node: Node): boolean =>
+    Array.from(node.childNodes ?? []).every((child) => {
+      // Comments say nothing; text is something the site shows.
+      if (child.nodeType === 8) return true
+      if (child.nodeType === 3) return !child.textContent?.trim()
+      if (child.nodeType !== 1) return false
+      const element = child as Element
+      if (isForeignFrame(element)) return true
+      if (!OVERLAY_WRAPPER.test(element.tagName) || shadowOf(element)) return false
+      return element.tagName.toLowerCase() === "style" || overlayOnly(element)
+    })
+  return overlayOnly(shadow)
 }
 
 /**
@@ -281,11 +303,12 @@ function evictForeignFrames(root: Node): number {
     /** Walks `node`; false once the shadow host it belongs to was removed, so the rest of that tree is left. */
     const visit = (node: Element | Document | ShadowRoot, shadowHost?: Element): boolean => {
       const elements = Array.from(node.querySelectorAll("*"))
-      for (const element of node instanceof Element ? [node, ...elements] : elements) {
+      // Node types, not `instanceof`: nodes in a same-origin frame come from that frame's realm.
+      for (const element of node.nodeType === 1 ? [node as Element, ...elements] : elements) {
         // Skip what went with an element removed earlier in this walk.
         if (element !== node && !node.contains(element)) continue
         if (predicate(element)) {
-          if (overlays && shadowHost && node instanceof ShadowRoot && isOverlayHost(shadowHost, node)) {
+          if (overlays && shadowHost && isShadowRoot(node) && isOverlayHost(shadowHost, node, predicate)) {
             shadowHost.remove()
             removed++
             return false
@@ -301,7 +324,7 @@ function evictForeignFrames(root: Node): number {
       }
       return true
     }
-    if (root instanceof Element || root instanceof Document || root instanceof ShadowRoot) visit(root)
+    if (root.nodeType === 1 || root.nodeType === 9 || root.nodeType === 11) visit(root as Element | Document | ShadowRoot)
     return removed
   }
   // Remove concrete chrome-extension:// frames first; only touch password-manager hosts if none were found, avoiding
