@@ -217,13 +217,22 @@ describe("net.quiet", () => {
     expect(clock.pending()).toBe(0)
   })
 
-  test("disarm stops watching once the tab answers idle, and keeps watching while it is busy", async () => {
+  test("disarm 'idle' stops watching once the tab answers idle, and keeps watching while it is busy", async () => {
     commit(AGENT)
     start(AGENT, "a")
-    expect(await net.query(AGENT, 0, 0, true)).toEqual({ armed: true, quiet: false, inflight: 1, sinceLastMs: 0 })
+    expect(await net.query(AGENT, 0, 0, "idle")).toEqual({ armed: true, quiet: false, inflight: 1, sinceLastMs: 0 })
     expect(net.armed(AGENT)).toBe(true)
     finish(AGENT, "a")
-    expect(await net.query(AGENT, 0, 0, true)).toEqual({ armed: true, quiet: true, inflight: 0, sinceLastMs: 0 })
+    expect(await net.query(AGENT, 0, 0, "idle")).toEqual({ armed: true, quiet: true, inflight: 0, sinceLastMs: 0 })
+    expect(net.armed(AGENT)).toBe(false)
+    expect(listenerCount()).toBe(0)
+    expect(clock.pending()).toBe(0)
+  })
+
+  test("disarm 'always' stops watching even while requests are still in flight", async () => {
+    commit(AGENT)
+    start(AGENT, "a")
+    expect(await net.query(AGENT, 0, 0, "always")).toEqual({ armed: true, quiet: false, inflight: 1, sinceLastMs: 0 })
     expect(net.armed(AGENT)).toBe(false)
     expect(listenerCount()).toBe(0)
     expect(clock.pending()).toBe(0)

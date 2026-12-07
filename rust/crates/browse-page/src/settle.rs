@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use browse_core::{DriverError, DriverResult, LoadState, NetQuiet};
+use browse_core::{DriverError, DriverResult, LoadState, NetQuiet, NetQuietDisarm};
 
 use crate::page::{TabPage, v};
 use crate::snapshot::Capture;
@@ -46,7 +46,7 @@ pub(crate) trait Probe: Sync {
     fn settled(&self) -> Option<u64>;
     fn set_settled(&self, document: Option<u64>);
     /// `TabDriver::network_quiet`.
-    fn network_quiet(&self, quiet: Duration, max: Duration, disarm: bool) -> impl Future<Output = DriverResult<NetQuiet>> + Send;
+    fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> impl Future<Output = DriverResult<NetQuiet>> + Send;
     /// `helpers.domQuiet`: the DOM epoch once the document was quiet for `quiet` (or at `max`); `None` when the
     /// page didn't answer.
     fn dom_quiet(&self, quiet: Duration, max: Duration) -> impl Future<Output = Option<u64>> + Send;
@@ -75,7 +75,7 @@ where
     for attempt in 1..=ATTEMPTS {
         let remaining = budget_end.saturating_duration_since(Instant::now());
         let document = probe.document();
-        let network = async { probe.network_quiet(QUIET, remaining, false).await.map(|_| ()) };
+        let network = async { probe.network_quiet(QUIET, remaining, NetQuietDisarm::Never).await.map(|_| ()) };
         let dom = async { Ok::<_, DriverError>(probe.dom_quiet(QUIET, remaining).await) };
         let dom = match tokio::try_join!(network, dom) {
             Ok(((), dom)) => dom,
@@ -92,6 +92,9 @@ where
         };
         let captured = capture(attempt == 1).await?;
         if attempt == ATTEMPTS || Instant::now() >= budget_end {
+            if probe.document() == document {
+                let _ = probe.network_quiet(Duration::ZERO, Duration::ZERO, NetQuietDisarm::Always).await;
+            }
             probe.set_settled(document);
             return Ok(captured);
         }
@@ -100,7 +103,8 @@ where
             _ => true,
         } && probe.document() == document;
         // Unless a request is still in flight this is the last check, so the extension can stop watching the tab.
-        let idle = match probe.network_quiet(Duration::ZERO, Duration::ZERO, unchanged).await {
+        let disarm = if unchanged { NetQuietDisarm::IfIdle } else { NetQuietDisarm::Never };
+        let idle = match probe.network_quiet(Duration::ZERO, Duration::ZERO, disarm).await {
             Ok(status) => status.inflight == 0,
             Err(_) => true,
         };
@@ -137,7 +141,7 @@ impl Probe for PageProbe<'_> {
         *self.page.settled.lock().unwrap() = document;
     }
 
-    fn network_quiet(&self, quiet: Duration, max: Duration, disarm: bool) -> impl Future<Output = DriverResult<NetQuiet>> + Send {
+    fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> impl Future<Output = DriverResult<NetQuiet>> + Send {
         let driver = self.page.driver().clone();
         async move {
             match tokio::time::timeout(max + SLACK, driver.network_quiet(quiet, max, disarm)).await {

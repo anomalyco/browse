@@ -15,6 +15,8 @@ export type NetQuietAnswer =
   | { armed: false }
   | { armed: true; quiet: boolean; inflight: number; sinceLastMs: number }
 
+export type NetQuietDisarm = false | "idle" | "always"
+
 export type NetQuietClock = {
   now(): number
   setTimeout(run: () => void, ms: number): unknown
@@ -143,8 +145,8 @@ export function createNetQuiet(input: { isAgentTab: (tabId: number) => boolean; 
   }
 
   /** Whether `tabId` is quiet: no request younger than STALE_MS in flight, none started or finished for `quietMs`.
-   * `disarm`: the caller is done with this document, so stop watching the tab if it answers with none in flight. */
-  const query = (tabId: number, quietMs: number, maxMs: number, disarmIdle = false): Promise<NetQuietAnswer> => {
+   * `disarmMode`: stop watching the tab once it answers (`"idle"` only when none are in flight, `"always"` either way). */
+  const query = (tabId: number, quietMs: number, maxMs: number, disarmMode: NetQuietDisarm = false): Promise<NetQuietAnswer> => {
     const state = tabs.get(tabId)
     if (!state) return Promise.resolve({ armed: false })
     return new Promise((resolve) => {
@@ -153,7 +155,8 @@ export function createNetQuiet(input: { isAgentTab: (tabId: number) => boolean; 
         deadline: clock.now() + Math.max(0, maxMs),
         timer: undefined,
         resolve: (answer) => {
-          if (disarmIdle && answer.armed && answer.inflight === 0 && tabs.get(tabId) === state) disarm(tabId, false)
+          if (disarmMode && answer.armed && (disarmMode === "always" || answer.inflight === 0) && tabs.get(tabId) === state)
+            disarm(tabId, false)
           resolve(answer)
         },
       }

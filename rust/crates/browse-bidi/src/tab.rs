@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use browse_core::{
     Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragOutcome, DriverError,
     DriverResult, Emulation, Eval, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
-    NavigationError, NavigationErrorKind, NavigationId, NetQuiet, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
+    NavigationError, NavigationErrorKind, NavigationId, NetQuiet, NetQuietDisarm, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
     RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId, Viewport, World,
 };
 use serde_json::{Value, json};
@@ -1341,7 +1341,7 @@ impl TabDriver for BiDiTabDriver {
         }
     }
 
-    async fn network_quiet(&self, quiet: Duration, max: Duration, _disarm: bool) -> DriverResult<NetQuiet> {
+    async fn network_quiet(&self, quiet: Duration, max: Duration, _disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
         let deadline = Instant::now() + max;
         let mut wake = self.shared.net_wake.subscribe();
         loop {

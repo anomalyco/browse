@@ -17,8 +17,8 @@ struct Fake {
     settled: Mutex<Option<u64>>,
     legacy: AtomicU32,
     wait_calls: Mutex<Vec<Duration>>,
-    /// The `disarm` flag of each verify.
-    verify_calls: Mutex<Vec<bool>>,
+    /// The `disarm` mode of each verify.
+    verify_calls: Mutex<Vec<NetQuietDisarm>>,
     dom_calls: AtomicU32,
 }
 
@@ -46,7 +46,7 @@ impl Fake {
     fn waited(&self) -> usize {
         self.wait_calls.lock().unwrap().len()
     }
-    fn verified(&self) -> Vec<bool> {
+    fn verified(&self) -> Vec<NetQuietDisarm> {
         self.verify_calls.lock().unwrap().clone()
     }
 }
@@ -64,12 +64,12 @@ impl Probe for Fake {
     fn set_settled(&self, document: Option<u64>) {
         *self.settled.lock().unwrap() = document;
     }
-    fn network_quiet(&self, quiet: Duration, max: Duration, disarm: bool) -> impl Future<Output = DriverResult<NetQuiet>> + Send {
+    fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> impl Future<Output = DriverResult<NetQuiet>> + Send {
         let answer = if quiet.is_zero() && max.is_zero() {
             self.verify_calls.lock().unwrap().push(disarm);
             Ok(NetQuiet { quiet: false, inflight: next(&self.verifies, 0), since_last: Duration::ZERO })
         } else {
-            assert!(!disarm, "only the verify disarms");
+            assert_eq!(disarm, NetQuietDisarm::Never, "only the verify disarms");
             self.wait_calls.lock().unwrap().push(max);
             match self.waits.lock().unwrap().pop_front() {
                 Some(Err(_)) => Err(DriverError::Unsupported("network_quiet")),
@@ -127,7 +127,7 @@ async fn quiet_and_unchanged_captures_once_and_disarms() {
     assert_eq!((calls, capture.notes), (vec![true], vec!["capture 1".to_string()]));
     let max = fake.wait_calls.lock().unwrap()[0];
     assert!(max <= MAX_BUDGET && max > Duration::from_millis(900), "budget {max:?}");
-    assert_eq!(fake.verified(), vec![true], "the final verify disarms the extension's watch");
+    assert_eq!(fake.verified(), vec![NetQuietDisarm::IfIdle], "the final verify disarms the extension's watch");
     assert_eq!(fake.legacy.load(Ordering::SeqCst), 0);
     assert_eq!(fake.settled(), Some(1));
 }
@@ -176,7 +176,7 @@ async fn a_dom_change_before_the_capture_retries_without_disarming() {
     let fake = Fake::recent().epochs(&[Some(1), Some(2)]);
     let (calls, capture) = run(&fake, false, TEN_S, &[Some(2)]).await;
     assert_eq!((calls, capture.notes), (vec![true, false], vec!["capture 2".to_string()]), "only the first pass may take capture's own wait");
-    assert_eq!(fake.verified(), vec![false, true]);
+    assert_eq!(fake.verified(), vec![NetQuietDisarm::Never, NetQuietDisarm::IfIdle]);
 }
 
 #[tokio::test]
@@ -185,15 +185,26 @@ async fn a_request_in_flight_after_the_capture_retries() {
     let fake = Fake::recent().verifies(&[2, 0]);
     let (calls, capture) = run(&fake, false, TEN_S, &[Some(1)]).await;
     assert_eq!((calls, capture.notes), (vec![true, false], vec!["capture 2".to_string()]));
-    assert_eq!(fake.verified(), vec![true, true]);
+    assert_eq!(fake.verified(), vec![NetQuietDisarm::IfIdle, NetQuietDisarm::IfIdle]);
 }
 
 #[tokio::test]
-async fn a_busy_page_stops_after_three_passes() {
+async fn a_busy_page_stops_after_three_passes_and_disarms() {
     let fake = Fake::recent().verifies(&[5]);
     let (calls, capture) = run(&fake, false, TEN_S, &[Some(1)]).await;
     assert_eq!((calls, capture.notes), (vec![true, false, false], vec!["capture 3".to_string()]));
-    assert_eq!((fake.waited(), fake.verified().len()), (3, 2), "the last pass is returned without a verify");
+    assert_eq!(fake.waited(), 3);
+    assert_eq!(fake.verified(), vec![NetQuietDisarm::IfIdle, NetQuietDisarm::IfIdle, NetQuietDisarm::Always]);
+    assert_eq!(fake.settled(), Some(1));
+}
+
+#[tokio::test]
+async fn an_exhausted_budget_returns_and_disarms() {
+    let fake = Fake::recent().verifies(&[5]);
+    let (calls, capture) = run(&fake, false, Duration::ZERO, &[Some(1)]).await;
+    assert_eq!((calls, capture.notes), (vec![true], vec!["capture 1".to_string()]));
+    assert_eq!(fake.waited(), 1);
+    assert_eq!(fake.verified(), vec![NetQuietDisarm::Always]);
     assert_eq!(fake.settled(), Some(1));
 }
 
