@@ -1,7 +1,11 @@
 import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { DebuggerHub } from "../debugger-hub"
+import { PageScripts } from "../page-scripts"
 import type { RelayContext } from "./context"
-import { DETACHED_COMMAND, FOREIGN_FRAME, NAVIGATE_DETACHED, number, sleep, string, text } from "./wire"
+import { DETACHED_COMMAND, FOREIGN_FRAME, NAVIGATE_DETACHED, number, sleep, string, text, withTimeout } from "./wire"
+
+/** How long eviction waits on the page: a wedged frame must not hold up recovery. */
+const EVICT_TIMEOUT = 1_500
 
 // about:blank with a fragment crashes Chrome and Vivaldi when navigated through CDP; the fragment means nothing on
 // about:blank, so send plain about:blank instead. The current page isn't checked, and url spelling varies.
@@ -38,9 +42,11 @@ export function createRelayDebugger(
     )
 
   const evictForeignFrames = async (tabId: number) => {
-    const result: unknown = await chrome.tabs
-      .sendMessage(tabId, { action: "evict-extension-frames" })
-      .catch(() => undefined)
+    // A tab the page-status script isn't in yet gets it injected first.
+    const result: unknown = await withTimeout(
+      PageScripts.send(tabId, { action: "evict-extension-frames" }).catch(() => undefined),
+      EVICT_TIMEOUT,
+    )
     const removed = isJsonObject(result) && typeof result.removed === "number" ? result.removed : 0
     if (removed) deps.log.add("evict", { tabId, removed })
   }

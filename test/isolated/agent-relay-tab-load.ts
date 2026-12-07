@@ -355,6 +355,42 @@ test("a foreign-frame failure still asks the page to evict frames and retries", 
   }
 })
 
+test("eviction injects the page script into a tab without it, and never waits on a wedged page", async () => {
+  const tabsApi = stub.chrome.tabs as unknown as { sendMessage: (id: number, message: unknown) => Promise<unknown> }
+  const scripting = (stub.chrome as unknown as { scripting: { executeScript: (injection: unknown) => Promise<unknown> } }).scripting
+  const realTabsSend = tabsApi.sendMessage
+  const realExecute = scripting.executeScript
+  let injected = 0
+  let hang = false
+  tabsApi.sendMessage = async () => {
+    if (hang) return new Promise<never>(() => {})
+    if (!injected) throw new Error("Could not establish connection. Receiving end does not exist.")
+    return { removed: 1 }
+  }
+  scripting.executeScript = async () => {
+    injected++
+    return []
+  }
+  const { createRelayDebugger } = await import("../../src/background/agent-relay/debugger")
+  const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
+  const log = createAgentRelayLog()
+  const debuggerOps = createRelayDebugger({ log, relayTabs: new Set<number>(), pageStatuses: new Map(), notify: () => {}, forget: () => {}, send: () => {} })
+  const tab = await stub.chrome.tabs.create({ url: "https://example.com/uninjected" })
+  try {
+    await debuggerOps.evictForeignFrames(tab.id!)
+    expect(injected).toBe(1)
+    expect((await log.entries()).filter((entry) => entry.event === "evict").map((entry) => entry.removed)).toEqual([1])
+
+    hang = true
+    const started = performance.now()
+    await debuggerOps.evictForeignFrames(tab.id!)
+    expect(performance.now() - started).toBeLessThan(2_500)
+  } finally {
+    tabsApi.sendMessage = realTabsSend
+    scripting.executeScript = realExecute
+  }
+})
+
 test("recover and sendCommand leave password-manager UI alone while the tab is waiting on a handoff (#485)", async () => {
   const debuggerApi = (stub.chrome as unknown as {
     debugger: {

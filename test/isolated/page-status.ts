@@ -46,14 +46,35 @@ class Node extends FakeEventTarget {
   }
 }
 
+/**
+ * Inline style with Chromium's `all` shorthand split: once longhands are set after `all: initial !important`, every
+ * other longhand reads "initial" with no priority, and only `all` keeps "important".
+ */
+class Style {
+  private readonly values = new Map<string, { value: string; priority: string }>()
+  setProperty(name: string, value: string, priority = "") {
+    this.values.set(name, { value, priority })
+  }
+  getPropertyValue(name: string) {
+    return this.values.get(name)?.value ?? (this.values.has("all") ? this.values.get("all")!.value : "")
+  }
+  getPropertyPriority(name: string) {
+    return this.values.get(name)?.priority ?? ""
+  }
+}
+
 class Element extends Node {
   private readonly attributes = new Map<string, string>()
   readonly dataset: Record<string, string> = {}
+  readonly style = new Style()
   textContent = ""
   title = ""
   disabled = false
   id = ""
+  className = ""
   shadowRoot: ShadowRoot | null = null
+  /** A closed shadow root: only chrome.dom.openOrClosedShadowRoot reaches it. */
+  closedShadow: ShadowRoot | null = null
   popoverOpen = false
   /** Open as a modal dialog (:modal). */
   modal = false
@@ -63,6 +84,9 @@ class Element extends Node {
   hidden = 0
   constructor(readonly tagName: string) {
     super()
+  }
+  get childNodes() {
+    return this.children
   }
   getAttribute(name: string) {
     return this.attributes.get(name) ?? null
@@ -102,6 +126,7 @@ class Element extends Node {
   attachShadow({ mode }: { mode: string }) {
     const shadow = new ShadowRoot(mode)
     this.shadowRoot = mode === "open" ? shadow : null
+    if (mode === "closed") this.closedShadow = shadow
     shadows.push(shadow)
     return shadow
   }
@@ -170,6 +195,9 @@ const document = new Document()
 Object.assign(globalThis, { document, Element, HTMLElement, HTMLDialogElement, ShadowRoot, Document, MutationObserver, location: new URL("https://bank.example/login") })
 
 const stub = installChrome()
+// Content scripts can open closed shadow roots; a test can take it away to see the fallbacks.
+const dom = { openOrClosedShadowRoot: (element: Element) => element.shadowRoot ?? element.closedShadow }
+;(stub.chrome as { dom?: unknown }).dom = dom
 const sent: Array<Record<string, unknown>> = []
 let failSend = false
 ;(stub.chrome.runtime as { sendMessage: unknown }).sendMessage = async (message: Record<string, unknown>) => {
@@ -407,6 +435,68 @@ describe("foreign frames", () => {
       expect(document.documentElement.contains(own)).toBe(true)
     } finally {
       for (const element of [iframe, bitwarden, onepassword, embed, own]) element.remove()
+    }
+  })
+
+  /** A custom element holding `children` in a closed shadow root, as password managers and some sites build. */
+  function closedHost(tag: string, children: HTMLElement[], attributes: Record<string, string> = {}) {
+    const element = decoy(tag, attributes)
+    const shadow = element.attachShadow({ mode: "closed" })
+    for (const child of children) shadow.append(child)
+    return element
+  }
+  function frame(src: string) {
+    const element = new HTMLElement("IFRAME")
+    element.setAttribute("src", src)
+    return element
+  }
+
+  test("an autofill menu's frame in a closed shadow root goes with its overlay host", () => {
+    const menu = closedHost("X-FILL-MENU-7F3A", [frame("chrome-extension://ddd/menu.html")], { popover: "manual" })
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(document.documentElement.contains(menu)).toBe(false)
+    } finally {
+      menu.remove()
+    }
+  })
+
+  test("Bitwarden's inline menu matches Chromium's split of all: initial !important when its root can't be opened", () => {
+    const menu = closedHost("RANDOM-TAG-QWZX", [frame("chrome-extension://eee/menu.html")], { popover: "manual" })
+    menu.style.setProperty("all", "initial", "important")
+    menu.style.setProperty("position", "fixed", "important")
+    menu.style.setProperty("display", "block", "important")
+    menu.style.setProperty("z-index", "2147483647", "important")
+    ;(stub.chrome as { dom?: unknown }).dom = undefined
+    try {
+      expect(menu.style.getPropertyPriority("color")).toBe("")
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(document.documentElement.contains(menu)).toBe(false)
+    } finally {
+      ;(stub.chrome as { dom?: unknown }).dom = dom
+      menu.remove()
+    }
+  })
+
+  test("a site's closed shadow roots, its own frames and browse's card stay", () => {
+    waitFor()
+    const field = new HTMLElement("INPUT")
+    const extension = frame("chrome-extension://fff/fill.html")
+    const component = closedHost("SITE-LOGIN-FORM", [field, new HTMLElement("BUTTON"), extension])
+    const checkout = frame("https://js.payments.example/checkout.html")
+    const widget = closedHost("SITE-CHALLENGE", [frame("https://challenges.example/widget.html")])
+    const card = host()!
+    const outline = edge()!
+    document.documentElement.append(checkout)
+    try {
+      // The foreign frame inside the site's form goes; the form, its field and the site's own frames don't.
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 1 })
+      expect(component.closedShadow!.contains(extension)).toBe(false)
+      expect(component.closedShadow!.contains(field)).toBe(true)
+      for (const element of [component, checkout, widget, card, outline]) expect(document.documentElement.contains(element)).toBe(true)
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 0 })
+    } finally {
+      for (const element of [component, checkout, widget]) element.remove()
     }
   })
 })
