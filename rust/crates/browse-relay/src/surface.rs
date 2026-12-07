@@ -1,6 +1,8 @@
 //! What an MCP client sees, decided here so the MCP proxy only forwards the client's name (CLIENT_HEADER): OpenCode
 //! composes plain tools in its own code mode; other clients get `execute` plus `status` and `tabs`.
-//! OPENCODE_BROWSER_TOOLS=plain|execute|all overrides it. A caller that names no client (the CLI) gets every tool.
+//! A client can ask for a surface itself (`browse mcp --tools`, sent as TOOLS_HEADER), and
+//! OPENCODE_BROWSER_TOOLS=plain|execute|all on the relay overrides both. A caller that names no client (the CLI) gets
+//! every tool.
 
 use browse_core::ToolSpec;
 
@@ -17,25 +19,37 @@ pub enum Surface {
     All,
 }
 
-/// The surface for a client by its `clientInfo.name`, honoring OPENCODE_BROWSER_TOOLS.
-pub fn for_client(client: &str) -> Surface {
-    choose(std::env::var("OPENCODE_BROWSER_TOOLS").ok().as_deref(), client)
+impl Surface {
+    /// `plain`, `execute` or `all` (any case); None for anything else.
+    pub fn parse(name: &str) -> Option<Surface> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "plain" => Some(Surface::Plain),
+            "execute" => Some(Surface::Execute),
+            "all" => Some(Surface::All),
+            _ => None,
+        }
+    }
 }
 
-fn choose(choice: Option<&str>, client: &str) -> Surface {
-    match choice.map(str::to_ascii_lowercase).as_deref() {
-        Some("plain") => return Surface::Plain,
-        Some("execute") => return Surface::Execute,
-        Some("all") => return Surface::All,
-        _ => {}
+/// The surface for a client by its `clientInfo.name` and the surface it asked for (`requested`, from
+/// `browse mcp --tools`), honoring OPENCODE_BROWSER_TOOLS.
+pub fn for_client(client: &str, requested: Option<&str>) -> Surface {
+    choose(std::env::var("OPENCODE_BROWSER_TOOLS").ok().as_deref(), requested, client)
+}
+
+/// OPENCODE_BROWSER_TOOLS first, then what the client asked for, then its name. A value that isn't a surface counts as
+/// unset.
+fn choose(global: Option<&str>, requested: Option<&str>, client: &str) -> Surface {
+    if let Some(surface) = global.and_then(Surface::parse).or_else(|| requested.and_then(Surface::parse)) {
+        return surface;
     }
     // OpenCode sends clientInfo { name: "opencode" }.
     if client.to_ascii_lowercase().contains("opencode") { Surface::Plain } else { Surface::Execute }
 }
 
 /// The tools a client sees; `client` None (the CLI, a health check) sees them all.
-pub fn tools(client: Option<&str>, specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
-    match client.map(for_client).unwrap_or(Surface::All) {
+pub fn tools(client: Option<&str>, requested: Option<&str>, specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    match client.map(|client| for_client(client, requested)).unwrap_or(Surface::All) {
         Surface::All => specs,
         Surface::Plain => specs.into_iter().filter(|s| s.name != EXECUTE).collect(),
         Surface::Execute => EXECUTE_SURFACE.iter().filter_map(|name| specs.iter().find(|s| s.name == *name).cloned()).collect(),
@@ -48,8 +62,8 @@ pub fn labs(specs: Vec<ToolSpec>, on: impl Fn(&str) -> bool) -> Vec<ToolSpec> {
 }
 
 /// The MCP server instructions for a client.
-pub fn instructions(client: &str) -> &'static str {
-    match for_client(client) {
+pub fn instructions(client: &str, requested: Option<&str>) -> &'static str {
+    match for_client(client, requested) {
         Surface::Plain => INSTRUCTIONS,
         Surface::Execute | Surface::All => EXECUTE_INSTRUCTIONS,
     }
@@ -74,20 +88,32 @@ mod tests {
 
     #[test]
     fn opencode_gets_plain_tools_and_others_execute() {
-        assert_eq!(choose(None, "opencode"), Surface::Plain);
-        assert_eq!(choose(None, "OpenCode-desktop"), Surface::Plain);
-        assert_eq!(choose(None, "claude-code"), Surface::Execute);
-        assert_eq!(choose(None, ""), Surface::Execute);
-        assert_eq!(choose(Some("all"), "opencode"), Surface::All);
-        assert_eq!(choose(Some("EXECUTE"), "opencode"), Surface::Execute);
+        assert_eq!(choose(None, None, "opencode"), Surface::Plain);
+        assert_eq!(choose(None, None, "OpenCode-desktop"), Surface::Plain);
+        assert_eq!(choose(None, None, "claude-code"), Surface::Execute);
+        assert_eq!(choose(None, None, ""), Surface::Execute);
+        assert_eq!(choose(Some("all"), None, "opencode"), Surface::All);
+        assert_eq!(choose(Some("EXECUTE"), None, "opencode"), Surface::Execute);
         let all = || ["status", "tabs", "navigate", "click", "execute", "settings"].map(spec).to_vec();
         let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
         if std::env::var_os("OPENCODE_BROWSER_TOOLS").is_none() {
-            assert_eq!(names(tools(Some("opencode"), all())), ["status", "tabs", "navigate", "click", "settings"]);
-            assert_eq!(names(tools(Some("claude-code"), all())), ["execute", "status", "tabs"]);
-            assert!(instructions("opencode").contains("navigate"));
-            assert!(instructions("cursor").contains("execute"));
+            assert_eq!(names(tools(Some("opencode"), None, all())), ["status", "tabs", "navigate", "click", "settings"]);
+            assert_eq!(names(tools(Some("claude-code"), None, all())), ["execute", "status", "tabs"]);
+            assert_eq!(names(tools(Some("codex"), Some("plain"), all())), ["status", "tabs", "navigate", "click", "settings"]);
+            assert!(instructions("opencode", None).contains("navigate"));
+            assert!(instructions("cursor", None).contains("execute"));
+            assert!(instructions("cursor", Some("plain")).contains("navigate"));
         }
-        assert_eq!(names(tools(None, all())).len(), 6, "the CLI sees every tool");
+        assert_eq!(names(tools(None, None, all())).len(), 6, "the CLI sees every tool");
+    }
+
+    #[test]
+    fn a_client_can_ask_for_its_surface_and_the_relay_setting_wins() {
+        assert_eq!(choose(None, Some("plain"), "codex"), Surface::Plain);
+        assert_eq!(choose(None, Some("Execute"), "opencode"), Surface::Execute);
+        assert_eq!(choose(None, Some("all"), "codex"), Surface::All);
+        assert_eq!(choose(Some("execute"), Some("plain"), "codex"), Surface::Execute, "OPENCODE_BROWSER_TOOLS wins");
+        assert_eq!(choose(None, Some("bogus"), "opencode"), Surface::Plain, "an unknown value falls back to the name");
+        assert_eq!(choose(Some("bogus"), Some("plain"), "claude-code"), Surface::Plain);
     }
 }

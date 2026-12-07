@@ -64,13 +64,17 @@ fn mcp_servers(file: &Path) -> anyhow::Result<(String, serde_json::Map<String, V
     Ok((text, servers))
 }
 
-/// A browse server an install wrote: `[<browse executable>, "mcp"]` (or an older `[node, <entry>, "mcp"]`).
+/// A browse server an install wrote: `[<browse executable>, "mcp"]` (or an older `[node, <entry>, "mcp"]`), maybe
+/// with `mcp`'s flags after it (`--tools plain`).
 fn owned(server: &Value, entry: &Path) -> bool {
     let Some(command) = server.get("command").and_then(Value::as_array) else { return false };
-    if !(2..=3).contains(&command.len()) || command.last().and_then(Value::as_str) != Some("mcp") {
+    let line: Vec<String> = command.iter().map(|part| part.as_str().unwrap_or_default().to_owned()).collect();
+    let Some(flags) = crate::agents::mcp_flags(&line) else { return false };
+    let program = &line[..line.len() - flags.len() - 1];
+    if !(1..=2).contains(&program.len()) {
         return false;
     }
-    let target = command[command.len() - 2].as_str().unwrap_or_default();
+    let target = program[program.len() - 1].as_str();
     let name = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or_default();
     Path::new(target) == entry || ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs"].contains(&name)
 }
@@ -126,7 +130,9 @@ pub fn configure_opencode(file: &Path, entry: &Path, port: Option<u16>) -> anyho
     let mut server = existing.cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     let environment = server.get("environment").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     server["type"] = json!("local");
-    server["command"] = json!([entry.to_string_lossy(), "mcp"]);
+    // The flags the user gave `mcp` (`--tools plain`) stay.
+    let flags = existing.map(crate::agents::command_line).and_then(|line| crate::agents::mcp_flags(&line).map(<[String]>::to_vec)).unwrap_or_default();
+    server["command"] = json!([entry.to_string_lossy().into_owned(), "mcp".to_owned()].into_iter().chain(flags).collect::<Vec<_>>());
     server["cwd"] = json!(mcp_cwd());
     server["pool"] = json!(true);
     server["environment"] = environment;
@@ -656,6 +662,19 @@ mod tests {
         assert!(cwd != "~" && Path::new(cwd).is_absolute(), "cwd should be an absolute path: {cwd}");
         assert_eq!(server["pool"], true);
         assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::UpToDate));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_opencode_entry_keeps_its_mcp_flags() {
+        let dir = scratch("mcp-flags");
+        let file = dir.join("opencode.json");
+        std::fs::write(&file, r#"{"mcp":{"servers":{"browse":{"type":"local","command":["/old/browse","mcp","--tools","execute"]}}}}"#).unwrap();
+        assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::Updated));
+        let config = jsonc::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(config["mcp"]["servers"]["browse"]["command"], json!(["/usr/bin/browse", "mcp", "--tools", "execute"]));
+        assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::UpToDate));
+        assert!(remove_opencode(&file).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
