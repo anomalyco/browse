@@ -280,14 +280,16 @@ impl Tool for ScreenshotTool {
                 }
                 let path = arg_str(&args, "path")?.map(|raw| files::output_path(&ctx.file_roots, raw, "screenshot path")).transpose()?;
                 let (_tab, driver, region) = resolve(&ctx, &args, region).await?;
-                let mut found = None;
-                if with_labels {
-                    let max = arg_int(&args, "maxLabels", 1, 300)?.unwrap_or(80) as u32;
-                    let value = page::evaluate(driver.as_ref(), &labels::script(max)).await?;
-                    found = Some(serde_json::from_value::<labels::Found>(value)?.labels);
-                }
+                let max_labels = if with_labels { Some(arg_int(&args, "maxLabels", 1, 300)?.unwrap_or(80) as u32) } else { None };
                 let max_side = if path.is_some() { MAX_SAVED_SIDE } else { MAX_INLINE_SIDE };
-                let mut shot = capture(driver.as_ref(), &region, format, quality, css_scale, max_side).await?;
+                // The label query only reads the page, so it runs alongside the capture instead of before it.
+                let find_labels = async {
+                    let Some(max) = max_labels else { return anyhow::Ok(None) };
+                    let value = page::evaluate(driver.as_ref(), &labels::script(max)).await?;
+                    Ok(Some(serde_json::from_value::<labels::Found>(value)?.labels))
+                };
+                let (found, mut shot) =
+                    tokio::try_join!(find_labels, capture(driver.as_ref(), &region, format, quality, css_scale, max_side))?;
                 if let Some(found) = &found {
                     let mut image = decode_png(&shot.bytes)?;
                     labels::draw(&mut image, found, shot.scale);
@@ -550,6 +552,8 @@ mod tests {
         let shot = shoot(&cdp, Region::Clip(700.4, 550.0, 100.0, 50.0), true, MAX_SAVED_SIDE).await;
         assert_eq!(((shot.width, shot.height), origin(&shot)), ((100, 50), (700, 550)));
         assert_no_clips(&cdp);
+        let (params, _) = cdp.calls("Page.captureScreenshot").pop().unwrap();
+        assert_eq!((params["optimizeForSpeed"].clone(), params.get("quality")), (json!(true), None), "{params}");
     }
 
     #[tokio::test]
@@ -570,6 +574,7 @@ mod tests {
             assert_eq!(shot.bytes, bytes);
             let (params, _) = cdp.calls("Page.captureScreenshot").pop().unwrap();
             assert_eq!((params["format"].clone(), params["quality"].clone()), (json!(format.name()), json!(60)), "{params}");
+            assert_eq!(params.get("optimizeForSpeed"), None, "{params}");
         }
         assert_eq!(cdp.calls("Page.captureScreenshot").len(), 2);
         assert_no_clips(&cdp);
