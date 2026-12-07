@@ -29,3 +29,32 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Workspace crates stay small at "z"; these hot dependencies (PNG encode/decode, deflate, checksums, JSON, base64,
+# QuickJS) run at full speed. Measured: labels screenshot 29.4 → 16.8 ms relay CPU for +8% binary size.
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.base64]
+opt-level = 3
+
+[profile.release.package.rquickjs-sys]
+opt-level = 3

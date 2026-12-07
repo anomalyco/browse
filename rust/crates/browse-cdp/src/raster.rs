@@ -145,7 +145,10 @@ impl CdpTabDriver {
         if let Some((x, y, width, height, scale)) = clip {
             params["clip"] = json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
         }
-        if format != ImageFormat::Png {
+        if format == ImageFormat::Png {
+            // Chrome trades PNG size for encode time; only Chrome's PNG encoder reads this flag.
+            params["optimizeForSpeed"] = json!(true);
+        } else {
             params["quality"] = json!(quality.unwrap_or(80));
         }
         // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny JPEG
@@ -153,10 +156,11 @@ impl CdpTabDriver {
         let mut nudge = params.clone();
         nudge["format"] = json!("jpeg");
         nudge["quality"] = json!(1);
-        if nudge.get("clip").is_some()
-            && let Some(object) = nudge.as_object_mut()
-        {
-            object.remove("captureBeyondViewport");
+        if let Some(object) = nudge.as_object_mut() {
+            object.remove("optimizeForSpeed");
+            if object.contains_key("clip") {
+                object.remove("captureBeyondViewport");
+            }
         }
         let cdp = self.shared.cdp.clone();
         // The nudge sends live in a JoinSet: dropping this future (as the select below does when the capture
