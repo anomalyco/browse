@@ -16,6 +16,8 @@ export const extensionCapabilityTabWindows = "tab-windows"
 export const extensionCapabilityKeepOpen = "keep-open"
 /** The extension answers `tabs.pages`: the url and title of tabs whose debugger is detached. */
 export const extensionCapabilityTabPages = "tab-pages"
+/** The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed. */
+export const extensionCapabilityNetQuiet = "net-quiet"
 
 export const unpackedExtensionId = "afeafocngkodbmaipcngoamamfmekgfo"
 export const unpackedReloadAdvice = "Reload browse on your browser's extensions page (↻)."
@@ -65,6 +67,7 @@ const commandMethods = [
   "tabs.keepOpen",
   "tabs.windows",
   "tabs.pages",
+  "net.quiet",
   "tabs.group",
   "tabs.ungroup",
   "action.setAttached",

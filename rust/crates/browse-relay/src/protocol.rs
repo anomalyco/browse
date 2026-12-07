@@ -22,6 +22,8 @@ pub const CAPABILITY_TAB_WINDOWS: &str = "tab-windows";
 pub const CAPABILITY_KEEP_OPEN: &str = "keep-open";
 /// The extension answers `tabs.pages`: the url and title of tabs whose debugger is detached.
 pub const CAPABILITY_TAB_PAGES: &str = "tab-pages";
+/// The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed.
+pub const CAPABILITY_NET_QUIET: &str = "net-quiet";
 pub const PAIRING_SCHEME: &str = "opencode-browser-pairing-v3";
 
 /// The extension version that started handling keep-open without announcing it: 0.1.2 through 0.1.5 handle

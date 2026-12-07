@@ -329,8 +329,9 @@ the relay over a WebSocket and runs its commands in your browser through `chrome
   "started debugging" bar while the debugger is attached.
 
 Permissions: `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `scripting` (to add the handoff card only to tabs
-agents use), `webNavigation` (to keep popups agents open with their other tabs), `notifications` (to tell you an agent
-needs you while it records a tab), and access to all sites so agents can work wherever you ask. Nothing leaves your
+agents use), `webNavigation` (to keep popups agents open with their other tabs), `webRequest` (observe only: to see
+when a page an agent just opened has finished loading), `notifications` (to tell you an agent needs you while it
+records a tab), and access to all sites so agents can work wherever you ask. Nothing leaves your
 computer except what your agent sends to its model provider; see the [privacy policy](store/privacy-policy.md).
 
 ## Security

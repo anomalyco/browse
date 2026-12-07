@@ -8,6 +8,7 @@ import {
 import { MUTE_TABS_KEY, muteTabs, type RelayOverrides } from "../../shared/protocol"
 import type { RelayContext } from "./context"
 import { AgentGroups } from "./groups"
+import type { NetQuiet } from "./net-quiet"
 import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
 import { HandoffNotice } from "../handoff-notice"
@@ -82,6 +83,8 @@ async function pagesOf(tabIds: readonly number[]): Promise<Record<string, { url:
   return pages
 }
 const TAB_PAGE_MS = 1_500
+/** The longest a `net.quiet` may wait, well inside the relay's command timeout. */
+const NET_QUIET_MAX_MS = 10_000
 
 export function createRelayCommands(
   ctx: RelayContext,
@@ -91,6 +94,7 @@ export function createRelayCommands(
     readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
     readonly consumeCanceledUngroup: (tabId: number) => boolean
+    readonly netQuiet: NetQuiet
   },
 ) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
@@ -238,6 +242,13 @@ export function createRelayCommands(
               : [],
           ),
         }
+      case "net.quiet":
+        // Whether a young document's network went quiet; `{armed: false}` when the tab isn't being watched.
+        return ops.netQuiet.query(
+          number(params, "tabId"),
+          typeof params?.quietMs === "number" ? params.quietMs : 0,
+          typeof params?.maxMs === "number" ? Math.min(params.maxMs, NET_QUIET_MAX_MS) : 0,
+        )
       case "tabs.remove":
         await TabCleanup.closeAgentTab(number(params, "tabId"))
         return {}
@@ -382,7 +393,9 @@ export function createRelayCommands(
       ctx.cdp.count++
       if (failed) ctx.cdp.errors++
     }
-    if ((command.method !== "ping" && cdpMethod === undefined) || failed || ms >= SLOW_CDP)
+    // A `net.quiet` waits by design and comes with every settle: only a failure is worth a line.
+    const routine = command.method === "ping" || command.method === "net.quiet"
+    if ((!routine && cdpMethod === undefined) || failed || (ms >= SLOW_CDP && command.method !== "net.quiet"))
       ctx.log.add("command", {
         method: command.method,
         cdp: typeof cdpMethod === "string" ? cdpMethod : undefined,
