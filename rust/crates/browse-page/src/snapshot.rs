@@ -10,8 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use browse_core::LoadState;
 use crate::page::{Element, ElementOr, TabPage, is_stale, v};
+use crate::settle;
 use crate::state::{AriaRefs, Baseline, PageTab, RefTarget};
 use crate::target;
 
@@ -56,6 +56,9 @@ pub struct Capture {
     pub needs_settle: bool,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// The DOM epoch (`helpers.domQuiet`) the capture ran at.
+    #[serde(default)]
+    pub epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -593,7 +596,8 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
     })
 }
 
-async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, deadline: Instant, diff: bool) -> Result<Capture> {
+/// `settle`: this capture may take its own short wait when the page looks unfinished (the settle's first pass).
+async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, deadline: Instant, diff: bool, settle: bool) -> Result<Capture> {
     let main = page.main_frame();
     let mut attempts = 0;
     loop {
@@ -633,7 +637,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                     }
                     bail!("Page navigated while snapshot was capturing; call snapshot again");
                 }
-                if capture.needs_settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
+                if capture.needs_settle && settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
                     attempts += 1;
                     let _ = with_deadline(deadline, page.call_value(&scope.frame, "quiet", vec![v(120), v(550)], false)).await;
                     continue;
@@ -663,29 +667,6 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                 return Err(error);
             }
         }
-    }
-}
-
-/// Right after a navigation browse watched, pages often render their content from requests made after load (search
-/// results, app shells). While the network is still busy, wait briefly for it to go quiet and the DOM to settle. A
-/// document browse didn't see commit, or one older than 5 s, is captured at once; the wait is capped at about 1.4 s.
-async fn settle_recent_navigation(page: &Arc<TabPage>, deadline: Instant) {
-    let main = page.main_frame();
-    let Some(frame) = page.frame(&main) else { return };
-    let recent = frame.committed_at.map(|at| at.elapsed() < Duration::from_secs(5)).unwrap_or(false);
-    if !recent || frame.lifecycle.is_empty() || frame.lifecycle.contains(&LoadState::NetworkIdle) || page.dialog().is_some() {
-        return;
-    }
-    let left = deadline.saturating_duration_since(Instant::now());
-    let cap = (left / 2).min(Duration::from_millis(1_000));
-    let started = Instant::now();
-    page.wait_until(cap, Duration::from_millis(100), |page| {
-        page.lifecycle_has(&main, LoadState::NetworkIdle) || page.dialog().is_some()
-    })
-    .await;
-    let quiet_max = cap.saturating_sub(started.elapsed()).max(Duration::from_millis(150)).min(Duration::from_millis(400)).as_millis() as u64;
-    if page.dialog().is_none() {
-        let _ = tokio::time::timeout(Duration::from_millis(quiet_max + 200), page.call_value(&main, "quiet", vec![v(120), v(quiet_max)], false)).await;
     }
 }
 
@@ -747,10 +728,12 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         }
     }
     let main_frame = page.main_frame();
-    if !options.diff {
-        settle_recent_navigation(page, deadline).await;
-    }
-    let capture = capture_main(page, &scope, &settings, deadline, options.diff).await?;
+    let capture = if options.diff {
+        capture_main(page, &scope, &settings, deadline, true, true).await?
+    } else {
+        let probe = settle::PageProbe { page, frame: &scope.frame };
+        settle::settled(&probe, settle::legacy_env(), deadline, |first| capture_main(page, &scope, &settings, deadline, false, first)).await?
+    };
 
     let main = render_capture(&capture);
     let mut budget = Budget { frames: MAX_FRAMES, items: (max_items - main.entries.len() as i64).max(0), skipped_budget: 0, skipped_deadline: 0, skipped_items: 0 };

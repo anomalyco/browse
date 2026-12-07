@@ -461,7 +461,7 @@ async fn network_quiet_wakes_when_the_last_request_finishes() {
     let started = std::time::Instant::now();
     let waiting = {
         let tab = tab.clone();
-        tokio::spawn(async move { tab.network_quiet(Duration::from_millis(60), Duration::from_secs(3)).await })
+        tokio::spawn(async move { tab.network_quiet(Duration::from_millis(60), Duration::from_secs(3), browse_core::NetQuietDisarm::Never).await })
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!waiting.is_finished(), "a script request in flight holds the tab");
@@ -472,7 +472,7 @@ async fn network_quiet_wakes_when_the_last_request_finishes() {
     assert!(answer.since_last >= Duration::from_millis(60));
     // Woken by the finish and answered one window later, not at the 1 s stale mark.
     assert!(started.elapsed() < Duration::from_millis(700), "took {:?}", started.elapsed());
-    let now = tab.network_quiet(Duration::from_millis(60), Duration::ZERO).await.unwrap();
+    let now = tab.network_quiet(Duration::from_millis(60), Duration::ZERO, browse_core::NetQuietDisarm::Never).await.unwrap();
     assert!(now.quiet, "an already quiet tab answers at once");
 }
 
@@ -482,11 +482,11 @@ async fn network_quiet_gives_up_at_max_and_ends_when_the_tab_closes() {
     let tab = attach(&fake).await;
     fake.emit("network.beforeRequestSent", json!({ "context": "top", "request": { "request": "r1" } }));
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let answer = tab.network_quiet(Duration::from_millis(50), Duration::from_millis(80)).await.unwrap();
+    let answer = tab.network_quiet(Duration::from_millis(50), Duration::from_millis(80), browse_core::NetQuietDisarm::Never).await.unwrap();
     assert_eq!((answer.quiet, answer.inflight), (false, 1));
     let waiting = {
         let tab = tab.clone();
-        tokio::spawn(async move { tab.network_quiet(Duration::from_millis(50), Duration::from_secs(3)).await })
+        tokio::spawn(async move { tab.network_quiet(Duration::from_millis(50), Duration::from_secs(3), browse_core::NetQuietDisarm::Never).await })
     };
     tokio::time::sleep(Duration::from_millis(30)).await;
     fake.emit("browsingContext.contextDestroyed", json!({ "context": "top" }));
@@ -505,6 +505,6 @@ async fn network_quiet_passes_through_the_policy_guard_even_read_only() {
     let fake = Fake::new(|_, _| Some(Ok(json!({}))));
     let tab: Arc<dyn TabDriver> = attach(&fake).await;
     let guarded = browse_core::GuardedTabDriver::new(tab, Arc::new(ReadOnly));
-    let answer = guarded.network_quiet(Duration::ZERO, Duration::ZERO).await.unwrap();
+    let answer = guarded.network_quiet(Duration::ZERO, Duration::ZERO, browse_core::NetQuietDisarm::Never).await.unwrap();
     assert!(answer.quiet, "reading the network state is not input");
 }

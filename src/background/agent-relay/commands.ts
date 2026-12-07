@@ -270,13 +270,16 @@ export function createRelayCommands(
               : [],
           ),
         }
-      case "net.quiet":
+      case "net.quiet": {
         // Whether a young document's network went quiet; `{armed: false}` when the tab isn't being watched.
+        const disarm = params?.disarm === "always" ? "always" : params?.disarm === true || params?.disarm === "idle" ? "idle" : false
         return ops.netQuiet.query(
           number(params, "tabId"),
           typeof params?.quietMs === "number" ? params.quietMs : 0,
           typeof params?.maxMs === "number" ? Math.min(params.maxMs, NET_QUIET_MAX_MS) : 0,
+          disarm,
         )
+      }
       case "tabs.remove":
         await TabCleanup.closeAgentTab(number(params, "tabId"))
         return {}
