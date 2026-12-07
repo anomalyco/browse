@@ -19,3 +19,4 @@ browse-core = { workspace = true, features = ["testing"] }
 browse-cdp.workspace = true
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
+rquickjs = { version = "0.14", default-features = false, features = ["std"] }

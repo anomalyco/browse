@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use browse_core::LoadState;
+use crate::aria::{self, FrameTree};
 use crate::page::{Element, ElementOr, TabPage, is_stale, v};
 use crate::state::{AriaRefs, Baseline, PageTab, RefTarget};
 use crate::target;
@@ -954,20 +955,25 @@ async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         _ => (main.clone(), None),
     };
     let depth = Some(options.depth);
-    let mut frames = AriaFrames { budget: MAX_FRAMES, ..Default::default() };
-    let json = match aria_frame(page, &frame, root, depth, deadline, &mut frames, 1).await {
-        Ok(json) => json,
+    let mut frames = AriaFrames { budget: MAX_FRAMES, relay: aria::relay_render(), ..Default::default() };
+    let tree = match aria_frame(page, &frame, root, depth, deadline, &mut frames, 1).await {
+        Ok(tree) => tree,
         Err(error) if error.to_string() == "timed out" => bail!(
             "Aria snapshot timed out after {} ms: the page did not finish building its accessibility tree in time. Narrow it with within or depth, use the compact snapshot (leave mode unset), or pass a longer timeout.",
             options.timeout_ms
         ),
         Err(error) => return Err(error),
     };
-    let render_deadline = deadline.max(Instant::now() + Duration::from_secs(5));
-    let yaml = with_deadline(render_deadline, page.call_value(&frame, "renderAria", vec![v(&json)], true))
-        .await
-        .map_err(|e| if e.to_string() == "timed out" { anyhow!("Aria snapshot timed out while rendering; narrow it with within or depth") } else { e })?;
-    let yaml = yaml.as_str().unwrap_or_default().to_string();
+    let yaml = match tree {
+        FrameTree::Yaml { yaml, .. } => yaml,
+        FrameTree::Json(json) => {
+            let render_deadline = deadline.max(Instant::now() + Duration::from_secs(5));
+            let yaml = with_deadline(render_deadline, page.call_value(&frame, "renderAria", vec![v(&json)], true))
+                .await
+                .map_err(|e| if e.to_string() == "timed out" { anyhow!("Aria snapshot timed out while rendering; narrow it with within or depth") } else { e })?;
+            yaml.as_str().unwrap_or_default().to_string()
+        }
+    };
     let mut rewritten = rewrite_aria_refs(&label_iframes(&yaml, &frames.labels));
     if frames.skipped_limit > 0 {
         rewritten.push('\n');
@@ -1007,6 +1013,8 @@ struct AriaFrames {
     budget: usize,
     skipped_limit: usize,
     skipped_deadline: usize,
+    /// BROWSE_ARIA_RENDER=relay: frames send their JSON trees and the page renders them merged.
+    relay: bool,
     /// Playwright iframe refs to their label and, when the content is missing, why.
     labels: HashMap<String, (String, String, Option<String>)>,
 }
@@ -1019,15 +1027,14 @@ fn aria_frame<'a>(
     deadline: Instant,
     frames: &'a mut AriaFrames,
     level: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FrameTree>> + Send + 'a>> {
     Box::pin(async move {
-        let args = vec![root.map(crate::page::Arg::Element).unwrap_or(crate::page::Arg::Value(Value::Null)), v(json!({ "depth": depth }))];
+        let args = vec![root.map(crate::page::Arg::Element).unwrap_or(crate::page::Arg::Value(Value::Null)), v(json!({ "depth": depth })), v(frames.relay)];
         let snapshot = with_deadline(deadline, page.call_value(frame, "ariaSnapshot", args, true)).await?;
-        let mut json = snapshot["json"].clone();
         let depths = snapshot["iframeDepths"].as_object().cloned().unwrap_or_default();
         let iframe_refs: Vec<String> = snapshot["iframeRefs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let shown: Vec<&String> = iframe_refs.iter().filter(|r| depths.contains_key(*r)).collect();
-        let mut children: HashMap<String, Value> = HashMap::new();
+        let mut children: HashMap<String, FrameTree> = HashMap::new();
         for (index, reference) in shown.iter().enumerate() {
             let reference = (*reference).clone();
             // The iframe element and its label; cheap, so it gets a short floor past the deadline.
@@ -1087,14 +1094,13 @@ fn aria_frame<'a>(
                 Err(error) => note(frames, Some(format!("content not captured ({})", frame_failure_note(&error.to_string())))),
             }
         }
-        merge_iframes(&mut json, &children);
-        Ok(json)
+        Ok(FrameTree::merge(snapshot, children))
     })
 }
 
 /// Gives Playwright's anonymous `- iframe [ref=e5]` lines their label (`- iframe "Checkout" [src=pay.example]`)
 /// and a note under frames whose content is missing.
-fn label_iframes(yaml: &str, labels: &HashMap<String, (String, String, Option<String>)>) -> String {
+pub(crate) fn label_iframes(yaml: &str, labels: &HashMap<String, (String, String, Option<String>)>) -> String {
     static PATTERN: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
     let pattern = PATTERN.get_or_init(|| regex_lite::Regex::new(r#"^(\s*)- iframe(?: "(?:[^"\\]|\\.)*")?((?: \[[^\]]*\])*) \[ref=((?:f\d+)?e\d+)\](:?)$"#).unwrap());
     let mut out = Vec::new();
@@ -1116,26 +1122,6 @@ fn label_iframes(yaml: &str, labels: &HashMap<String, (String, String, Option<St
         }
     }
     out.join("\n")
-}
-
-fn merge_iframes(node: &mut Value, children: &HashMap<String, Value>) {
-    match node {
-        Value::Array(items) => items.iter_mut().for_each(|item| merge_iframes(item, children)),
-        Value::Object(object) => {
-            if object.get("role").and_then(Value::as_str) == Some("iframe") {
-                if let Some(reference) = object.get("ref").and_then(Value::as_str)
-                    && let Some(child) = children.get(reference)
-                        && child.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-                            object.insert("children".into(), child.clone());
-                        }
-                return;
-            }
-            if let Some(items) = object.get_mut("children") {
-                merge_iframes(items, children);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn aria_ref_ids(yaml: &str) -> std::collections::HashSet<String> {

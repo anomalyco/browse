@@ -7,6 +7,7 @@
 
 mod actions;
 mod aftermath;
+mod aria;
 pub mod challenge;
 mod emulate;
 mod eval;

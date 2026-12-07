@@ -207,6 +207,7 @@ dependencies = [
  "browse-core",
  "futures-util",
  "regex-lite",
+ "rquickjs",
  "serde",
  "serde_json",
  "tokio",

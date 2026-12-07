@@ -6,7 +6,7 @@ const HELPERS: &str = include_str!("../js/helpers.js");
 const NAMING: &str = include_str!("../js/naming.js");
 const CAPTURE: &str = include_str!("../js/capture.js");
 /// Playwright's InjectedScript (Apache-2.0), vendored from patchright-core by js/generate.sh.
-const INJECTED: &str = include_str!("../js/injected-script.js");
+pub(crate) const INJECTED: &str = include_str!("../js/injected-script.js");
 
 /// The helpers object for one world (js/helpers.js with the snapshot naming and capture sources filled in).
 pub fn helpers() -> &'static str {
@@ -31,7 +31,8 @@ pub fn install_injected(frame_seq: u32) -> String {
         "customEngines": [],
     });
     format!(
-        "function () {{\nif (this.inj) return true;\nconst module = {{}};\n{INJECTED}\nconst __BrowseInjected = module.exports.InjectedScript();\n__BrowseInjected.prototype._setupGlobalListenersRemovalDetection = function () {{}};\n__BrowseInjected.prototype._setupHitTargetInterceptors = function () {{}};\nthis.inj = new __BrowseInjected(globalThis, {options});\nthis.inj.__renderYaml = renderAriaSnapshotAsYaml;\nreturn true;\n}}"
+        "function () {{\nif (this.inj) return true;\nconst module = {{}};\n{INJECTED}\nconst __BrowseInjected = module.exports.InjectedScript();\n__BrowseInjected.prototype._setupGlobalListenersRemovalDetection = function () {{}};\n__BrowseInjected.prototype._setupHitTargetInterceptors = function () {{}};\nthis.inj = new __BrowseInjected(globalThis, {options});\nthis.inj.__renderYaml = renderAriaSnapshotAsYaml;\nthis.inj.__renderFrame = ({render_frame});\nreturn true;\n}}",
+        render_frame = crate::aria::RENDER_FRAME
     )
 }
 

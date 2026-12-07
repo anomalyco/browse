@@ -267,13 +267,17 @@
     },
 
     // Aria snapshot (Playwright's AI mode) with editable values redacted, as cli/src/snapshot/aria-snapshot.ts does.
-    ariaSnapshot(element, options) {
+    // Renders this frame's YAML here; `relay` returns the JSON tree instead (BROWSE_ARIA_RENDER=relay).
+    ariaSnapshot(element, options, relay) {
       const restore = this.redact()
+      let snapshot
       try {
-        return this.inj.ariaSnapshotJSON(element || document.body || document.documentElement, { mode: "ai", ...options })
+        snapshot = this.inj.ariaSnapshotJSON(element || document.body || document.documentElement, { mode: "ai", ...options })
       } finally {
         restore()
       }
+      if (relay) return snapshot
+      return { ...this.inj.__renderFrame(snapshot.json), iframeRefs: snapshot.iframeRefs, iframeDepths: snapshot.iframeDepths }
     },
     renderAria(json) {
       return this.inj.__renderYaml(json)
