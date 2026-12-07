@@ -681,6 +681,8 @@
       else if (edge === "right") target.scrollTo({ left: target.scrollWidth, behavior: "instant" })
     },
 
+    // The eval tool's result handling and serializer (js/eval_result.js), so an eval call doesn't ship it each time.
+    evalResult: __EVAL_RESULT__,
     // Whether code parses as an async function body; compiling runs nothing. null when a policy blocks compiling.
     parses(body) {
       try {

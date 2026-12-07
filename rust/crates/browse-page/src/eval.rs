@@ -9,100 +9,25 @@ use browse_core::{Arg as DriverArg, CallOptions, Evaluated, FrameId, JsError, Re
 use serde_json::Value;
 
 use crate::page::{Element, TabPage, is_stale};
-
-/// Turns any value into JSON-safe data in the page: Map → object, Set → array, Date → ISO string, Error →
-/// {name, message, stack}, DOM nodes → "<tag#id.class>", circular references → "[Circular]", BigInt → "10n",
-/// symbols and functions → descriptive strings. Bounded by a node budget.
-const SERIALIZE: &str = r##"(value) => {
-  let budget = 20000
-  const stack = new Set()
-  const tag = (v) => Object.prototype.toString.call(v)
-  const describeNode = (node) => {
-    if (node.nodeType === 1) {
-      let s = String(node.localName || node.nodeName).toLowerCase()
-      if (node.id) s += "#" + node.id
-      const cls = typeof node.className === "string" ? node.className.trim().split(/\s+/).filter(Boolean).slice(0, 3) : []
-      for (const c of cls) s += "." + c
-      const text = String(node.textContent || "").replace(/\s+/g, " ").trim()
-      if (text) s += " " + JSON.stringify(text.length > 40 ? text.slice(0, 40) + "…" : text)
-      return "<" + s + ">"
-    }
-    if (node.nodeType === 3) return "#text " + JSON.stringify(String(node.textContent || "").slice(0, 80))
-    if (node.nodeType === 9) return "<#document>"
-    return "<" + node.nodeName + ">"
-  }
-  const walk = (v, depth) => {
-    if (--budget < 0) return "[…]"
-    if (v === null) return null
-    switch (typeof v) {
-      case "undefined": return undefined
-      case "string": case "boolean": return v
-      case "number": return Number.isFinite(v) ? v : String(v)
-      case "bigint": return v + "n"
-      case "symbol": return v.toString()
-      case "function": return "[Function " + (v.name || "anonymous") + "]"
-    }
-    if (stack.has(v)) return "[Circular]"
-    if (depth > 30) return "[…]"
-    const kind = tag(v)
-    if (kind === "[object Window]" || v === globalThis) return "[Window]"
-    if (typeof v.nodeType === "number" && typeof v.nodeName === "string") return describeNode(v)
-    if (v instanceof Date || kind === "[object Date]") return isNaN(v.getTime()) ? "Invalid Date" : v.toISOString()
-    if (v instanceof RegExp || kind === "[object RegExp]") return String(v)
-    stack.add(v)
-    try {
-      if (v instanceof Error || kind === "[object Error]") {
-        const out = { name: v.name, message: v.message }
-        if (v.stack) out.stack = String(v.stack).split("\n").slice(0, 6).join("\n")
-        return out
-      }
-      if (kind === "[object NodeList]" || kind === "[object HTMLCollection]" || Array.isArray(v)) {
-        return Array.from(v, (item) => { const w = walk(item, depth + 1); return w === undefined ? null : w })
-      }
-      if (v instanceof Map || kind === "[object Map]") {
-        // Keys that aren't strings or numbers would collapse when used as object keys: keep [key, value] pairs.
-        if (Array.from(v.keys()).some((key) => typeof key !== "string" && typeof key !== "number")) {
-          return Array.from(v, ([key, item]) => [walk(key, depth + 1) ?? null, walk(item, depth + 1) ?? null])
-        }
-        const out = {}
-        for (const [key, item] of v) { const w = walk(item, depth + 1); if (w !== undefined) out[String(key)] = w }
-        return out
-      }
-      if (v instanceof Set || kind === "[object Set]") return Array.from(v, (item) => { const w = walk(item, depth + 1); return w === undefined ? null : w })
-      if (ArrayBuffer.isView(v)) return Array.from(v.slice ? v.slice(0, 1000) : [], (n) => typeof n === "bigint" ? n + "n" : n)
-      if (v instanceof ArrayBuffer) return "[ArrayBuffer " + v.byteLength + " bytes]"
-      if (typeof v.toJSON === "function") {
-        try { return walk(v.toJSON(), depth + 1) } catch {}
-      }
-      const out = {}
-      for (const key of Object.keys(v)) {
-        let item
-        try { item = v[key] } catch (error) { item = "[Thrown: " + (error && error.message || error) + "]" }
-        const w = walk(item, depth + 1)
-        if (w !== undefined) out[key] = w
-      }
-      return out
-    } finally {
-      stack.delete(v)
-    }
-  }
-  return walk(value, 0)
-}"##;
+use crate::scripts;
 
 /// Lines of the wrapper before the user's code, to map exception positions back to it.
 const PREFIX_LINES: i64 = 3;
 
 /// A function declaration `async function (__element, __argJson)` running `body` (an async function body built
 /// from the user's code) inside its own function, so declarations never leak into the page's global scope. `this`
-/// is the global object, as for top-level code. It returns `{ value }`, `{ undefined: true }`, `{ function: true }`
-/// (a function result it may not call) or `{ notFunction: true }` (a ref/selector/arg was given but the code isn't a
-/// function), the value serialized by [SERIALIZE]. Without a ref/selector/arg, a function whose source is the whole
-/// `source` (the code is a function literal, like `() => document.title`) is called with no arguments; any other
-/// function (`window.close`, a page's own function) is never called.
-pub fn declaration(body: &str, callable: bool, source: &str) -> String {
+/// is the global object, as for top-level code. The result goes through js/eval_result.js, which returns `{ value }`,
+/// `{ undefined: true }`, `{ function: true }` (a function result it may not call) or `{ notFunction: true }` (a
+/// ref/selector/arg was given but the code isn't a function): `__helpers.evalResult` when `on_helpers` (browse's
+/// helpers object in the isolated world is the third argument, so the call doesn't ship it), otherwise the function
+/// inlined after the code. Without a ref/selector/arg, a function whose source is the whole `source` (the code
+/// is a function literal, like `() => document.title`) is called with no arguments; any other function
+/// (`window.close`, a page's own function) is never called.
+pub fn declaration(body: &str, callable: bool, source: &str, on_helpers: bool) -> String {
     let source = serde_json::to_string(source.trim()).unwrap_or_else(|_| "null".into());
+    let (helpers, result) = if on_helpers { (", __helpers", "__helpers.evalResult".to_string()) } else { ("", format!("({})", scripts::eval_result())) };
     format!(
-        "async function (__element, __argJson) {{\nconst __arg = __argJson === undefined ? undefined : JSON.parse(__argJson);\nlet __value = await (async function () {{ {body} }}).call(globalThis);\nif (typeof __value === \"function\") {{ if ({callable}) __value = await __value(__element, __arg); else if (Function.prototype.toString.call(__value).trim() === {source}) __value = await __value(); else return {{ function: true }} }} else if ({callable}) return {{ notFunction: true }};\nreturn __value === undefined ? {{ undefined: true }} : {{ value: ({SERIALIZE})(__value) }};\n}}"
+        "async function (__element, __argJson{helpers}) {{\nconst __arg = __argJson === undefined ? undefined : JSON.parse(__argJson);\nconst __value = await (async function () {{ {body} }}).call(globalThis);\nreturn {result}(__value, __element, __arg, {callable}, {source});\n}}"
     )
 }
 
@@ -143,8 +68,11 @@ async fn last_expression_body(page: &Arc<TabPage>, context: &Option<String>, cod
         if starts_with_keyword || matches!(head_word, "return" | "throw" | "else" | "do") {
             continue;
         }
-        if compiles(page, context, &expression_body(tail)).await != Some(true) {
-            continue;
+        match compiles(page, context, &expression_body(tail)).await {
+            Some(true) => {}
+            Some(false) => continue,
+            // A policy blocks compiling: no split can be checked.
+            None => return None,
         }
         let body = format!("\n{head}return ({tail}\n)");
         if compiles(page, context, &body).await == Some(true) {
@@ -176,6 +104,20 @@ impl Target {
         }
     }
 
+    /// The frame's helpers object when the code runs in browse's isolated world, so the call can use its
+    /// `evalResult`. None in the main world, or when the helpers can't be set up or belong to another document.
+    async fn helpers(&self, page: &Arc<TabPage>) -> Option<RemoteRef> {
+        let (world, document) = match self {
+            Target::Element { handle } => (handle.world, Some(handle.document)),
+            Target::Realm(realm) => (realm.world, None),
+        };
+        if world != World::Isolated {
+            return None;
+        }
+        let helpers = page.helpers(self.frame_id()).await.ok()?;
+        document.is_none_or(|document| document == helpers.document).then_some(helpers)
+    }
+
     fn receiver(&self) -> Receiver {
         match self {
             Target::Element { handle } => Receiver::Ref(handle.clone()),
@@ -183,7 +125,7 @@ impl Target {
         }
     }
 
-    fn args(&self, arg: Option<&Value>) -> Vec<DriverArg> {
+    fn args(&self, arg: Option<&Value>, helpers: Option<&RemoteRef>) -> Vec<DriverArg> {
         let second = match arg {
             Some(a) => DriverArg::Json(Value::String(a.to_string())),
             None => DriverArg::Undefined,
@@ -192,7 +134,9 @@ impl Target {
             Target::Element { handle } => DriverArg::Ref(handle.clone()),
             Target::Realm(_) => DriverArg::Undefined,
         };
-        vec![first, second]
+        let mut args = vec![first, second];
+        args.extend(helpers.map(|helpers| DriverArg::Ref(helpers.clone())));
+        args
     }
 }
 
@@ -209,33 +153,34 @@ pub(crate) fn call_options() -> CallOptions {
 
 pub async fn run(page: &Arc<TabPage>, target: &Target, compile: Option<String>, expression: &str, arg: Option<&Value>, callable: bool) -> Result<Outcome> {
     let expression = expression.trim().trim_end_matches(';').trim_end();
-    let known = compiles(page, &compile, &expression_body(expression)).await;
-    let mut block = known == Some(false);
-    let mut body = if block {
-        match last_expression_body(page, &compile, expression).await {
-            Some(body) => body,
-            None => statements_body(expression),
-        }
-    } else {
-        expression_body(expression)
-    };
+    // Run the code as an expression first; Chrome's parser decides, in the same call, whether it is one.
+    let mut block = false;
+    let mut body = expression_body(expression);
     let element = matches!(target, Target::Element { .. });
+    let helpers = target.helpers(page).await;
     let receiver = target.receiver();
-    let args = target.args(arg);
+    let args = target.args(arg, helpers.as_ref());
     loop {
-        let outcome = page
-            .call_driver(
-                &receiver,
-                &declaration(&body, callable, expression),
-                &args,
-                call_options(),
-            )
-            .await?;
+        let outcome = match page.call_driver(&receiver, &declaration(&body, callable, expression, helpers.is_some()), &args, call_options()).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(helpers) = &helpers
+                    && is_stale(&error)
+                {
+                    page.forget_world(target.frame_id(), helpers.document);
+                }
+                return Err(error);
+            }
+        };
         let value = match outcome {
             Err(details) => {
-                if known.is_none() && details.is_compile_syntax_error && !block {
+                // The expression form didn't compile, so nothing ran: run the code as statements.
+                if details.is_compile_syntax_error && !block {
                     block = true;
-                    body = statements_body(expression);
+                    body = match last_expression_body(page, &compile, expression).await {
+                        Some(body) => body,
+                        None => statements_body(expression),
+                    };
                     continue;
                 }
                 if element && details.name.as_deref() == Some("ReferenceError") {

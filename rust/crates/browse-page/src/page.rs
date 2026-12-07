@@ -372,7 +372,7 @@ impl TabPage {
 
     // Isolated worlds and helpers.
 
-    async fn helpers(&self, frame: &str) -> Result<RemoteRef> {
+    pub(crate) async fn helpers(&self, frame: &str) -> Result<RemoteRef> {
         if let Some(cached) = self.cached_helpers(frame) {
             return Ok(cached);
         }

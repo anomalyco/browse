@@ -64,6 +64,8 @@ pub(crate) struct DriverState {
     pub(crate) ready_sessions: HashSet<String>,
     /// Cached isolated world CDP `executionContextId` per `(frame_id, document_id)`.
     pub(crate) isolated_worlds: HashMap<(FrameId, DocumentId), i64>,
+    /// Cached main-world `document` object id per `(frame_id, document_id)`, the receiver of main-world calls.
+    pub(crate) main_documents: HashMap<(FrameId, DocumentId), String>,
     /// Active CDP session scope that opened the current JS dialog.
     pub(crate) dialog_scope: Option<String>,
     /// Pressed mouse buttons bitmask for CDP `Input.dispatchMouseEvent`.
@@ -265,6 +267,7 @@ impl Shared {
         }
         st.frames.remove(id);
         st.isolated_worlds.retain(|(f, _), _| f != id);
+        st.main_documents.retain(|(f, _), _| f != id);
     }
 
     fn handle_cdp_event(self: &Arc<Self>, event: CdpEvent) {
@@ -340,6 +343,7 @@ impl Shared {
                     }
                     let document = entry.frame.document;
                     st.isolated_worlds.retain(|(f, _), _| f != &id);
+                    st.main_documents.retain(|(f, _), _| f != &id);
                     let children: Vec<FrameId> = st
                         .frames
                         .values()
@@ -426,6 +430,7 @@ impl Shared {
                     };
                     if changed {
                         st.isolated_worlds.retain(|(f, _), _| f != &id);
+                        st.main_documents.retain(|(f, _), _| f != &id);
                     }
                     doc
                 };
@@ -541,6 +546,7 @@ impl Shared {
                         for id in &ids {
                             st.frames.remove(id);
                             st.isolated_worlds.retain(|(f, _), _| f != id);
+                            st.main_documents.retain(|(f, _), _| f != id);
                         }
                         ids
                     } else {

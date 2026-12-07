@@ -69,7 +69,29 @@ impl Shared {
             .retain(|(f, _), _| f != frame);
     }
 
+    pub(crate) fn invalidate_main_document(&self, frame: &FrameId) {
+        self.state.lock().unwrap().main_documents.retain(|(f, _), _| f != frame);
+    }
+
+    /// Releases a remote object without waiting for Chrome's answer.
+    fn release_later(&self, object_id: String, session: Option<String>) {
+        let cdp = self.cdp.clone();
+        tokio::spawn(async move {
+            let _ = cdp.send("Runtime.releaseObject", json!({ "objectId": object_id }), session.as_deref()).await;
+        });
+    }
+
+    /// The frame's main-world `document` object, the receiver of main-world calls; fetched once per document and kept
+    /// (never released) until the frame's document changes or a call finds it stale.
     pub(crate) async fn main_world_document_object(&self, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {
+        {
+            let st = self.state.lock().unwrap();
+            let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
+            let doc = entry.frame.document;
+            if let Some(object_id) = st.main_documents.get(&(frame.clone(), doc)) {
+                return Ok((object_id.clone(), doc, entry.session.clone()));
+            }
+        }
         let (ctx, doc, session) = self.isolated_context(frame).await?;
         let doc_res = self
             .cdp
@@ -89,10 +111,7 @@ impl Shared {
             .send("DOM.describeNode", json!({ "objectId": iso_id }), session.as_deref())
             .await
             .map_err(map_cdp_error);
-        let _ = self
-            .cdp
-            .send("Runtime.releaseObject", json!({ "objectId": iso_id }), session.as_deref())
-            .await;
+        self.release_later(iso_id, session.clone());
         let described = described?;
         let backend = described["node"]["backendNodeId"]
             .as_i64()
@@ -106,6 +125,20 @@ impl Shared {
         if object_id.is_empty() {
             return Err(DriverError::Protocol("Chrome could not resolve the frame document in main world".into()));
         }
+        let mut st = self.state.lock().unwrap();
+        if st.frames.get(frame).map(|e| e.frame.document) != Some(doc) {
+            drop(st);
+            self.release_later(object_id, session);
+            return Err(DriverError::Stale);
+        }
+        // A concurrent call may have cached one first: keep that one and drop ours.
+        if let Some(cached) = st.main_documents.get(&(frame.clone(), doc)) {
+            let cached = cached.clone();
+            drop(st);
+            self.release_later(object_id, session.clone());
+            return Ok((cached, doc, session));
+        }
+        st.main_documents.insert((frame.clone(), doc), object_id.clone());
         Ok((object_id, doc, session))
     }
 }
@@ -159,13 +192,13 @@ impl CdpTabDriver {
                     .cdp
                     .send("Runtime.callFunctionOn", params, session.as_deref())
                     .await
-                    .map_err(map_cdp_error);
-                let _ = self
-                    .shared
-                    .cdp
-                    .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                    .await;
-                let result = result?;
+                    .map_err(|e| {
+                        let mapped = map_cdp_error(e);
+                        if matches!(mapped, DriverError::Stale) {
+                            self.shared.invalidate_main_document(&realm.frame);
+                        }
+                        mapped
+                    })?;
                 Ok(parse_eval_result(&result, &realm.frame, World::Main, doc, return_by_value))
             }
         }
@@ -194,22 +227,22 @@ impl CdpTabDriver {
             params["userGesture"] = json!(true);
         }
 
-        let (frame, world, doc, session, temp_doc_obj) = match on {
+        let (frame, world, doc, session, main_document) = match on {
             Receiver::Ref(handle) => {
                 params["objectId"] = json!(handle.token());
                 let session = self.shared.session_for(&handle.frame);
-                (handle.frame.clone(), handle.world, handle.document, session, None)
+                (handle.frame.clone(), handle.world, handle.document, session, false)
             }
             Receiver::Global(realm) => match realm.world {
                 World::Isolated => {
                     let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
                     params["executionContextId"] = json!(ctx);
-                    (realm.frame.clone(), World::Isolated, doc, session, None)
+                    (realm.frame.clone(), World::Isolated, doc, session, false)
                 }
                 World::Main => {
                     let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
                     params["objectId"] = json!(doc_obj);
-                    (realm.frame.clone(), World::Main, doc, session, Some(doc_obj))
+                    (realm.frame.clone(), World::Main, doc, session, true)
                 }
             },
         };
@@ -224,16 +257,11 @@ impl CdpTabDriver {
                 if matches!(mapped, DriverError::Stale) && world == World::Isolated {
                     self.shared.invalidate_isolated(&frame);
                 }
+                if matches!(mapped, DriverError::Stale) && main_document {
+                    self.shared.invalidate_main_document(&frame);
+                }
                 mapped
-            });
-        if let Some(doc_obj) = temp_doc_obj {
-            let _ = self
-                .shared
-                .cdp
-                .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                .await;
-        }
-        let result = result?;
+            })?;
         Ok(parse_eval_result(&result, &frame, world, doc, return_by_value))
     }
 
@@ -407,7 +435,9 @@ fn parse_js_error(details: &Value) -> JsError {
     };
 
     let stack = description.map(str::to_string);
-    let has_stack_trace = !details["stackTrace"].is_null();
+    // A SyntaxError thrown while the code ran (JSON.parse, eval) has stack frames, even without a stackTrace (which
+    // Chrome only reports with Runtime enabled); one from compiling the function has neither.
+    let has_stack_trace = !details["stackTrace"].is_null() || description.is_some_and(|d| d.lines().any(|line| line.trim_start().starts_with("at ")));
     let is_compile_syntax_error = class_name.as_deref() == Some("SyntaxError") && !has_stack_trace;
 
     JsError {
@@ -419,5 +449,86 @@ fn parse_js_error(details: &Value) -> JsError {
         line: details.get("lineNumber").and_then(Value::as_i64),
         column: details.get("columnNumber").and_then(Value::as_i64),
         is_compile_syntax_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use crate::{Cdp, CdpError, CdpEvent};
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    /// One main frame; records every command, and fails the next `Runtime.callFunctionOn` as stale when asked.
+    #[derive(Default)]
+    struct FakeCdp {
+        sent: Mutex<Vec<String>>,
+        resolved: Mutex<u32>,
+        stale_next: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl Cdp for FakeCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            self.sent.lock().unwrap().push(method.to_string());
+            Ok(match method {
+                "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "F", "loaderId": "L", "url": "about:blank" } } }),
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                "Runtime.evaluate" => json!({ "result": { "objectId": "iso-doc" } }),
+                "DOM.describeNode" => json!({ "node": { "backendNodeId": 1 } }),
+                "DOM.resolveNode" => {
+                    let mut n = self.resolved.lock().unwrap();
+                    *n += 1;
+                    json!({ "object": { "objectId": format!("main-doc-{n}") } })
+                }
+                "Runtime.callFunctionOn" if std::mem::take(&mut *self.stale_next.lock().unwrap()) => {
+                    return Err(CdpError::Protocol("Could not find object with given id".into()));
+                }
+                "Runtime.callFunctionOn" => json!({ "result": { "type": "number", "value": 1 } }),
+                _ => json!({}),
+            })
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            broadcast::channel(1).1
+        }
+    }
+
+    impl FakeCdp {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.sent.lock().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn main_world_calls_reuse_the_document_until_it_goes_stale() {
+        let cdp = Arc::new(FakeCdp::default());
+        let driver = CdpTabDriver::new(cdp.clone());
+        let main = Receiver::Global(Realm { frame: FrameId::from("F"), world: World::Main });
+        let opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
+        assert!(driver.call_function(&main, "function () { return 1 }", &[], opts).await.unwrap().is_ok());
+        cdp.take();
+        assert!(driver.call_function(&main, "function () { return 1 }", &[], opts).await.unwrap().is_ok());
+        assert!(driver.eval_expression(&Realm { frame: FrameId::from("F"), world: World::Main }, "1", opts).await.unwrap().is_ok());
+        assert_eq!(cdp.take(), ["Runtime.callFunctionOn", "Runtime.callFunctionOn"], "a warm main-world call is one command");
+
+        *cdp.stale_next.lock().unwrap() = true;
+        assert!(matches!(driver.call_function(&main, "function () {}", &[], opts).await, Err(DriverError::Stale)));
+        cdp.take();
+        assert!(driver.call_function(&main, "function () { return 1 }", &[], opts).await.unwrap().is_ok());
+        let sent = cdp.take();
+        assert!(sent.contains(&"DOM.resolveNode".to_string()), "a stale document is fetched again: {sent:?}");
+        assert_eq!(*cdp.resolved.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn only_a_syntax_error_from_compiling_counts_as_one() {
+        let compile = json!({ "exception": { "className": "SyntaxError", "subtype": "error", "description": "SyntaxError: Unexpected token '*'" }, "lineNumber": 3, "columnNumber": 3 });
+        assert!(parse_js_error(&compile).is_compile_syntax_error);
+        // Without Runtime enabled, Chrome sends no stackTrace for an error thrown while the code ran.
+        let thrown = json!({ "exception": { "className": "SyntaxError", "subtype": "error", "description": "SyntaxError: Unexpected end of JSON input\n    at JSON.parse (<anonymous>)\n    at <anonymous>:4:6" } });
+        assert!(!parse_js_error(&thrown).is_compile_syntax_error);
     }
 }
