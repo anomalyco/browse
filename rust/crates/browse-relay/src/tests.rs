@@ -1680,6 +1680,17 @@ async fn a_cancelled_call_stops() {
     eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
 
+    // The client went away: dropping the route future stops the call and frees the tab without waiting for a sweep.
+    let dropped = {
+        let relay = relay.clone();
+        let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
+        tokio::spawn(async move { crate::serve::call_tool_keyed(&relay, call, None, None).await })
+    };
+    eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    dropped.abort();
+    eventually("the call to end", || relay.st().calls.running.is_empty() && relay.inflight.lock().unwrap().is_empty()).await;
+    eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
+
     // The cancel won the race: the call stops as soon as it starts, and its key is used up.
     let (_, early) = http(port, "POST", "/tools/cancel", Some(&token), Some(json!({ "call": "key-2" }))).await;
     assert_eq!(early["stopped"], false);

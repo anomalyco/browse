@@ -115,10 +115,20 @@ impl Tool for TabsTool {
                         bail!("{id} is being opened by another call. Try again in a moment.");
                     }
                 }
-                let opened = relay.create_tab(string(&args, "url").as_deref(), &options, None, chosen.as_deref()).await;
-                if let Some(id) = &chosen {
-                    relay.st().release_chosen(id);
+                struct ChosenGuard<'a> {
+                    relay: &'a Relay,
+                    chosen: Option<String>,
                 }
+                impl Drop for ChosenGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(id) = self.chosen.take() {
+                            self.relay.st().release_chosen(&id);
+                        }
+                    }
+                }
+                let chosen_guard = ChosenGuard { relay: &relay, chosen: chosen.clone() };
+                let opened = relay.create_tab(string(&args, "url").as_deref(), &options, None, chosen.as_deref()).await;
+                drop(chosen_guard);
                 let tab = opened?;
                 relay.note_call_tab(tab);
                 let info = {
