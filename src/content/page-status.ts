@@ -190,27 +190,120 @@ function raise() {
  * block, top z-index styles, all `!important`. browse's own popover host is a plain `div`, so it never matches.
  */
 function isBitwardenInlineMenu(element: Element, tag: string): boolean {
-  if (!(element instanceof HTMLElement) || !tag.includes("-")) return false
+  // Not `instanceof HTMLElement`: an element in a same-origin frame comes from that frame's realm.
+  if (!("style" in element) || !tag.includes("-")) return false
   if (element.shadowRoot || element.childNodes.length > 0 || element.id || element.className) return false
   if (element.getAttribute("popover") !== "manual") return false
-  const style = element.style
+  const style = (element as HTMLElement).style
   const important = (name: string, value: string) =>
     style.getPropertyValue(name) === value && style.getPropertyPriority(name) === "important"
   return (
     important("position", "fixed") &&
     important("display", "block") &&
     important("z-index", "2147483647") &&
-    // `all: initial !important`; Chromium splits the shorthand once a longhand is set after it.
-    important("color", "initial")
+    // `all: initial !important`: once longhands are set after it, Chromium reports each remaining longhand as
+    // "initial" but keeps the priority on `all`.
+    style.getPropertyValue("color") === "initial" &&
+    (style.getPropertyPriority("all") === "important" || style.getPropertyPriority("color") === "important")
   )
+}
+
+/**
+ * The element's shadow root, open or closed (password managers mount their frames in closed ones), or null. browse's
+ * own card and edge are never looked into.
+ */
+function shadowOf(element: Element): ShadowRoot | null {
+  if (element === host || element === edge) return null
+  if (element.shadowRoot) return element.shadowRoot
+  try {
+    // Chrome throws for an element that can't host a shadow root.
+    const closed: unknown = chrome.dom?.openOrClosedShadowRoot?.(element as HTMLElement)
+    return isShadowRoot(closed) ? closed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * A shadow root from any realm: one inside a same-origin frame isn't `instanceof` this window's ShadowRoot, so the
+ * node itself is asked.
+ */
+function isShadowRoot(value: unknown): value is ShadowRoot {
+  return typeof value === "object" && value !== null && (value as { nodeType?: unknown }).nodeType === 11 && "host" in value
+}
+
+/** A same-origin frame's document, or null (cross-origin frames throw or give null). */
+function frameDocument(element: Element): Document | null {
+  if (element.tagName.toLowerCase() !== "iframe") return null
+  try {
+    return (element as HTMLIFrameElement).contentDocument ?? null
+  } catch {
+    return null
+  }
+}
+
+/** What an overlay's shadow root may hold besides the foreign frames themselves: styles and inert wrappers. */
+const OVERLAY_WRAPPER = /^(div|span|style)$/i
+const INERT_ROLE = /^(presentation|none)$/i
+const INTERACTIVE_ATTR = /^(tabindex|aria-label|aria-labelledby|aria-description|title|contenteditable|draggable)$/i
+
+function isInertOverlayElement(element: Element): boolean {
+  for (const name of element.getAttributeNames()) {
+    const lower = name.toLowerCase()
+    if (lower === "role") {
+      if (!INERT_ROLE.test((element.getAttribute(name) ?? "").trim())) return false
+      continue
+    }
+    if (lower.startsWith("on") || INTERACTIVE_ATTR.test(lower)) return false
+  }
+  return true
+}
+
+/**
+ * A host that only exists to hold another extension's overlay: no light-DOM children, no interactive/accessible
+ * attributes, and a shadow root holding nothing but foreign frames, styles and inert wrappers that actually contain
+ * those frames (no text, no empty icon siblings, no other element, no nested shadow root). Removing it leaves no empty
+ * top-layer box over the page, and the extension builds a fresh host next time. Anything else in the root may be the
+ * site's, so then only the frame goes.
+ */
+function isOverlayHost(shadowHost: Element, shadow: ShadowRoot, isForeignFrame: (element: Element) => boolean): boolean {
+  if (shadowHost === host || shadowHost === edge) return false
+  if ((shadowHost.childNodes?.length ?? 0) > 0) return false
+  if (!isInertOverlayElement(shadowHost)) return false
+  const inspect = (node: Node): { ok: boolean; hasFrame: boolean } => {
+    let hasFrame = false
+    for (const child of Array.from(node.childNodes ?? [])) {
+      // Comments say nothing; text is something the site shows.
+      if (child.nodeType === 8) continue
+      if (child.nodeType === 3) {
+        if (child.textContent?.trim()) return { ok: false, hasFrame: false }
+        continue
+      }
+      if (child.nodeType !== 1) return { ok: false, hasFrame: false }
+      const element = child as Element
+      if (isForeignFrame(element)) {
+        hasFrame = true
+        continue
+      }
+      if (!OVERLAY_WRAPPER.test(element.tagName) || shadowOf(element)) return { ok: false, hasFrame: false }
+      if (element.tagName.toLowerCase() === "style") continue
+      if (!isInertOverlayElement(element)) return { ok: false, hasFrame: false }
+      const inner = inspect(element)
+      if (!inner.ok || !inner.hasFrame) return { ok: false, hasFrame: false }
+      hasFrame = true
+    }
+    return { ok: true, hasFrame }
+  }
+  const result = inspect(shadow)
+  return result.ok && result.hasFrame
 }
 
 /**
  * Removes other extensions' frames and password-manager hosts (1Password's custom elements, Dashlane's webcard and
  * Bitwarden's inline menu and notification bar keep their UI in closed shadow roots, so the host itself goes) from
- * `root` and the open shadow roots inside it. A frame from another extension makes Chrome refuse debugger commands
- * or detach the debugger. Runs only on the background's request, after such a failure, so a normal page (or its own
- * decoy frames) is never touched. Returns how many elements it removed.
+ * `root`, the open and closed shadow roots inside it, and its same-origin frames. A frame from another extension
+ * makes Chrome refuse debugger commands or detach the debugger. Runs only on the background's request, after such a
+ * failure, so a normal page (or its own decoy frames) is never touched. Returns how many elements it removed.
  */
 function evictForeignFrames(root: Node): number {
   const own = `chrome-extension://${chrome.runtime.id}`
@@ -234,34 +327,41 @@ function evictForeignFrames(root: Node): number {
       (element.hasAttribute("data-dashlanecreated") && element.getAttribute("aria-label") === "dashlane webcard")
     )
   }
-  const sweep = (predicate: (element: Element) => boolean) => {
+  /** Removes what `predicate` matches; with `overlays`, a match inside an overlay-only shadow host takes the host. */
+  const sweep = (predicate: (element: Element) => boolean, overlays: boolean) => {
     let removed = 0
-    const visit = (node: Element | Document | ShadowRoot) => {
-      if (node instanceof Element && predicate(node)) {
-        node.remove()
-        removed++
-        return
-      }
-      if (node instanceof Element && node.shadowRoot) visit(node.shadowRoot)
-      for (const element of Array.from(node.querySelectorAll("*"))) {
+    /** Walks `node`; false once the shadow host it belongs to was removed, so the rest of that tree is left. */
+    const visit = (node: Element | Document | ShadowRoot, shadowHost?: Element): boolean => {
+      const elements = Array.from(node.querySelectorAll("*"))
+      // Node types, not `instanceof`: nodes in a same-origin frame come from that frame's realm.
+      for (const element of node.nodeType === 1 ? [node as Element, ...elements] : elements) {
         // Skip what went with an element removed earlier in this walk.
-        if (!node.contains(element)) continue
+        if (element !== node && !node.contains(element)) continue
         if (predicate(element)) {
+          if (overlays && shadowHost && isShadowRoot(node) && isOverlayHost(shadowHost, node, predicate)) {
+            shadowHost.remove()
+            removed++
+            return false
+          }
           element.remove()
           removed++
           continue
         }
-        if (element.shadowRoot) visit(element.shadowRoot)
+        const shadow = shadowOf(element)
+        if (shadow) visit(shadow, element)
+        const frame = frameDocument(element)
+        if (frame) visit(frame)
       }
+      return true
     }
-    if (root instanceof Element || root instanceof Document || root instanceof ShadowRoot) visit(root)
+    if (root.nodeType === 1 || root.nodeType === 9 || root.nodeType === 11) visit(root as Element | Document | ShadowRoot)
     return removed
   }
-  // Remove concrete chrome-extension:// frames first; only touch closed-shadow password-manager hosts if none were
-  // found in the open DOM, avoiding needless DOM mutation of unrelated elements.
-  const framesRemoved = sweep(isExtFrame)
+  // Remove concrete chrome-extension:// frames first; only touch password-manager hosts if none were found, avoiding
+  // needless DOM mutation of unrelated elements.
+  const framesRemoved = sweep(isExtFrame, true)
   if (framesRemoved > 0) return framesRemoved
-  return sweep(isPasswordManagerHost)
+  return sweep(isPasswordManagerHost, false)
 }
 
 function create() {

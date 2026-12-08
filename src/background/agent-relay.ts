@@ -379,8 +379,11 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   })
   chrome.debugger.onDetach.addListener((source, reason) => {
     const tabId = source.tabId
-    if (ctx.reloading || tabId === undefined || !ctx.relayTabs.has(tabId)) return
+    if (tabId === undefined) return
     const sessionId = (source as chrome.debugger.DebuggerSession).sessionId
+    // Commands in flight never get their callbacks now; fail them before anything else.
+    debuggerOps.onDetached(tabId, sessionId, reason)
+    if (ctx.reloading || !ctx.relayTabs.has(tabId)) return
     ctx.log.add("debugger.detached", { tabId, reason, sessionId })
     if (sessionId !== undefined) {
       ctx.send({ method: "debugger.detached", params: { tabId, reason, sessionId } })

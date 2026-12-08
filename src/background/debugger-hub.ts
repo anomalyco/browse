@@ -11,22 +11,26 @@ const pending = new Map<number, Promise<void>>()
 /** Counts each tab's detaches, so an attach that was still settling when one happened doesn't mark the tab attached. */
 const detaches = new Map<number, number>()
 const RELAY_KEY = "agentRelayAttached"
+/** Chrome can leave an attach (or the probe after one) unanswered while another extension's UI takes the tab over. */
+const ATTACH_TIMEOUT = 4_000
 
-/** Attaches the debugger to the tab; a tab this worker already attached, and still holds, is left as it is. */
-export async function attach(tabId: number) {
+/**
+ * Attaches the debugger to the tab; a tab this worker already attached, and still holds, is left as it is. An attach
+ * Chrome leaves unanswered fails after `timeoutMs`, so later attaches to the tab don't wait on it forever.
+ */
+export async function attach(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
   if (attached.has(tabId)) {
     // The set can outlive the attachment without onDetach saying so; trusting it made every later attach a no-op.
-    if (await ownedByUs(tabId)) return
+    if (await ownedByUs(tabId, timeoutMs)) return
     attached.delete(tabId)
   }
   const inflight = pending.get(tabId)
   if (inflight) return inflight
   const generation = detaches.get(tabId) ?? 0
-  const attaching = chrome.debugger
-    .attach({ tabId }, "1.3")
+  const attaching = bounded(chrome.debugger.attach({ tabId }, "1.3"), timeoutMs, "attaching timed out")
     .catch(async (error: unknown) => {
       // After a service worker restart this extension's earlier attachment survives; probing proves it.
-      if (!/already attached/i.test(message(error)) || !(await ownedByUs(tabId)))
+      if (!/already attached/i.test(message(error)) || !(await ownedByUs(tabId, timeoutMs)))
         throw new Error(
           /already attached/i.test(message(error))
             ? "Another debugger (DevTools or another extension) is attached to this tab. Ask the user to close it, then retry."
@@ -134,11 +138,20 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 })
 
 /** Chrome's attached flag includes DevTools and other extensions; a command only succeeds for ours. */
-async function ownedByUs(tabId: number) {
-  return chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo").then(
+async function ownedByUs(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
+  return bounded(chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"), timeoutMs, "probe timed out").then(
     () => true,
     () => false,
   )
+}
+
+/** `work`, or a rejection with `reason` once `ms` pass without an answer. */
+function bounded<T>(work: Promise<T>, ms: number, reason: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(reason)), ms)
+  })
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer))
 }
 
 /** Confirms the renderer answers (not wedged behind an unanswered dialog or paused child) without running JS. */

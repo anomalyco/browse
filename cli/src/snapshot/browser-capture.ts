@@ -930,19 +930,25 @@ const captureSnapshotInBrowser = (
       }
     }
   }
-  const selected: BrowserEntry[] = entries
-    .map((entry, index) => ({ entry, index }))
-    .sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index)
-    .slice(0, settings.maxItems)
-    .sort((left, right) => left.index - right.index)
-    .map(({ entry: { interactiveElement, frameElement, ...rest } }) => ({
-      ...rest,
-      ...(interactiveElement
-        ? { selector: cssPath(interactiveElement) }
-        : frameElement
-        ? { selector: frameSelector(frameElement), iframe: true }
-        : {}),
-    }))
+  const finish = ({ interactiveElement, frameElement, ...rest }: PendingEntry): BrowserEntry => ({
+    ...rest,
+    ...(interactiveElement
+      ? { selector: cssPath(interactiveElement) }
+      : frameElement
+      ? { selector: frameSelector(frameElement), iframe: true }
+      : {}),
+  })
+  // A find snapshot matches its query over every candidate, in page order, instead of the first maxItems by priority,
+  // which a long page fills before reaching a late match. The caller matches (with a linear-time regex engine, never
+  // the page's), so a match is judged on the line as the snapshot renders it.
+  const selected: BrowserEntry[] = settings.findAll
+    ? entries.map(finish)
+    : entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index)
+      .slice(0, settings.maxItems)
+      .sort((left, right) => left.index - right.index)
+      .map(({ entry }) => finish(entry))
   const needsSettle = Boolean(
     !settings.rootSelector &&
     typeof MutationObserver !== "undefined" &&

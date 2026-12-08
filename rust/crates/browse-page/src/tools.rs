@@ -459,7 +459,15 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         Box::pin(async move {
             let mut filled: Vec<Value> = Vec::new();
             for field in &fields {
-                match fill_one(c, input, field, timeout, force).await {
+                let result = match fill_one(c, input, field, timeout, force).await {
+                    // Another extension's autofill menu can take the field's focus and the debugger with it; once browse
+                    // is back, find the field again.
+                    Err(error) if crate::page::is_stale(&error) || error.to_string().contains("navigated or re-rendered") => {
+                        fill_one(c, input, field, timeout, force).await
+                    }
+                    result => result,
+                };
+                match result {
                     Ok(done) => filled.push(done),
                     Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
                         let done: Vec<String> = filled.iter().map(|f| f["target"].as_str().map(str::to_string).unwrap_or_else(|| f["target"].to_string())).collect();

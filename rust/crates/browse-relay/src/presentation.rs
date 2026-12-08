@@ -436,12 +436,17 @@ impl Relay {
     }
 
     pub fn finish_handoff(self: &Arc<Self>, tab: i64, outcome: &'static str) {
-        {
+        let orphaned = {
             let mut st = self.st();
             let Some(mut handoff) = st.handoffs.remove(&tab) else { return };
-            handoff.done.take().map(|d| d.send(outcome));
-        }
+            handoff.done.take().is_none_or(|d| d.send(outcome).is_err())
+        };
         self.refresh_presentation(tab, false);
+        // Nobody waits on this handoff any more to attach again a tab Chrome detached during it.
+        if orphaned {
+            let relay = self.clone();
+            tokio::spawn(async move { relay.reattach_after_handoff(tab).await });
+        }
     }
 
     /// Brings a tab with a handoff waiting on the user to the front: the tab selected and its window raised, as a

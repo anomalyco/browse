@@ -17,12 +17,21 @@ use crate::target;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const RETRY_DELAY: Duration = Duration::from_millis(25);
+/// Retries a capture makes after its frame is gone from the page's frames, before giving up.
+const MAX_GONE_RETRIES: u32 = 8;
 /// Iframe documents captured per snapshot: room for a checkout with a payment and a 3-D Secure frame.
 pub const MAX_FRAMES: usize = 8;
 /// Frames nested in frames.
 pub const MAX_FRAME_DEPTH: usize = 3;
 /// One frame gets at least this long, even when many frames share a short deadline.
 const MAX_FRAME_TIMEOUT_MS: u64 = 1_000;
+/// Candidates a find snapshot looks through, in the page and in each iframe: find matches before maxItems applies, so
+/// it looks much further than the lines a snapshot shows.
+const MAX_FIND_CANDIDATES: i64 = 20_000;
+const MAX_FIND_CANDIDATES_CHILD: i64 = 5_000;
+/// In the error of a command the debugger detached under, which the extension didn't send again because it may have
+/// run (INTERRUPTED_COMMAND in the extension's wire.ts). A capture only reads the page, so it can go again.
+const INTERRUPTED_COMMAND: &str = "was cut off when another extension's UI took the debugger";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +129,8 @@ struct Settings {
     root_role: Option<String>,
     root_name: Option<String>,
     report_root_fallback: bool,
+    /// Every candidate in page order instead of the first maxItems, for find to match over.
+    find_all: bool,
 }
 
 impl Settings {
@@ -138,6 +149,9 @@ impl Settings {
         if self.report_root_fallback {
             value["reportRootFallback"] = json!(true);
         }
+        if self.find_all {
+            value["findAll"] = json!(true);
+        }
         value
     }
 
@@ -148,12 +162,13 @@ impl Settings {
             expand_navigation: self.expand_navigation,
             depth: (self.depth - iframe_depth - 1).max(1),
             interactive: self.interactive,
-            max_candidates: (self.max_items * 20).max(200),
+            max_candidates: if self.find_all { MAX_FIND_CANDIDATES_CHILD } else { (self.max_items * 20).max(200) },
             max_items: self.max_items,
             root_selector: None,
             root_role: None,
             root_name: None,
             report_root_fallback: false,
+            find_all: self.find_all,
         }
     }
 }
@@ -354,7 +369,14 @@ fn parse_query(query: &str) -> Result<Query> {
     Ok(Query::Text(query.to_string()))
 }
 
+/// The lines matching `query` with `context` lines around them.
 pub fn find_lines(lines: &[String], query: &str, context: Option<i64>) -> Result<String> {
+    Ok(find_some_lines(lines, query, context, None)?.0)
+}
+
+/// The first `max_matches` (or all) lines matching `query`, with `context` lines around each and a table row's header
+/// row, and which lines those are.
+fn find_some_lines(lines: &[String], query: &str, context: Option<i64>, max_matches: Option<usize>) -> Result<(String, std::collections::BTreeSet<usize>)> {
     let context = context.unwrap_or(2).clamp(0, 10) as usize;
     let parsed = parse_query(query)?;
     let matches: Vec<usize> = lines
@@ -368,28 +390,36 @@ pub fn find_lines(lines: &[String], query: &str, context: Option<i64>) -> Result
         .collect();
     if matches.is_empty() {
         let shown = match &parsed {
+            // A | in plain text is literal, so "a|b" looks for that exact text.
+            Query::Text(text) if text.contains('|') && !text.contains(" | ") => format!("{} (literal text; wrap it in /.../i for a regex)", serde_json::to_string(text).unwrap()),
             Query::Text(text) => serde_json::to_string(text).unwrap(),
             Query::Regex(_, source) => source.clone(),
         };
-        return Ok(format!("No snapshot lines matched {shown}."));
+        return Ok((format!("No snapshot lines matched {shown}."), Default::default()));
     }
+    let shown = &matches[..matches.len().min(max_matches.unwrap_or(usize::MAX).max(1))];
     let mut included = std::collections::BTreeSet::new();
-    for &index in &matches {
+    for &index in shown {
         let start = index.saturating_sub(context);
         let end = (index + context).min(lines.len() - 1);
         included.extend(start..=end);
         included.extend(table_header(lines, index));
     }
-    let mut output = vec![format!("{} matching snapshot {}:", matches.len(), if matches.len() == 1 { "line" } else { "lines" })];
+    let plural = if matches.len() == 1 { "line" } else { "lines" };
+    let mut output = vec![if shown.len() < matches.len() {
+        format!("{} matching snapshot {plural}, the first {} shown (maxItems); narrow find or raise maxItems for the rest:", matches.len(), shown.len())
+    } else {
+        format!("{} matching snapshot {plural}:", matches.len())
+    }];
     let mut previous: Option<usize> = None;
-    for index in included {
+    for &index in &included {
         if previous.map(|p| index > p + 1).unwrap_or(true) {
             output.push("...".into());
         }
         output.push(lines[index].clone());
         previous = Some(index);
     }
-    Ok(output.join("\n"))
+    Ok((output.join("\n"), included))
 }
 
 /// For a table row line, the line of its table's first row: the header row, whose cells name the row's values.
@@ -535,6 +565,8 @@ async fn capture_frames<'a>(
 
 struct Scope {
     frame: String,
+    /// True when the snapshot targets the main frame, so capture follows it if its id changes after a reattach.
+    follows_main: bool,
     settings_root: Option<(String, Option<String>, Option<String>)>,
     report_fallback: bool,
     signature: Value,
@@ -548,7 +580,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
     let main = page.main_frame();
     let main_generation = page.frame(&main).map(|f| f.generation).unwrap_or(0);
     let Some(within) = options.within.as_ref().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()) else {
-        return Ok(Scope { frame: main, settings_root: None, report_fallback: false, signature: json!({ "kind": "page" }), owner_generation: main_generation, ref_root: None });
+        return Ok(Scope { frame: main, follows_main: true, settings_root: None, report_fallback: false, signature: json!({ "kind": "page" }), owner_generation: main_generation, ref_root: None });
     };
     if target::is_compact_ref(&within) {
         let id = within.strip_prefix('@').unwrap_or(&within).to_string();
@@ -557,6 +589,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
             bail!("Snapshot refs are stale after a page change; call snapshot again");
         }
         let target = refs.selectors.get(&id).cloned().ok_or_else(|| anyhow!("Unknown snapshot ref: {within}; call snapshot to get current refs"))?;
+        let follows_main = target.frame.is_none();
         let (frame, generation) = match &target.frame {
             Some((frame, generation)) => {
                 if page.frame(frame).map(|f| f.generation) != Some(*generation) {
@@ -568,6 +601,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         };
         return Ok(Scope {
             frame,
+            follows_main,
             settings_root: Some((target.selector.clone(), Some(target.role.clone()), target.name.clone())),
             report_fallback: false,
             signature: json!({ "kind": "ref", "selector": target.selector, "role": target.role, "name": target.name }),
@@ -584,10 +618,11 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         let generation = page.frame(&frame).map(|f| f.generation).unwrap_or(0);
         let rest = rest.trim().to_string();
         let root = if rest.is_empty() || rest == "html" || rest == "body" { None } else { Some((target::normalize_selector(&rest), None, None)) };
-        return Ok(Scope { report_fallback: root.is_some(), settings_root: root, frame, signature: json!({ "kind": "selector", "selector": within }), owner_generation: generation, ref_root: None });
+        return Ok(Scope { report_fallback: root.is_some(), settings_root: root, frame, follows_main: false, signature: json!({ "kind": "selector", "selector": within }), owner_generation: generation, ref_root: None });
     }
     Ok(Scope {
         frame: main,
+        follows_main: true,
         settings_root: Some((within.clone(), None, None)),
         report_fallback: true,
         signature: json!({ "kind": "selector", "selector": within }),
@@ -596,11 +631,23 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
     })
 }
 
-/// `settle`: this capture may take its own short wait when the page looks unfinished (the settle's first pass).
-async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, deadline: Instant, diff: bool, settle: bool) -> Result<Capture> {
-    let main = page.main_frame();
+/// Captures `scope`; a capture of the main frame follows it when its id changes (the debugger was attached again),
+/// recording the frame captured in `captured_frame`. `settle`: this capture may take its own short wait when the page
+/// looks unfinished (the settle's first pass).
+async fn capture_main(
+    page: &Arc<TabPage>,
+    scope: &Scope,
+    captured_frame: &std::sync::Mutex<String>,
+    settings: &Settings,
+    deadline: Instant,
+    diff: bool,
+    settle: bool,
+) -> Result<Capture> {
     let mut attempts = 0;
+    let mut gone = 0;
     loop {
+        let main = page.main_frame();
+        let frame = if scope.follows_main { main.clone() } else { scope.frame.clone() };
         let start_generation = page.frame(&main).map(|f| f.generation);
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
@@ -612,7 +659,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                     unrooted.root_role = None;
                     unrooted.root_name = None;
                     let value = page
-                        .call_value(&scope.frame, "captureRef", vec![v(id), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
+                        .call_value(&frame, "captureRef", vec![v(id), v(checked_role), v(checked_name), v(selector), v(unrooted.to_json())], selector.contains(" >> "))
                         .await?;
                     match value["refStatus"].as_str() {
                         Some(status) if status.starts_with("multiple:") => bail!("within {id} now matches several elements; call snapshot again for fresh refs"),
@@ -621,7 +668,7 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                         None => value,
                     }
                 }
-                _ => page.call_value(&scope.frame, "capture", vec![v(settings.to_json())], false).await?,
+                _ => page.call_value(&frame, "capture", vec![v(settings.to_json())], false).await?,
             };
             serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
         })
@@ -639,9 +686,10 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                 }
                 if capture.needs_settle && settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
                     attempts += 1;
-                    let _ = with_deadline(deadline, page.call_value(&scope.frame, "quiet", vec![v(120), v(550)], false)).await;
+                    let _ = with_deadline(deadline, page.call_value(&frame, "quiet", vec![v(120), v(550)], false)).await;
                     continue;
                 }
+                *captured_frame.lock().unwrap() = frame;
                 return Ok(capture);
             }
             Err(error) => {
@@ -651,13 +699,23 @@ async fn capture_main(page: &Arc<TabPage>, scope: &Scope, settings: &Settings, d
                     let selector = target::normalize_selector(settings.root_selector.as_deref().unwrap());
                     let mut unrooted = settings.clone();
                     unrooted.root_selector = None;
-                    let value = with_deadline(deadline, page.call_value(&scope.frame, "captureSelector", vec![v(&selector), v(unrooted.to_json())], true)).await?;
+                    let value = with_deadline(deadline, page.call_value(&frame, "captureSelector", vec![v(&selector), v(unrooted.to_json())], true)).await?;
                     if value.is_null() {
                         bail!("snapshot within {selector:?} matched nothing");
                     }
+                    *captured_frame.lock().unwrap() = frame;
                     return serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"));
                 }
-                if (is_stale(&error) || message.contains("navigated or re-rendered")) && !diff && Instant::now() + RETRY_DELAY < deadline {
+                if (is_stale(&error) || message.contains("navigated or re-rendered") || message.contains(INTERRUPTED_COMMAND)) && !diff && Instant::now() + RETRY_DELAY < deadline {
+                    let _ = with_deadline(deadline, page.refresh_frames()).await;
+                    // A frame that stays gone isn't coming back: say so instead of retrying until the deadline.
+                    let next = if scope.follows_main { page.main_frame() } else { scope.frame.clone() };
+                    if page.frame(&next).is_none() {
+                        gone += 1;
+                        if gone >= MAX_GONE_RETRIES {
+                            bail!("Page navigated while snapshot was capturing; call snapshot again");
+                        }
+                    }
                     tokio::time::sleep(RETRY_DELAY).await;
                     continue;
                 }
@@ -679,8 +737,16 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     if options.diff && options.delta {
         bail!("snapshot accepts either diff or delta, not both");
     }
-    let scope = resolve_scope(page, tab_state, options).await?;
+    // An invalid /regex/ fails before anything is captured.
+    if let Some(query) = &options.find {
+        parse_query(query)?;
+    }
+    let mut scope = resolve_scope(page, tab_state, options).await?;
     let max_items = options.max_items;
+    // find matches over every line the page has (up to MAX_FIND_CANDIDATES), so a match past the first maxItems lines
+    // is still found; maxItems then caps the matches shown. diff and delta show changes, not find's lines, so they
+    // capture as usual.
+    let find = options.find.as_deref().filter(|_| !options.diff && !options.delta);
     let deadline = Instant::now() + Duration::from_millis(options.timeout_ms);
     let (root_selector, root_role, root_name) = match &scope.settings_root {
         Some((selector, role, name)) => (Some(selector.clone()), role.clone(), name.clone()),
@@ -692,12 +758,13 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         expand_navigation: options.find.is_some(),
         depth: options.depth,
         interactive: options.interactive,
-        max_candidates: (max_items * 20).max(1_000),
+        max_candidates: if find.is_some() { MAX_FIND_CANDIDATES } else { (max_items * 20).max(1_000) },
         max_items,
         root_selector,
         root_role,
         root_name,
         report_root_fallback: scope.report_fallback,
+        find_all: find.is_some(),
     };
     let signature = json!({
         "compact": settings.compact,
@@ -727,16 +794,23 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             }
         }
     }
-    let main_frame = page.main_frame();
+    let captured_frame = std::sync::Mutex::new(scope.frame.clone());
     let capture = if options.diff {
-        capture_main(page, &scope, &settings, deadline, true, true).await?
+        capture_main(page, &scope, &captured_frame, &settings, deadline, true, true).await?
     } else {
-        let probe = settle::PageProbe { page, frame: &scope.frame };
-        settle::settled(&probe, settle::legacy_env(), deadline, |first| capture_main(page, &scope, &settings, deadline, false, first)).await?
+        let probe = settle::PageProbe { page, frame: (!scope.follows_main).then_some(scope.frame.as_str()) };
+        settle::settled(&probe, settle::legacy_env(), deadline, |first| {
+            capture_main(page, &scope, &captured_frame, &settings, deadline, false, first)
+        })
+        .await?
     };
+    scope.frame = captured_frame.into_inner().unwrap();
+    let main_frame = page.main_frame();
 
     let main = render_capture(&capture);
-    let mut budget = Budget { frames: MAX_FRAMES, items: (max_items - main.entries.len() as i64).max(0), skipped_budget: 0, skipped_deadline: 0, skipped_items: 0 };
+    // A find snapshot caps the matches it shows, not the lines it looks through: iframes get every line too.
+    let line_budget = if find.is_some() { i64::MAX } else { (max_items - main.entries.len() as i64).max(0) };
+    let mut budget = Budget { frames: MAX_FRAMES, items: line_budget, skipped_budget: 0, skipped_deadline: 0, skipped_items: 0 };
     let frame_nodes = if options.frames && capture.entries.iter().any(|e| e.iframe) {
         capture_frames(page, &scope.frame, &capture.entries, &settings, deadline, &mut budget, 1).await
     } else {
@@ -747,12 +821,14 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         && scope.frame == main_frame
         && matches!(tokio::time::timeout(Duration::from_secs(1), page.call_value(&main_frame, "frameInfo", vec![], false)).await, Ok(Ok(info)) if info["contentType"] == "application/pdf");
     // The registry lock never lives across an await.
-    let (rendered, compatible_previous, use_diff, remember) = {
+    let (rendered, lines, found, compatible_previous, use_diff, remember, merge) = {
         let mut refs_guard = tab_state.refs.lock().unwrap();
         let refs = &mut *refs_guard;
         let mut entries: Vec<RenderedEntry> = Vec::new();
         let mut frame_objects: HashMap<String, (String, u64)> = HashMap::new();
-        let mut remaining = (max_items - main.entries.len() as i64).max(0);
+        let mut remaining = line_budget;
+        // What a truncated capture says it stopped after.
+        let (main_limit, child_limit) = if find.is_some() { (MAX_FIND_CANDIDATES, MAX_FIND_CANDIDATES_CHILD) } else { (max_items, max_items) };
         let mut omitted = 0usize;
 
         #[allow(clippy::too_many_arguments)]
@@ -809,11 +885,11 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         for (index, entry) in main.entries.iter().enumerate() {
             entries.push(RenderedEntry { frame_key: root_key.clone(), ..entry.clone() });
             if let Some(node) = frame_nodes.get(&index) {
-                emit(node, main.depths[index] as usize + 1, &mut entries, &mut frame_objects, &mut remaining, &mut omitted, refs, max_items);
+                emit(node, main.depths[index] as usize + 1, &mut entries, &mut frame_objects, &mut remaining, &mut omitted, refs, child_limit);
             }
         }
         if capture.truncated {
-            entries.push(RenderedEntry { prefix: format!("- ... truncated after {max_items} items"), ..Default::default() });
+            entries.push(RenderedEntry { prefix: format!("- ... truncated after {main_limit} items"), ..Default::default() });
         }
         if budget.skipped_items > 0 {
             entries.push(RenderedEntry { prefix: frame_skip_note(budget.skipped_items, "maxItems reached"), ..Default::default() });
@@ -832,20 +908,34 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         // separate baseline, which find snapshots do not replace.
         let latest_previous = refs.latest.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
         let baseline_previous = refs.baseline.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
-        let compatible_previous = baseline_previous.filter(|p| p.signature == signature);
+        let compatible_previous = baseline_previous.clone().filter(|p| p.signature == signature);
         let mut next_ref = refs.next_ref.max(1);
+        // The latest snapshot first, then the baseline: a find snapshot shows only part of the page, and an element
+        // it left out keeps the ref the full snapshot gave it.
         let mut reusable: HashMap<String, VecDeque<String>> = HashMap::new();
-        for entry in latest_previous.as_ref().map(|p| p.entries.as_slice()).unwrap_or(&[]) {
-            if let (Some(id), Some(key)) = (&entry.ref_id, ref_identity(entry)) {
-                reusable.entry(key).or_default().push_back(id.clone());
+        let mut seen_ids = std::collections::HashSet::new();
+        for previous in [&latest_previous, &baseline_previous].into_iter().flatten() {
+            for entry in &previous.entries {
+                if let (Some(id), Some(key)) = (&entry.ref_id, ref_identity(entry))
+                    && seen_ids.insert(id.clone())
+                {
+                    reusable.entry(key).or_default().push_back(id.clone());
+                }
             }
         }
+        // Each line's ref as a full snapshot would give it, so find matches the line as it renders (ref=e5 included).
+        let mut fresh: Vec<Option<u64>> = Vec::with_capacity(entries.len());
         let rendered: Vec<RenderedEntry> = entries
             .into_iter()
             .map(|entry| match ref_identity(&entry) {
-                None => entry,
+                None => {
+                    fresh.push(None);
+                    entry
+                }
                 Some(key) => {
-                    let id = reusable.get_mut(&key).and_then(VecDeque::pop_front).unwrap_or_else(|| {
+                    let reused = reusable.get_mut(&key).and_then(VecDeque::pop_front);
+                    fresh.push(reused.is_none().then_some(next_ref));
+                    let id = reused.unwrap_or_else(|| {
                         let id = format!("e{next_ref}");
                         next_ref += 1;
                         id
@@ -854,10 +944,30 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                 }
             })
             .collect();
-        refs.next_ref = next_ref;
+        let lines: Vec<String> = rendered.iter().map(|e| format_line(e, e.ref_id.as_deref())).collect();
+        // A find snapshot keeps only the lines it shows: the refs it gave lines it doesn't show are never handed out.
+        let (rendered, lines, fresh, found) = match find {
+            Some(query) => {
+                let (found, shown) = find_some_lines(&lines, query, options.context, Some(max_items.max(1) as usize))?;
+                fn pick<T>(list: Vec<T>, shown: &std::collections::BTreeSet<usize>) -> Vec<T> {
+                    list.into_iter().enumerate().filter(|(i, _)| shown.contains(i)).map(|(_, item)| item).collect()
+                }
+                (pick(rendered, &shown), pick(lines, &shown), pick(fresh, &shown), Some(found))
+            }
+            None => (rendered, lines, fresh, None),
+        };
+        refs.next_ref = match find {
+            Some(_) => fresh.iter().flatten().max().map_or(refs.next_ref.max(1), |&n| n + 1),
+            None => next_ref,
+        };
         let root_owner = if scope.frame == main_frame { None } else { Some((scope.frame.clone(), scope.owner_generation)) };
         let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
-        refs.selectors.clear();
+        // A find snapshot shows part of the page: refs from an earlier snapshot of the same document stay usable, and
+        // stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
+        let merge = find.is_some() && refs.tab == Some(page.tab()) && refs.document == Some(document);
+        if !merge {
+            refs.selectors.clear();
+        }
         for entry in &rendered {
             let (Some(id), Some(selector), Some(role)) = (&entry.ref_id, &entry.selector, &entry.role) else { continue };
             let owner = match &entry.frame_key {
@@ -881,11 +991,11 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         if !settings.expand_navigation {
             refs.baseline = Some(latest);
         }
-        (rendered, compatible_previous, use_diff, remember)
+        (rendered, lines, found, compatible_previous, use_diff, remember, merge)
     };
     for (frame, list) in remember {
         let injected = list.iter().any(|r| r["selector"].as_str().map(|s| s.contains(" >> ")).unwrap_or(false));
-        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list)], injected)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list), v(merge)], injected)).await;
     }
 
     if !use_diff {
@@ -893,9 +1003,16 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         if is_pdf {
             notes.push("- ... this tab shows the browser's PDF viewer: the document's text is not in the page and can't be snapshotted. Use a screenshot to read it, or fetch the PDF and extract its text another way.".into());
         }
-        let lines: Vec<String> = rendered.iter().map(|e| format_line(e, e.ref_id.as_deref())).collect();
-        let found = match &options.find {
-            Some(query) => find_lines(&lines, query, options.context)?,
+        let found = match (found, &options.find) {
+            (Some(found), _) => Some(found),
+            (None, Some(query)) => Some(find_lines(&lines, query, options.context)?),
+            (None, None) => None,
+        };
+        let found = match found {
+            Some(found) if capture.truncated && found.starts_with("No snapshot lines matched") => {
+                format!("{found} The page has more than the snapshot could look through; narrow it with within.")
+            }
+            Some(found) => found,
             None => lines.join("\n"),
         };
         return Ok(if notes.is_empty() { found } else { format!("{}\n{}", notes.join("\n"), found) });
@@ -1208,6 +1325,62 @@ mod tests {
         assert_eq!(found, "1 matching snapshot line:\n...\n- line 4\n- line 5\n- line 6");
         assert!(find_lines(&lines, "/LINE [12]$/i", Some(0)).unwrap().starts_with("2 matching snapshot lines:"));
         assert_eq!(find_lines(&lines, "nope", None).unwrap(), "No snapshot lines matched \"nope\".");
+    }
+
+    #[test]
+    fn find_shows_the_first_max_items_matches_with_all_their_context() {
+        let lines: Vec<String> = (0..12).map(|i| format!("{}- {} \"Item {i}\" [ref=e{i}]", "  ".repeat(i % 2), if i % 4 == 3 { "button" } else { "text" })).collect();
+        // The matches come first: context never takes a match's place, however small maxItems is.
+        let (found, shown) = find_some_lines(&lines, "/button/", Some(2), Some(1)).unwrap();
+        assert_eq!(shown.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert!(found.starts_with("3 matching snapshot lines, the first 1 shown (maxItems);"), "{found}");
+        assert!(found.contains("  - button \"Item 3\" [ref=e3]"), "{found}");
+        let (found, _) = find_some_lines(&lines, "/button/", Some(0), Some(3)).unwrap();
+        assert_eq!(found, "3 matching snapshot lines:\n...\n  - button \"Item 3\" [ref=e3]\n...\n  - button \"Item 7\" [ref=e7]\n...\n  - button \"Item 11\" [ref=e11]");
+        // Matched on the line as it renders: indentation and refs included.
+        assert!(find_lines(&lines, "/^  - button/", Some(0)).unwrap().starts_with("3 matching snapshot lines:"));
+        assert_eq!(find_lines(&lines, "ref=e1]", Some(0)).unwrap(), "1 matching snapshot line:\n...\n  - text \"Item 1\" [ref=e1]");
+    }
+
+    /// The regex engine runs in linear time: a pattern that backtracks exponentially in JavaScript finishes at once.
+    #[test]
+    fn a_backtracking_pattern_matches_in_linear_time() {
+        let lines = vec![format!("- button \"{}!\"", "a".repeat(5_000)), "- text \"aaa\"".to_string()];
+        let started = std::time::Instant::now();
+        assert_eq!(find_lines(&lines, "/(a+)+$/", Some(0)).unwrap(), "No snapshot lines matched /(a+)+$/.");
+        assert!(find_lines(&lines, "/(a+)+\"$/", Some(0)).unwrap().starts_with("1 matching snapshot line:"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn plain_find_text_with_a_bar_suggests_a_regex() {
+        let lines: Vec<String> = ["- table", "  - row \"Team | Wins\""].iter().map(|s| s.to_string()).collect();
+        assert_eq!(find_lines(&lines, "Color|Red|Price", None).unwrap(), "No snapshot lines matched \"Color|Red|Price\" (literal text; wrap it in /.../i for a regex).");
+        assert!(find_lines(&lines, "Team | Wins", None).unwrap().starts_with("1 matching snapshot line:"));
+        assert_eq!(find_lines(&lines, "Team | Losses", None).unwrap(), "No snapshot lines matched \"Team | Losses\".");
+    }
+
+    #[test]
+    fn find_asks_the_page_and_child_frames_for_every_candidate() {
+        let settings = Settings {
+            compact: true,
+            expand_navigation: true,
+            depth: 10,
+            interactive: false,
+            max_candidates: MAX_FIND_CANDIDATES,
+            max_items: 20,
+            root_selector: None,
+            root_role: None,
+            root_name: None,
+            report_root_fallback: false,
+            find_all: true,
+        };
+        let json = settings.to_json();
+        assert_eq!((json["findAll"].as_bool(), json.get("findPattern")), (Some(true), None));
+        let child = settings.child(1).to_json();
+        assert_eq!((child["findAll"].as_bool(), child["maxCandidates"].as_i64()), (Some(true), Some(MAX_FIND_CANDIDATES_CHILD)));
+        let plain = Settings { find_all: false, ..settings };
+        assert!(plain.to_json().get("findAll").is_none());
     }
 
     #[test]

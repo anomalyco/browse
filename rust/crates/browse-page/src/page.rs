@@ -195,6 +195,14 @@ impl TabPage {
         self.shared.state.lock().unwrap().main_frame.clone()
     }
 
+    /// Reads the driver's frames again, for when a frame the page knew went stale (the debugger was attached again,
+    /// or events were missed).
+    pub async fn refresh_frames(&self) -> Result<()> {
+        let frames = self.shared.driver.frames().await.map_err(driver_error)?;
+        self.shared.sync_frames(&frames);
+        Ok(())
+    }
+
     pub fn frame(&self, id: &str) -> Option<FrameInfo> {
         self.shared.state.lock().unwrap().frames.get(id).cloned()
     }

@@ -145,8 +145,8 @@ impl Seen {
 }
 
 /// What the fake extension answers for `Target.getTargetInfo` for a tab, per call: a queued URL is taken first ("" for
-/// a popup whose first navigation hasn't committed, "!error" for an error, "!hold:<url>" waits for the tab's `held`
-/// `Notify` and then answers `<url>`), then about:blank.
+/// a popup whose first navigation hasn't committed, "!error" for an error, "!protected" for another extension's frame
+/// refusing it, "!hold:<url>" waits for the tab's `held` `Notify` and then answers `<url>`), then about:blank.
 #[derive(Default)]
 struct TargetAnswers {
     queued: HashMap<i64, VecDeque<String>>,
@@ -234,6 +234,10 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                             let _ = replies.send(json!({ "id": id, "error": "Target.getTargetInfo failed" }));
                             continue;
                         }
+                        if url == "!protected" {
+                            let _ = replies.send(json!({ "id": id, "error": "Cannot access a chrome-extension:// URL of different extension" }));
+                            continue;
+                        }
                         let prefix = urls.lock().unwrap().target_prefix.clone().unwrap_or_else(|| "T".into());
                         json!({ "targetInfo": { "targetId": format!("{prefix}{tab}"), "type": "page", "url": url, "title": "", "attached": true } })
                     }
@@ -256,6 +260,8 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         let _ = replies.send(json!({ "id": id, "error": format!("{}https://blocked.example/page", crate::relay::NAVIGATE_DETACHED) }));
                         continue;
                     }
+                    // Chrome behind another extension's popup, never answering.
+                    "Hang.method" => continue,
                     "Protected.method" => {
                         let _ = replies.send(json!({ "id": id, "error": "Cannot access a chrome-extension:// URL of different extension" }));
                         continue;

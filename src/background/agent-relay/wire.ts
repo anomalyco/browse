@@ -79,6 +79,12 @@ export const SLOW_CDP = 2_000
 export const FOREIGN_FRAME = /Cannot access a chrome-extension:\/\/ URL|Debugger is not attached to the tab/i
 // A page blocked by another extension or by Chrome (an error page) drops the debugger in the middle of Page.navigate.
 export const DETACHED_COMMAND = /Detached while handling command/i
+/**
+ * Follows the method of a command the debugger detached under, which browse attached again but didn't send twice: it
+ * may have run. A caller whose command only reads the page can retry it (INTERRUPTED_COMMAND in snapshot.rs).
+ */
+export const INTERRUPTED_COMMAND =
+  "was cut off when another extension's UI took the debugger; browse is attached again but didn't send it twice, since it may already have run. Check the page before retrying."
 /** Followed by the tab's current url; the relay reads it from there (NAVIGATE_DETACHED in relay.rs). */
 export const NAVIGATE_DETACHED = "Navigation detached the debugger; the tab is at "
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."

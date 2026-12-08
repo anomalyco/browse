@@ -117,10 +117,11 @@ where
     Ok(last.unwrap_or_default())
 }
 
-/// The settle's view of a tab: the main document, and `frame` (the snapshot's scope) for the DOM.
+/// The settle's view of a tab: the main document, and `frame` (an iframe scope, or `None` to follow the main frame
+/// when its id changes after a reattach) for the DOM.
 pub(crate) struct PageProbe<'a> {
     pub page: &'a Arc<TabPage>,
-    pub frame: &'a str,
+    pub frame: Option<&'a str>,
 }
 
 impl Probe for PageProbe<'_> {
@@ -152,8 +153,10 @@ impl Probe for PageProbe<'_> {
     }
 
     fn dom_quiet(&self, quiet: Duration, max: Duration) -> impl Future<Output = Option<u64>> + Send {
-        let call = self.page.call_value(self.frame, "domQuiet", vec![v(quiet.as_millis() as u64), v(max.as_millis() as u64)], false);
+        let frame = self.frame.map(str::to_string).unwrap_or_else(|| self.page.main_frame());
+        let page = self.page.clone();
         async move {
+            let call = page.call_value(&frame, "domQuiet", vec![v(quiet.as_millis() as u64), v(max.as_millis() as u64)], false);
             match tokio::time::timeout(max + SLACK, call).await {
                 Ok(Ok(answer)) => answer["epoch"].as_u64(),
                 _ => None,
