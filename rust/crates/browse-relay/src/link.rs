@@ -13,8 +13,27 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
+use browse_core::{NetQuiet, NetQuietDisarm};
+
 use crate::protocol::{self, BROWSER_RELOADING, BROWSER_UNRESPONSIVE, NOT_CONNECTED};
 use crate::rlog;
+
+/// The longest a `net.quiet` waits: the extension caps it here too.
+const NET_QUIET_MAX: Duration = Duration::from_secs(10);
+/// How much longer than its own wait the relay gives a `net.quiet` answer to arrive.
+const NET_QUIET_SLACK: Duration = Duration::from_secs(2);
+
+/// The extension's `net.quiet` answer; `None` unless the tab was armed.
+pub fn net_quiet_answer(answer: &Value) -> Option<NetQuiet> {
+    if answer.get("armed").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some(NetQuiet {
+        quiet: answer.get("quiet").and_then(Value::as_bool).unwrap_or(false),
+        inflight: answer.get("inflight").and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+        since_last: Duration::from_millis(answer.get("sinceLastMs").and_then(Value::as_f64).map_or(0, |ms| ms.max(0.0) as u64)),
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct Timeouts {
@@ -304,27 +323,35 @@ impl Link {
         if ping {
             self.pings.fetch_add(1, Ordering::SeqCst);
         }
+        /// Frees the pending slot and the ping count however the call ends, including when its task is aborted mid-await.
+        struct PendingGuard<'a> {
+            link: &'a Link,
+            id: u64,
+            ping: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.link.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+                if self.ping {
+                    self.link.pings.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let guard = PendingGuard { link: self, id, ping };
         let replies = self.replies.load(Ordering::SeqCst);
         let mut message = json!({ "id": id, "method": method });
         if !params.is_null() {
             message["params"] = params;
         }
         if self.out.send(Message::Text(message.to_string().into())).is_err() {
-            self.pending.lock().unwrap().remove(&id);
-            if ping {
-                self.pings.fetch_sub(1, Ordering::SeqCst);
-            }
             return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
         }
         let outcome = tokio::time::timeout(limit, receive).await;
-        if ping {
-            self.pings.fetch_sub(1, Ordering::SeqCst);
-        }
+        drop(guard);
         match outcome {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(RpcError::Closed("Extension disconnected".into())),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
                 if ping {
                     let since = *self.unanswered_since.lock().unwrap().get_or_insert_with(Instant::now);
                     if since.elapsed() >= self.timeouts.wedged_after {
@@ -345,6 +372,24 @@ impl Link {
         }
     }
 
+    /// Asks the extension whether tab `local` (the browser's own id) went network-quiet (`net.quiet`). `None` when
+    /// it can't tell: an extension without `net-quiet`, or a tab it isn't watching (`{armed: false}`). `disarm`:
+    /// whether it stops watching the tab once it answers.
+    pub async fn net_quiet(self: &Arc<Self>, local: i64, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> Result<Option<NetQuiet>, RpcError> {
+        if !self.supports(protocol::CAPABILITY_NET_QUIET) {
+            return Ok(None);
+        }
+        let max = max.min(NET_QUIET_MAX);
+        let disarm = match disarm {
+            NetQuietDisarm::Never => json!(false),
+            NetQuietDisarm::IfIdle => json!("idle"),
+            NetQuietDisarm::Always => json!("always"),
+        };
+        let params = json!({ "tabId": local, "quietMs": quiet.as_millis() as u64, "maxMs": max.as_millis() as u64, "disarm": disarm });
+        let answer = self.call("net.quiet", params, Some(max + NET_QUIET_SLACK)).await?;
+        Ok(net_quiet_answer(&answer))
+    }
+
     /// A WebSocket ping the browser answers itself: no pong means the connection is gone, so close it.
     fn probe_liveness(self: &Arc<Self>) {
         if self.probing.swap(true, Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
@@ -362,5 +407,92 @@ impl Link {
                 link.close(4002, "Extension websocket did not answer liveness probe");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(capabilities: &[&str]) -> LinkInfo {
+        LinkInfo {
+            key: "k".into(),
+            id: "chrome".into(),
+            name: "Chrome".into(),
+            generation: 1,
+            version: Some("9.9.9".into()),
+            build: None,
+            origin: None,
+            protocol: protocol::compatibility(Some(&json!(protocol::EXTENSION_PROTOCOL_VERSION))),
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+            local: true,
+        }
+    }
+
+    /// A link to a fake extension announcing `capabilities` that answers every command with `answer`.
+    fn link(capabilities: &[&str], answer: Value) -> (Arc<Link>, Arc<Mutex<Vec<Value>>>) {
+        let (out, mut sent) = mpsc::unbounded_channel::<Message>();
+        let link = Arc::new(Link::new(info(capabilities), out, Timeouts::from_env()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (answering, recorded) = (link.clone(), seen.clone());
+        tokio::spawn(async move {
+            while let Some(Message::Text(text)) = sent.recv().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(command.clone());
+                answering.handle_response(&json!({ "id": command["id"], "result": answer.clone() }));
+            }
+        });
+        (link, seen)
+    }
+
+    const QUIET: Duration = Duration::from_millis(120);
+
+    #[tokio::test]
+    async fn net_quiet_needs_the_capability() {
+        let (link, seen) = link(&[protocol::CAPABILITY_TAB_PAGES], json!({ "armed": true, "quiet": true }));
+        assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(1), NetQuietDisarm::Never).await, Ok(None));
+        assert!(seen.lock().unwrap().is_empty(), "an older extension is never asked");
+    }
+
+    #[tokio::test]
+    async fn an_unarmed_tab_cant_tell() {
+        let (link, seen) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": false }));
+        assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(60), NetQuietDisarm::IfIdle).await, Ok(None));
+        let sent = seen.lock().unwrap()[0].clone();
+        assert_eq!(sent["method"], "net.quiet");
+        assert_eq!(sent["params"], json!({ "tabId": 5, "quietMs": 120, "maxMs": 10_000, "disarm": "idle" }), "the wait is capped");
+    }
+
+    #[tokio::test]
+    async fn an_armed_tab_answers() {
+        let (link, seen) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": true, "quiet": false, "inflight": 2, "sinceLastMs": 40 }));
+        let answer = link.net_quiet(5, QUIET, Duration::from_millis(400), NetQuietDisarm::Always).await.unwrap().unwrap();
+        assert_eq!(answer, NetQuiet { quiet: false, inflight: 2, since_last: Duration::from_millis(40) });
+        assert_eq!(seen.lock().unwrap()[0]["params"]["disarm"], json!("always"));
+    }
+
+    /// An aborted call (its HTTP client went away) frees its pending slot and ping count at once.
+    #[tokio::test]
+    async fn an_aborted_call_frees_its_slot() {
+        let (out, _sent) = mpsc::unbounded_channel::<Message>();
+        let link = Arc::new(Link::new(info(&[]), out, Timeouts::from_env()));
+        let waiting = link.clone();
+        let call = tokio::spawn(async move { waiting.call("ping", Value::Null, Some(Duration::from_secs(60))).await });
+        while !link.ping_pending() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(link.pending.lock().unwrap().len(), 1);
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(link.pending.lock().unwrap().is_empty());
+        assert!(!link.ping_pending());
+    }
+
+    #[test]
+    fn net_quiet_answers_parse_defensively() {
+        assert_eq!(net_quiet_answer(&json!({})), None);
+        assert_eq!(net_quiet_answer(&json!({ "armed": "yes" })), None);
+        let quiet = net_quiet_answer(&json!({ "armed": true, "quiet": true, "inflight": 0, "sinceLastMs": 121.6 })).unwrap();
+        assert_eq!(quiet, NetQuiet { quiet: true, inflight: 0, since_last: Duration::from_millis(121) });
     }
 }

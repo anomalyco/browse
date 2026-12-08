@@ -1,6 +1,7 @@
 import {
   defaultRelayPort,
   extensionCapabilityKeepOpen,
+  extensionCapabilityNetQuiet,
   extensionCapabilityTabPages,
   extensionCapabilityTabRelease,
   extensionCapabilityTabWindows,
@@ -255,12 +256,14 @@ export function createRelayHandshake(
           // Optional additions an older relay ignores. `tab-release` keeps an agent tab open (and on idle cleanup)
           // when a relay releases it instead of closing it. `tab-windows` places a new tab by `newWindow`, `beside`
           // and `follow`, and says which window tabs are in (`tabs.windows`); `keep-open` lets a relay hold a tab
-          // past idle cleanup; `tab-pages` says where tabs are (`tabs.pages`) while their debugger is detached.
+          // past idle cleanup; `tab-pages` says where tabs are (`tabs.pages`) while their debugger is detached;
+          // `net-quiet` answers `net.quiet` for a young document.
           capabilities: [
             extensionCapabilityTabRelease,
             extensionCapabilityTabWindows,
             extensionCapabilityKeepOpen,
             extensionCapabilityTabPages,
+            extensionCapabilityNetQuiet,
           ],
           profileId: profile.id,
           profileName: profile.name ?? "browse",

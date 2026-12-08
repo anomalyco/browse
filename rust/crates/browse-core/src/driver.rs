@@ -879,6 +879,28 @@ pub struct ScreencastFrame {
 // Core TabDriver & CaptureDriver traits
 // ---------------------------------------------------------------------------
 
+/// A tab's network-quiet signal (`TabDriver::network_quiet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetQuiet {
+    /// No request younger than 1 s in flight, and none started or finished for the quiet window.
+    pub quiet: bool,
+    /// Requests younger than 1 s still in flight when it answered.
+    pub inflight: u32,
+    /// Time since a request last started or finished (or the document committed).
+    pub since_last: Duration,
+}
+
+/// Whether `TabDriver::network_quiet` tells a driver that watches requests only for this signal to stop watching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetQuietDisarm {
+    /// Keep watching the tab.
+    Never,
+    /// Stop watching once the query answers with no requests in flight.
+    IfIdle,
+    /// Stop watching unconditionally once the query answers, even while requests remain in flight.
+    Always,
+}
+
 /// Protocol-agnostic control interface for one browser tab.
 ///
 /// Drivers own their internal frame tree, document ids, isolated worlds, and session routing.
@@ -960,6 +982,15 @@ pub trait TabDriver: Send + Sync {
     /// The page printed as PDF bytes, as the browser's print would lay it out.
     async fn print_pdf(&self, _options: PdfOptions) -> DriverResult<Vec<u8>> {
         Err(DriverError::Unsupported("printing to PDF"))
+    }
+
+    /// Waits up to `max` for the tab's network to go quiet: no request younger than 1 s in flight (main frame,
+    /// frames, scripts, fetch/XHR) and none started or finished for `quiet`. Answers at once when it already is;
+    /// at `max`, answers with `quiet: false`. `Unsupported` when the driver can't tell (an older extension, or a
+    /// document past the extension's watch window), so callers keep their own wait. `disarm`: whether a driver
+    /// that watches requests only for this signal should stop watching once it answers.
+    async fn network_quiet(&self, _quiet: Duration, _max: Duration, _disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+        Err(DriverError::Unsupported("network_quiet"))
     }
 
     fn capture(&self) -> &dyn CaptureDriver;
@@ -1066,6 +1097,7 @@ guarded_tab_driver! {
         async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image>;
         async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()>;
         async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>>;
+        async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet>;
     }
     write {
         "reload"   => async fn reload(&self, bypass_cache: bool) -> DriverResult<()>;

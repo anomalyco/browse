@@ -3,8 +3,10 @@
 //! Implemented by any CDP transport: the Chrome extension's `chrome.debugger` tunnel (`browse-relay::TabCdp`),
 //! a direct DevTools WebSocket (standalone/headless Chromium), or scripted test doubles.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use browse_core::{CloseReason, DriverError};
+use browse_core::{CloseReason, DriverError, NetQuiet, NetQuietDisarm};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
@@ -37,6 +39,11 @@ pub const DEBUGGER_REATTACHED: &str = "Browse.debuggerReattached";
 pub trait Cdp: Send + Sync {
     async fn send(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Value, CdpError>;
     fn events(&self) -> broadcast::Receiver<CdpEvent>;
+    /// The tab's network-quiet signal (`TabDriver::network_quiet`), when the transport has one outside CDP (the
+    /// extension's observe-only request tracker); `Ok(None)` when it can't tell.
+    async fn network_quiet(&self, _quiet: Duration, _max: Duration, _disarm: NetQuietDisarm) -> Result<Option<NetQuiet>, CdpError> {
+        Ok(None)
+    }
 }
 
 /// Translates Chrome/CDP error text into typed `DriverError` variants once, at the protocol boundary.

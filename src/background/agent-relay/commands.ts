@@ -8,6 +8,7 @@ import {
 import { MUTE_TABS_KEY, muteTabs, type RelayOverrides } from "../../shared/protocol"
 import type { RelayContext } from "./context"
 import { AgentGroups } from "./groups"
+import type { NetQuiet } from "./net-quiet"
 import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
 import { HandoffNotice } from "../handoff-notice"
@@ -22,7 +23,6 @@ import {
   relayAutoUpdate,
   serialize,
   sessionName,
-  sleep,
   SLOW_CDP,
   text,
   TIMED_OUT,
@@ -41,18 +41,47 @@ const CREATE_BUDGET_MS = 12_000
 const LOADING_WAIT_MS = 10_000
 /** A get that never settles gets one short slice; the loop checks the deadline between them. */
 const TAB_GET_SLICE_MS = 250
+/** The tab's load events end the wait; this poll only backs them up (an event Chrome never sends, or a stalled read). */
+const LOAD_POLL_MS = 250
 async function waitUntilLoaded(tabId: number, log: AgentRelayLog, deadline: number) {
   const untilDeadline = Math.min(Date.now() + LOADING_WAIT_MS, deadline)
-  while (Date.now() < untilDeadline) {
-    const tab = await withTimeout(
-      chrome.tabs.get(tabId).catch(() => undefined),
-      Math.min(TAB_GET_SLICE_MS, untilDeadline - Date.now()),
-    )
-    if (tab === TIMED_OUT) continue
-    if (!tab || tab.status !== "loading") return
-    await sleep(100)
+  // Listen before the first read: a load that finishes while the read is in flight would otherwise go unseen.
+  let loaded = false
+  let wake = () => {}
+  const done = () => {
+    loaded = true
+    wake()
   }
-  log.add("tabs.create.loadingTimeout", { tabId })
+  const onUpdated = (id: number, change: { status?: string }) => {
+    if (id === tabId && change.status === "complete") done()
+  }
+  const onCompleted = (details: { tabId: number; frameId: number }) => {
+    if (details.tabId === tabId && details.frameId === 0) done()
+  }
+  chrome.tabs.onUpdated.addListener(onUpdated)
+  chrome.webNavigation.onCompleted.addListener(onCompleted)
+  try {
+    while (!loaded && Date.now() < untilDeadline) {
+      const tab = await withTimeout(
+        chrome.tabs.get(tabId).catch(() => undefined),
+        Math.min(TAB_GET_SLICE_MS, untilDeadline - Date.now()),
+      )
+      if (loaded) return
+      if (tab === TIMED_OUT) continue
+      if (!tab || tab.status !== "loading") return
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(0, Math.min(LOAD_POLL_MS, untilDeadline - Date.now())))
+        wake = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+      })
+    }
+    if (!loaded) log.add("tabs.create.loadingTimeout", { tabId })
+  } finally {
+    chrome.tabs.onUpdated.removeListener(onUpdated)
+    chrome.webNavigation.onCompleted.removeListener(onCompleted)
+  }
 }
 
 /** Pages whose address the relay may see: another extension's page or the browser's own stay as it last knew them. */
@@ -82,6 +111,8 @@ async function pagesOf(tabIds: readonly number[]): Promise<Record<string, { url:
   return pages
 }
 const TAB_PAGE_MS = 1_500
+/** The longest a `net.quiet` may wait, well inside the relay's command timeout. */
+const NET_QUIET_MAX_MS = 10_000
 
 export function createRelayCommands(
   ctx: RelayContext,
@@ -91,6 +122,7 @@ export function createRelayCommands(
     readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
     readonly consumeCanceledUngroup: (tabId: number) => boolean
+    readonly netQuiet: NetQuiet
   },
 ) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
@@ -238,6 +270,16 @@ export function createRelayCommands(
               : [],
           ),
         }
+      case "net.quiet": {
+        // Whether a young document's network went quiet; `{armed: false}` when the tab isn't being watched.
+        const disarm = params?.disarm === "always" ? "always" : params?.disarm === true || params?.disarm === "idle" ? "idle" : false
+        return ops.netQuiet.query(
+          number(params, "tabId"),
+          typeof params?.quietMs === "number" ? params.quietMs : 0,
+          typeof params?.maxMs === "number" ? Math.min(params.maxMs, NET_QUIET_MAX_MS) : 0,
+          disarm,
+        )
+      }
       case "tabs.remove":
         await TabCleanup.closeAgentTab(number(params, "tabId"))
         return {}
@@ -382,7 +424,9 @@ export function createRelayCommands(
       ctx.cdp.count++
       if (failed) ctx.cdp.errors++
     }
-    if ((command.method !== "ping" && cdpMethod === undefined) || failed || ms >= SLOW_CDP)
+    // A `net.quiet` waits by design and comes with every settle: only a failure is worth a line.
+    const routine = command.method === "ping" || command.method === "net.quiet"
+    if ((!routine && cdpMethod === undefined) || failed || (ms >= SLOW_CDP && command.method !== "net.quiet"))
       ctx.log.add("command", {
         method: command.method,
         cdp: typeof cdpMethod === "string" ? cdpMethod : undefined,

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use browse_core::{TabId, ToolContext};
+use browse_core::{CallOptions, Evaluated, FrameId, Realm, Returns, TabId, ToolContext, World};
 
 use crate::page::TabPage;
 use crate::snapshot::RenderedEntry;
@@ -83,6 +83,18 @@ pub async fn tab(ctx: &ToolContext, tab: TabId) -> Result<Arc<PageTab>> {
         .await)
 }
 
+/// The browser's `navigator.platform`, read with a one-line evaluate. A new tab is still at about:blank here, and the
+/// navigation that follows discards that page, so this doesn't load the helpers into it.
+async fn platform(page: &TabPage) -> Option<String> {
+    let realm = Realm { frame: FrameId::from(page.main_frame()), world: World::Isolated };
+    let options = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
+    let read = page.driver().evaluate(&realm, "navigator.platform", options);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
+        Ok(Ok(Ok(Evaluated::Json(serde_json::Value::String(platform))))) => Some(platform),
+        _ => None,
+    }
+}
+
 fn same_driver(a: &Arc<dyn browse_core::TabDriver>, b: &Arc<dyn browse_core::TabDriver>) -> bool {
     Arc::as_ptr(a) as *const () == Arc::as_ptr(b) as *const ()
 }
@@ -115,21 +127,62 @@ impl PageTab {
             .page
             .get_or_try_init(|| async {
                 let page = TabPage::attach(tab, slot.driver.clone()).await?;
-                if page.platform().is_none() {
-                    let main = page.main_frame();
-                    if let Ok(Ok(info)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        page.call_value(&main, "frameInfo", vec![], false),
-                    )
-                    .await
-                        && let Some(platform) = info["platform"].as_str()
-                    {
-                        page.set_platform(platform.to_string());
-                    }
+                if page.platform().is_none()
+                    && let Some(platform) = platform(&page).await
+                {
+                    page.set_platform(platform);
                 }
                 Ok::<_, anyhow::Error>(page)
             })
             .await?;
         Ok(page.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
+    use browse_core::testing::SingleTabBrowser;
+    use serde_json::{Value, json};
+    use tokio::sync::broadcast;
+
+    /// A tab still at about:blank, as a new tab is before navigate loads its URL.
+    struct BlankTab {
+        sent: Mutex<Vec<(String, Value)>>,
+        events: broadcast::Sender<CdpEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl Cdp for BlankTab {
+        async fn send(&self, method: &str, params: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            self.sent.lock().unwrap().push((method.to_string(), params));
+            Ok(match method {
+                "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } }),
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                "Runtime.evaluate" => json!({ "result": { "type": "string", "value": "MacIntel" } }),
+                _ => json!({}),
+            })
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_tab_reads_the_platform_without_the_helpers() {
+        let cdp = Arc::new(BlankTab { sent: Mutex::new(Vec::new()), events: broadcast::channel(16).0 });
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: Vec::new() };
+        let tab = PageTab { tab: 1, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) };
+        assert_eq!(tab.page(&ctx).await.unwrap().platform().as_deref(), Some("MacIntel"));
+        let scripts: Vec<String> = cdp
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method.starts_with("Runtime."))
+            .map(|(method, params)| format!("{method} {}", params["expression"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(scripts, ["Runtime.evaluate navigator.platform"]);
     }
 }

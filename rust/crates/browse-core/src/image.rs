@@ -31,19 +31,23 @@ pub fn encode_png(image: &Rgba) -> DriverResult<Vec<u8>> {
     encode_png_with(image, None)
 }
 
+/// For images made to be looked at once (labels, diffs): fdeflate with the Up filter. On real screenshots this
+/// encodes 4–6× faster than the adaptive filter for files about 15–30% larger; Sub is as fast and NoFilter is
+/// barely compressed (8–10× larger), so both lose end to end.
 pub fn encode_png_fast(image: &Rgba) -> DriverResult<Vec<u8>> {
-    encode_png_with(image, Some(png::Compression::Fast))
+    encode_png_with(image, Some((png::Compression::Fast, png::Filter::Up)))
 }
 
-fn encode_png_with(image: &Rgba, compression: Option<png::Compression>) -> DriverResult<Vec<u8>> {
+fn encode_png_with(image: &Rgba, fast: Option<(png::Compression, png::Filter)>) -> DriverResult<Vec<u8>> {
     let failed = |error: png::EncodingError| DriverError::Protocol(format!("PNG encoding failed: {error}"));
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        if let Some(level) = compression {
+        if let Some((level, filter)) = fast {
             encoder.set_compression(level);
+            encoder.set_filter(filter);
         }
         let mut writer = encoder.write_header().map_err(failed)?;
         writer.write_image_data(&image.data).map_err(failed)?;
@@ -185,11 +189,12 @@ mod tests {
     #[test]
     fn png_round_trip_and_size() {
         let source = image(10, 6, |x, y| [x as u8 * 20, y as u8 * 40, 7, 255]);
-        let bytes = encode_png(&source).unwrap();
-        assert_eq!(image_size(&bytes), Some((10, 6)));
-        let decoded = decode_png(&bytes).unwrap();
-        assert_eq!((decoded.width, decoded.height), (10, 6));
-        assert_eq!(decoded.data, source.data);
+        for bytes in [encode_png(&source).unwrap(), encode_png_fast(&source).unwrap()] {
+            assert_eq!(image_size(&bytes), Some((10, 6)));
+            let decoded = decode_png(&bytes).unwrap();
+            assert_eq!((decoded.width, decoded.height), (10, 6));
+            assert_eq!(decoded.data, source.data);
+        }
         assert_eq!(image_size(b"nope"), None);
     }
 }

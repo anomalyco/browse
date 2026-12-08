@@ -1,0 +1,90 @@
+name: Perf
+
+# Browser performance on a real stack (stress/perf/README.md); pull requests run paired against their merge base.
+# Report-only: results go to the job summary and an artifact, never a PR comment; only a harness failure fails the job.
+on:
+  pull_request:
+    paths: ["rust/**", "src/**", "public/**", "stress/perf/**", ".github/workflows/perf.yml"]
+  push:
+    branches: [dev]
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  CFT_VERSION: "148.0.7778.96"
+
+jobs:
+  perf:
+    name: Browser perf (report-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Install Rust and Chrome for Testing
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+          chrome=$(npx -y @puppeteer/browsers@2.13.2 install "chrome@$CFT_VERSION" --path "$RUNNER_TEMP/cft" --format '{{path}}' | tail -1)
+          test -x "$chrome" && echo "BROWSE_PERF_CHROME=$chrome" >> "$GITHUB_ENV"
+          # Ubuntu 24.04 blocks the unprivileged user namespaces Chrome's sandbox needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Merge base
+        id: base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: echo "sha=$(git merge-base HEAD "origin/$BASE_REF")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        if: steps.base.outputs.sha
+        with:
+          path: ${{ runner.temp }}/base
+          key: perf-base-${{ runner.os }}-${{ steps.base.outputs.sha }}
+
+      # Into the head's target dir first, so the head build after it is incremental.
+      - name: Build merge base
+        if: steps.base.outputs.sha && steps.cache.outputs.cache-hit != 'true'
+        env:
+          SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base-src" "$SHA"
+          cd "$RUNNER_TEMP/base-src"
+          bun install --frozen-lockfile && bun run build
+          cargo build --release --locked -p browse --manifest-path rust/Cargo.toml --target-dir "$GITHUB_WORKSPACE/rust/target"
+          mkdir -p "$RUNNER_TEMP/base" && cp "$GITHUB_WORKSPACE/rust/target/release/browse" "$RUNNER_TEMP/base/" && cp -R dist "$RUNNER_TEMP/base/dist"
+
+      - name: Build head
+        run: |
+          bun install --frozen-lockfile && bun run build
+          cargo build --release --locked -p browse --manifest-path rust/Cargo.toml
+
+      - name: Run
+        env:
+          BASE_BIN: ${{ steps.base.outputs.sha && format('{0}/base/browse', runner.temp) || '' }}
+        run: bun stress/perf/run.ts --out "$RUNNER_TEMP/perf" ${BASE_BIN:+--compare "$BASE_BIN" --rounds 3}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: perf-${{ github.run_id }}
+          path: ${{ runner.temp }}/perf
+          if-no-files-found: ignore
+          retention-days: 30

@@ -35,6 +35,7 @@ import { AgentGroups } from "./agent-relay/groups"
 import { createRelayHandshake } from "./agent-relay/handshake"
 import { createAgentRelayLog, formatAgentRelayLog } from "./agent-relay/log"
 import { createPendingClicks, isUnusableRelay } from "./agent-relay/pending-clicks"
+import { createNetQuiet } from "./agent-relay/net-quiet"
 import { installPopupAdoption } from "./agent-relay/popups"
 import {
   ALARM,
@@ -66,6 +67,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   let keepalive: ReturnType<typeof setInterval> | undefined
   let connectedAt: number | undefined
 
+  // Arms itself on an agent tab's main-frame commit; ctx.forget disarms it when the tab closes or detaches.
+  const netQuiet = createNetQuiet({ isAgentTab: (tabId) => ctx.relayTabs.has(tabId) })
   const ctx: RelayContext = {
     log: createAgentRelayLog(),
     ...initialRelayState(),
@@ -79,6 +82,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     notify: () => input.changed(relaySnapshot(ctx)),
     badgesChanged: input.badgesChanged,
     forget: (tabId: number) => {
+      netQuiet.forget(tabId)
       const known = ctx.relayTabs.delete(tabId)
       ctx.pageStatuses.delete(tabId)
       void HandoffNotice.clear(tabId)
@@ -217,6 +221,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     group: grouping.group,
     ungroup: grouping.ungroup,
     consumeCanceledUngroup: (tabId) => canceledAgentTabs.delete(tabId),
+    netQuiet,
   })
 
   const connect = (reason: string) => {

@@ -37,6 +37,14 @@ fn quiet() -> Duration {
     std::env::var("OPENCODE_BROWSER_AUTO_UPDATE_QUIET_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).map_or(QUIET, |q| q.min(QUIET))
 }
 
+/// Worker threads for the relay's Tokio runtime (`OPENCODE_BROWSER_WORKER_THREADS`, else cores clamped to 4..=8).
+fn worker_threads() -> usize {
+    if let Some(n) = std::env::var("OPENCODE_BROWSER_WORKER_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        return n;
+    }
+    std::thread::available_parallelism().map(|n| n.get().clamp(4, 8)).unwrap_or(4)
+}
+
 pub fn run() -> anyhow::Result<i32> {
     let spawned = std::env::var("OPENCODE_BROWSER_MANAGED_RELAY").as_deref() == Ok("1");
     let quiet = quiet();
@@ -48,7 +56,7 @@ pub fn run() -> anyhow::Result<i32> {
         profile_names: Some(Arc::new(browsers::profile_name)),
         ..ServeOptions::default()
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(worker_threads()).enable_all().build()?;
     let restart = runtime.block_on(async move {
         let handle = browse_relay::start(options, relay::local_tools()).await?;
         if !spawned {

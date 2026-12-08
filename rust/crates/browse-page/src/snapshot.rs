@@ -10,8 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use browse_core::LoadState;
 use crate::page::{Element, ElementOr, TabPage, is_stale, v};
+use crate::settle;
 use crate::state::{AriaRefs, Baseline, PageTab, RefTarget};
 use crate::target;
 
@@ -65,6 +65,9 @@ pub struct Capture {
     pub needs_settle: bool,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// The DOM epoch (`helpers.domQuiet`) the capture ran at.
+    #[serde(default)]
+    pub epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -562,6 +565,8 @@ async fn capture_frames<'a>(
 
 struct Scope {
     frame: String,
+    /// True when the snapshot targets the main frame, so capture follows it if its id changes after a reattach.
+    follows_main: bool,
     settings_root: Option<(String, Option<String>, Option<String>)>,
     report_fallback: bool,
     signature: Value,
@@ -575,7 +580,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
     let main = page.main_frame();
     let main_generation = page.frame(&main).map(|f| f.generation).unwrap_or(0);
     let Some(within) = options.within.as_ref().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()) else {
-        return Ok(Scope { frame: main, settings_root: None, report_fallback: false, signature: json!({ "kind": "page" }), owner_generation: main_generation, ref_root: None });
+        return Ok(Scope { frame: main, follows_main: true, settings_root: None, report_fallback: false, signature: json!({ "kind": "page" }), owner_generation: main_generation, ref_root: None });
     };
     if target::is_compact_ref(&within) {
         let id = within.strip_prefix('@').unwrap_or(&within).to_string();
@@ -584,6 +589,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
             bail!("Snapshot refs are stale after a page change; call snapshot again");
         }
         let target = refs.selectors.get(&id).cloned().ok_or_else(|| anyhow!("Unknown snapshot ref: {within}; call snapshot to get current refs"))?;
+        let follows_main = target.frame.is_none();
         let (frame, generation) = match &target.frame {
             Some((frame, generation)) => {
                 if page.frame(frame).map(|f| f.generation) != Some(*generation) {
@@ -595,6 +601,7 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         };
         return Ok(Scope {
             frame,
+            follows_main,
             settings_root: Some((target.selector.clone(), Some(target.role.clone()), target.name.clone())),
             report_fallback: false,
             signature: json!({ "kind": "ref", "selector": target.selector, "role": target.role, "name": target.name }),
@@ -611,10 +618,11 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         let generation = page.frame(&frame).map(|f| f.generation).unwrap_or(0);
         let rest = rest.trim().to_string();
         let root = if rest.is_empty() || rest == "html" || rest == "body" { None } else { Some((target::normalize_selector(&rest), None, None)) };
-        return Ok(Scope { report_fallback: root.is_some(), settings_root: root, frame, signature: json!({ "kind": "selector", "selector": within }), owner_generation: generation, ref_root: None });
+        return Ok(Scope { report_fallback: root.is_some(), settings_root: root, frame, follows_main: false, signature: json!({ "kind": "selector", "selector": within }), owner_generation: generation, ref_root: None });
     }
     Ok(Scope {
         frame: main,
+        follows_main: true,
         settings_root: Some((within.clone(), None, None)),
         report_fallback: true,
         signature: json!({ "kind": "selector", "selector": within }),
@@ -624,14 +632,22 @@ async fn resolve_scope(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
 }
 
 /// Captures `scope`; a capture of the main frame follows it when its id changes (the debugger was attached again),
-/// and `scope.frame` is then the frame captured.
-async fn capture_main(page: &Arc<TabPage>, scope: &mut Scope, settings: &Settings, deadline: Instant, diff: bool) -> Result<Capture> {
-    let follows_main = scope.frame == page.main_frame();
+/// recording the frame captured in `captured_frame`. `settle`: this capture may take its own short wait when the page
+/// looks unfinished (the settle's first pass).
+async fn capture_main(
+    page: &Arc<TabPage>,
+    scope: &Scope,
+    captured_frame: &std::sync::Mutex<String>,
+    settings: &Settings,
+    deadline: Instant,
+    diff: bool,
+    settle: bool,
+) -> Result<Capture> {
     let mut attempts = 0;
     let mut gone = 0;
     loop {
         let main = page.main_frame();
-        let frame = if follows_main { main.clone() } else { scope.frame.clone() };
+        let frame = if scope.follows_main { main.clone() } else { scope.frame.clone() };
         let start_generation = page.frame(&main).map(|f| f.generation);
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
@@ -668,12 +684,12 @@ async fn capture_main(page: &Arc<TabPage>, scope: &mut Scope, settings: &Setting
                     }
                     bail!("Page navigated while snapshot was capturing; call snapshot again");
                 }
-                if capture.needs_settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
+                if capture.needs_settle && settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
                     attempts += 1;
                     let _ = with_deadline(deadline, page.call_value(&frame, "quiet", vec![v(120), v(550)], false)).await;
                     continue;
                 }
-                scope.frame = frame;
+                *captured_frame.lock().unwrap() = frame;
                 return Ok(capture);
             }
             Err(error) => {
@@ -687,13 +703,13 @@ async fn capture_main(page: &Arc<TabPage>, scope: &mut Scope, settings: &Setting
                     if value.is_null() {
                         bail!("snapshot within {selector:?} matched nothing");
                     }
-                    scope.frame = frame;
+                    *captured_frame.lock().unwrap() = frame;
                     return serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"));
                 }
                 if (is_stale(&error) || message.contains("navigated or re-rendered") || message.contains(INTERRUPTED_COMMAND)) && !diff && Instant::now() + RETRY_DELAY < deadline {
                     let _ = with_deadline(deadline, page.refresh_frames()).await;
                     // A frame that stays gone isn't coming back: say so instead of retrying until the deadline.
-                    let next = if follows_main { page.main_frame() } else { scope.frame.clone() };
+                    let next = if scope.follows_main { page.main_frame() } else { scope.frame.clone() };
                     if page.frame(&next).is_none() {
                         gone += 1;
                         if gone >= MAX_GONE_RETRIES {
@@ -709,29 +725,6 @@ async fn capture_main(page: &Arc<TabPage>, scope: &mut Scope, settings: &Setting
                 return Err(error);
             }
         }
-    }
-}
-
-/// Right after a navigation browse watched, pages often render their content from requests made after load (search
-/// results, app shells). While the network is still busy, wait briefly for it to go quiet and the DOM to settle. A
-/// document browse didn't see commit, or one older than 5 s, is captured at once; the wait is capped at about 1.4 s.
-async fn settle_recent_navigation(page: &Arc<TabPage>, deadline: Instant) {
-    let main = page.main_frame();
-    let Some(frame) = page.frame(&main) else { return };
-    let recent = frame.committed_at.map(|at| at.elapsed() < Duration::from_secs(5)).unwrap_or(false);
-    if !recent || frame.lifecycle.is_empty() || frame.lifecycle.contains(&LoadState::NetworkIdle) || page.dialog().is_some() {
-        return;
-    }
-    let left = deadline.saturating_duration_since(Instant::now());
-    let cap = (left / 2).min(Duration::from_millis(1_000));
-    let started = Instant::now();
-    page.wait_until(cap, Duration::from_millis(100), |page| {
-        page.lifecycle_has(&main, LoadState::NetworkIdle) || page.dialog().is_some()
-    })
-    .await;
-    let quiet_max = cap.saturating_sub(started.elapsed()).max(Duration::from_millis(150)).min(Duration::from_millis(400)).as_millis() as u64;
-    if page.dialog().is_none() {
-        let _ = tokio::time::timeout(Duration::from_millis(quiet_max + 200), page.call_value(&main, "quiet", vec![v(120), v(quiet_max)], false)).await;
     }
 }
 
@@ -801,10 +794,17 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             }
         }
     }
-    if !options.diff {
-        settle_recent_navigation(page, deadline).await;
-    }
-    let capture = capture_main(page, &mut scope, &settings, deadline, options.diff).await?;
+    let captured_frame = std::sync::Mutex::new(scope.frame.clone());
+    let capture = if options.diff {
+        capture_main(page, &scope, &captured_frame, &settings, deadline, true, true).await?
+    } else {
+        let probe = settle::PageProbe { page, frame: (!scope.follows_main).then_some(scope.frame.as_str()) };
+        settle::settled(&probe, settle::legacy_env(), deadline, |first| {
+            capture_main(page, &scope, &captured_frame, &settings, deadline, false, first)
+        })
+        .await?
+    };
+    scope.frame = captured_frame.into_inner().unwrap();
     let main_frame = page.main_frame();
 
     let main = render_capture(&capture);

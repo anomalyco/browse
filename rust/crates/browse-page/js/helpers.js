@@ -4,6 +4,22 @@
 (() => {
   const createNaming = __NAMING__
   const capture = __CAPTURE__
+  // The DOM epoch for the snapshot settle: domQuiet counts mutations while it waits, then keeps counting (the tail)
+  // until the next capture reads the epoch, so a change between the two shows as a different epoch.
+  const dom = { epoch: 0, tail: null, timer: 0 }
+  const domEpoch = () => {
+    if (dom.tail) {
+      if (dom.tail.takeRecords().length) dom.epoch++
+      dom.tail.disconnect()
+      dom.tail = null
+      clearTimeout(dom.timer)
+    }
+    return dom.epoch
+  }
+  const withEpoch = (epoch, result) => {
+    if (result && typeof result === "object") result.epoch = epoch
+    return result
+  }
   const quoted = (value) => {
     const short = value.length > 80 ? `${value.slice(0, 80)}...` : value
     return `"${short.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
@@ -93,17 +109,17 @@
 
     // Compact snapshot capture (today's snapshot()).
     capture(settings) {
-      return capture(settings)
+      return withEpoch(domEpoch(), capture(settings))
     },
     captureWithin(element, settings) {
-      return capture(element, settings)
+      return withEpoch(domEpoch(), capture(element, settings))
     },
     // A within root given as a snapshot ref, resolved as actions resolve it (selector chains through shadow roots
     // included). { refStatus } when it doesn't resolve to one element.
     captureRef(id, role, name, selector, settings) {
       const found = this.refResolve(id, role, name, selector)
       if (typeof found === "string") return { refStatus: found }
-      return capture(found, settings)
+      return withEpoch(domEpoch(), capture(found, settings))
     },
     // A within root given as a Playwright selector: the only match, else the first visible one with a note, as the
     // CSS path in capture does. null when nothing matches.
@@ -112,7 +128,7 @@
       if (matches.length === 0) return null
       const visible = (element) => element.checkVisibility?.({ visibilityProperty: true }) ?? true
       const root = matches.length === 1 ? matches[0] : (matches.find(visible) ?? matches[0])
-      const result = capture(root, settings)
+      const result = withEpoch(domEpoch(), capture(root, settings))
       if (matches.length > 1) {
         const which = visible(root) ? "the first visible one" : "the first (none is visible)"
         result.notes = [`within "${selector}" matched ${matches.length} elements; showing ${which}`, ...(result.notes || [])]
@@ -742,6 +758,35 @@
         }
         if (document.body) observer.observe(document.body, { childList: true, subtree: true, attributes: true })
         else done()
+      })
+    },
+
+    // Resolves with { epoch } once the document (text included) has not changed for `quietMs`, or after `maxMs` at
+    // most. It keeps counting changes until the next capture, which reports the epoch it ran at.
+    domQuiet(quietMs, maxMs) {
+      domEpoch()
+      return new Promise((resolve) => {
+        let finished = false
+        const observer = new MutationObserver(() => {
+          dom.epoch++
+          if (finished) return
+          clearTimeout(quietTimer)
+          quietTimer = setTimeout(done, quietMs)
+        })
+        let quietTimer = setTimeout(done, quietMs)
+        const maxTimer = setTimeout(done, maxMs)
+        function done() {
+          if (finished) return
+          finished = true
+          clearTimeout(quietTimer)
+          clearTimeout(maxTimer)
+          if (observer.takeRecords().length) dom.epoch++
+          domEpoch()
+          dom.tail = observer
+          dom.timer = setTimeout(domEpoch, 5000)
+          resolve({ epoch: dom.epoch })
+        }
+        observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
       })
     },
 

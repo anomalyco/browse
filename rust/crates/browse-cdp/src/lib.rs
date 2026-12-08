@@ -32,7 +32,7 @@ use base64::Engine;
 use browse_core::{
     Arg, BodyKind, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, Dialog, DialogKind, DocumentId, DragOutcome,
     DriverError, DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, KeyEvent,
-    LoadState, Modifiers, NavigationError, NavigationErrorKind, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PdfOptions,
+    LoadState, Modifiers, NavigationError, NavigationErrorKind, NavigationId, NetQuiet, NetQuietDisarm, NetworkEvent, NetworkOptions, PageEvent, PdfOptions,
     PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screencast, ScreencastFrame, ScreencastOptions,
     Screenshot, Subscription, TabDriver, Viewport, World,
 };
@@ -146,31 +146,32 @@ impl Shared {
     pub(crate) async fn ensure_page_enabled(&self) -> DriverResult<()> {
         self.page_init
             .get_or_try_init(|| async {
-                self.cdp.send("Page.enable", json!({}), None).await.map_err(map_cdp_error)?;
-                let _ = self
-                    .cdp
-                    .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
-                    .await;
-                let tree = self
-                    .cdp
-                    .send("Page.getFrameTree", json!({}), None)
-                    .await
-                    .map_err(map_cdp_error)?;
-                self.merge_frame_tree(&tree["frameTree"], None, true, None);
-                let wait_for_debugger = self.network_domain.lock().unwrap().capture;
-                let _ = self
-                    .cdp
-                    .send(
-                        "Target.setAutoAttach",
-                        json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
-                        None,
-                    )
-                    .await;
-                let _ = self
-                    .cdp
-                    .send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), None)
-                    .await;
-                Ok(())
+                // Sent together: the session runs them in order, so setup costs two round trips instead of five.
+                // Auto-attach still waits for the frame tree, so the tree never overwrites an attached child's session.
+                let enable = self.cdp.send("Page.enable", json!({}), None);
+                let lifecycle = self.cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None);
+                let focus = self.cdp.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), None);
+                let frames = async {
+                    let tree = self
+                        .cdp
+                        .send("Page.getFrameTree", json!({}), None)
+                        .await
+                        .map_err(map_cdp_error)?;
+                    self.merge_frame_tree(&tree["frameTree"], None, true, None);
+                    let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+                    let _ = self
+                        .cdp
+                        .send(
+                            "Target.setAutoAttach",
+                            json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
+                            None,
+                        )
+                        .await;
+                    Ok::<_, DriverError>(())
+                };
+                let (enabled, _, _, frames) = tokio::join!(enable, lifecycle, focus, frames);
+                enabled.map_err(map_cdp_error)?;
+                frames
             })
             .await
             .copied()?;
@@ -1215,6 +1216,13 @@ impl TabDriver for CdpTabDriver {
             .map_err(|error| DriverError::Protocol(format!("invalid PDF data: {error}")))
     }
 
+    async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+        match self.shared.cdp.network_quiet(quiet, max, disarm).await.map_err(map_cdp_error)? {
+            Some(answer) => Ok(answer),
+            None => Err(DriverError::Unsupported("network_quiet")),
+        }
+    }
+
     fn capture(&self) -> &dyn CaptureDriver {
         self
     }
@@ -1273,6 +1281,49 @@ mod tests {
         fn events(&self) -> broadcast::Receiver<CdpEvent> {
             self.events.subscribe()
         }
+    }
+
+    /// Records each command and holds every answer until the test opens the gate.
+    struct GatedCdp {
+        events: broadcast::Sender<CdpEvent>,
+        sent: Mutex<Vec<String>>,
+        gate: watch::Sender<bool>,
+    }
+
+    #[async_trait]
+    impl Cdp for GatedCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            self.sent.lock().unwrap().push(method.to_string());
+            let _ = self.gate.subscribe().wait_for(|open| *open).await;
+            match method {
+                "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } })),
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn page_setup_sends_its_commands_together_and_auto_attaches_after_the_frame_tree() {
+        let cdp = Arc::new(GatedCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()), gate: watch::channel(false).0 });
+        let driver = CdpTabDriver::new(cdp.clone());
+        let frames = tokio::spawn(async move { driver.frames().await });
+        let sent = || cdp.sent.lock().unwrap().clone();
+        for _ in 0..100 {
+            if sent().len() >= 4 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Nothing has answered yet, and four of the five are already out.
+        assert_eq!(sent(), ["Page.enable", "Page.setLifecycleEventsEnabled", "Emulation.setFocusEmulationEnabled", "Page.getFrameTree"]);
+        cdp.gate.send_replace(true);
+        let frames = frames.await.unwrap().unwrap();
+        assert_eq!(frames.iter().map(|f| f.id.to_string()).collect::<Vec<_>>(), ["main"]);
+        assert_eq!(sent().last().map(String::as_str), Some("Target.setAutoAttach"));
+        assert_eq!(sent().len(), 5);
     }
 
     #[tokio::test]
@@ -1454,5 +1505,36 @@ mod tests {
         // The second caller caught up with the reattach that came while the first was catching up.
         assert!(!pending(&driver));
         assert_eq!(driver.shared.state.lock().unwrap().recovered_generation, 2);
+    }
+
+    /// A transport with the extension's network-quiet signal: `None` when it can't tell.
+    struct QuietCdp {
+        events: broadcast::Sender<CdpEvent>,
+        answer: Option<NetQuiet>,
+    }
+
+    #[async_trait]
+    impl Cdp for QuietCdp {
+        async fn send(&self, _: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            Ok(json!({}))
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+        async fn network_quiet(&self, _: Duration, _: Duration, _: NetQuietDisarm) -> Result<Option<NetQuiet>, CdpError> {
+            Ok(self.answer)
+        }
+    }
+
+    #[tokio::test]
+    async fn network_quiet_comes_from_the_transport_or_is_unsupported() {
+        let plain = CdpTabDriver::new(Arc::new(DialogCdp { events: broadcast::channel(16).0 }));
+        let quiet = Duration::from_millis(120);
+        assert!(matches!(plain.network_quiet(quiet, quiet, NetQuietDisarm::Never).await, Err(DriverError::Unsupported("network_quiet"))));
+        let unarmed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: None }));
+        assert!(matches!(unarmed.network_quiet(quiet, quiet, NetQuietDisarm::Never).await, Err(DriverError::Unsupported(_))));
+        let answer = NetQuiet { quiet: true, inflight: 0, since_last: quiet };
+        let armed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: Some(answer) }));
+        assert_eq!(armed.network_quiet(quiet, quiet, NetQuietDisarm::Never).await.unwrap(), answer);
     }
 }

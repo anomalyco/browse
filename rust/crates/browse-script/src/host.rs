@@ -18,6 +18,8 @@ use crate::files;
 
 const MAX_LOGS: usize = 200;
 const MAX_LOG_CHARS: usize = 2_000;
+/// Caps concurrent in-flight tool calls launched by one script (e.g. `Promise.all` loops).
+const MAX_INFLIGHT_TOOLS: usize = 16;
 /// Bounds how many screenshots one `execute` run keeps in memory (returned results already cap at 20).
 const MAX_RETAINED_IMAGES: usize = 32;
 const MAX_RETAINED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -87,7 +89,7 @@ struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -111,6 +113,7 @@ impl Host {
             return outcome;
         }
         let mut inflight: FuturesUnordered<Pending> = FuturesUnordered::new();
+        let tool_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_TOOLS));
         let mut deadline = (timeout_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
         let mut waiting_on_user = 0usize;
         let mut paused_at: Option<Instant> = None;
@@ -122,14 +125,18 @@ impl Host {
             tokio::select! {
                 message = from_engine.recv() => match message {
                     Some(ToHost::Async { id, op, payload }) => {
-                        if is_handoff(&op, &payload) {
+                        let user = is_handoff(&op, &payload);
+                        if user {
                             waiting_on_user += 1;
                             paused_at.get_or_insert_with(Instant::now);
                         }
                         let ctx = self.ctx.clone();
                         let tools = self.tools.clone();
-                        let user = is_handoff(&op, &payload);
-                        inflight.push(Box::pin(async move { (id, run_async(ctx, tools, &op, payload).await, user) }));
+                        let slots = tool_slots.clone();
+                        inflight.push(Box::pin(async move {
+                            let _permit = if op == "tool" && !user { slots.acquire_owned().await.ok() } else { None };
+                            (id, run_async(ctx, tools, &op, payload).await, user)
+                        }));
                     }
                     Some(ToHost::Sync { op, payload, reply }) => {
                         let timed = match (deadline, waiting_on_user) {
@@ -141,7 +148,7 @@ impl Host {
                                 let _ = reply.send(result);
                             }
                             None => {
-                                cancel.store(true, Ordering::Relaxed);
+                                cancel.store(true, Ordering::Release);
                                 outcome.timed_out = Some(timeout_ms);
                                 let _ = reply.send(Err("execute timed out".into()));
                                 break;
@@ -168,7 +175,7 @@ impl Host {
                     let _ = to_engine.send(Settle { id, result });
                 }
                 _ = tokio::time::sleep_until(sleep_until), if deadline.is_some() && waiting_on_user == 0 => {
-                    cancel.store(true, Ordering::Relaxed);
+                    cancel.store(true, Ordering::Release);
                     outcome.timed_out = Some(timeout_ms);
                     break;
                 }
@@ -292,7 +299,13 @@ impl Host {
                     Err("no such image".into())
                 }
             }
-            "files" => files::run(&self.ctx.file_roots, &payload).map_err(|e| format!("{e:#}")),
+            "files" => {
+                let roots = self.ctx.file_roots.clone();
+                tokio::task::spawn_blocking(move || files::run(&roots, &payload))
+                    .await
+                    .map_err(|e| format!("file operation failed: {e}"))?
+                    .map_err(|e| format!("{e:#}"))
+            }
             other => Err(format!("unknown operation {other}")),
         }
     }
