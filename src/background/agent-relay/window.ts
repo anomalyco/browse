@@ -21,10 +21,11 @@ import { TIMED_OUT, withTimeout } from "./wire"
 //
 // Nothing here focuses a window: chrome.windows.create with `focused: false` shows the window inactive, and new tabs
 // open with `active: false`, which never shows a window. The agent window is remembered for the browser session
-// (window ids don't survive a restart) and made again when the user closes it. An inactive window can still be
-// ordered above the user's (macOS may do that), so it's given explicit bounds next to the window the user last
-// focused: to its right, else its left, below or above. Chrome refuses bounds less than half on a screen, which is how
-// a side without room (or without another display) is skipped; when no side fits, Chrome places the window itself.
+// (window ids don't survive a restart) and made again when the user closes it, or when only the user's tabs are left
+// in it. An inactive window can still be ordered above the user's (macOS may do that), so it's given explicit bounds
+// next to the window the user last focused: to its right, else its left, below or above. Chrome refuses bounds less
+// than half on a screen, which is how a side without room (or without another display) is skipped; when no side fits,
+// Chrome places the window itself.
 //
 // A minimized window was tried instead and isn't usable: Page.captureScreenshot on its active tab never returns and
 // its timers are throttled, even with focus emulation.
@@ -214,7 +215,7 @@ export function openInUserWindow(url: string, options: { active?: boolean } = {}
 /** Opens `url` in a new tab of the agent window, making the window (unfocused) when there is none. */
 export function openTab(url: string, options: { active?: boolean } = {}): Promise<Opened> {
   return serially(async () => {
-    const windowId = await id()
+    const windowId = await reusableId()
     if (windowId !== undefined)
       return {
         tab: await chrome.tabs.create({ windowId, url, active: options.active === true }),
@@ -227,6 +228,24 @@ export function openTab(url: string, options: { active?: boolean } = {}): Promis
     await chrome.storage.session.set({ [KEY]: window.id })
     return { tab: await firstTab(window), created: true, rule: "created" }
   })
+}
+
+/**
+ * The agent window's id while it is still the agents': once none of its tabs is an agent's (the user opened them
+ * there or was handed them, or it is the plain tab left to keep the last window open), it is the user's window and is
+ * forgotten, so the next agent tab gets a new one. The relay tracks a tab as soon as open() returns it. A window whose
+ * tabs can't be read is kept.
+ */
+async function reusableId(): Promise<number | undefined> {
+  const windowId = await id()
+  if (windowId === undefined) return undefined
+  const window = await withTimeout(chrome.windows.get(windowId, { populate: true }), WINDOW_QUERY_MS)
+    .catch(() => undefined)
+  if (window === undefined || window === TIMED_OUT || !window.tabs) return windowId
+  // Any agent tab left keeps the window the agents'.
+  if ((await userTabs(window)).length < window.tabs.length) return windowId
+  await chrome.storage.session.remove(KEY)
+  return undefined
 }
 
 /** One at a time, so concurrent sessions share one new window instead of each making one. */
