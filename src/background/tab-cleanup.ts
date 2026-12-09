@@ -82,6 +82,19 @@ export function touch(tabId: number) {
 }
 
 /**
+ * CDP commands the relay sends by itself only to read a tab, such as a tab list refreshing every tab's url and title.
+ * They are not use: counting them let any tab list restart the idle clock of every agent tab, so idle tabs stayed
+ * open long past the setting.
+ */
+const LOOKUPS = new Set(["Target.getTargetInfo"])
+
+/** A CDP command for a tab: anything but a lookup counts as an agent using it. */
+export function touchForCommand(tabId: number, method: unknown) {
+  if (typeof method === "string" && LOOKUPS.has(method)) return
+  touch(tabId)
+}
+
+/**
  * A tab the user took back, or an agent gave back: idle cleanup no longer has it, and the sound browse muted it with
  * comes back. A mute the user set stays theirs.
  */
