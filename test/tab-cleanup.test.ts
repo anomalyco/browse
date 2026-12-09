@@ -65,6 +65,16 @@ describe("idle tab cleanup", () => {
     expect(open(thirtyOne)).toBe(false)
   })
 
+  test("a tab list's url and title lookups don't restart the idle clock; an agent's command does", async () => {
+    const listed = await agentTab(11)
+    const used = await agentTab(11)
+    TabCleanup.touchForCommand(listed, "Target.getTargetInfo")
+    TabCleanup.touchForCommand(used, "Runtime.evaluate")
+    await runAlarm()
+    expect(open(listed)).toBe(false)
+    expect(open(used)).toBe(true)
+  })
+
   test("set to never, the alarm closes nothing, however long a tab sat", async () => {
     await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 0 })
     const day = await agentTab(24 * 60)

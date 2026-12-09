@@ -198,7 +198,7 @@ export function createRelayCommands(
         return {}
       }
       case "debugger.sendCommand":
-        TabCleanup.touch(number(params, "tabId"))
+        TabCleanup.touchForCommand(number(params, "tabId"), params?.method)
         return ops.sendCommand(params)
       case "tabs.create": {
         // In the background of the user's window (or the agents' own unfocused window, by setting), never in front
