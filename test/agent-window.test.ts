@@ -15,6 +15,14 @@ async function userWindow(bounds: { left: number; top: number; width: number; he
   return window
 }
 
+/** Opens a tab in the agent window and tracks it, as the relay does as soon as the tab is made. */
+async function agentTab(url: string) {
+  const opened = await AgentWindow.openTab(url)
+  TabCleanup.track(opened.tab.id!)
+  tracked.push(opened.tab.id!)
+  return opened
+}
+
 beforeEach(async () => {
   for (const tabId of tracked.splice(0)) TabCleanup.forget(tabId)
   stub.state.windows.clear()
@@ -306,13 +314,13 @@ describe("AgentWindow.openTab", () => {
     stub.state.displays.push({ left: 1512, top: 0, width: 2560, height: 1440 })
     const user = await userWindow({ left: 0, top: 30, width: 1512, height: 950 })
 
-    const first = (await AgentWindow.openTab("https://example.com/")).tab
+    const first = (await agentTab("https://example.com/")).tab
     expect(stub.state.created).toHaveLength(1)
     expect(stub.state.created[0]).toMatchObject({ focused: false, state: "normal", left: 1512, top: 30, width: 1280, height: 900 })
     expect(first.windowId).not.toBe(user.id)
     expect(stub.state.focusedWindowId).toBe(user.id)
 
-    const second = (await AgentWindow.openTab("https://example.org/")).tab
+    const second = (await agentTab("https://example.org/")).tab
     expect(stub.state.created).toHaveLength(1)
     expect(second.windowId).toBe(first.windowId)
     expect(second.active).toBe(false)
@@ -321,33 +329,79 @@ describe("AgentWindow.openTab", () => {
 
   test("concurrent calls share one new window", async () => {
     await userWindow({ left: 0, top: 30, width: 600, height: 600 })
-    const tabs = (await Promise.all([1, 2, 3].map((n) => AgentWindow.openTab(`https://example.com/${n}`)))).map((opened) => opened.tab)
+    const tabs = (await Promise.all([1, 2, 3].map((n) => agentTab(`https://example.com/${n}`)))).map((opened) => opened.tab)
     expect(stub.state.created).toHaveLength(1)
     expect(new Set(tabs.map((tab) => tab.windowId)).size).toBe(1)
   })
 
   test("makes the window again after the user closes it", async () => {
     await userWindow({ left: 0, top: 30, width: 600, height: 600 })
-    const first = (await AgentWindow.openTab("https://example.com/")).tab
+    const first = (await agentTab("https://example.com/")).tab
     await stub.chrome.windows.remove(first.windowId)
     await settle()
     expect(await AgentWindow.id()).toBeUndefined()
-    const again = (await AgentWindow.openTab("https://example.com/")).tab
+    const again = (await agentTab("https://example.com/")).tab
     expect(again.windowId).not.toBe(first.windowId)
     expect(stub.state.created).toHaveLength(2)
+  })
+
+  test("keeps the agent window while an agent tab is in it, beside the user's tabs", async () => {
+    await userWindow({ left: 0, top: 30, width: 600, height: 600 })
+    const first = (await agentTab("https://example.com/")).tab
+    await stub.chrome.tabs.create({ windowId: first.windowId, url: "https://user.example/" })
+    const { tab, rule } = await agentTab("https://example.org/")
+    expect(tab.windowId).toBe(first.windowId)
+    expect(rule).toBe("separate")
+    expect(stub.state.created).toHaveLength(1)
+  })
+
+  test("forgets the agent window once only the user's tabs are left in it", async () => {
+    await userWindow({ left: 0, top: 30, width: 600, height: 600 })
+    const first = (await agentTab("https://example.com/")).tab
+    const personal = await stub.chrome.tabs.create({ windowId: first.windowId, url: "https://user.example/" })
+    await stub.chrome.tabs.remove(first.id!)
+
+    const { tab, rule } = await agentTab("https://example.net/")
+    expect(rule).toBe("created")
+    expect(tab.windowId).not.toBe(personal.windowId)
+    expect(await AgentWindow.id()).toBe(tab.windowId)
+    expect(stub.state.created).toHaveLength(2)
+  })
+
+  test("forgets the agent window when its only tab was handed back", async () => {
+    await userWindow({ left: 0, top: 30, width: 600, height: 600 })
+    const first = (await agentTab("https://example.com/")).tab
+    TabCleanup.forget(first.id!)
+
+    const { tab, rule } = await agentTab("https://example.org/")
+    expect(rule).toBe("created")
+    expect(tab.windowId).not.toBe(first.windowId)
+    expect(stub.state.tabs.get(first.id!)!.windowId).toBe(first.windowId)
+  })
+
+  test("forgets the agent window when only the blank tab kept to leave the browser open is in it", async () => {
+    const first = (await agentTab("https://example.com/")).tab
+    // Closing the last tab of the last window leaves a plain tab behind.
+    await TabCleanup.closeAgentTab(first.id!)
+    const left = [...stub.state.tabs.values()].filter((tab) => tab.windowId === first.windowId)
+    expect(left).toHaveLength(1)
+
+    const { tab, rule } = await agentTab("https://example.org/")
+    expect(rule).toBe("created")
+    expect(tab.windowId).not.toBe(first.windowId)
   })
 
   test("a stored id of a window that's gone (another browser session) isn't reused", async () => {
     await stub.chrome.storage.session.set({ agentWindowId: 9999 })
     await userWindow({ left: 0, top: 30, width: 600, height: 600 })
-    await AgentWindow.openTab("https://example.com/")
+    await agentTab("https://example.com/")
     expect(stub.state.created).toHaveLength(1)
   })
 
   test("tries the left when there's no room on the right", async () => {
     stub.state.displays = [{ left: 0, top: 0, width: 2560, height: 1440 }]
     await userWindow({ left: 1500, top: 100, width: 1060, height: 1000 })
-    await AgentWindow.openTab("https://example.com/")
+    await agentTab("https://example.com/")
     // Right: entirely off the screen, refused by Chrome; left fits.
     expect(stub.state.created.map(({ left, top }) => ({ left, top }))).toEqual([
       { left: 2560, top: 100 },
@@ -357,7 +411,7 @@ describe("AgentWindow.openTab", () => {
 
   test("lets Chrome place it when no side has room (one screen the user's window fills)", async () => {
     await userWindow({ left: 0, top: 30, width: 1512, height: 950 })
-    const { tab } = await AgentWindow.openTab("https://example.com/")
+    const { tab } = await agentTab("https://example.com/")
     expect(stub.state.created).toHaveLength(5)
     expect(stub.state.created.at(-1)).toMatchObject({ focused: false, width: 1280, height: 900 })
     expect(stub.state.created.at(-1)?.left).toBeUndefined()
@@ -365,7 +419,7 @@ describe("AgentWindow.openTab", () => {
   })
 
   test("without a focused window, opens with its size only", async () => {
-    await AgentWindow.openTab("https://example.com/")
+    await agentTab("https://example.com/")
     expect(stub.state.created).toEqual([expect.objectContaining({ focused: false, width: 1280, height: 900 })])
     expect(stub.state.created[0]?.left).toBeUndefined()
   })
