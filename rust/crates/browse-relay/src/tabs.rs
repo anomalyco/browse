@@ -21,6 +21,10 @@ use crate::rlog;
 use crate::protocol::short_url;
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first command to a new background tab: some browsers (Edge especially) start its renderer only when it is
+/// shown or after a delay of 9-20 s, and the command waits for it. Long enough for that, still inside navigate's
+/// overall limit.
+const FRESH_ENABLE_TIMEOUT: Duration = Duration::from_secs(25);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Events a slow subscriber may fall behind by before it skips ahead (RecvError::Lagged). Each holds its CDP params
 /// (a screencast frame is a few hundred KB), so this bounds what one stalled reader keeps alive.
@@ -202,7 +206,8 @@ impl Relay {
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             self.ext_tab(tab, "debugger.attach", params).await?;
         }
-        self.debugger(tab, None, "Page.enable", json!({}), limit).await?;
+        let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. }) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
+        self.debugger(tab, None, "Page.enable", json!({}), enable_limit).await?;
         if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
             bail!(message);
         }
