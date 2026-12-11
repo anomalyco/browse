@@ -427,6 +427,15 @@ struct Field {
     checked: Option<bool>,
 }
 
+/// Maximum length for typing sensitive/login fills key-by-key instead of `insertText`.
+const MAX_TYPED_FILL_CHARS: usize = 64;
+
+fn is_typable_fill_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_TYPED_FILL_CHARS
+        && text.chars().all(|c| c.is_ascii() && !c.is_ascii_control() && crate::input::char_definition(c).is_some())
+}
+
 fn parse_field(value: &Value) -> Result<Field> {
     let spec = Spec::from_args(value).ok_or_else(|| anyhow!("each field needs a ref or a selector"))?;
     let text = match value.get("value") {
@@ -528,9 +537,21 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
             }
             let deadline = Instant::now() + timeout;
             actions::wait_editable(&c.page, &resolved, deadline, force).await?;
-            let resolved = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
+            let (resolved, point) = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
             let label = target_label(&field.spec, &resolved.label);
             let text = field.value.clone().unwrap_or_default();
+            // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
+            // keeping ordinary text fills fast (Input.insertText) and falling back for long/non-ASCII/control values.
+            let typed_fill = input.human()
+                && kind == "input"
+                && is_typable_fill_text(&text)
+                && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+            if typed_fill
+                && let Some(at) = point
+                && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
+            {
+                input.click(at, "left", 1).await?;
+            }
             let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
             match state.as_str() {
                 Some("needsinput") => {
@@ -540,6 +561,8 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                     }
                     if text.is_empty() {
                         input.press("Delete").await?;
+                    } else if typed_fill {
+                        input.type_text(&text, 0.0).await?;
                     } else {
                         input.insert_text(&text).await?;
                     }

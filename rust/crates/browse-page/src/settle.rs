@@ -156,10 +156,39 @@ impl Probe for PageProbe<'_> {
         let frame = self.frame.map(str::to_string).unwrap_or_else(|| self.page.main_frame());
         let page = self.page.clone();
         async move {
+            let deadline = Instant::now() + max;
             let call = page.call_value(&frame, "domQuiet", vec![v(quiet.as_millis() as u64), v(max.as_millis() as u64)], false);
-            match tokio::time::timeout(max + SLACK, call).await {
-                Ok(Ok(answer)) => answer["epoch"].as_u64(),
-                _ => None,
+            let answer = match tokio::time::timeout(max + SLACK, call).await {
+                Ok(Ok(answer)) => answer,
+                _ => return None,
+            };
+            let mut epoch = answer["epoch"].as_u64()?;
+            if answer["hidden"].as_bool() != Some(true) {
+                return Some(epoch);
+            }
+            // On a hidden tab without focus emulation, Chrome throttles page-side setTimeout to ~1 Hz.
+            // Sleep the quiet window in Rust and re-read the armed MutationObserver epoch instead.
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Some(epoch);
+                }
+                tokio::time::sleep(quiet.min(left)).await;
+                let check_limit = deadline.saturating_duration_since(Instant::now()) + SLACK;
+                let next = match tokio::time::timeout(
+                    check_limit,
+                    page.call_value(&frame, "domQuiet", vec![v(quiet.as_millis() as u64), v(0u64)], false),
+                )
+                .await
+                {
+                    Ok(Ok(value)) => value,
+                    _ => return Some(epoch),
+                };
+                let Some(next_epoch) = next["epoch"].as_u64() else { return Some(epoch) };
+                if next_epoch == epoch || next["hidden"].as_bool() != Some(true) {
+                    return Some(next_epoch);
+                }
+                epoch = next_epoch;
             }
         }
     }

@@ -95,6 +95,31 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
   }
 
   const getComputedStyle = (el: FakeEl) => el.style
+  let rafCalled = 0
+  let mutCb: (() => void) | null = null
+  let pendingRecords = 0
+  class FakeMutationObserver {
+    constructor(cb: () => void) {
+      mutCb = cb
+    }
+    observe() {}
+    disconnect() {
+      mutCb = null
+    }
+    takeRecords() {
+      const n = pendingRecords
+      pendingRecords = 0
+      return new Array(n).fill({})
+    }
+  }
+  class FakeInput {
+    type: string
+    autocomplete: string
+    constructor(type: string, autocomplete = "") {
+      this.type = type
+      this.autocomplete = autocomplete
+    }
+  }
   const factory = new Function(
     "window",
     "document",
@@ -104,6 +129,9 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     "scrollY",
     "getComputedStyle",
     "IntersectionObserver",
+    "MutationObserver",
+    "HTMLInputElement",
+    "requestAnimationFrame",
     `return (${src})`,
   )
   const helpers = factory(
@@ -115,11 +143,35 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     0,
     getComputedStyle,
     FakeIntersectionObserver,
+    FakeMutationObserver,
+    FakeInput,
+    (cb: () => void) => {
+      rafCalled++
+      setTimeout(cb, 16)
+    },
   ) as {
+    inj: Record<string, unknown>
     scrollIntoView: (el: FakeEl) => Promise<void>
     clickPoint: (el: FakeEl, position?: { x: number; y: number }) => { x: number; y: number; width?: number; height?: number; inViewport: boolean } | null
+    checkStates: (el: FakeEl & { isConnected: boolean }, states: string[]) => Promise<string>
+    domQuiet: (quietMs: number, maxMs: number) => Promise<{ epoch: number; hidden?: boolean }>
+    isLoginField: (el: unknown) => boolean
   }
-  return { helpers, body, getIoCalled: () => ioCalled }
+  helpers.inj = {
+    elementState: () => ({ matches: true }),
+    retarget: (el: unknown) => el,
+  }
+  return {
+    helpers,
+    body,
+    FakeInput,
+    getIoCalled: () => ioCalled,
+    getRafCalled: () => rafCalled,
+    triggerMutation: () => {
+      pendingRecords++
+      mutCb?.()
+    },
+  }
 }
 
 describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
@@ -163,5 +215,44 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(offPt!.width).toBe(160)
     expect(offPt!.height).toBe(32)
     expect(offPt!.inViewport).toBe(false)
+  })
+
+  test("hidden background tab checkStates(stable) yields one unthrottled task without rAF or 120 ms timer stall", async () => {
+    const { helpers, body, getRafCalled } = loadHelpers("hidden")
+    const el = Object.assign(makeElement(makeRect(100, 200, 120, 40), { parent: body }), { isConnected: true })
+    const start = performance.now()
+    const status = await helpers.checkStates(el, ["visible", "enabled", "stable"])
+    const elapsed = performance.now() - start
+    expect(status).toBe("ok")
+    expect(getRafCalled()).toBe(0)
+    expect(elapsed).toBeLessThan(80)
+  })
+
+  test("hidden background tab domQuiet arms the tail observer and returns immediately for Rust sleep", async () => {
+    const { helpers, triggerMutation } = loadHelpers("hidden")
+    const start = performance.now()
+    const first = await helpers.domQuiet(120, 1000)
+    expect(performance.now() - start).toBeLessThan(80)
+    expect(first.hidden).toBe(true)
+    expect(first.epoch).toBe(0)
+
+    triggerMutation()
+    const second = await helpers.domQuiet(120, 0)
+    expect(second.hidden).toBe(true)
+    expect(second.epoch).toBeGreaterThan(first.epoch)
+  })
+
+  test("isLoginField matches password, email, and login/OTP autocomplete while skipping ordinary text and non-text inputs", () => {
+    const { helpers, FakeInput } = loadHelpers("visible")
+    expect(helpers.isLoginField(new FakeInput("password"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("email"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "username"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "one-time-code"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "current-password"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "new-password"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "off"))).toBe(false)
+    expect(helpers.isLoginField(new FakeInput("search"))).toBe(false)
+    expect(helpers.isLoginField(new FakeInput("date", "one-time-code"))).toBe(false)
+    expect(helpers.isLoginField({ tagName: "TEXTAREA" })).toBe(false)
   })
 })

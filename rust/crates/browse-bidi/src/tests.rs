@@ -203,7 +203,10 @@ async fn awaited_scripts_end_when_their_document_goes_away() {
     let (result, _) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(pending, navigate) }).await.unwrap();
     assert!(matches!(result, Err(DriverError::Stale)), "{result:?}");
     let sent = &fake.sent("script.evaluate")[0];
-    assert_eq!(sent["target"], json!({ "context": "top", "sandbox": "__browse" }));
+    let sandbox = crate::sandbox_name();
+    assert_ne!(sandbox, "__browse");
+    assert!(sandbox.starts_with("__b"), "{sandbox}");
+    assert_eq!(sent["target"], json!({ "context": "top", "sandbox": sandbox }));
     assert_eq!(sent["resultOwnership"], "none");
 }
 

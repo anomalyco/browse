@@ -83,28 +83,29 @@ enum AttachKind {
 pub(crate) struct Attach {
     tab: i64,
     already_attached: bool,
+    active: Option<bool>,
     kind: AttachKind,
 }
 
 impl Attach {
-    fn fresh(tab: i64, options: TabOptions, opener: Option<i64>, chosen: Option<String>) -> Self {
-        Self { tab, already_attached: false, kind: AttachKind::Fresh { options, opener, chosen, fresh_popup: false } }
+    fn fresh(tab: i64, options: TabOptions, opener: Option<i64>, chosen: Option<String>, active: Option<bool>) -> Self {
+        Self { tab, already_attached: false, active, kind: AttachKind::Fresh { options, opener, chosen, fresh_popup: false } }
     }
 
     fn popup(tab: i64, options: TabOptions, opener: i64) -> Self {
-        Self { tab, already_attached: false, kind: AttachKind::Fresh { options, opener: Some(opener), chosen: None, fresh_popup: true } }
+        Self { tab, already_attached: false, active: None, kind: AttachKind::Fresh { options, opener: Some(opener), chosen: None, fresh_popup: true } }
     }
 
     fn user_lend(tab: i64) -> Self {
-        Self { tab, already_attached: false, kind: AttachKind::UserLend }
+        Self { tab, already_attached: false, active: None, kind: AttachKind::UserLend }
     }
 
-    fn inventory(tab: i64, reclaim_held: bool) -> Self {
-        Self { tab, already_attached: true, kind: AttachKind::Inventory { reclaim_held } }
+    fn inventory(tab: i64, reclaim_held: bool, active: Option<bool>) -> Self {
+        Self { tab, already_attached: true, active, kind: AttachKind::Inventory { reclaim_held } }
     }
 
     fn reattach(tab: i64, prior: PriorTab, already_attached: bool, fresh_popup: bool, expect_target: Option<String>) -> Self {
-        Self { tab, already_attached, kind: AttachKind::Reattach { prior, fresh_popup, expect_target } }
+        Self { tab, already_attached, active: None, kind: AttachKind::Reattach { prior, fresh_popup, expect_target } }
     }
 
     /// The same tab again, as it is now (a renewed or lost debugger).
@@ -202,10 +203,12 @@ impl Relay {
         if matches!(attach.kind, AttachKind::Reattach { .. }) {
             self.announce_reattach(tab);
         }
-        if !already_attached {
+        let attached_active = if !already_attached {
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
-            self.ext_tab(tab, "debugger.attach", params).await?;
-        }
+            self.ext_tab(tab, "debugger.attach", params).await?.get("active").and_then(Value::as_bool)
+        } else {
+            None
+        };
         let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. }) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
         self.debugger(tab, None, "Page.enable", json!({}), enable_limit).await?;
         if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
@@ -248,6 +251,7 @@ impl Relay {
                 handoff.done.take().map(|done| done.send("closed"));
             }
             let kept_chosen = previous.as_ref().and_then(|t| t.chosen.clone());
+            let prev_active = previous.as_ref().and_then(Tab::extension).map(|ext| ext.active);
             // The same page attached again (a renewed debugger) keeps its event stream, driver/CDP handle and state.
             let (events, cdp, driver, state, busy_keys, warnings) = match previous.filter(|p| p.target_id == target_id) {
                 Some(Tab { transport: crate::relay::TabTransport::Extension(ext), driver, state, busy_keys, warnings, .. }) => {
@@ -255,6 +259,8 @@ impl Relay {
                 }
                 _ => (broadcast::channel(EVENT_BUFFER).0, None, None, state.unwrap_or_default(), HashSet::new(), Vec::new()),
             };
+            let mut ext_tab = crate::relay::ExtensionTab::new(events, cdp);
+            ext_tab.active = attached_active.or(attach.active).or(prev_active).unwrap_or(false);
             st.tabs.insert(
                 tab,
                 Tab {
@@ -278,7 +284,7 @@ impl Relay {
                     fresh_popup,
                     closing: false,
                     driver,
-                    transport: crate::relay::TabTransport::Extension(Box::new(crate::relay::ExtensionTab::new(events, cdp))),
+                    transport: crate::relay::TabTransport::Extension(Box::new(ext_tab)),
                 },
             );
             st.reconnect_owners.remove(&target_id);
@@ -592,8 +598,9 @@ impl Relay {
         place(&mut params, new_window, beside.map(|(_, local)| local), follow, override_window);
         let created = self.ext_link(&link, "tabs.create", params).await?;
         let tab = created.get("tabId").and_then(Value::as_i64).context("tabs.create did not return a tabId")?;
+        let active = created.get("active").and_then(Value::as_bool);
         link.announced.lock().unwrap().insert(tab);
-        let attach = Attach::fresh(tab, options.clone(), opener, chosen.map(str::to_string));
+        let attach = Attach::fresh(tab, options.clone(), opener, chosen.map(str::to_string), active);
         if let Err(error) = self.setup_tab(attach).await {
             rlog!("create.attach-failed", tabId = tab, error = error.to_string());
             self.ext_best_effort(tab, "tabs.remove", json!({}));
@@ -811,7 +818,7 @@ impl Relay {
     }
 
     /// The extension re-announced an attached tab (after pairing): set it up, restoring who owned it.
-    pub fn queue_inventory(self: &Arc<Self>, link: &Arc<Link>, tab: i64, agent: bool) {
+    pub fn queue_inventory(self: &Arc<Self>, link: &Arc<Link>, tab: i64, agent: bool, active: Option<bool>) {
         link.announced.lock().unwrap().insert(tab);
         if agent {
             link.announced_agent.lock().unwrap().insert(tab);
@@ -821,7 +828,7 @@ impl Relay {
         let owner = link.clone();
         let handle = tokio::spawn(async move {
             let link = owner;
-            let attach = Attach::inventory(tab, agent);
+            let attach = Attach::inventory(tab, agent, active);
             for attempt in 0..3 {
                 match relay.setup_tab(attach.clone()).await {
                     Ok(_) => break,

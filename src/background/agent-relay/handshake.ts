@@ -49,6 +49,7 @@ import {
   PROFILE_KEY,
   PROVEN_PORT_KEY,
   SPENT_KEY,
+  TIMED_OUT,
   TOKENS_KEY,
   withTimeout,
   type Credential,
@@ -78,7 +79,10 @@ function loopbackToken(tokens: Record<string, unknown>): string | undefined {
 
 export function createRelayHandshake(
   ctx: RelayContext,
-  ops: { readonly onAuthenticated: (current: WebSocket) => void },
+  ops: {
+    readonly onAuthenticated: (current: WebSocket) => void
+    readonly noteTabActive: (tab: chrome.tabs.Tab | undefined, send?: boolean) => void
+  },
 ) {
   /** What each socket pairs with, for its close to say what was refused. */
   const credentials = new WeakMap<WebSocket, Credential>()
@@ -411,9 +415,23 @@ export function createRelayHandshake(
     for (const tabId of announced) {
       // The cleanup tracking says who opened the tab: a tab it doesn't track (or couldn't tell us about) is not an
       // agent's, so the relay releases it rather than closing it.
-      const agent = (await withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS)) === true
+      const [agent, tab] = await Promise.all([
+        withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS).then((tracked) => tracked === true),
+        withTimeout(chrome.tabs.get(tabId).catch(() => undefined), OWNER_TIMEOUT_MS),
+      ])
       if (ctx.socket !== current) return
-      current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(agent ? { agent: true } : {}) } }))
+      const liveTab = tab && tab !== TIMED_OUT ? tab : undefined
+      ops.noteTabActive(liveTab)
+      current.send(
+        JSON.stringify({
+          method: "debugger.attached",
+          params: {
+            tabId,
+            ...(agent ? { agent: true } : {}),
+            ...(liveTab ? { active: liveTab.active === true } : {}),
+          },
+        }),
+      )
     }
     current.send(JSON.stringify({ method: "ready" }))
     ctx.log.add("hello", { tabs: announced.length, protocol: extensionProtocolVersion })

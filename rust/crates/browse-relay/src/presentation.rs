@@ -284,14 +284,16 @@ impl Relay {
         st.calls.stop_ids(&picked, message)
     }
 
-    /// While a call works in a tab, the page sees it focused, so background tabs aren't throttled.
+    /// While a call works in an active (visible) tab, the page sees it focused even when its window isn't frontmost.
+    /// Inactive/background tabs never enable focus emulation: forcing `document.hasFocus()` true while
+    /// `document.hidden` is true is an immediate contradiction anti-bot detectors flag.
     pub async fn focus_for_call(&self, tab: i64) {
         let needed = {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
             let waiting = st.handoffs.contains_key(&tab);
             match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-                Some(ext) if busy && !waiting && !ext.focused => {
+                Some(ext) if busy && !waiting && ext.active && !ext.focused => {
                     ext.focused = true;
                     true
                 }
@@ -300,6 +302,35 @@ impl Relay {
         };
         if needed {
             let _ = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(Duration::from_secs(3))).await;
+        }
+    }
+
+    /// Updates whether the tab is active (visible) in its Chrome window and reconciles focus emulation immediately:
+    /// leaving a tab disables emulation so it never reports `document.hidden && document.hasFocus()`; switching to a
+    /// busy tab enables it.
+    pub fn set_tab_active(&self, tab: i64, active: bool) {
+        let change = {
+            let mut st = self.st();
+            let busy = st.tab_busy(tab);
+            let waiting = st.handoffs.contains_key(&tab);
+            match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
+                Some(ext) => {
+                    ext.active = active;
+                    if !active && ext.focused {
+                        ext.focused = false;
+                        Some(false)
+                    } else if active && busy && !waiting && !ext.focused {
+                        ext.focused = true;
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        if let Some(enabled) = change {
+            self.debugger_best_effort(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": enabled }));
         }
     }
 

@@ -2148,7 +2148,8 @@ async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
     let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
     let driver = browser.tab_driver(tab).await.unwrap();
 
-    // Simulate a prior call holding focus emulation before the handoff begins.
+    // Simulate an active (visible) tab with a prior call holding focus emulation before the handoff begins.
+    relay.set_tab_active(tab, true);
     browser.set_busy(tab, "prior", true);
     relay.focus_for_call(tab).await;
     assert!(relay.st().tabs[&tab].is_focused());

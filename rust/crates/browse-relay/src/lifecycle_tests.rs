@@ -746,3 +746,58 @@ async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
     })
     .await;
 }
+
+/// Focus emulation only runs while a tab is actually active (visible) in its window: background/inactive tabs never
+/// receive `Emulation.setFocusEmulationEnabled(true)`, and switching away drops emulation immediately.
+#[tokio::test]
+async fn focus_emulation_only_runs_on_active_tabs_and_drops_on_deactivation() {
+    let (h, seen, events) = connected("profile-active-focus", 790).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    // A background tab (active = false, including older extensions that omit active) never enables focus emulation.
+    browser.set_busy(tab, "work", true);
+    relay.focus_for_call(tab).await;
+    assert!(!relay.st().tabs[&tab].is_focused());
+    assert!(
+        !seen
+            .cdp("Emulation.setFocusEmulationEnabled")
+            .iter()
+            .any(|c| c["params"]["params"]["enabled"] == json!(true)),
+        "inactive tab must never receive setFocusEmulationEnabled(true)"
+    );
+
+    // Activating the busy tab via tabs.active enables focus emulation immediately.
+    events.send(json!({ "method": "tabs.active", "params": { "tabId": tab, "active": true } })).unwrap();
+    eventually("active busy tab becomes focused", || {
+        relay.st().tabs[&tab].is_focused()
+            && seen
+                .cdp("Emulation.setFocusEmulationEnabled")
+                .last()
+                .is_some_and(|c| c["params"]["params"]["enabled"] == json!(true))
+    })
+    .await;
+
+    // Switching away from the tab disables focus emulation immediately so document.hidden && hasFocus() never occurs.
+    events.send(json!({ "method": "tabs.active", "params": { "tabId": tab, "active": false } })).unwrap();
+    eventually("deactivated tab drops focus emulation", || {
+        !relay.st().tabs[&tab].is_focused()
+            && seen
+                .cdp("Emulation.setFocusEmulationEnabled")
+                .last()
+                .is_some_and(|c| c["params"]["params"]["enabled"] == json!(false))
+    })
+    .await;
+
+    // Activating an idle (not busy) tab records active=true without turning focus emulation on early.
+    browser.set_busy(tab, "work", false);
+    let before = seen.cdp("Emulation.setFocusEmulationEnabled").len();
+    events.send(json!({ "method": "tabs.active", "params": { "tabId": tab, "active": true } })).unwrap();
+    eventually("idle tab records active", || {
+        relay.st().tabs[&tab].extension().is_some_and(|e| e.active)
+    })
+    .await;
+    assert!(!relay.st().tabs[&tab].is_focused());
+    assert_eq!(seen.cdp("Emulation.setFocusEmulationEnabled").len(), before);
+}

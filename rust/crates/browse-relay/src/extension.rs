@@ -49,7 +49,17 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "debugger.attached" => {
             if let Some(tab) = tab {
-                relay.queue_inventory(link, tab, params.get("agent") == Some(&Value::Bool(true)));
+                relay.queue_inventory(
+                    link,
+                    tab,
+                    params.get("agent") == Some(&Value::Bool(true)),
+                    params.get("active").and_then(Value::as_bool),
+                );
+            }
+        }
+        "tabs.active" => {
+            if let (Some(tab), Some(active)) = (tab, params.get("active").and_then(Value::as_bool)) {
+                relay.set_tab_active(tab, active);
             }
         }
         "toolbar.clicked" => {

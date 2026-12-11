@@ -8,7 +8,7 @@
 //! - one session per browser, ended on shutdown so the browser accepts the next client
 //! - frame ids are browsing context ids, documents are numbered on `navigationCommitted` (and on back/forward cache
 //!   restores, which Firefox doesn't report as commits)
-//! - browse's isolated world is the `__browse` sandbox; refs are `sharedId`s and handles, no table kept
+//! - browse's isolated world is a randomized per-process sandbox; refs are `sharedId`s and handles, no table kept
 //! - script calls give up with `Stale` when their document goes away, since Firefox never answers them
 //! - pointer input is routed into cross-origin iframes, clicks are sent whole so double clicks count
 //! - errors are mapped by WebDriver error code, never by message
@@ -22,7 +22,7 @@ mod transport;
 mod value;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -35,8 +35,11 @@ use tokio::sync::broadcast;
 pub use tab::BiDiTabDriver;
 pub use transport::{BiDiClient, BiDiError, BiDiEvent, BiDiTransport, map_error, session_url};
 
-/// The sandbox browse's isolated world lives in.
-pub const SANDBOX: &str = "__browse";
+/// The per-process randomized sandbox browse's isolated world lives in.
+pub fn sandbox_name() -> &'static str {
+    static SANDBOX: LazyLock<String> = LazyLock::new(|| format!("__b{}", browse_core::rand::random_hex(6)));
+    SANDBOX.as_str()
+}
 
 /// How long opening a visible tab waits for Firefox to activate it.
 const ACTIVATE_WAIT: Duration = Duration::from_secs(3);

@@ -97,3 +97,30 @@ test("clearing the status stops the script coming back", async () => {
   await settle()
   expect(injected).toEqual([])
 })
+
+test("tabs.create, debugger.attach, and tabs.onActivated report relay tab active state", async () => {
+  const win = await stub.chrome.windows.create({ url: "https://user.example/", focused: true })
+  const userTab = win.tabs[0]!.id
+  const created = await command("tabs.create", { url: "about:blank", active: false })
+  const agentTab = (created.result as { tabId: number; active: boolean }).tabId
+  expect((created.result as { active: boolean }).active).toBe(false)
+
+  const attached = await command("debugger.attach", { tabId: agentTab })
+  expect((attached.result as { active: boolean }).active).toBe(false)
+
+  // Activating the agent tab sends tabs.active { active: true }.
+  socket().received.length = 0
+  event("tabs.onActivated").emit({ tabId: agentTab, windowId: win.id })
+  await settle()
+  expect(socket().received.filter((m) => m.method === "tabs.active")).toEqual([
+    { method: "tabs.active", params: { tabId: agentTab, active: true } },
+  ])
+
+  // Switching back to the user's non-relay tab sends tabs.active { active: false } for the agent tab only.
+  socket().received.length = 0
+  event("tabs.onActivated").emit({ tabId: userTab, windowId: win.id })
+  await settle()
+  expect(socket().received.filter((m) => m.method === "tabs.active")).toEqual([
+    { method: "tabs.active", params: { tabId: agentTab, active: false } },
+  ])
+})

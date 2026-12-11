@@ -50,6 +50,8 @@ pub struct ExtensionTab {
     pub events: broadcast::Sender<CdpEvent>,
     pub children: HashMap<String, Child>,
     pub suppressed: HashSet<String>,
+    /// Whether this tab is currently the active (visible) tab in its Chrome window, as reported by the extension.
+    pub active: bool,
     pub focused: bool,
     /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
     /// it (cli/src/cdp/protected-frames.ts).
@@ -75,6 +77,7 @@ impl ExtensionTab {
             events,
             children: HashMap::new(),
             suppressed: HashSet::new(),
+            active: false,
             focused: false,
             protected_ui: false,
             protected_frames: HashSet::new(),

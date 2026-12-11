@@ -101,7 +101,7 @@ impl Relay {
                             entry.url = url.to_string();
                             entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
                             committed = Some(url.to_string());
-                            if ext.focused {
+                            if ext.focused && ext.active {
                                 follow_up.push((None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })));
                             }
                         }
