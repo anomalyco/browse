@@ -446,7 +446,7 @@ test("eviction injects the page script into a tab without it, and never waits on
   }
 })
 
-test("a command the debugger detaches under (an autofill menu taking focus) evicts and reattaches, and only a read-only one runs again", async () => {
+test("a command the debugger detaches under reattaches first without evicting, evicts only on ATTACH_REFUSED, and only replays read-only commands", async () => {
   const debuggerApi = (stub.chrome as unknown as {
     debugger: {
       attach: (debuggee: unknown, version: string) => Promise<void>
@@ -459,16 +459,20 @@ test("a command the debugger detaches under (an autofill menu taking focus) evic
   let attaches = 0
   /** What the page did: a submit Chrome ran before the detach lost its answer. */
   let submitted = 0
-  let refuse = false
+  let refuseCount = 0
+  let refuseAlways = false
   debuggerApi.attach = async (debuggee, version) => {
     attaches++
-    if (refuse) throw new Error("Cannot access a chrome-extension:// URL of different extension")
+    if (refuseAlways || refuseCount > 0) {
+      if (refuseCount > 0) refuseCount--
+      throw new Error("Cannot access a chrome-extension:// URL of different extension")
+    }
     return realAttach(debuggee, version)
   }
   debuggerApi.sendCommand = async (_debuggee, method) => {
     if (method === "Target.getTargetInfo") return {}
     if (method === "Runtime.callFunctionOn") submitted++
-    if (++calls === 1 || refuse) throw new Error("Detached while handling command.")
+    if (++calls === 1 || refuseAlways) throw new Error("Detached while handling command.")
     return { result: { value: "filled" } }
   }
   const messages: unknown[] = []
@@ -485,31 +489,39 @@ test("a command the debugger detaches under (an autofill menu taking focus) evic
   const tab = await stub.chrome.tabs.create({ url: "https://shop.example/checkout" })
   const fill = () => debuggerOps.sendCommand({ tabId: tab.id!, method: "Runtime.callFunctionOn", params: { functionDeclaration: "f" } })
   try {
-    // A script may already have submitted the form: it isn't run again, and the error says it may have run.
+    // Transient detach where attach succeeds immediately: no eviction / content-script sweep, and non-replayable command still reports cut-off.
     const before = attaches
     await expect(fill()).rejects.toThrow("Runtime.callFunctionOn was cut off when another extension's UI took the debugger")
     expect(submitted).toBe(1)
     expect(calls).toBe(1)
-    expect(messages).toEqual([{ action: "evict-extension-frames" }])
+    expect(messages).toEqual([])
     expect(attaches).toBe(before + 1)
 
-    // A read-only command goes again once browse is back.
+    // onDetach recover() also attaches first without touching the page DOM when no foreign frame blocks attach.
+    await DebuggerHub.detach(tab.id!)
+    await debuggerOps.recover(tab.id!, "target_closed")
+    expect(messages).toEqual([])
+
+    // When a foreign extension frame actually blocks reattach (ATTACH_REFUSED), eviction runs and the second attach succeeds.
     calls = 0
+    refuseCount = 1
     await DebuggerHub.detach(tab.id!)
     expect(await debuggerOps.sendCommand({ tabId: tab.id!, method: "Page.getFrameTree", params: {} })).toEqual({ result: { value: "filled" } })
     expect(calls).toBe(2)
     expect(submitted).toBe(1)
+    expect(messages).toEqual([{ action: "evict-extension-frames" }])
 
     // A child session's detach is the relay's to handle: no recovery.
     calls = 0
     await expect(debuggerOps.sendCommand({ tabId: tab.id!, sessionId: "child", method: "Runtime.evaluate", params: {} })).rejects.toThrow("Detached while handling command.")
     expect(calls).toBe(1)
 
-    // The popup won't go and Chrome refuses the reattach: say so, rather than that the tab went away.
+    // The popup won't go and Chrome refuses the reattach both before and after eviction: say so, rather than that the tab went away.
     await DebuggerHub.detach(tab.id!)
-    refuse = true
+    refuseAlways = true
     calls = 0
     await expect(fill()).rejects.toThrow("Cannot access a chrome-extension:// URL of different extension")
+    expect(messages.length).toBe(2)
   } finally {
     debuggerApi.attach = realAttach
     debuggerApi.sendCommand = realSend

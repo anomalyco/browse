@@ -143,14 +143,47 @@ self.addEventListener("message", (event) => {
   self.__probeSnapshot().then((value) => event.ports[0].postMessage(value), (error) => event.ports[0].postMessage({ error: String(error) }))
 })`
 
-async function startProbeServer(): Promise<{ readonly url: string; readonly close: () => Promise<void> }> {
+type RecordedHeaders = {
+  document: Record<string, string> | null
+  navNext: Record<string, string> | null
+  uaOverride: Record<string, string> | null
+}
+
+function normalizeHeaders(raw: http.IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined) continue
+    out[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v
+  }
+  return out
+}
+
+async function startProbeServer(): Promise<{
+  readonly url: string
+  readonly navNextUrl: string
+  readonly getHeaders: () => RecordedHeaders
+  readonly resetHeaders: () => void
+  readonly close: () => Promise<void>
+}> {
+  const recorded: RecordedHeaders = { document: null, navNext: null, uaOverride: null }
   const server = http.createServer((request, response) => {
-    const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname
+    const parsed = new URL(request.url ?? "/", "http://127.0.0.1")
+    const pathname = parsed.pathname
     const send = (type: string, body: string | Buffer) => {
       response.writeHead(200, { "content-type": type, "cache-control": "no-store" })
       response.end(body)
     }
-    if (pathname === "/" || pathname === "/probe.html") return send("text/html; charset=utf-8", fs.readFileSync(path.join(here, "probe.html")))
+    if (pathname === "/" || pathname === "/probe.html") {
+      const hdrs = normalizeHeaders(request.headers)
+      if (parsed.searchParams.get("ua_override") === "1") recorded.uaOverride = hdrs
+      else recorded.document = hdrs
+      return send("text/html; charset=utf-8", fs.readFileSync(path.join(here, "probe.html")))
+    }
+    if (pathname === "/nav-next") {
+      recorded.navNext = normalizeHeaders(request.headers)
+      return send("text/html; charset=utf-8", "<!doctype html><title>nav-next</title><p id=\"nav-ok\">ok</p>")
+    }
+    if (pathname === "/headers.json") return send("application/json", JSON.stringify(recorded))
     if (pathname === "/snapshot.js") return send("text/javascript", fs.readFileSync(path.join(here, "snapshot.js")))
     if (pathname === "/probe-sw.js") return send("text/javascript", serviceWorker)
     if (pathname === "/probe-pixel.png") return send("image/png", pixel)
@@ -159,7 +192,17 @@ async function startProbeServer(): Promise<{ readonly url: string; readonly clos
   })
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve) })
   const { port } = server.address() as net.AddressInfo
-  return { url: `http://127.0.0.1:${port}/probe.html`, close: () => new Promise((resolve) => server.close(() => resolve())) }
+  return {
+    url: `http://127.0.0.1:${port}/probe.html`,
+    navNextUrl: `http://127.0.0.1:${port}/nav-next`,
+    getHeaders: () => ({ ...recorded }),
+    resetHeaders: () => {
+      recorded.document = null
+      recorded.navNext = null
+      recorded.uaOverride = null
+    },
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  }
 }
 
 function selectBrowsers(connected: readonly ConnectedBrowser[]): readonly ConnectedBrowser[] {
@@ -271,6 +314,7 @@ async function main(): Promise<number> {
 
         try {
           if (probeServer) {
+            probeServer.resetHeaders()
             await execInTab(tab, `await page.goto(${JSON.stringify(probeServer.url)}, { waitUntil: "load" }); await page.locator('#ready[data-ready="1"]').waitFor()`)
             // Isolated-world evaluate BEFORE any user input to test userActivation leak.
             await execInTab(tab, `return await page.evaluate(() => 1 + 1)`)
@@ -306,15 +350,58 @@ async function main(): Promise<number> {
               return { report: JSON.parse(await page.locator('#report').textContent()), screenshot: shot }
             `)
 
+            const kind = detectBrowserKind(finished.data.report, `${browser.name} ${browser.id} ${browser.protocol}`)
+            let uaOverride: Record<string, unknown> | null = null
+            if (kind === "chromium") {
+              const requestedUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.7103.48 Safari/537.36"
+              const uaRes = await execJson<Record<string, unknown>>(tab, `stealth-ua-${key}.json`, `
+                const requestedUa = ${JSON.stringify(requestedUa)}
+                let payload = null
+                try {
+                  await browse.emulate({ userAgent: requestedUa })
+                  await page.goto(${JSON.stringify(`${probeServer.url}?ua_override=1`)}, { waitUntil: "load" })
+                  payload = await page.evaluate(async () => {
+                    const readCh = (nav) => nav.userAgentData ? {
+                      brands: nav.userAgentData.brands.map((b) => ({ brand: b.brand, version: b.version })),
+                      platform: nav.userAgentData.platform,
+                      mobile: nav.userAgentData.mobile,
+                    } : null
+                    const win = { userAgent: navigator.userAgent, platform: navigator.platform, userAgentData: readCh(navigator) }
+                    const worker = await new Promise((resolve) => {
+                      try {
+                        const blob = new Blob([\`
+                          const ch = navigator.userAgentData ? {
+                            brands: navigator.userAgentData.brands.map((b) => ({ brand: b.brand, version: b.version })),
+                            platform: navigator.userAgentData.platform,
+                            mobile: navigator.userAgentData.mobile,
+                          } : null;
+                          postMessage({ userAgent: navigator.userAgent, platform: navigator.platform, userAgentData: ch });
+                        \`], { type: "text/javascript" })
+                        const w = new Worker(URL.createObjectURL(blob))
+                        const timer = setTimeout(() => { w.terminate(); resolve({ error: "timeout" }) }, 3000)
+                        w.onmessage = (e) => { clearTimeout(timer); w.terminate(); resolve(e.data) }
+                        w.onerror = (e) => { clearTimeout(timer); w.terminate(); resolve({ error: String(e.message || e) }) }
+                      } catch (e) { resolve({ error: String(e) }) }
+                    })
+                    return { window: win, worker }
+                  })
+                } finally {
+                  await browse.emulate({ userAgent: "reset" }).catch(() => {})
+                }
+                return { requestedUa, ...(payload || {}) }
+              `).then((r) => r.data, (error) => ({ error: oneLine(error) }))
+              uaOverride = { ...uaRes, headers: probeServer.getHeaders().uaOverride }
+            }
+
             const report = {
               ...finished.data.report,
+              headers: probeServer.getHeaders(),
+              ...(uaOverride ? { uaOverride } : {}),
               mainWorldEvaluateStack: mainWorld,
               executeWarnings: finished.parsed.warnings,
             }
             fs.writeFileSync(path.join(browserOut, "probe.json"), `${JSON.stringify(report, null, 2)}\n`)
             copyArtifact(finished.data.screenshot, browserOut, "probe.png")
-
-            const kind = detectBrowserKind(report, `${browser.name} ${browser.id} ${browser.protocol}`)
             const scorecard = scoreProbe(report, { browser: kind, strict: args.strict, baseline })
             fs.writeFileSync(path.join(browserOut, "scorecard.json"), `${JSON.stringify(scorecard, null, 2)}\n`)
             if (args["update-baseline"]) {

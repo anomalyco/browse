@@ -18,6 +18,7 @@ mod network;
 mod pdf;
 mod raster;
 mod screencast;
+mod ua;
 pub mod wire;
 
 pub use wire::{Cdp, CdpError, CdpEvent, DEBUGGER_REATTACHED};
@@ -1109,7 +1110,7 @@ impl TabDriver for CdpTabDriver {
                     .cdp
                     .send(
                         "Emulation.setUserAgentOverride",
-                        json!({ "userAgent": agent.unwrap_or_default() }),
+                        crate::ua::user_agent_override_params(agent.as_deref()),
                         None,
                     )
                     .await

@@ -508,3 +508,97 @@ async fn network_quiet_passes_through_the_policy_guard_even_read_only() {
     let answer = guarded.network_quiet(Duration::ZERO, Duration::ZERO, browse_core::NetQuietDisarm::Never).await.unwrap();
     assert!(answer.quiet, "reading the network state is not input");
 }
+
+#[tokio::test]
+async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
+    use browse_core::{KeyEvent, Modifiers, PointerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let viewport_calls = Arc::new(AtomicUsize::new(0));
+    let vc = viewport_calls.clone();
+    let oob_once = Arc::new(AtomicUsize::new(0));
+    let oob = oob_once.clone();
+
+    let fake = Fake::new(move |method, params| match method {
+        "script.callFunction" => {
+            let call = vc.fetch_add(1, Ordering::SeqCst);
+            let (w, h) = if call == 0 { (1280, 800) } else { (800, 600) };
+            Some(Ok(json!({
+                "type": "success",
+                "result": {
+                    "type": "array",
+                    "value": [
+                        { "type": "number", "value": w },
+                        { "type": "number", "value": h }
+                    ]
+                }
+            })))
+        }
+        "input.performActions" => {
+            let x = params["actions"][0]["actions"][0]["x"].as_f64().unwrap_or(0.0);
+            if x > 900.0 && oob.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Some(Err(command("move target out of bounds", "outside resized viewport")));
+            }
+            Some(Ok(json!({})))
+        }
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+
+    // Keystrokes on a frameless page must emit 0 script.callFunction evals.
+    let key_down = KeyEvent { down: true, key: "a".into(), code: "KeyA".into(), text: "a".into(), modifiers: Modifiers::NONE, mac: false };
+    let key_up = KeyEvent { down: false, ..key_down.clone() };
+    tab.key(key_down).await.unwrap();
+    tab.key(key_up).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 0, "frameless key input must not invoke FOCUSED");
+
+    // 10 consecutive mouse moves must invoke at most 1 lightweight viewport-size read and 0 elementFromPoint/getComputedStyle calls.
+    for i in 1..=10 {
+        tab.pointer(PointerEvent::Move { x: (i * 20) as f64, y: (i * 15) as f64, modifiers: Modifiers::NONE })
+            .await
+            .unwrap();
+    }
+    let calls = fake.sent("script.callFunction");
+    assert_eq!(calls.len(), 1, "expected 1 cached viewport read across 10 moves, got {}", calls.len());
+    let decl = calls[0]["functionDeclaration"].as_str().unwrap_or("");
+    assert!(!decl.contains("elementFromPoint") && !decl.contains("getComputedStyle"), "unexpected HIT_TEST on frameless page: {decl}");
+
+    // An out-of-bounds error after window shrink triggers a 1-time viewport refresh and retries clamped.
+    tab.pointer(PointerEvent::Move { x: 1100.0, y: 750.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 2, "OOB should refresh cached viewport once");
+    let last_action = fake.sent("input.performActions").last().unwrap().clone();
+    assert_eq!(last_action["actions"][0]["actions"][0]["x"], 799.0);
+    assert_eq!(last_action["actions"][0]["actions"][0]["y"], 599.0);
+}
+
+#[tokio::test]
+async fn tab_with_child_iframe_still_runs_focused_and_hit_test() {
+    use browse_core::{KeyEvent, Modifiers, PointerEvent};
+
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 1000 }, { "type": "number", "value": 700 }] }
+        }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    let mut events = tab.events();
+
+    fake.emit("browsingContext.contextCreated", json!({ "context": "child", "parent": "top", "url": "http://b/" }));
+    assert!(matches!(next(&mut events).await, PageEvent::FrameAttached(f) if f.id.as_str() == "child"));
+
+    let key_down = KeyEvent { down: true, key: "x".into(), code: "KeyX".into(), text: "x".into(), modifiers: Modifiers::NONE, mac: false };
+    tab.key(key_down).await.unwrap();
+    tab.pointer(PointerEvent::Move { x: 50.0, y: 60.0, modifiers: Modifiers::NONE }).await.unwrap();
+
+    let decls: Vec<String> = fake
+        .sent("script.callFunction")
+        .into_iter()
+        .map(|p| p["functionDeclaration"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(decls.iter().any(|d| d.contains("activeElement")), "expected FOCUSED eval when child frame present: {decls:?}");
+    assert!(decls.iter().any(|d| d.contains("elementFromPoint")), "expected HIT_TEST eval when child frame present: {decls:?}");
+}

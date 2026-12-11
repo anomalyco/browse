@@ -630,4 +630,32 @@ describe("foreign frames", () => {
       for (const element of [component, checkout, widget]) element.remove()
     }
   })
+
+  test("shadowOf skips openOrClosedShadowRoot on tags that cannot host author shadow roots", () => {
+    const nonHostTags = ["SCRIPT", "A", "IMG", "INPUT", "SVG", "BUTTON"]
+    const nonHosts = nonHostTags.map((tag) => decoy(tag))
+    const divHost = closedHost("DIV", [frame("chrome-extension://jjj/div.html")])
+    const pmHost = closedHost("COM-1PASSWORD-MENU", [frame("chrome-extension://jjj/1p.html")])
+    const bwHost = closedHost("BIT-NOTIFICATION-BAR-ROOT", [frame("chrome-extension://jjj/bw.html")])
+    const probedTags: string[] = []
+    ;(stub.chrome as { dom?: unknown }).dom = {
+      openOrClosedShadowRoot: (element: Element) => {
+        probedTags.push(element.tagName.toUpperCase())
+        return element.shadowRoot ?? element.closedShadow
+      },
+    }
+    try {
+      expect(ask({ action: "evict-extension-frames" })).toEqual({ removed: 3 })
+      for (const tag of nonHostTags) {
+        expect(probedTags).not.toContain(tag)
+      }
+      expect(probedTags).toContain("DIV")
+      expect(probedTags).toContain("COM-1PASSWORD-MENU")
+      expect(probedTags).toContain("BIT-NOTIFICATION-BAR-ROOT")
+      expect([divHost, pmHost, bwHost].some((el) => document.documentElement.contains(el))).toBe(false)
+    } finally {
+      ;(stub.chrome as { dom?: unknown }).dom = dom
+      for (const element of [...nonHosts, divHost, pmHost, bwHost]) element.remove()
+    }
+  })
 })

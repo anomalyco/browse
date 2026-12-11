@@ -320,8 +320,20 @@ impl<'a> Input<'a> {
         }
     }
 
+    pub fn aim_in_box(&mut self, target: Point, width: f64, height: f64) -> Point {
+        self.state.aim_in_box(target, width, height)
+    }
+
+    pub fn mark_aimed(&mut self, point: Point) {
+        self.state.mark_aimed(point);
+    }
+
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
-        let target = if self.human { self.state.aim(to) } else { to };
+        let target = if self.human {
+            self.state.take_pre_aimed(to).unwrap_or_else(|| self.state.aim(to))
+        } else {
+            to
+        };
         let modifiers = self.modifiers;
         if self.human {
             let bounds = self.viewport().await;
@@ -513,6 +525,9 @@ impl<'a> Input<'a> {
         }
         let outcome = async {
             self.key_down(&def).await?;
+            if self.human {
+                self.state.before_key_up().await;
+            }
             self.key_up(&def).await
         }
         .await;
@@ -546,6 +561,9 @@ impl<'a> Input<'a> {
                         self.release_shift(shift).await?;
                     }
                     self.key_down(&def).await?;
+                    if self.human {
+                        self.state.before_key_up().await;
+                    }
                     self.key_up(&def).await?;
                 }
                 None => {
@@ -678,6 +696,7 @@ mod tests {
     struct RecordingTab {
         events: broadcast::Sender<browse_core::PageEvent>,
         keys: Mutex<Vec<KeyEvent>>,
+        key_times: Mutex<Vec<std::time::Instant>>,
         inserts: Mutex<Vec<String>>,
     }
 
@@ -741,6 +760,7 @@ mod tests {
         }
         async fn key(&self, event: KeyEvent) -> browse_core::DriverResult<()> {
             self.keys.lock().unwrap().push(event);
+            self.key_times.lock().unwrap().push(std::time::Instant::now());
             Ok(())
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
@@ -768,6 +788,7 @@ mod tests {
         let tab = Arc::new(RecordingTab {
             events: broadcast::channel(16).0,
             keys: Mutex::new(Vec::new()),
+            key_times: Mutex::new(Vec::new()),
             inserts: Mutex::new(Vec::new()),
         });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
@@ -798,5 +819,32 @@ mod tests {
         assert_eq!(codes.len(), 4, "{codes:?}");
         assert!(matches!(codes[3].as_str(), "ShiftLeft" | "ShiftRight"), "Shift is up before the insert");
         assert_eq!(*tab.inserts.lock().unwrap(), vec!["é".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn human_keys_hold_dwell_while_non_human_stays_instant() {
+        let (page, tab) = recording_page().await;
+        let mut human_input = Input::new(&page, true).await;
+        human_input.type_text("ab", 0.0).await.unwrap();
+        human_input.press("Enter").await.unwrap();
+        let keys = tab.keys.lock().unwrap().clone();
+        let times = tab.key_times.lock().unwrap().clone();
+        assert_eq!(keys.len(), 6);
+        for pair in 0..3 {
+            assert!(keys[pair * 2].down && !keys[pair * 2 + 1].down);
+            let dwell = times[pair * 2 + 1].duration_since(times[pair * 2]).as_millis();
+            assert!(dwell >= 30, "human key {} dwell {dwell} ms < 30 ms", keys[pair * 2].code);
+        }
+
+        let (fast_page, fast_tab) = recording_page().await;
+        let mut fast_input = Input::new(&fast_page, false).await;
+        fast_input.type_text("ab", 0.0).await.unwrap();
+        fast_input.press("Enter").await.unwrap();
+        let fast_times = fast_tab.key_times.lock().unwrap().clone();
+        assert_eq!(fast_times.len(), 6);
+        for pair in 0..3 {
+            let dwell = fast_times[pair * 2 + 1].duration_since(fast_times[pair * 2]).as_millis();
+            assert!(dwell < 15, "non-human key dwell {dwell} ms should be instant");
+        }
     }
 }

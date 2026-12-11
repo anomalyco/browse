@@ -208,13 +208,41 @@ function isBitwardenInlineMenu(element: Element, tag: string): boolean {
   )
 }
 
+/** Built-in HTML tags that may host an author shadow root per DOM spec (plus any hyphenated custom element). */
+const SHADOW_HOST_TAGS = new Set([
+  "article",
+  "aside",
+  "blockquote",
+  "body",
+  "div",
+  "footer",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "main",
+  "nav",
+  "p",
+  "section",
+  "span",
+])
+
+function canHostShadowRoot(element: Element): boolean {
+  const tag = element.tagName.toLowerCase()
+  return tag.includes("-") || SHADOW_HOST_TAGS.has(tag)
+}
+
 /**
  * The element's shadow root, open or closed (password managers mount their frames in closed ones), or null. browse's
- * own card and edge are never looked into.
+ * own card and edge are never looked into, and tags that cannot host author shadow roots skip `openOrClosedShadowRoot`.
  */
 function shadowOf(element: Element): ShadowRoot | null {
   if (element === host || element === edge) return null
   if (element.shadowRoot) return element.shadowRoot
+  if (!canHostShadowRoot(element)) return null
   try {
     // Chrome throws for an element that can't host a shadow root.
     const closed: unknown = chrome.dom?.openOrClosedShadowRoot?.(element as HTMLElement)
