@@ -63,7 +63,7 @@ impl Token {
 pub(crate) fn target(frame: &FrameId, world: World) -> Value {
     match world {
         World::Main => json!({ "context": frame.as_str() }),
-        World::Isolated => json!({ "context": frame.as_str(), "sandbox": crate::SANDBOX }),
+        World::Isolated => json!({ "context": frame.as_str(), "sandbox": crate::sandbox_name() }),
     }
 }
 

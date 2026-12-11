@@ -284,22 +284,65 @@ impl Relay {
         st.calls.stop_ids(&picked, message)
     }
 
-    /// While a call works in a tab, the page sees it focused, so background tabs aren't throttled.
+    /// While a call works in an active (visible) tab (or an explicit `keepVisible` agent tab), the page sees it
+    /// focused even when its window isn't frontmost. Default inactive/background tabs never enable focus emulation:
+    /// forcing `document.hasFocus()` true while `document.hidden` is true is an immediate anti-bot contradiction.
     pub async fn focus_for_call(&self, tab: i64) {
         let needed = {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
             let waiting = st.handoffs.contains_key(&tab);
-            match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-                Some(ext) if busy && !waiting && !ext.focused => {
-                    ext.focused = true;
-                    true
-                }
+            match st.tabs.get_mut(&tab) {
+                Some(entry) if busy && !waiting && entry.allows_focus_emulation() => match entry.extension_mut() {
+                    Some(ext) if !ext.focused => {
+                        ext.focused = true;
+                        true
+                    }
+                    _ => false,
+                },
                 _ => false,
             }
         };
         if needed {
             let _ = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(Duration::from_secs(3))).await;
+            if self.st().tabs.get(&tab).is_some_and(|t| !t.is_focused()) {
+                self.debugger_best_effort(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }));
+            }
+        }
+    }
+
+    /// Updates whether the tab is active (visible) in its Chrome window and reconciles focus emulation immediately:
+    /// leaving a non-`keepVisible` tab disables emulation so it never reports `document.hidden && document.hasFocus()`;
+    /// switching to a busy tab enables it.
+    pub fn set_tab_active(&self, tab: i64, active: bool) {
+        let change = {
+            let mut st = self.st();
+            st.pending_active.insert(tab, active);
+            let busy = st.tab_busy(tab);
+            let waiting = st.handoffs.contains_key(&tab);
+            match st.tabs.get_mut(&tab) {
+                Some(entry) => {
+                    if let Some(ext) = entry.extension_mut() {
+                        ext.active = active;
+                    }
+                    let allowed = entry.allows_focus_emulation();
+                    match entry.extension_mut() {
+                        Some(ext) if !allowed && ext.focused => {
+                            ext.focused = false;
+                            Some(false)
+                        }
+                        Some(ext) if allowed && busy && !waiting && !ext.focused => {
+                            ext.focused = true;
+                            Some(true)
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            }
+        };
+        if let Some(enabled) = change {
+            self.debugger_best_effort(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": enabled }));
         }
     }
 

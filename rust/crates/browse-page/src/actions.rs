@@ -79,16 +79,16 @@ fn describe(resolved: &Resolved, spec: &Spec) -> String {
 /// enabled and editable. When the element detaches or re-renders it resolves the spec again and checks the new
 /// element, until the deadline, and returns the element it checked, which is the one to write to. force does no
 /// check and just returns the element.
-pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<Resolved> {
+pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<(Resolved, Option<Point>)> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
         let resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: remaining, act: true }).await?;
         if force {
-            return Ok(resolved);
+            return Ok((resolved, None));
         }
         let options = PointerOptions { timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
         match reach(page, input, &resolved, deadline, options, false).await {
-            Ok(_) => return Ok(resolved),
+            Ok(point) => return Ok((resolved, point)),
             Err(Prepare::Detached) if Instant::now() < deadline => {
                 tokio::time::sleep(RETRY).await;
                 continue;

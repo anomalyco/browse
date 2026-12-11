@@ -147,11 +147,12 @@ impl Shared {
     pub(crate) async fn ensure_page_enabled(&self) -> DriverResult<()> {
         self.page_init
             .get_or_try_init(|| async {
-                // Sent together: the session runs them in order, so setup costs two round trips instead of five.
+                // Sent together: the session runs them in order, so setup costs two round trips instead of four.
                 // Auto-attach still waits for the frame tree, so the tree never overwrites an attached child's session.
+                // Focus emulation is intentionally not enabled here: forcing it on a hidden/background tab leaves
+                // `document.hidden && document.hasFocus()` true (the relay enables it only on active tabs).
                 let enable = self.cdp.send("Page.enable", json!({}), None);
                 let lifecycle = self.cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None);
-                let focus = self.cdp.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), None);
                 let frames = async {
                     let tree = self
                         .cdp
@@ -170,7 +171,7 @@ impl Shared {
                         .await;
                     Ok::<_, DriverError>(())
                 };
-                let (enabled, _, _, frames) = tokio::join!(enable, lifecycle, focus, frames);
+                let (enabled, _, frames) = tokio::join!(enable, lifecycle, frames);
                 enabled.map_err(map_cdp_error)?;
                 frames
             })
@@ -1313,18 +1314,19 @@ mod tests {
         let frames = tokio::spawn(async move { driver.frames().await });
         let sent = || cdp.sent.lock().unwrap().clone();
         for _ in 0..100 {
-            if sent().len() >= 4 {
+            if sent().len() >= 3 {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        // Nothing has answered yet, and four of the five are already out.
-        assert_eq!(sent(), ["Page.enable", "Page.setLifecycleEventsEnabled", "Emulation.setFocusEmulationEnabled", "Page.getFrameTree"]);
+        // Nothing has answered yet, and three of the four are already out (no unconditional focus emulation).
+        assert_eq!(sent(), ["Page.enable", "Page.setLifecycleEventsEnabled", "Page.getFrameTree"]);
         cdp.gate.send_replace(true);
         let frames = frames.await.unwrap().unwrap();
         assert_eq!(frames.iter().map(|f| f.id.to_string()).collect::<Vec<_>>(), ["main"]);
         assert_eq!(sent().last().map(String::as_str), Some("Target.setAutoAttach"));
-        assert_eq!(sent().len(), 5);
+        assert_eq!(sent().len(), 4);
+        assert!(!sent().iter().any(|m| m == "Emulation.setFocusEmulationEnabled"));
     }
 
     #[tokio::test]

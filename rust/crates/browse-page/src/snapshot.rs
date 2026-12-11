@@ -686,7 +686,8 @@ async fn capture_main(
                 }
                 if capture.needs_settle && settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
                     attempts += 1;
-                    let _ = with_deadline(deadline, page.call_value(&frame, "quiet", vec![v(120), v(550)], false)).await;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let _ = tokio::time::timeout(left, settle::wait_dom_quiet(page, &frame, Duration::from_millis(120), left.min(Duration::from_millis(550)))).await;
                     continue;
                 }
                 *captured_frame.lock().unwrap() = frame;

@@ -69,6 +69,7 @@ pub const EVENT_METHODS: &[&str] = &[
     "debugger.detached",
     "tabs.removed",
     "tabs.opened",
+    "tabs.active",
     "pong",
     "log",
     "pageStatus.requested",

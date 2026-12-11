@@ -123,6 +123,7 @@ export function createRelayCommands(
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
     readonly consumeCanceledUngroup: (tabId: number) => boolean
     readonly netQuiet: NetQuiet
+    readonly noteTabActive: (tab: chrome.tabs.Tab | undefined, send?: boolean) => void
   },
 ) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
@@ -185,7 +186,9 @@ export function createRelayCommands(
         else await TabCleanup.setReleased(tabId, false)
         ctx.relayTabs.add(tabId)
         ctx.notify()
-        return {}
+        const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+        ops.noteTabActive(tab)
+        return tab ? { active: tab.active === true } : {}
       }
       case "debugger.detach": {
         const tabId = number(params, "tabId")
@@ -243,10 +246,12 @@ export function createRelayCommands(
         // The tab is tracked in memory; clearing the creation marker must not hold the answer past the budget.
         await withTimeout(TabCleanup.endCreate(creating), deadline - Date.now())
         if (url === "about:blank") await waitUntilLoaded(tab.id, ctx.log, deadline)
+        ops.noteTabActive(tab)
         // Where it went, so the agent knows its tabs' windows (and when a label spans several).
         return {
           tabId: tab.id,
           windowId: tab.windowId,
+          active: tab.active === true,
           rule: opened.rule,
           ...(opened.windows ? { windows: [...opened.windows] } : {}),
         }

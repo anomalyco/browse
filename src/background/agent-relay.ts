@@ -69,6 +69,20 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
 
   // Arms itself on an agent tab's main-frame commit; ctx.forget disarms it when the tab closes or detaches.
   const netQuiet = createNetQuiet({ isAgentTab: (tabId) => ctx.relayTabs.has(tabId) })
+  // Active-tab tracking for relay tabs so the relay only emulates focus on visible (active) tabs.
+  const tabWindows = new Map<number, number>()
+  const activeRelayTabs = new Set<number>()
+  const noteTabActive = (tab: chrome.tabs.Tab | undefined, send = false) => {
+    if (!tab || tab.id === undefined) return
+    tabWindows.set(tab.id, tab.windowId)
+    const active = tab.active === true
+    const was = activeRelayTabs.has(tab.id)
+    if (active) activeRelayTabs.add(tab.id)
+    else activeRelayTabs.delete(tab.id)
+    if (send && active !== was && ctx.relayTabs.has(tab.id)) {
+      ctx.send({ method: "tabs.active", params: { tabId: tab.id, active } })
+    }
+  }
   const ctx: RelayContext = {
     log: createAgentRelayLog(),
     ...initialRelayState(),
@@ -83,6 +97,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     badgesChanged: input.badgesChanged,
     forget: (tabId: number) => {
       netQuiet.forget(tabId)
+      tabWindows.delete(tabId)
+      activeRelayTabs.delete(tabId)
       const known = ctx.relayTabs.delete(tabId)
       ctx.pageStatuses.delete(tabId)
       void HandoffNotice.clear(tabId)
@@ -198,6 +214,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   const debuggerOps = createRelayDebugger(ctx)
   const discovery = createRelayDiscovery(ctx)
   const handshake = createRelayHandshake(ctx, {
+    noteTabActive,
     onAuthenticated: (current) => {
       // The status page's relay-side settings; an older relay ignores the event and keeps its defaults.
       void sendSettings()
@@ -222,6 +239,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     ungroup: grouping.ungroup,
     consumeCanceledUngroup: (tabId) => canceledAgentTabs.delete(tabId),
     netQuiet,
+    noteTabActive,
   })
 
   const connect = (reason: string) => {
@@ -404,7 +422,31 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (change.url && ctx.relayTabs.has(tabId)) void grouping.renameForPage(tabId, change.url)
     if (change.groupId !== undefined) grouping.recountShared()
   })
-  chrome.tabs.onAttached.addListener(() => grouping.recountShared())
+  chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    if (ctx.relayTabs.size === 0) return
+    if (ctx.relayTabs.has(tabId)) {
+      tabWindows.set(tabId, windowId)
+      if (!activeRelayTabs.has(tabId)) {
+        activeRelayTabs.add(tabId)
+        ctx.send({ method: "tabs.active", params: { tabId, active: true } })
+      }
+    }
+    for (const other of [...activeRelayTabs]) {
+      if (other === tabId) continue
+      const otherWindow = tabWindows.get(other)
+      if (otherWindow === windowId || otherWindow === undefined) {
+        activeRelayTabs.delete(other)
+        ctx.send({ method: "tabs.active", params: { tabId: other, active: false } })
+      }
+    }
+  })
+  chrome.tabs.onAttached.addListener((tabId, info) => {
+    grouping.recountShared()
+    if (ctx.relayTabs.has(tabId)) {
+      tabWindows.set(tabId, info.newWindowId)
+      void chrome.tabs.get(tabId).then((tab) => noteTabActive(tab, true)).catch(() => undefined)
+    }
+  })
   chrome.tabGroups.onRemoved.addListener(grouping.onGroupRemoved)
   // Group ids don't survive a browser restart.
   chrome.runtime.onStartup.addListener(grouping.onBrowserStartup)

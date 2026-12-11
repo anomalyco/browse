@@ -44,7 +44,6 @@ impl Shared {
                 json!({
                     "frameId": frame.as_str(),
                     "worldName": self.world_name,
-                    "grantUniveralAccess": true,
                 }),
                 session.as_deref(),
             )
@@ -85,7 +84,7 @@ impl Shared {
             .cdp
             .send(
                 "Runtime.evaluate",
-                json!({ "expression": "document", "contextId": ctx }),
+                json!({ "expression": "document", "contextId": ctx, "generatePreview": false }),
                 session.as_deref(),
             )
             .await
@@ -132,6 +131,8 @@ impl CdpTabDriver {
                     "contextId": ctx,
                     "returnByValue": return_by_value,
                     "awaitPromise": opts.await_promise,
+                    // Previews walk getters and proxies in the page for data nothing reads.
+                    "generatePreview": false,
                 });
                 if opts.user_activation {
                     params["userGesture"] = json!(true);
@@ -429,5 +430,65 @@ fn parse_js_error(details: &Value) -> JsError {
         line: details.get("lineNumber").and_then(Value::as_i64),
         column: details.get("columnNumber").and_then(Value::as_i64),
         is_compile_syntax_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use browse_core::{CallOptions, FrameId, Realm, Returns, TabDriver, World};
+    use serde_json::{Value, json};
+    use tokio::sync::broadcast;
+
+    use crate::{Cdp, CdpError, CdpEvent, CdpTabDriver};
+
+    struct RecordCdp {
+        events: broadcast::Sender<CdpEvent>,
+        sent: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl Cdp for RecordCdp {
+        async fn send(&self, method: &str, params: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            self.sent.lock().unwrap().push((method.to_string(), params));
+            match method {
+                "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.com/", "loaderId": "l1" } } })),
+                "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 7 })),
+                "Runtime.evaluate" => Ok(json!({ "result": { "type": "object", "objectId": "iso-doc", "value": 42 } })),
+                "DOM.describeNode" => Ok(json!({ "node": { "backendNodeId": 99 } })),
+                "DOM.resolveNode" => Ok(json!({ "object": { "objectId": "main-doc" } })),
+                "Runtime.callFunctionOn" => Ok(json!({ "result": { "type": "number", "value": 2 } })),
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_evaluate_sets_generate_preview_false_and_isolated_world_omits_universal_access() {
+        let cdp = Arc::new(RecordCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()) });
+        let driver = CdpTabDriver::new(cdp.clone());
+        let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
+
+        let iso = Realm { frame: FrameId::from("main"), world: World::Isolated };
+        driver.evaluate(&iso, "42", opts).await.unwrap().unwrap();
+        let main = Realm { frame: FrameId::from("main"), world: World::Main };
+        driver.evaluate(&main, "1 + 1", opts).await.unwrap().unwrap();
+
+        let sent = cdp.sent.lock().unwrap();
+        let worlds: Vec<_> = sent.iter().filter(|(m, _)| m == "Page.createIsolatedWorld").collect();
+        assert_eq!(worlds.len(), 1);
+        assert!(worlds[0].1.get("grantUniveralAccess").is_none(), "isolated world must not grant universal access");
+        assert!(worlds[0].1.get("grantUniversalAccess").is_none());
+
+        let evals: Vec<_> = sent.iter().filter(|(m, _)| m == "Runtime.evaluate").collect();
+        assert_eq!(evals.len(), 2, "expected isolated eval + main-world document lookup");
+        for (_, params) in evals {
+            assert_eq!(params.get("generatePreview"), Some(&json!(false)), "Runtime.evaluate must set generatePreview: false: {params}");
+        }
     }
 }
