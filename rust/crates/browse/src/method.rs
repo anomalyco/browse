@@ -214,6 +214,17 @@ impl Manager {
         }
     }
 
+    /// The same manager with its folder as plain, not verbatim, Windows path.
+    fn plain(&self) -> Manager {
+        match self {
+            Manager::Npm { prefix } => Manager::Npm { prefix: plain(prefix) },
+            Manager::Bun { root } => Manager::Bun { root: plain(root) },
+            Manager::Pnpm { home } => Manager::Pnpm { home: plain(home) },
+            Manager::Yarn { folder } => Manager::Yarn { folder: plain(folder) },
+            Manager::Volta { home } => Manager::Volta { home: plain(home) },
+        }
+    }
+
     /// The folder it writes to.
     pub fn folder(&self) -> &Path {
         match self {
@@ -254,7 +265,10 @@ impl Global {
     pub fn command(&self, version: &str, registry: Option<&str>) -> Command {
         let spec = format!("{PACKAGE}@{version}");
         let launcher = &self.launcher;
-        match &self.manager {
+        // The package managers get the folder without Windows' verbatim prefix: canonicalize adds `\\?\`, and Node's
+        // path handling can't take it (npm's arborist overflows its stack resolving a verbatim --prefix).
+        let manager = self.manager.plain();
+        match &manager {
             Manager::Npm { prefix } => {
                 let mut command = npm_command(launcher.node.as_deref());
                 command.args(["install", "--global", "--prefix"]).arg(prefix).args(["--no-fund", "--no-audit", "--no-update-notifier", &spec]);
@@ -303,6 +317,19 @@ impl Global {
                 command
             }
         }
+    }
+}
+
+/// `path` without the verbatim prefix `std::fs::canonicalize` gives on Windows: `\\?\C:\x` is `C:\x` and
+/// `\\?\UNC\server\share` is `\\server\share`. Other verbatim forms (`\\?\Volume{..}`) have no plain spelling.
+fn plain(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else { return path.to_path_buf() };
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes()[0].is_ascii_alphabetic() => PathBuf::from(rest),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -775,6 +802,16 @@ mod tests {
 
     fn global(manager: Manager, launcher: Launcher) -> Global {
         Global { package: PathBuf::from("/x/@opencode/browse"), platform: P.into(), manager, launcher }
+    }
+
+    #[test]
+    fn package_managers_get_plain_windows_paths() {
+        assert_eq!(plain(Path::new(r"\\?\C:\Users\u\AppData\Roaming\npm")), PathBuf::from(r"C:\Users\u\AppData\Roaming\npm"));
+        assert_eq!(plain(Path::new(r"\\?\UNC\server\share\npm")), PathBuf::from(r"\\server\share\npm"));
+        assert_eq!(plain(Path::new(r"\\?\Volume{1}\npm")), PathBuf::from(r"\\?\Volume{1}\npm"));
+        assert_eq!(plain(Path::new("/usr/local")), PathBuf::from("/usr/local"));
+        let npm = global(Manager::Npm { prefix: r"\\?\C:\npm".into() }, Launcher::default());
+        assert_eq!(args(&npm.command("0.2.0", None))[3], r"C:\npm");
     }
 
     #[test]
