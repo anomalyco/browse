@@ -228,6 +228,8 @@ mod tests {
     /// deadline. The legacy relay had left its own port long before.
     #[test]
     fn a_foreign_reply_on_another_port_does_not_keep_a_stopped_legacy_relay_alive() {
+        // A child spawned by another test meanwhile would keep the stopped listener's port accepting until it execs.
+        let _descriptors = relay::exclusive_descriptors();
         let foreign = FakeServer::start(FOREIGN);
         let mut legacy = FakeServer::start(LEGACY);
         assert!(matches!(

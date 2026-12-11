@@ -489,6 +489,15 @@ fn with_labs(mut specs: Vec<ToolSpec>, local: Vec<ToolSpec>) -> Vec<ToolSpec> {
     specs
 }
 
+/// Held by tests that start child processes and by tests whose sockets must close the moment they drop. A child
+/// inherits a copy of every descriptor until it execs (close-on-exec applies only then), so one spawned on another
+/// test thread can keep a just-closed listener accepting, or a script still open for writing busy (ETXTBSY).
+#[cfg(test)]
+pub(crate) fn exclusive_descriptors() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +514,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_scope_that_cant_be_created_falls_back_to_a_direct_start() {
+        let _descriptors = exclusive_descriptors();
         let false_bin = browse_core::sys::on_path("false").expect("false on PATH");
         let true_bin = browse_core::sys::on_path("true").expect("true on PATH");
         // systemd-run exits with an error before it execs the relay: no user systemd or session bus.
@@ -515,6 +525,7 @@ mod tests {
     #[test]
     fn scoped_detects_exec_into_target_and_rejects_script_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
+        let _descriptors = exclusive_descriptors();
         let sleep_bin = browse_core::sys::on_path("sleep").expect("sleep on PATH");
         // Use this test binary as a distinct-inode target for negative cases: on distros with
         // multi-call coreutils (e.g. uutils/busybox), `sleep` and `false` share one inode.
