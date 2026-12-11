@@ -801,3 +801,65 @@ async fn focus_emulation_only_runs_on_active_tabs_and_drops_on_deactivation() {
     assert!(!relay.st().tabs[&tab].is_focused());
     assert_eq!(seen.cdp("Emulation.setFocusEmulationEnabled").len(), before);
 }
+
+/// `keepVisible: true` on an agent-owned background tab keeps explicit opt-in focus emulation working across
+/// inactive calls, `tabs.active(false)`, `release_focus(..., false)`, and `Page.frameNavigated`.
+#[tokio::test]
+async fn keep_visible_agent_tab_retains_focus_emulation_in_background() {
+    let (h, seen, events) = connected("profile-keep-visible-focus", 795).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let opts = TabOptions { keep_visible: true, ..TabOptions::default() };
+    let tab = browser.open_tab(Some("about:blank"), &opts).await.unwrap().tab;
+
+    assert!(relay.st().tabs[&tab].allows_focus_emulation());
+    browser.set_busy(tab, "work", true);
+    relay.focus_for_call(tab).await;
+    assert!(relay.st().tabs[&tab].is_focused());
+    assert_eq!(
+        seen.cdp("Emulation.setFocusEmulationEnabled").last().unwrap()["params"]["params"]["enabled"],
+        json!(true)
+    );
+
+    // Switching away and releasing normal call focus both preserve focus emulation on a keepVisible agent tab.
+    events.send(json!({ "method": "tabs.active", "params": { "tabId": tab, "active": false } })).unwrap();
+    browser.set_busy(tab, "work", false);
+    relay.release_focus(tab, false);
+    assert!(relay.st().tabs[&tab].is_focused());
+
+    // Navigating the main frame re-asserts focus emulation on the keepVisible background tab.
+    let before = seen.cdp("Emulation.setFocusEmulationEnabled").len();
+    events.send(json!({
+        "method": "debugger.event",
+        "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": "F1", "url": "https://example.com/" } } }
+    })).unwrap();
+    eventually("keepVisible re-asserts focus after navigation", || {
+        seen.cdp("Emulation.setFocusEmulationEnabled").len() > before
+            && seen.cdp("Emulation.setFocusEmulationEnabled").last().is_some_and(|c| c["params"]["params"]["enabled"] == json!(true))
+    })
+    .await;
+}
+
+/// A `tabs.active(false)` event recorded in `pending_active` while `setup_tab` is attaching overrides a stale
+/// `active: true` from the inventory/attach snapshot, and `remove_tab` clears `pending_active`.
+#[tokio::test]
+async fn pending_active_overrides_stale_attach_active_during_setup() {
+    let (h, _seen, events) = connected("profile-pending-active", 798).await;
+    let relay = h.handle.relay.clone();
+
+    // Pre-register the tab id and deliver tabs.active(false) before setup_tab inserts the tab.
+    let tab = relay.st().relay_tab_id("profile-pending-active", 799);
+    events.send(json!({ "method": "tabs.active", "params": { "tabId": 799, "active": false } })).unwrap();
+    eventually("pending_active recorded", || relay.st().pending_active.get(&tab) == Some(&false)).await;
+
+    // Inventory setup carries stale active=true, but pending_active=false must win.
+    relay.setup_tab(crate::tabs::Attach::inventory(tab, true, Some(true))).await.unwrap();
+    assert_eq!(relay.st().tabs[&tab].extension().map(|e| e.active), Some(false));
+    assert!(!relay.st().pending_active.contains_key(&tab));
+
+    // remove_tab cleans up any pending_active entry for that tab.
+    relay.set_tab_active(tab, true);
+    assert_eq!(relay.st().pending_active.get(&tab), Some(&true));
+    relay.remove_tab(tab, crate::tabs::Release::default(), "test-cleanup");
+    assert!(!relay.st().pending_active.contains_key(&tab));
+}

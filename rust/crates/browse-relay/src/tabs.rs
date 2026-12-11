@@ -100,7 +100,7 @@ impl Attach {
         Self { tab, already_attached: false, active: None, kind: AttachKind::UserLend }
     }
 
-    fn inventory(tab: i64, reclaim_held: bool, active: Option<bool>) -> Self {
+    pub(crate) fn inventory(tab: i64, reclaim_held: bool, active: Option<bool>) -> Self {
         Self { tab, already_attached: true, active, kind: AttachKind::Inventory { reclaim_held } }
     }
 
@@ -204,6 +204,7 @@ impl Relay {
             self.announce_reattach(tab);
         }
         let attached_active = if !already_attached {
+            self.st().pending_active.remove(&tab);
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             self.ext_tab(tab, "debugger.attach", params).await?.get("active").and_then(Value::as_bool)
         } else {
@@ -260,7 +261,7 @@ impl Relay {
                 _ => (broadcast::channel(EVENT_BUFFER).0, None, None, state.unwrap_or_default(), HashSet::new(), Vec::new()),
             };
             let mut ext_tab = crate::relay::ExtensionTab::new(events, cdp);
-            ext_tab.active = attached_active.or(attach.active).or(prev_active).unwrap_or(false);
+            ext_tab.active = st.pending_active.remove(&tab).or(attached_active).or(attach.active).or(prev_active).unwrap_or(false);
             st.tabs.insert(
                 tab,
                 Tab {
@@ -340,6 +341,7 @@ impl Relay {
         let removed = {
             let mut st = self.st();
             let removed = st.tabs.remove(&tab);
+            st.pending_active.remove(&tab);
             st.presented.remove(&tab);
             if let Some(direct) = removed.as_ref().and_then(Tab::direct) {
                 if let Some(observer) = &direct.observer {

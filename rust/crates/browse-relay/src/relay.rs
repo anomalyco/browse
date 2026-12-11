@@ -276,6 +276,12 @@ impl Tab {
     pub fn is_focused(&self) -> bool {
         self.extension().is_some_and(|ext| ext.focused)
     }
+
+    /// Whether this extension tab may hold `Emulation.setFocusEmulationEnabled(true)`: either it is active
+    /// (visible) in its window, or the caller explicitly opted into `keepVisible` on an agent-owned tab.
+    pub fn allows_focus_emulation(&self) -> bool {
+        self.extension().is_some_and(|ext| ext.active || (self.options.keep_visible && self.owner == Owner::Relay))
+    }
     pub fn add_warning(&mut self, warning: String) {
         if !self.warnings.contains(&warning) && self.warnings.len() < 10 {
             self.warnings.push(warning);
@@ -497,6 +503,8 @@ pub struct State {
     next_presentation_epoch: u64,
     pub known: BTreeMap<String, KnownBrowser>,
     pub tabs: HashMap<i64, Tab>,
+    /// Latest `tabs.active` state observed per tab, including events arriving while `setup_tab` is in flight.
+    pub pending_active: HashMap<i64, bool>,
     pub calls: CallTracker,
     /// One handoff per tab.
     pub handoffs: HashMap<i64, Handoff>,
@@ -914,6 +922,7 @@ impl Relay {
                 next_presentation_epoch: 1,
                 known,
                 tabs: HashMap::new(),
+                pending_active: HashMap::new(),
                 calls: CallTracker::default(),
                 handoffs: HashMap::new(),
                 reconnect_owners: HashMap::new(),

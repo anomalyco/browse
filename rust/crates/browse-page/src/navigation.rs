@@ -147,9 +147,9 @@ pub async fn settle(page: &Arc<TabPage>, deadline: Instant) {
     })
     .await;
     if page.dialog().is_none() {
-        let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(2_000) as u64;
-        if left > 50 {
-            let _ = tokio::time::timeout(Duration::from_millis(left + 200), page.call_value(&main, "quiet", vec![v(300), v(left)], false)).await;
+        let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));
+        if left > Duration::from_millis(50) {
+            let _ = crate::settle::wait_dom_quiet(page, &main, Duration::from_millis(300), left).await;
         }
     }
 }
