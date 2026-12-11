@@ -217,6 +217,11 @@ impl Shared {
         self.top.as_str() == context || self.state.lock().unwrap().frames.contains_key(&FrameId::from(context))
     }
 
+    /// Whether this tab currently has any child frames (iframes).
+    pub(crate) fn has_child_frames(&self) -> bool {
+        self.state.lock().unwrap().frames.len() > 1
+    }
+
     pub(crate) fn closed(&self) -> Option<CloseReason> {
         self.state.lock().unwrap().closed.clone()
     }
@@ -438,6 +443,7 @@ impl Shared {
                     (document, children)
                 };
                 if context == self.top {
+                    self.input.lock().unwrap().clear_viewport();
                     self.wake_net();
                 }
                 tokio::spawn(self.clone().mark(context.clone(), document));
@@ -1289,12 +1295,17 @@ impl TabDriver for BiDiTabDriver {
             Emulation::Viewport(viewport) => {
                 let size = viewport.map(|v| json!({ "width": v.width, "height": v.height }));
                 let ratio = viewport.map(|v| v.device_scale_factor).filter(|ratio| *ratio > 0.0);
-                self.emulation(
-                    "browsingContext.setViewport",
-                    json!({ "context": top, "viewport": size, "devicePixelRatio": ratio }),
-                    "viewport emulation",
-                )
-                .await
+                let result = self
+                    .emulation(
+                        "browsingContext.setViewport",
+                        json!({ "context": top, "viewport": size, "devicePixelRatio": ratio }),
+                        "viewport emulation",
+                    )
+                    .await;
+                if result.is_ok() {
+                    self.shared.input.lock().unwrap().clear_viewport();
+                }
+                result
             }
             Emulation::UserAgent(agent) => {
                 let agent = agent.filter(|agent| !agent.is_empty());

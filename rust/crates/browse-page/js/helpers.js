@@ -99,6 +99,44 @@
       resolve(null)
     }, 120)
   })
+  const CLIP_OVERFLOW = /^(auto|scroll|hidden|clip)$/
+  // Synchronous full-visibility check used when the tab is hidden (IntersectionObserver stalls on background tabs).
+  const isFullyVisibleInViewport = (element) => {
+    if (window !== window.top) return false
+    const vw = document.documentElement.clientWidth || innerWidth
+    const vh = document.documentElement.clientHeight || innerHeight
+    const rect = element.getBoundingClientRect()
+    if (rect.width <= 0 && rect.height <= 0) return false
+    if (rect.top < -0.5 || rect.left < -0.5 || rect.bottom > vh + 0.5 || rect.right > vw + 0.5) return false
+    const rootClipsBody = getComputedStyle(document.documentElement).overflowY !== "visible"
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const root = cur.getRootNode?.()
+      const parent = cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
+      if (!parent || parent === document.documentElement) break
+      if (parent !== document.body || rootClipsBody) {
+        const style = getComputedStyle(parent)
+        const clipX = CLIP_OVERFLOW.test(style.overflowX) || CLIP_OVERFLOW.test(style.overflow)
+        const clipY = CLIP_OVERFLOW.test(style.overflowY) || CLIP_OVERFLOW.test(style.overflow)
+        if (clipX || clipY) {
+          const cr = parent.getBoundingClientRect()
+          if (clipX) {
+            const left = cr.left + parent.clientLeft
+            const right = left + parent.clientWidth
+            if (rect.left < left - 0.5 || rect.right > right + 0.5) return false
+          }
+          if (clipY) {
+            const top = cr.top + parent.clientTop
+            const bottom = top + parent.clientHeight
+            if (rect.top < top - 0.5 || rect.bottom > bottom + 0.5) return false
+          }
+        }
+      }
+      cur = parent
+    }
+    return true
+  }
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
@@ -472,7 +510,11 @@
     },
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
     async scrollIntoView(element) {
-      if (document.visibilityState === "visible" && (await viewportRatio(element)) === 1) return
+      if (document.visibilityState === "visible") {
+        if ((await viewportRatio(element)) === 1) return
+      } else if (isFullyVisibleInViewport(element)) {
+        return
+      }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
@@ -490,11 +532,11 @@
         const right = Math.min(rect.right, viewport.width)
         const bottom = Math.min(rect.bottom, viewport.height)
         if (right - left >= 1 && bottom - top >= 1) {
-          return { x: (left + right) / 2, y: (top + bottom) / 2, inViewport: true, viewport }
+          return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
         }
       }
       const rect = rects[0]
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, inViewport: false, viewport }
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height, inViewport: false, viewport }
     },
     rect(element) {
       return rectOf(element)

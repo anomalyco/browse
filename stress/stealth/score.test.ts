@@ -119,3 +119,56 @@ test("baseline diff detects regressions and strict promotes warn to fail", () =>
   const strictCard = scoreProbe(degraded, { baseline, strict: true })
   assert.equal(strictCard.checks.find((c) => c.id === "input.form.key-backed")?.status, "fail")
 })
+
+test("header-echo checks catch Helium single-tag Accept-Language and missing Sec-CH-UA", () => {
+  const okReport: any = cleanReport("chromium")
+  okReport.workers.window.languages = ["en-US", "en"]
+  okReport.workers.window.userAgentData = { platform: "macOS", brands: [{ brand: "Chromium", version: "145" }] }
+  okReport.headers = {
+    document: {
+      "accept-language": "en-US,en;q=0.9",
+      "sec-ch-ua": '"Chromium";v="145", "Google Chrome";v="145"',
+      "sec-ch-ua-platform": '"macOS"',
+      "sec-fetch-site": "none",
+      "sec-fetch-mode": "navigate",
+    },
+  }
+  const okCard = scoreProbe(okReport)
+  assert.equal(okCard.checks.find((c) => c.id === "parity.headers.accept-language")?.status, "pass")
+  assert.equal(okCard.checks.find((c) => c.id === "parity.headers.sec-ch-ua")?.status, "pass")
+  assert.equal(okCard.checks.find((c) => c.id === "parity.headers.fetch-metadata")?.status, "pass")
+
+  const reduced: any = structuredClone(okReport)
+  reduced.headers.document["accept-language"] = "en-US"
+  reduced.headers.document["sec-ch-ua"] = ""
+  const badCard = scoreProbe(reduced)
+  assert.equal(badCard.checks.find((c) => c.id === "parity.headers.accept-language")?.status, "warn")
+  assert.equal(badCard.checks.find((c) => c.id === "parity.headers.sec-ch-ua")?.status, "fail")
+})
+
+test("UA-override parity check fails when Client Hints are blanked and passes when coherent", () => {
+  const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/145.0.0.0 Safari/537.36"
+  const okReport: any = cleanReport("chromium")
+  okReport.uaOverride = {
+    requestedUa: ua,
+    window: { userAgent: ua, platform: "MacIntel", userAgentData: { brands: [{ brand: "Chromium", version: "145" }], platform: "macOS", mobile: false } },
+    worker: { userAgent: ua, platform: "MacIntel", userAgentData: { brands: [{ brand: "Chromium", version: "145" }], platform: "macOS", mobile: false } },
+    headers: { "sec-ch-ua": '"Chromium";v="145"', "sec-ch-ua-platform": '"macOS"' },
+  }
+  assert.equal(scoreProbe(okReport).checks.find((c) => c.id === "parity.ua-override")?.status, "pass")
+
+  const wiped: any = structuredClone(okReport)
+  wiped.uaOverride.window.userAgentData.brands = []
+  wiped.uaOverride.headers["sec-ch-ua"] = ""
+  assert.equal(scoreProbe(wiped).checks.find((c) => c.id === "parity.ua-override")?.status, "fail")
+})
+
+test("mainWorldEvaluateStack check passes clean stacks and fails on sourceURL/automation leaks", () => {
+  const clean: any = cleanReport("chromium")
+  clean.mainWorldEvaluateStack = ["at window.__stealthProbeStack (http://127.0.0.1:9999/probe.html:329:1)", "at <anonymous>:1:1"]
+  assert.equal(scoreProbe(clean).checks.find((c) => c.id === "runtime.main-world-stack")?.status, "pass")
+
+  const leaked: any = cleanReport("chromium")
+  leaked.mainWorldEvaluateStack = ["at <anonymous>:1:1", "at pptr:evaluate;__puppeteer_evaluation_script__:1:1"]
+  assert.equal(scoreProbe(leaked).checks.find((c) => c.id === "runtime.main-world-stack")?.status, "fail")
+})

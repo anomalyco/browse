@@ -419,6 +419,23 @@ export function scoreProbe(
     detail: trappedCalls.length || sourceLeaks.length ? `${trappedCalls.length} foreign main-world call(s), ${sourceLeaks.length} sourceURL leak(s)` : "main world unpolluted by automation calls",
   })
 
+  const mainStack = Array.isArray(report?.mainWorldEvaluateStack) ? (report.mainWorldEvaluateStack as unknown[]).map(String) : null
+  const stackLeakPattern = /(?:pptr:|__playwright|puppeteer|__browse|sourceURL|chrome-extension:\/\/|moz-extension:\/\/)/i
+  const leakedFrames = mainStack ? mainStack.filter((line) => stackLeakPattern.test(line)) : []
+  add({
+    id: "runtime.main-world-stack",
+    group: "runtime",
+    weight: 3,
+    status: mainStack === null ? "skip" : leakedFrames.length === 0 ? "pass" : "fail",
+    value: mainStack === null ? null : { frames: mainStack.length, leaked: leakedFrames },
+    threshold: "0 automation/sourceURL frames in main-world evaluate stack",
+    detail: mainStack === null
+      ? "mainWorldEvaluateStack not captured"
+      : leakedFrames.length > 0
+        ? `automation/sourceURL marker in stack: ${leakedFrames[0]}`
+        : "main-world evaluate stack clean",
+  })
+
   // ---- 5. Environment & network parity (15 pts) -----------------------------------------------------
   const workerMismatches = Array.isArray(workers.mismatches) ? workers.mismatches : []
   add({
@@ -471,6 +488,113 @@ export function scoreProbe(
     threshold: "outer > inner (real browser chrome)",
     detail: win.zeroOuter ? "outerWidth or outerHeight is 0" : zeroChrome ? "outer === inner (possible headless/fullscreen frame)" : `window chrome delta ${JSON.stringify(outerMinusInner)}`,
   })
+
+  const docHeaders = report?.headers?.document as Record<string, string> | null | undefined
+  if (docHeaders) {
+    const rawAl = String(docHeaders["accept-language"] ?? "")
+    const wireTags = rawAl.split(",").map((part) => part.split(";")[0]!.trim().toLowerCase()).filter(Boolean)
+    const navLangs: string[] = Array.isArray(workers.window?.languages) ? workers.window.languages.map((l: unknown) => String(l).toLowerCase()) : []
+    const intlLocale = typeof workers.window?.intl?.locale === "string" ? workers.window.intl.locale.toLowerCase() : null
+    const wirePrimary = wireTags[0] ?? ""
+    const navPrimary = navLangs[0] ?? ""
+    const primaryMatch = !navPrimary || wirePrimary === navPrimary || wirePrimary.split("-")[0] === navPrimary.split("-")[0]
+    const reducedSingle = wireTags.length === 1 || (navLangs.length === 1 && wireTags.length <= 1)
+    add({
+      id: "parity.headers.accept-language",
+      group: "parity",
+      weight: 3,
+      status: !wirePrimary || !primaryMatch ? "fail" : reducedSingle ? "warn" : "pass",
+      value: { acceptLanguage: rawAl, wireTags, navigatorLanguages: navLangs, intlLocale },
+      threshold: "non-empty multi-tag Accept-Language matching navigator.languages",
+      detail: !wirePrimary
+        ? "missing Accept-Language header"
+        : !primaryMatch
+          ? `wire Accept-Language primary (${wirePrimary}) disagrees with navigator.languages (${navPrimary})`
+          : reducedSingle
+            ? `Accept-Language truncated to single tag (${rawAl}; ReduceAcceptLanguage signal)`
+            : `Accept-Language coherent (${rawAl})`,
+    })
+  } else {
+    add({ id: "parity.headers.accept-language", group: "parity", weight: 3, status: "skip", value: null, threshold: "document headers captured", detail: "document headers not captured" })
+  }
+
+  if (browser === "chromium" && docHeaders) {
+    const wireCh = String(docHeaders["sec-ch-ua"] ?? "")
+    const wirePlat = String(docHeaders["sec-ch-ua-platform"] ?? "").replace(/^"|"$/g, "")
+    const navCh = workers.window?.userAgentData
+    const navPlat = typeof navCh?.platform === "string" ? navCh.platform : null
+    const navBrands = Array.isArray(navCh?.brands) ? navCh.brands : null
+    const chEmpty = !wireCh.trim()
+    const platMismatch = Boolean(wirePlat && navPlat && wirePlat.toLowerCase() !== navPlat.toLowerCase())
+    const brandsEmpty = navBrands !== null && navBrands.length === 0
+    add({
+      id: "parity.headers.sec-ch-ua",
+      group: "parity",
+      weight: 3,
+      status: chEmpty || platMismatch || brandsEmpty ? "fail" : "pass",
+      value: { secChUa: wireCh, secChUaPlatform: wirePlat, navPlatform: navPlat, navBrandCount: navBrands?.length ?? null },
+      threshold: "non-empty Sec-CH-UA matching navigator.userAgentData",
+      detail: chEmpty
+        ? "wire Sec-CH-UA header missing/empty on Chromium"
+        : brandsEmpty
+          ? "navigator.userAgentData.brands is empty on Chromium"
+          : platMismatch
+            ? `Sec-CH-UA-Platform (${wirePlat}) disagrees with navigator.userAgentData.platform (${navPlat})`
+            : `Sec-CH-UA coherent (${wirePlat || "ok"})`,
+    })
+  } else {
+    add({ id: "parity.headers.sec-ch-ua", group: "parity", weight: 3, status: "skip", value: null, threshold: "chromium with document headers", detail: browser === "chromium" ? "document headers not captured" : "Chromium-only check" })
+  }
+
+  if (docHeaders) {
+    const fetchMeta = {
+      secFetchSite: docHeaders["sec-fetch-site"] ?? null,
+      secFetchMode: docHeaders["sec-fetch-mode"] ?? null,
+      secFetchUser: docHeaders["sec-fetch-user"] ?? null,
+      referer: docHeaders["referer"] ?? null,
+    }
+    const ok = fetchMeta.secFetchMode === "navigate" && Boolean(fetchMeta.secFetchSite)
+    add({
+      id: "parity.headers.fetch-metadata",
+      group: "parity",
+      weight: 1,
+      status: ok ? "pass" : "warn",
+      value: fetchMeta,
+      threshold: "Sec-Fetch-Mode=navigate and Sec-Fetch-Site present",
+      detail: ok ? `Sec-Fetch-Site=${fetchMeta.secFetchSite}, Mode=${fetchMeta.secFetchMode}` : "missing Sec-Fetch-* navigation metadata headers",
+    })
+  } else {
+    add({ id: "parity.headers.fetch-metadata", group: "parity", weight: 1, status: "skip", value: null, threshold: "document headers captured", detail: "document headers not captured" })
+  }
+
+  const uaOvr = report?.uaOverride
+  if (browser === "chromium" && uaOvr && !uaOvr.error) {
+    const requested = String(uaOvr.requestedUa ?? "")
+    const winUa = String(uaOvr.window?.userAgent ?? "")
+    const winBrands = Array.isArray(uaOvr.window?.userAgentData?.brands) ? uaOvr.window.userAgentData.brands : []
+    const winPlat = String(uaOvr.window?.userAgentData?.platform ?? "")
+    const wireCh = String(uaOvr.headers?.["sec-ch-ua"] ?? "")
+    const wirePlat = String(uaOvr.headers?.["sec-ch-ua-platform"] ?? "").replace(/^"|"$/g, "")
+    const worker = uaOvr.worker && !uaOvr.worker.error ? uaOvr.worker : null
+    const workerOk = !worker || (worker.userAgent === winUa && Array.isArray(worker.userAgentData?.brands) && worker.userAgentData.brands.length > 0)
+    const issues: string[] = []
+    if (requested && winUa !== requested) issues.push("window.userAgent did not apply")
+    if (winBrands.length === 0) issues.push("navigator.userAgentData.brands wiped by UA override")
+    if (!wireCh.trim()) issues.push("wire Sec-CH-UA header wiped by UA override")
+    if (wirePlat && winPlat && wirePlat.toLowerCase() !== winPlat.toLowerCase()) issues.push(`Sec-CH-UA-Platform (${wirePlat}) != userAgentData.platform (${winPlat})`)
+    if (!workerOk) issues.push("worker userAgent/userAgentData diverged from window")
+    add({
+      id: "parity.ua-override",
+      group: "parity",
+      weight: 3,
+      status: issues.length === 0 ? "pass" : "fail",
+      value: { windowBrands: winBrands.length, windowPlatform: winPlat, wireSecChUa: wireCh, wirePlatform: wirePlat, workerMatch: workerOk },
+      threshold: "UA override preserves non-empty Client Hints across window, worker, and headers",
+      detail: issues.length === 0 ? "UA override preserves coherent Client Hints and worker parity" : issues.join("; "),
+    })
+  } else {
+    add({ id: "parity.ua-override", group: "parity", weight: 3, status: "skip", value: null, threshold: "chromium UA-override probe", detail: browser === "chromium" ? "UA-override probe not captured" : "Chromium-only check" })
+  }
 
   // ---- Aggregate groups & composite score -----------------------------------------------------------
   checks.sort((a, b) => a.id.localeCompare(b.id))

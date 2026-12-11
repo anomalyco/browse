@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use browse_core::{DragOutcome, DriverError, DriverResult, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep};
 use serde_json::{Value, json};
 
+use crate::BiDiError;
 use crate::tab::Shared;
 
 const HIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,9 +67,16 @@ pub(crate) struct InputState {
     seq: u64,
     /// Where the pointer last went: a move to the same spot would reset Firefox's click count.
     at: Option<(FrameId, f64, f64)>,
+    /// Cached top-frame viewport dimensions on frameless tabs so moves skip per-step `HIT_TEST` evals.
+    viewport: Option<(f64, f64)>,
 }
 
 impl InputState {
+    /// Clears cached top-frame viewport bounds (on navigation, resize emulation, or OOB error).
+    pub(crate) fn clear_viewport(&mut self) {
+        self.viewport = None;
+    }
+
     /// A move to `(x, y)` in `context`, unless the pointer is already there.
     fn move_to(&mut self, context: &FrameId, x: f64, y: f64) -> Option<Value> {
         let here = Some((context.clone(), x, y));
@@ -113,19 +121,30 @@ fn window_context(value: &Value) -> Option<&str> {
         .flatten()
 }
 
-async fn perform(shared: &Shared, context: &FrameId, actions: Vec<Value>) -> DriverResult<()> {
-    match shared
+async fn perform_raw(shared: &Shared, context: &FrameId, actions: Vec<Value>) -> Result<(), BiDiError> {
+    shared
         .transport
         .send("input.performActions", json!({ "context": context.as_str(), "actions": actions }))
         .await
-    {
-        Ok(_) => Ok(()),
-        Err(error) if error.code() == Some("move target out of bounds") => {
-            Err(DriverError::Protocol(format!("the pointer can't go there: {}", error.message())))
-        }
-        Err(error) => Err(shared.frame_error(error, context)),
+        .map(|_| ())
+}
+
+fn map_perform_error(shared: &Shared, context: &FrameId, error: BiDiError) -> DriverError {
+    if error.code() == Some("move target out of bounds") {
+        shared.input.lock().unwrap().clear_viewport();
+        DriverError::Protocol(format!("the pointer can't go there: {}", error.message()))
+    } else {
+        shared.frame_error(error, context)
     }
 }
+
+async fn perform(shared: &Shared, context: &FrameId, actions: Vec<Value>) -> DriverResult<()> {
+    perform_raw(shared, context, actions)
+        .await
+        .map_err(|error| map_perform_error(shared, context, error))
+}
+
+const VIEWPORT_SIZE: &str = "function () { return [innerWidth, innerHeight]; }";
 
 const HIT_TEST: &str = "function (x, y) { const w = innerWidth, h = innerHeight; const cx = Math.min(Math.max(x, 0), Math.max(w - 1, 0)), cy = Math.min(Math.max(y, 0), Math.max(h - 1, 0)); let el = document.elementFromPoint(cx, cy); while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(cx, cy); if (!inner || inner === el) break; el = inner; } if (el && (el.localName === \"iframe\" || el.localName === \"frame\") && el.contentWindow) { const r = el.getBoundingClientRect(), s = getComputedStyle(el); return [w, h, el.contentWindow, r.left + el.clientLeft + (parseFloat(s.paddingLeft) || 0), r.top + el.clientTop + (parseFloat(s.paddingTop) || 0)]; } return [w, h]; }";
 
@@ -139,8 +158,35 @@ const DRAGGABLE: &str = "function (x, y) { let el = document.elementFromPoint(x,
 /// `input.performActions` starts.
 const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
 
+/// Cached top-frame viewport dimensions, read once via a lightweight eval (no `elementFromPoint`/`getComputedStyle`).
+async fn top_viewport(shared: &Shared, refresh: bool) -> Option<(f64, f64)> {
+    if !refresh && let Some(size) = shared.input.lock().unwrap().viewport {
+        return Some(size);
+    }
+    let Ok(Ok(result)) = tokio::time::timeout(HIT_TIMEOUT, shared.sandbox_call(&shared.top, VIEWPORT_SIZE, &[])).await else {
+        return None;
+    };
+    let items = result.get("value").and_then(Value::as_array)?;
+    let number = |index: usize| items.get(index).and_then(|v| v.get("value")).and_then(Value::as_f64);
+    let (width, height) = (number(0)?, number(1)?);
+    if width > 0.0 && height > 0.0 {
+        shared.input.lock().unwrap().viewport = Some((width, height));
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
 /// The context under page point `(x, y)`, descending into iframes.
 async fn route(shared: &Shared, x: f64, y: f64) -> Route {
+    if !shared.has_child_frames() {
+        let mut route = Route::top(&shared.top);
+        if let Some((width, height)) = top_viewport(shared, false).await {
+            route.width = width;
+            route.height = height;
+        }
+        return route;
+    }
     let mut route = Route::top(&shared.top);
     for _ in 0..MAX_FRAME_DEPTH {
         let (lx, ly) = (x - route.dx, y - route.dy);
@@ -172,6 +218,9 @@ async fn route(shared: &Shared, x: f64, y: f64) -> Route {
 
 /// The context holding keyboard focus.
 async fn focused(shared: &Shared) -> FrameId {
+    if !shared.has_child_frames() {
+        return shared.top.clone();
+    }
     let mut context = shared.top.clone();
     for _ in 0..MAX_FRAME_DEPTH {
         let Ok(Ok(result)) = tokio::time::timeout(HIT_TIMEOUT, shared.sandbox_call(&context, FOCUSED, &[])).await else {
@@ -210,9 +259,30 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
                 Some(route) => route,
                 None => route(shared, x, y).await,
             };
-            let (x, y) = route.local(x, y);
-            let Some(step) = shared.input.lock().unwrap().move_to(&route.context, x, y) else { return Ok(()) };
-            perform(shared, &route.context, vec![mouse(vec![step])]).await
+            let (lx, ly) = route.local(x, y);
+            let Some(step) = shared.input.lock().unwrap().move_to(&route.context, lx, ly) else { return Ok(()) };
+            match perform_raw(shared, &route.context, vec![mouse(vec![step])]).await {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if error.code() == Some("move target out of bounds")
+                        && route.context == shared.top
+                        && !shared.has_child_frames() =>
+                {
+                    let Some((width, height)) = top_viewport(shared, true).await else {
+                        return Err(map_perform_error(shared, &route.context, error));
+                    };
+                    let mut refreshed = Route::top(&shared.top);
+                    refreshed.width = width;
+                    refreshed.height = height;
+                    let (rx, ry) = refreshed.local(x, y);
+                    shared.input.lock().unwrap().at = None;
+                    let Some(step) = shared.input.lock().unwrap().move_to(&refreshed.context, rx, ry) else {
+                        return Ok(());
+                    };
+                    perform(shared, &refreshed.context, vec![mouse(vec![step])]).await
+                }
+                Err(error) => Err(map_perform_error(shared, &route.context, error)),
+            }
         }
         PointerEvent::Down { x, y, button, .. } => {
             flush(shared).await?;

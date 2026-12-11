@@ -81,13 +81,23 @@ export function createRelayDebugger(
   }
 
   /**
-   * Evicts foreign frames and attaches again. A detach mid-command reaches both the command that failed and the
-   * onDetach handler, so concurrent recoveries of a tab share one run.
+   * Recovers a tab whose debugger failed or detached. When `evictFirst` is false (generic detach), tries
+   * `attachAgain` first so transient detaches never inject `content.js` or sweep the page DOM; only if Chrome
+   * refuses the attach because of a foreign extension frame does it evict and retry. A detach mid-command reaches
+   * both the command that failed and the onDetach handler, so concurrent recoveries of a tab share one run.
    */
-  const recoverTab = (tabId: number): Promise<Recovery> => {
+  const recoverTab = (tabId: number, options?: { evictFirst?: boolean }): Promise<Recovery> => {
+    const evictFirst = options?.evictFirst ?? false
     const running = recovering.get(tabId)
     if (running) return running
     const work = (async () => {
+      if (evictFirst) {
+        await evictForeignFrames(tabId)
+        await sleep(45)
+        return attachAgain(tabId)
+      }
+      const first = await attachAgain(tabId)
+      if (first.ok || !ATTACH_REFUSED.test(text(first.error))) return first
       await evictForeignFrames(tabId)
       await sleep(45)
       return attachAgain(tabId)
@@ -163,7 +173,7 @@ export function createRelayDebugger(
       let refused: unknown
       for (let attempt = 0; attempt < (detached ? 1 : 2); attempt++) {
         deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error), replay })
-        const recovery = await recoverTab(tabId)
+        const recovery = await recoverTab(tabId, { evictFirst: foreign })
         if (!recovery.ok && ATTACH_REFUSED.test(text(recovery.error))) refused = recovery.error
         // The tab is attached again (or why it can't be is known); whether the command ran is the caller's to find out.
         if (!replay) throw refused ?? (recovery.ok ? new Error(`${method} ${INTERRUPTED_COMMAND}`) : error)
@@ -197,7 +207,7 @@ export function createRelayDebugger(
       deps.send({ method: "debugger.detached", params: { tabId, reason, waiting: true } })
       return
     }
-    const kept = tab ? (await recoverTab(tabId)).ok : false
+    const kept = tab ? (await recoverTab(tabId, { evictFirst: false })).ok : false
     if (!kept) deps.forget(tabId)
     deps.log.add("debugger.recovered", { tabId, ok: kept })
     // A new attachment starts with no domains enabled: the relay sets the tab up again when it's told so.

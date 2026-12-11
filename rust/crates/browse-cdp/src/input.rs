@@ -121,6 +121,63 @@ fn mac_command(modifiers: Modifiers, code: &str) -> Option<&'static str> {
     })
 }
 
+/// The character a US-layout physical key produces without Shift, for CDP `unmodifiedText`.
+fn unmodified_text<'a>(code: &str, text: &'a str) -> &'a str {
+    if text.is_empty() {
+        return "";
+    }
+    match code {
+        "KeyA" => "a",
+        "KeyB" => "b",
+        "KeyC" => "c",
+        "KeyD" => "d",
+        "KeyE" => "e",
+        "KeyF" => "f",
+        "KeyG" => "g",
+        "KeyH" => "h",
+        "KeyI" => "i",
+        "KeyJ" => "j",
+        "KeyK" => "k",
+        "KeyL" => "l",
+        "KeyM" => "m",
+        "KeyN" => "n",
+        "KeyO" => "o",
+        "KeyP" => "p",
+        "KeyQ" => "q",
+        "KeyR" => "r",
+        "KeyS" => "s",
+        "KeyT" => "t",
+        "KeyU" => "u",
+        "KeyV" => "v",
+        "KeyW" => "w",
+        "KeyX" => "x",
+        "KeyY" => "y",
+        "KeyZ" => "z",
+        "Digit0" => "0",
+        "Digit1" => "1",
+        "Digit2" => "2",
+        "Digit3" => "3",
+        "Digit4" => "4",
+        "Digit5" => "5",
+        "Digit6" => "6",
+        "Digit7" => "7",
+        "Digit8" => "8",
+        "Digit9" => "9",
+        "Backquote" => "`",
+        "Minus" => "-",
+        "Equal" => "=",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Backslash" => "\\",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        _ => text,
+    }
+}
+
 pub(crate) fn key_event_params(event: &KeyEvent) -> Value {
     let (vk, location) = windows_vk(&event.code, &event.key);
     let modifiers = event.modifiers.bits() as i64;
@@ -147,7 +204,7 @@ pub(crate) fn key_event_params(event: &KeyEvent) -> Value {
         "code": event.code,
         "key": event.key,
         "text": text,
-        "unmodifiedText": text,
+        "unmodifiedText": unmodified_text(&event.code, text),
         "location": location,
         "autoRepeat": false,
         "isKeypad": false,
@@ -313,5 +370,45 @@ impl crate::CdpTabDriver {
         })
         .await?;
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_down(key: &str, code: &str, text: &str, modifiers: Modifiers) -> Value {
+        key_event_params(&KeyEvent {
+            down: true,
+            key: key.into(),
+            code: code.into(),
+            text: text.into(),
+            modifiers,
+            mac: false,
+        })
+    }
+
+    #[test]
+    fn shifted_keys_send_unshifted_unmodified_text() {
+        let bang = key_down("!", "Digit1", "!", Modifiers::SHIFT);
+        assert_eq!(bang["text"], "!");
+        assert_eq!(bang["unmodifiedText"], "1");
+
+        let upper_a = key_down("A", "KeyA", "A", Modifiers::SHIFT);
+        assert_eq!(upper_a["text"], "A");
+        assert_eq!(upper_a["unmodifiedText"], "a");
+
+        let qmark = key_down("?", "Slash", "?", Modifiers::SHIFT);
+        assert_eq!(qmark["text"], "?");
+        assert_eq!(qmark["unmodifiedText"], "/");
+
+        let lower_a = key_down("a", "KeyA", "a", Modifiers::NONE);
+        assert_eq!(lower_a["text"], "a");
+        assert_eq!(lower_a["unmodifiedText"], "a");
+
+        let ctrl_a = key_down("a", "KeyA", "a", Modifiers::CONTROL);
+        assert_eq!(ctrl_a["type"], "rawKeyDown");
+        assert_eq!(ctrl_a["text"], "");
+        assert_eq!(ctrl_a["unmodifiedText"], "");
     }
 }

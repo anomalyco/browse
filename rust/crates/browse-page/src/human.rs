@@ -30,9 +30,11 @@ pub struct InputState {
     /// Mouse buttons held, as CDP's `buttons` bitmask.
     pub buttons: i64,
     aim: Option<Aim>,
+    pre_aimed: Option<Point>,
     arrived_at: Option<Instant>,
     pressed_at: Option<Instant>,
     last_key_at: Option<Instant>,
+    last_key_up_at: Option<Instant>,
 }
 
 /// OPENCODE_BROWSER_HUMAN_INPUT, when set, wins over the extension's setting (0/false/off/no: off).
@@ -181,8 +183,20 @@ fn since_ms(instant: Option<Instant>) -> f64 {
     instant.map(|i| i.elapsed().as_secs_f64() * 1000.0).unwrap_or(f64::INFINITY)
 }
 
+/// Key hold duration (keydown to keyup) in ms: triangular 35-85 ms (median ~60 ms).
+pub fn key_dwell_ms() -> f64 {
+    35.0 + ((unit() + unit()) * 0.5) * 50.0
+}
+
+/// Target inter-key interval (keydown to next keydown) in ms: skewed 50-180 ms.
+pub fn key_interval_ms() -> f64 {
+    let u = unit();
+    50.0 + u * u * 130.0
+}
+
 impl InputState {
-    /// A target point with a person's small, consistent offset from the exact center.
+    /// A target point with a person's small offset from the exact center, cleared after a click completes so
+    /// repeated clicks on the same coordinate do not land on the identical pixel forever.
     pub fn aim(&mut self, target: Point) -> Point {
         let reuse = self.aim.map(|aim| (aim.x - target.x).hypot(aim.y - target.y) < 1.0).unwrap_or(false);
         if !reuse {
@@ -190,6 +204,36 @@ impl InputState {
         }
         let aim = self.aim.unwrap();
         Point { x: (target.x + aim.dx).round(), y: (target.y + aim.dy).round() }
+    }
+
+    /// A fresh whole-pixel aim point scattered proportionally inside an element's visible box, strictly within the
+    /// inner +/-25% band so clicks never slip onto borders or neighboring controls.
+    pub fn aim_in_box(&mut self, target: Point, width: f64, height: f64) -> Point {
+        let dx = noise(width * 0.18).clamp(-width * 0.24, width * 0.24);
+        let dy = noise(height * 0.18).clamp(-height * 0.22, height * 0.22);
+        let clamp_int = |center: f64, delta: f64, extent: f64| {
+            let half = extent * 0.25;
+            let lo = (center - half).ceil();
+            let hi = (center + half).floor();
+            if lo <= hi { (center + delta).round().clamp(lo, hi) } else { center.round() }
+        };
+        Point { x: clamp_int(target.x, dx, width), y: clamp_int(target.y, dy, height) }
+    }
+
+    /// Marks `point` as already aimed (and hit-tested) by `actions::locate`, so the immediately following
+    /// `move_to` does not apply a second jitter offset.
+    pub fn mark_aimed(&mut self, point: Point) {
+        self.pre_aimed = Some(point);
+    }
+
+    /// Consumes a pre-aimed point when `target` matches it.
+    pub fn take_pre_aimed(&mut self, target: Point) -> Option<Point> {
+        let marked = self.pre_aimed.take()?;
+        if (marked.x - target.x).hypot(marked.y - target.y) < 0.5 {
+            Some(Point { x: target.x.round(), y: target.y.round() })
+        } else {
+            None
+        }
     }
 
     /// Where a first movement on the page starts: somewhere plausible near the target, not the corner.
@@ -212,14 +256,25 @@ impl InputState {
         if self.pressed_at.is_some() {
             sleep_ms(random(60.0, 140.0) - since_ms(self.pressed_at)).await;
             self.pressed_at = None;
+            self.aim = None;
         }
     }
 
-    /// Consecutive key presses are 30-110 ms apart.
+    /// A typed key is held 35-85 ms before release.
+    pub async fn before_key_up(&mut self) {
+        sleep_ms(key_dwell_ms()).await;
+        self.last_key_up_at = Some(Instant::now());
+    }
+
+    /// Consecutive key presses absorb the prior key's dwell into a skewed inter-key budget, while keeping a small
+    /// non-zero flight gap after keyup.
     pub async fn before_key(&mut self) {
         let since = since_ms(self.last_key_at);
         if since < 1000.0 {
-            sleep_ms(random(30.0, 110.0) - since).await;
+            let remaining = key_interval_ms() - since;
+            let since_up = since_ms(self.last_key_up_at);
+            let min_flight = if since_up < 1000.0 { random(8.0, 26.0) - since_up } else { 0.0 };
+            sleep_ms(remaining.max(min_flight)).await;
         }
         self.last_key_at = Some(Instant::now());
     }
@@ -261,5 +316,56 @@ mod tests {
     fn clamp_keeps_points_on_screen() {
         let p = clamp_point(Point { x: -5.0, y: 900.0 }, Some((800.0, 600.0)));
         assert_eq!(p, Point { x: 0.0, y: 599.0 });
+    }
+
+    #[test]
+    fn key_dwell_and_interval_distributions_match_human_ranges() {
+        let mut dwells: Vec<f64> = (0..200).map(|_| key_dwell_ms()).collect();
+        let ikis: Vec<f64> = dwells
+            .iter()
+            .map(|&d| (d + random(8.0, 26.0)).max(key_interval_ms()))
+            .collect();
+        dwells.sort_by(|a, b| a.total_cmp(b));
+        let median_dwell = dwells[dwells.len() / 2];
+        assert!(dwells[0] >= 35.0, "min dwell {} < 35 ms", dwells[0]);
+        assert!((40.0..=100.0).contains(&median_dwell), "median dwell {median_dwell} out of [40, 100]");
+        let mean = ikis.iter().sum::<f64>() / ikis.len() as f64;
+        let variance = ikis.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / ikis.len() as f64;
+        let cv = variance.sqrt() / mean;
+        assert!(cv >= 0.22, "IKI CV {cv} < 0.22 (mean={mean})");
+    }
+
+    #[test]
+    fn aim_in_box_scatters_proportionally_and_stays_inside_bounds() {
+        let mut state = InputState::default();
+        let center = Point { x: 200.0, y: 100.0 };
+        let (w, h) = (200.0, 40.0);
+        let samples: Vec<Point> = (0..200).map(|_| state.aim_in_box(center, w, h)).collect();
+        let mut rx: Vec<f64> = samples.iter().map(|p| (p.x - center.x).abs() / w).collect();
+        rx.sort_by(|a, b| a.total_cmp(b));
+        let median_rx = rx[rx.len() / 2];
+        assert!(median_rx >= 0.04, "median |dx|/width {median_rx} < 0.04");
+        for p in &samples {
+            assert_eq!(p.x.fract(), 0.0);
+            assert_eq!(p.y.fract(), 0.0);
+            assert!((p.x - center.x).abs() <= 0.25 * w, "x out of bounds: {p:?}");
+            assert!((p.y - center.y).abs() <= 0.25 * h, "y out of bounds: {p:?}");
+        }
+        let distinct: std::collections::HashSet<(i64, i64)> = samples.iter().map(|p| (p.x as i64, p.y as i64)).collect();
+        assert!(distinct.len() > 10, "expected fresh scatter across clicks, got only {} distinct points", distinct.len());
+    }
+
+    #[test]
+    fn aim_in_box_handles_tiny_elements_safely() {
+        let mut state = InputState::default();
+        for center in [Point { x: 10.0, y: 10.0 }, Point { x: 10.6, y: 10.4 }] {
+            for _ in 0..100 {
+                let p = state.aim_in_box(center, 4.0, 4.0);
+                assert_eq!(p.x.fract(), 0.0);
+                assert_eq!(p.y.fract(), 0.0);
+                assert!((p.x - center.x).abs() <= 1.0, "tiny box x out of [center-1, center+1]: {p:?} vs {center:?}");
+                assert!((p.y - center.y).abs() <= 1.0, "tiny box y out of [center-1, center+1]: {p:?} vs {center:?}");
+            }
+        }
     }
 }

@@ -149,16 +149,37 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             scroll_into_view(page, input, element).await?;
             continue;
         }
-        let local = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
+        let center = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
         if !point["inViewport"].as_bool().unwrap_or(true) {
             let _ = page.scroll_element_into_view(element).await;
         }
-        let (page_point, chain) = page.offset_to_page(element, local).await?;
+        let scattered = input.human() && options.position.is_none();
+        let candidate = match (scattered, point["width"].as_f64(), point["height"].as_f64()) {
+            (true, Some(width), Some(height)) if width > 0.0 && height > 0.0 => input.aim_in_box(center, width, height),
+            _ => center,
+        };
+        let (mut page_point, chain) = page.offset_to_page(element, candidate).await?;
         if !options.hit_test || options.force {
+            if scattered {
+                input.mark_aimed(page_point);
+            }
             return Ok(Some(page_point));
         }
-        match hit_test(page, element, local, &chain).await? {
-            None => return Ok(Some(page_point)),
+        let mut hit = hit_test(page, element, candidate, &chain).await?;
+        if hit.is_some() && candidate != center {
+            let (center_page, center_chain) = page.offset_to_page(element, center).await?;
+            if hit_test(page, element, center, &center_chain).await?.is_none() {
+                page_point = center_page;
+                hit = None;
+            }
+        }
+        match hit {
+            None => {
+                if scattered {
+                    input.mark_aimed(page_point);
+                }
+                return Ok(Some(page_point));
+            }
             Some(cover) => {
                 hit_attempts += 1;
                 if hit_attempts >= HIT_RETRIES || Instant::now() >= deadline {
