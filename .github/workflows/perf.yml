@@ -74,6 +74,8 @@ jobs:
       - name: Build head
         run: |
           bun install --frozen-lockfile && bun run build
+          # Clear workspace crates built from merge base (newer worktree mtimes beat HEAD's checkout) while keeping compiled third-party deps.
+          cargo clean --release --locked --workspace --manifest-path rust/Cargo.toml
           cargo build --release --locked -p browse --manifest-path rust/Cargo.toml
 
       - name: Run
