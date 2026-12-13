@@ -3,6 +3,7 @@
 //! `CaptureDriver`; the relay implements `Browser`; the page, capture, and script crates implement `Tool`s on top
 //! of them; and the binary wires everything together.
 
+pub mod downloads;
 pub mod driver;
 pub mod files;
 pub mod image;
@@ -12,6 +13,7 @@ pub mod sys;
 pub mod testing;
 pub mod time;
 
+pub use downloads::{DownloadResult, DownloadStatus, InFlightDownload};
 pub use driver::{
     Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent,
     Dialog, DialogKind, DocumentId, DragOutcome, DriverError, DriverInfo, DriverResult, Emulation, Eval, Evaluated,
@@ -292,6 +294,23 @@ pub trait Browser: Send + Sync {
     fn set_busy(&self, _tab: TabId, _key: &str, _busy: bool) {}
     fn resolve_tab(&self, value: &Value) -> anyhow::Result<TabId> {
         tab_arg(value)
+    }
+    /// Finished downloads for `tab` with `seq > after_seq`, plus the tab's current sequence number and in-flight downloads.
+    async fn downloads_since(&self, _tab: TabId, _after_seq: u64) -> (u64, Vec<DownloadResult>, Vec<InFlightDownload>) {
+        (0, Vec::new(), Vec::new())
+    }
+    /// Waits up to `timeout` for a finished download on `tab` with `seq > after_seq`.
+    async fn wait_for_download(
+        &self,
+        _tab: TabId,
+        _after_seq: u64,
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<Option<DownloadResult>> {
+        Ok(None)
+    }
+    /// Whether any download is currently in flight or has finished with `seq > after_seq` on `tab`.
+    async fn has_download_activity(&self, _tab: TabId, _after_seq: u64) -> bool {
+        false
     }
 }
 

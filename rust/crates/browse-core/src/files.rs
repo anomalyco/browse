@@ -504,6 +504,113 @@ pub fn commit(roots: &[PathBuf], partial: &Path, path: &Path, operation: &str) -
     Ok(())
 }
 
+/// Maximum byte length of a sanitized download filename (excluding any unique prefix added by the caller).
+const MAX_DOWNLOAD_NAME_BYTES: usize = 120;
+
+/// Turns a browser-supplied download filename into a safe single-component basename.
+///
+/// Strips directory components, ASCII control characters, path separators, and leading dots/spaces,
+/// falls back to `"download"` when nothing safe remains, and caps length while preserving a short extension.
+pub fn sanitize_download_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| {
+            let code = c as u32;
+            code >= 0x20 && code != 0x7F && c != '/' && c != '\\'
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "download".to_string();
+    }
+    if trimmed.len() <= MAX_DOWNLOAD_NAME_BYTES {
+        return trimmed.to_string();
+    }
+    // Preserve a short extension (e.g. ".csv", ".pdf") when truncating long names.
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 16
+        && ext.len() + 1 < MAX_DOWNLOAD_NAME_BYTES
+    {
+        let budget = MAX_DOWNLOAD_NAME_BYTES - ext.len() - 1;
+        let truncated_stem = truncate_utf8(stem, budget).trim_end();
+        if !truncated_stem.is_empty() {
+            return format!("{truncated_stem}.{ext}");
+        }
+    }
+    let truncated = truncate_utf8(trimmed, MAX_DOWNLOAD_NAME_BYTES).trim_end();
+    if truncated.is_empty() { "download".to_string() } else { truncated.to_string() }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Copies a regular file from `source` into `dest` (inside `roots`) with symlink/type checks, size limit,
+/// 0600 temp file, `sync_all`, exact byte-count verification, and atomic rename.
+///
+/// Never includes `source` in any returned error message so caller paths outside `roots` (such as a user's
+/// personal Downloads directory) cannot leak into tool output.
+pub fn copy_verified(
+    roots: &[PathBuf],
+    source: &Path,
+    dest: &Path,
+    expected_bytes: Option<u64>,
+    max_bytes: u64,
+    operation: &str,
+) -> anyhow::Result<u64> {
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|error| anyhow::anyhow!("{operation}: downloaded file is not readable ({})", error.kind()))?;
+    if !meta.file_type().is_file() {
+        bail_user!("{operation}: downloaded file is not a regular file (symlinks and directories are refused)");
+    }
+    let mut src = os::open_options(false)
+        .open(source)
+        .map_err(|error| anyhow::anyhow!("{operation}: downloaded file could not be opened ({})", error.kind()))?;
+    let fd_meta = src
+        .metadata()
+        .map_err(|error| anyhow::anyhow!("{operation}: downloaded file metadata could not be read ({})", error.kind()))?;
+    if !fd_meta.is_file() {
+        bail_user!("{operation}: downloaded file is not a regular file (symlinks and directories are refused)");
+    }
+    let source_len = fd_meta.len();
+    if source_len > max_bytes {
+        bail_user!("{operation}: downloaded file exceeds the maximum allowed size of {max_bytes} bytes");
+    }
+    let created = prepare(roots, dest, operation)?;
+    let temp = partial_path(dest, "tmp");
+    let result: anyhow::Result<u64> = (|| {
+        let mut dst = create_new(roots, &temp, operation)?;
+        let mut limited = (&mut src).take(max_bytes.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut dst)
+            .map_err(|error| anyhow::anyhow!("{operation}: failed while copying downloaded file ({})", error.kind()))?;
+        if copied > max_bytes {
+            bail_user!("{operation}: downloaded file exceeds the maximum allowed size of {max_bytes} bytes");
+        }
+        dst.sync_all()?;
+        drop(dst);
+        if copied != source_len || expected_bytes.is_some_and(|expected| copied != expected) {
+            bail_user!("{operation}: download copy size verification failed (copied {copied} bytes)");
+        }
+        commit(roots, &temp, dest, operation)?;
+        Ok(copied)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        remove_created(&created);
+    }
+    result
+}
+
 /// A sibling path for an in-progress artifact, renamed into place when it's done.
 pub fn partial_path(path: &Path, extension: &str) -> PathBuf {
     let name = path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
@@ -654,5 +761,83 @@ mod tests {
             assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sanitize_download_name_strips_traversal_control_chars_and_caps_length() {
+        assert_eq!(sanitize_download_name("report.csv"), "report.csv");
+        assert_eq!(sanitize_download_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_name(r"C:\Users\me\secret\file.pdf"), "file.pdf");
+        assert_eq!(sanitize_download_name(".."), "download");
+        assert_eq!(sanitize_download_name("."), "download");
+        assert_eq!(sanitize_download_name("   ...  "), "download");
+        assert_eq!(sanitize_download_name("a\x00b\nc\x7fd.txt"), "abcd.txt");
+        assert_eq!(sanitize_download_name("...hidden.txt"), "hidden.txt");
+        let long = format!("{}.csv", "a".repeat(200));
+        let sanitized = sanitize_download_name(&long);
+        assert!(sanitized.len() <= MAX_DOWNLOAD_NAME_BYTES);
+        assert!(sanitized.ends_with(".csv"), "{sanitized}");
+        // Multi-byte UTF-8 truncation stays on char boundaries.
+        let unicode = format!("{}.txt", "日".repeat(60));
+        let sanitized_unicode = sanitize_download_name(&unicode);
+        assert!(sanitized_unicode.len() <= MAX_DOWNLOAD_NAME_BYTES);
+        assert!(sanitized_unicode.ends_with(".txt"), "{sanitized_unicode}");
+    }
+
+    #[test]
+    fn copy_verified_copies_regular_file_and_never_leaks_source_path() {
+        let root = temp_root("copy-verified-dest");
+        let personal = temp_root("personal-downloads-secret-dir");
+        let roots = std::slice::from_ref(&root);
+        let src = personal.join("report.csv");
+        std::fs::write(&src, b"col1,col2\n1,2\n").unwrap();
+        let dest = output_path(roots, "downloads/abc123-report.csv", "download").unwrap();
+
+        let bytes = copy_verified(roots, &src, &dest, Some(14), 1024, "download").unwrap();
+        assert_eq!(bytes, 14);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"col1,col2\n1,2\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&dest).unwrap().mode() & 0o777, 0o600);
+        }
+
+        // Size mismatch fails cleanly without leaking source path.
+        let dest_bad = output_path(roots, "downloads/mismatch.csv", "download").unwrap();
+        let err = copy_verified(roots, &src, &dest_bad, Some(999), 1024, "download").unwrap_err().to_string();
+        assert!(err.contains("size verification failed"), "{err}");
+        assert!(!err.contains("personal-downloads-secret-dir"), "leaked source path: {err}");
+        assert!(!dest_bad.exists());
+
+        // Oversize fails cleanly without leaking source path.
+        let dest_big = output_path(roots, "downloads/oversize.csv", "download").unwrap();
+        let err = copy_verified(roots, &src, &dest_big, None, 4, "download").unwrap_err().to_string();
+        assert!(err.contains("maximum allowed size"), "{err}");
+        assert!(!err.contains("personal-downloads-secret-dir"), "leaked source path: {err}");
+        assert!(!dest_big.exists());
+
+        // Missing source fails cleanly without leaking source path.
+        let missing = personal.join("does-not-exist.csv");
+        let err = copy_verified(roots, &missing, &dest_big, None, 1024, "download").unwrap_err().to_string();
+        assert!(err.contains("not readable"), "{err}");
+        assert!(!err.contains("personal-downloads-secret-dir"), "leaked source path: {err}");
+
+        // Directory source is refused without leaking source path.
+        let err = copy_verified(roots, &personal, &dest_big, None, 1024, "download").unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(!err.contains("personal-downloads-secret-dir"), "leaked source path: {err}");
+
+        // Symlink source is refused without leaking source path.
+        #[cfg(unix)]
+        {
+            let link = personal.join("symlink.csv");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            let err = copy_verified(roots, &link, &dest_big, None, 1024, "download").unwrap_err().to_string();
+            assert!(err.contains("not a regular file"), "{err}");
+            assert!(!err.contains("personal-downloads-secret-dir"), "leaked source path: {err}");
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(personal).unwrap();
     }
 }
