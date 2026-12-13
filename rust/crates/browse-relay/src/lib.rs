@@ -21,6 +21,7 @@ pub mod surface;
 mod browser;
 mod cdp;
 mod demonstrate;
+mod downloads;
 mod drivers;
 mod extension;
 mod handoff_card;

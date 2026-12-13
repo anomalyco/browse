@@ -24,6 +24,8 @@ pub const CAPABILITY_KEEP_OPEN: &str = "keep-open";
 pub const CAPABILITY_TAB_PAGES: &str = "tab-pages";
 /// The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed.
 pub const CAPABILITY_NET_QUIET: &str = "net-quiet";
+/// The extension observes browser-managed downloads on agent tabs when Labs downloads is enabled.
+pub const CAPABILITY_DOWNLOADS: &str = "downloads";
 pub const PAIRING_SCHEME: &str = "opencode-browser-pairing-v3";
 
 /// The extension version that started handling keep-open without announcing it: 0.1.2 through 0.1.5 handle
@@ -74,6 +76,8 @@ pub const EVENT_METHODS: &[&str] = &[
     "log",
     "pageStatus.requested",
     "settings",
+    "downloads.started",
+    "downloads.completed",
 ];
 
 /// Whether an open `/version` reply is a browse relay's, of this build or the TypeScript one: every browse relay sends

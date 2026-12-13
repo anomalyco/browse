@@ -819,6 +819,7 @@ pub struct Relay {
     pub timeouts: Timeouts,
     pub origins: HashSet<String>,
     pub file_roots: Vec<PathBuf>,
+    pub(crate) downloads: Arc<crate::downloads::Store>,
     pub auto_update: Option<AutoUpdateStatus>,
     /// Idle cleanup for directly driven tabs, or a lent tab on an extension too old to report its setting
     /// (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, the idle close setting's 10 minute default when unset; None: never).
@@ -911,6 +912,7 @@ impl Relay {
             timeouts: Timeouts::from_env(),
             origins: crate::origins::allowed_extension_origins(),
             file_roots,
+            downloads: Arc::new(crate::downloads::Store::new()),
             auto_update: config.auto_update,
             idle_tab_ttl: env_ms("OPENCODE_BROWSER_IDLE_TAB_TTL_MS", DEFAULT_IDLE_TTL_MS),
             state: Mutex::new(State {

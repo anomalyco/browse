@@ -108,6 +108,20 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
                 relay.debugger_event(tab, &params);
             }
         }
+        "downloads.started" => {
+            if let Some(tab) = tab
+                && link.lab_enabled("downloads")
+            {
+                relay.downloads.on_started(tab, &params);
+            }
+        }
+        "downloads.completed" => {
+            if let Some(tab) = tab
+                && link.lab_enabled("downloads")
+            {
+                relay.downloads.clone().on_completed(tab, link.local, relay.file_roots.clone(), params);
+            }
+        }
         _ => {}
     }
 }

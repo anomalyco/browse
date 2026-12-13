@@ -687,6 +687,27 @@ impl Browser for RelayBrowser {
             browse_core::TabArg::Chosen(chosen) => self.0.resolve_chosen_tab(&chosen),
         }
     }
+
+    async fn downloads_since(
+        &self,
+        tab: TabId,
+        after_seq: u64,
+    ) -> (u64, Vec<browse_core::DownloadResult>, Vec<browse_core::InFlightDownload>) {
+        self.0.downloads.since(tab, after_seq)
+    }
+
+    async fn wait_for_download(
+        &self,
+        tab: TabId,
+        after_seq: u64,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<Option<browse_core::DownloadResult>> {
+        Ok(self.0.downloads.wait_for(tab, after_seq, timeout).await)
+    }
+
+    async fn has_download_activity(&self, tab: TabId, after_seq: u64) -> bool {
+        self.0.downloads.has_activity(tab, after_seq)
+    }
 }
 
 impl Relay {

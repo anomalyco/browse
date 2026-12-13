@@ -7,7 +7,7 @@ pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleM
 
 /// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
 /// event). Their tools are left out of tool lists, and refuse, while off in every connected browser.
-pub const LABS: [&str; 1] = ["pdf"];
+pub const LABS: [&str; 2] = ["pdf", "downloads"];
 
 pub struct Spec {
     pub label: &'static str,

@@ -80,10 +80,11 @@ mod tests {
 
     #[test]
     fn labs_tools_are_listed_only_when_on() {
-        let all = || ["navigate", "pdf"].map(spec).to_vec();
+        let all = || ["navigate", "pdf", "downloads"].map(spec).to_vec();
         let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(labs(all(), |_| false)), ["navigate"]);
         assert_eq!(names(labs(all(), |lab| lab == "pdf")), ["navigate", "pdf"]);
+        assert_eq!(names(labs(all(), |lab| lab == "downloads")), ["navigate", "downloads"]);
     }
 
     #[test]

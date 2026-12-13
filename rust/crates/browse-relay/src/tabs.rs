@@ -352,6 +352,7 @@ impl Relay {
             if let Some(mut handoff) = st.handoffs.remove(&tab) {
                 handoff.done.take().map(|done| done.send("closed"));
             }
+            self.downloads.forget_tab(tab);
             if let Some(removed) = &removed
                 && !st.reconnect_owners.contains_key(&removed.target_id)
             {
