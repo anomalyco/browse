@@ -316,7 +316,11 @@ describe("AgentWindow.openTab", () => {
 
     const first = (await agentTab("https://example.com/")).tab
     expect(stub.state.created).toHaveLength(1)
-    expect(stub.state.created[0]).toMatchObject({ focused: false, state: "normal", left: 1512, top: 30, width: 1280, height: 900 })
+    expect(stub.state.created[0]).toMatchObject({ focused: false, state: "normal", left: 1512, top: 30 })
+    expect(stub.state.created[0]!.width).toBeGreaterThanOrEqual(1232)
+    expect(stub.state.created[0]!.width).toBeLessThanOrEqual(1328)
+    expect(stub.state.created[0]!.height).toBeGreaterThanOrEqual(864)
+    expect(stub.state.created[0]!.height).toBeLessThanOrEqual(936)
     expect(first.windowId).not.toBe(user.id)
     expect(stub.state.focusedWindowId).toBe(user.id)
 
@@ -402,10 +406,11 @@ describe("AgentWindow.openTab", () => {
     stub.state.displays = [{ left: 0, top: 0, width: 2560, height: 1440 }]
     await userWindow({ left: 1500, top: 100, width: 1060, height: 1000 })
     await agentTab("https://example.com/")
-    // Right: entirely off the screen, refused by Chrome; left fits.
+    // Right: entirely off the screen, refused by Chrome; left fits with width placed cleanly to user's left.
+    const width = stub.state.created[0]!.width!
     expect(stub.state.created.map(({ left, top }) => ({ left, top }))).toEqual([
       { left: 2560, top: 100 },
-      { left: 220, top: 100 },
+      { left: 1500 - width, top: 100 },
     ])
   })
 
@@ -413,15 +418,42 @@ describe("AgentWindow.openTab", () => {
     await userWindow({ left: 0, top: 30, width: 1512, height: 950 })
     const { tab } = await agentTab("https://example.com/")
     expect(stub.state.created).toHaveLength(5)
-    expect(stub.state.created.at(-1)).toMatchObject({ focused: false, width: 1280, height: 900 })
-    expect(stub.state.created.at(-1)?.left).toBeUndefined()
+    const fallback = stub.state.created.at(-1)!
+    expect(fallback).toMatchObject({ focused: false })
+    expect(fallback.width).toBeGreaterThanOrEqual(1232)
+    expect(fallback.width).toBeLessThanOrEqual(1328)
+    expect(fallback.height).toBeGreaterThanOrEqual(864)
+    expect(fallback.height).toBeLessThanOrEqual(936)
+    expect(fallback.left).toBeUndefined()
     expect(stub.state.windows.get(tab.windowId)?.focused).toBe(false)
   })
 
   test("without a focused window, opens with its size only", async () => {
     await agentTab("https://example.com/")
-    expect(stub.state.created).toEqual([expect.objectContaining({ focused: false, width: 1280, height: 900 })])
+    expect(stub.state.created).toHaveLength(1)
+    expect(stub.state.created[0]).toMatchObject({ focused: false })
+    expect(stub.state.created[0]?.width).toBeGreaterThanOrEqual(1232)
+    expect(stub.state.created[0]?.width).toBeLessThanOrEqual(1328)
+    expect(stub.state.created[0]?.height).toBeGreaterThanOrEqual(864)
+    expect(stub.state.created[0]?.height).toBeLessThanOrEqual(936)
     expect(stub.state.created[0]?.left).toBeUndefined()
+  })
+
+  test("windowSize jitters integer dimensions within +/-48x+/-36 of 1280x900", () => {
+    expect(AgentWindow.windowSize(() => 0)).toEqual({ width: 1232, height: 864 })
+    expect(AgentWindow.windowSize(() => 0.5)).toEqual({ width: 1280, height: 900 })
+    expect(AgentWindow.windowSize(() => 1)).toEqual({ width: 1328, height: 936 })
+    const sizes = new Set(Array.from({ length: 40 }, () => {
+      const s = AgentWindow.windowSize()
+      expect(Number.isInteger(s.width)).toBe(true)
+      expect(Number.isInteger(s.height)).toBe(true)
+      expect(s.width).toBeGreaterThanOrEqual(1232)
+      expect(s.width).toBeLessThanOrEqual(1328)
+      expect(s.height).toBeGreaterThanOrEqual(864)
+      expect(s.height).toBeLessThanOrEqual(936)
+      return `${s.width}x${s.height}`
+    }))
+    expect(sizes.size).toBeGreaterThan(5)
   })
 })
 

@@ -605,3 +605,28 @@ async fn tab_with_child_iframe_still_runs_focused_and_hit_test() {
     assert!(decls.iter().any(|d| d.contains("activeElement")), "expected FOCUSED eval when child frame present: {decls:?}");
     assert!(decls.iter().any(|d| d.contains("elementFromPoint")), "expected HIT_TEST eval when child frame present: {decls:?}");
 }
+
+#[tokio::test]
+async fn document_tag_uses_neutral_randomized_identifier() {
+    let fake = Fake::new(|method, _| match method {
+        "script.evaluate" => Some(Ok(json!({ "type": "success", "result": { "type": "number", "value": 0 } }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let _tab = attach(&fake).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let expr = loop {
+        if let Some(found) = fake
+            .sent("script.evaluate")
+            .into_iter()
+            .filter_map(|p| p["expression"].as_str().map(str::to_string))
+            .find(|e| e.contains("Object.defineProperty(globalThis"))
+        {
+            break found;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for document tag mark");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(!expr.to_lowercase().contains("browse"), "document tag should not leak literal browse name: {expr}");
+    assert!(expr.contains("\"_d"), "expected neutral _d document tag prefix: {expr}");
+}

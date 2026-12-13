@@ -728,7 +728,7 @@ fn build_tree(state: &mut State, node: &Value, parent: Option<FrameId>) {
 /// WebDriver BiDi implementation of `TabDriver` and `CaptureDriver` for one top-level browsing context.
 ///
 /// Frame ids are BiDi browsing context ids (the main frame's is the tab's `TargetId`); browse's isolated world is
-/// the `__browse` sandbox. Returns `DriverError::Unsupported` only where BiDi lacks an equivalent (`interrupt`,
+/// the per-process isolated sandbox. Returns `DriverError::Unsupported` only where BiDi lacks an equivalent (`interrupt`,
 /// touch emulation, media types).
 pub struct BiDiTabDriver {
     pub(crate) shared: Arc<Shared>,
@@ -770,7 +770,7 @@ impl BiDiTabDriver {
         let shared = Arc::new(Shared {
             transport,
             top,
-            document_tag: format!("__browseDocument_{:016x}", session_nonce()),
+            document_tag: format!("_d{:016x}", session_nonce()),
             state: Mutex::new(state),
             events,
             changed,

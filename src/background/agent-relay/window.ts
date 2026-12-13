@@ -33,6 +33,16 @@ import { TIMED_OUT, withTimeout } from "./wire"
 const KEY = "agentWindowId"
 export type Placement = "current" | "separate"
 const SIZE = { width: 1280, height: 900 }
+const SIZE_JITTER = { width: 48, height: 36 }
+
+/** Per-window dimensions jittered around 1280x900 to avoid identical outer-window geometry clustering. */
+export function windowSize(rand: () => number = Math.random): { width: number; height: number } {
+  const offset = (span: number) => Math.round((rand() * 2 - 1) * span)
+  return {
+    width: SIZE.width + offset(SIZE_JITTER.width),
+    height: SIZE.height + offset(SIZE_JITTER.height),
+  }
+}
 /** Dia can stall a Chrome call; choosing a window must not eat the relay's tabs.create budget. */
 const WINDOW_QUERY_MS = 2_000
 let queue: Promise<unknown> = Promise.resolve()
@@ -344,13 +354,14 @@ export function placements(user: Partial<Bounds> | undefined, size = SIZE): Boun
 
 async function create(url: string, anchor: chrome.windows.Window | undefined) {
   const base = { url, focused: false, state: "normal", type: "normal" } as const
+  const size = windowSize()
   // A minimized or fullscreen window's bounds say nothing useful about where the user is looking.
   const user = anchor?.state === "normal" || anchor?.state === "maximized" ? anchor : undefined
-  for (const bounds of placements(user)) {
+  for (const bounds of placements(user, size)) {
     const window = await chrome.windows.create({ ...base, ...bounds }).catch(() => undefined)
     if (window) return window
   }
-  return chrome.windows.create({ ...base, ...SIZE })
+  return chrome.windows.create({ ...base, ...size })
 }
 
 chrome.windows.onRemoved.addListener((windowId) => {

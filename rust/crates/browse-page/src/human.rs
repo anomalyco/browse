@@ -106,29 +106,39 @@ pub fn trajectory(from: Point, to: Point) -> Vec<(Point, f64)> {
     let duration = ((70.0 + 90.0 * (distance / 40.0 + 1.0).log2()) * random(0.85, 1.2)).min(700.0);
     let normal = Point { x: -dy / distance, y: dx / distance };
     let bow = if unit() < 0.5 { -1.0 } else { 1.0 } * random(0.04, 0.18) * distance;
-    let c1 = Point { x: from.x + dx * random(0.2, 0.35) + normal.x * bow, y: from.y + dy * random(0.2, 0.35) + normal.y * bow };
-    let c2 = Point { x: from.x + dx * random(0.65, 0.8) + normal.x * bow * 0.6, y: from.y + dy * random(0.65, 0.8) + normal.y * bow * 0.6 };
-    let overshoot = distance > 250.0 && unit() < 0.25;
-    let end = if overshoot {
-        Point { x: to.x + (dx / distance) * random(4.0, 12.0), y: to.y + (dy / distance) * random(4.0, 12.0) }
+    // Vary c2's bow factor across [-0.25, 0.85] so some paths exhibit a subtle organic S-curve instead of one fixed arc.
+    let c2_factor = random(-0.25, 0.85);
+    let c1 = Point { x: from.x + dx * random(0.18, 0.36) + normal.x * bow, y: from.y + dy * random(0.18, 0.36) + normal.y * bow };
+    let c2 = Point { x: from.x + dx * random(0.64, 0.82) + normal.x * bow * c2_factor, y: from.y + dy * random(0.64, 0.82) + normal.y * bow * c2_factor };
+    let overshoot_px = if distance > 250.0 && unit() < 0.25 {
+        Some(random(4.0, 12.0))
+    } else if distance > 100.0 && unit() < 0.15 {
+        Some(random(2.0, 6.0))
     } else {
-        to
+        None
     };
+    let end = match overshoot_px {
+        Some(px) => Point { x: to.x + (dx / distance) * px, y: to.y + (dy / distance) * px },
+        None => to,
+    };
+    // Mild time-warp shifts peak velocity slightly earlier or later than t = 0.5, avoiding a symmetric signature.
+    let time_warp = random(0.86, 1.16);
     let mut points = Vec::new();
     let mut elapsed = 0.0;
     while elapsed < duration {
-        let step = random(8.0, 17.0);
+        let step = move_step_ms();
         elapsed = (elapsed + step).min(duration);
-        let s = minimum_jerk(elapsed / duration);
+        let u = (elapsed / duration).powf(time_warp);
+        let s = minimum_jerk(u);
         let p = bezier(from, c1, c2, end, s);
         let tremor = (1.0 - s) * 0.9;
         points.push((Point { x: p.x + noise(tremor), y: p.y + noise(tremor) }, step));
     }
-    if overshoot {
-        let back = random(4.0, 7.0).round().max(3.0) as usize;
+    if overshoot_px.is_some() {
+        let back = random(3.0, 7.0).round().max(3.0) as usize;
         for i in 1..=back {
             let s = minimum_jerk(i as f64 / back as f64);
-            points.push((Point { x: end.x + (to.x - end.x) * s, y: end.y + (to.y - end.y) * s }, random(10.0, 18.0)));
+            points.push((Point { x: end.x + (to.x - end.x) * s, y: end.y + (to.y - end.y) * s }, move_step_ms() + 1.5));
         }
     }
     // The caller's own event lands exactly on the target.
@@ -157,20 +167,43 @@ pub fn clamp_point(point: Point, bounds: Option<(f64, f64)>) -> Point {
     Point { x: clamp(point.x, bounds.map(|b| b.0)), y: clamp(point.y, bounds.map(|b| b.1)) }
 }
 
-/// Per-frame wheel deltas for one scroll gesture: a quick start that eases out, at ~60 Hz.
+/// Right-skewed per-sample pointer cadence in ms (>= 8 ms, mean ~11.7 ms, organic upper tail).
+pub fn move_step_ms() -> f64 {
+    let u = unit();
+    8.0 + u * u * 11.0
+}
+
+/// Right-skewed pre-click hover settle time in ms (45..140 ms, median ~69 ms).
+pub fn hover_settle_ms() -> f64 {
+    let u = unit();
+    45.0 + u * u * 95.0
+}
+
+/// Right-skewed mouse button hold duration in ms (55..145 ms, median ~77.5 ms).
+pub fn press_hold_ms() -> f64 {
+    let u = unit();
+    55.0 + u * u * 90.0
+}
+
+/// Per-frame wheel deltas for one scroll gesture: a quick start that eases out organically at ~60 Hz,
+/// re-normalized so the sum matches `(dx, dy)` exactly.
 pub fn glide(dx: f64, dy: f64) -> Vec<Point> {
     let distance = dx.hypot(dy);
-    if distance < 40.0 {
+    if distance < 18.0 {
         return vec![Point { x: dx, y: dy }];
     }
-    let frames = (((140.0 + distance * 0.45).min(650.0) * random(0.85, 1.15)) / 16.7).round().max(4.0) as usize;
-    let ease = |t: f64| 1.0 - (1.0 - t).powi(3);
-    (0..frames)
+    let min_frames = if distance < 40.0 { 2.0 } else { 4.0 };
+    let frames = (((90.0 + distance * 0.45).min(650.0) * random(0.85, 1.15)) / 16.7).round().max(min_frames) as usize;
+    let power = random(2.3, 3.5);
+    let ease = |t: f64| 1.0 - (1.0 - t).powf(power);
+    let weights: Vec<f64> = (0..frames)
         .map(|i| {
-            let a = ease((i + 1) as f64 / frames as f64) - ease(i as f64 / frames as f64);
-            Point { x: dx * a, y: dy * a }
+            let base = ease((i + 1) as f64 / frames as f64) - ease(i as f64 / frames as f64);
+            (base * random(0.88, 1.12)).max(1e-6)
         })
-        .collect()
+        .collect();
+    let total: f64 = weights.iter().sum();
+    weights.into_iter().map(|w| { let a = w / total; Point { x: dx * a, y: dy * a } }).collect()
 }
 
 pub async fn sleep_ms(ms: f64) {
@@ -245,16 +278,16 @@ impl InputState {
         self.arrived_at = Some(Instant::now());
     }
 
-    /// People settle on a target for a moment before pressing.
+    /// People settle on a target for a moment before pressing (right-skewed reaction distribution).
     pub async fn before_press(&mut self) {
-        sleep_ms(random(45.0, 130.0) - since_ms(self.arrived_at).min(1000.0)).await;
+        sleep_ms(hover_settle_ms() - since_ms(self.arrived_at).min(1000.0)).await;
         self.pressed_at = Some(Instant::now());
     }
 
-    /// A press is held 60-140 ms.
+    /// A press is held with a right-skewed human click duration (55-145 ms).
     pub async fn before_release(&mut self) {
         if self.pressed_at.is_some() {
-            sleep_ms(random(60.0, 140.0) - since_ms(self.pressed_at)).await;
+            sleep_ms(press_hold_ms() - since_ms(self.pressed_at)).await;
             self.pressed_at = None;
             self.aim = None;
         }
@@ -310,6 +343,41 @@ mod tests {
         let total: f64 = frames.iter().map(|p| p.y).sum();
         assert!((total - 600.0).abs() < 1e-6);
         assert_eq!(glide(0.0, 10.0).len(), 1);
+    }
+
+    #[test]
+    fn glide_uses_multi_frame_organic_easing_and_preserves_exact_sum() {
+        let medium = glide(0.0, 28.0);
+        assert!(medium.len() >= 2, "medium 28 px scroll should glide across multiple frames, got {}", medium.len());
+        let medium_total: f64 = medium.iter().map(|p| p.y).sum();
+        assert!((medium_total - 28.0).abs() < 1e-6);
+
+        let a = glide(0.0, 500.0);
+        let b = glide(0.0, 500.0);
+        assert!((a.iter().map(|p| p.y).sum::<f64>() - 500.0).abs() < 1e-6);
+        assert!((b.iter().map(|p| p.y).sum::<f64>() - 500.0).abs() < 1e-6);
+        let identical = a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| (x.y - y.y).abs() < 1e-9);
+        assert!(!identical, "consecutive scroll gestures should not follow an identical deterministic curve");
+    }
+
+    #[test]
+    fn hover_and_press_hold_timings_are_right_skewed_within_human_bounds() {
+        let mut settles: Vec<f64> = (0..400).map(|_| hover_settle_ms()).collect();
+        let mut holds: Vec<f64> = (0..400).map(|_| press_hold_ms()).collect();
+        let mut steps: Vec<f64> = (0..400).map(|_| move_step_ms()).collect();
+        for (name, samples, lo, hi) in [
+            ("hover_settle", &mut settles, 45.0, 140.0),
+            ("press_hold", &mut holds, 55.0, 145.0),
+            ("move_step", &mut steps, 8.0, 19.0),
+        ] {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let min = samples[0];
+            let max = *samples.last().unwrap();
+            let median = samples[samples.len() / 2];
+            let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+            assert!(min >= lo && max <= hi, "{name}: [{min}, {max}] outside [{lo}, {hi}]");
+            assert!(mean > median, "{name}: expected right-skewed mean ({mean}) > median ({median})");
+        }
     }
 
     #[test]

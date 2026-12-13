@@ -459,6 +459,20 @@ fn relaunch_now(target: &Target, pid: Option<u32>) -> anyhow::Result<i32> {
     launch_and_attach(target, prefs_added)
 }
 
+/// Whether `prefs.js` or `user.js` in `profile` disables Firefox's recommended remote-testing prefs.
+fn profile_disables_recommended_prefs(profile: &Path) -> bool {
+    ["user.js", "prefs.js"].iter().any(|file| {
+        std::fs::read_to_string(profile.join(file))
+            .ok()
+            .is_some_and(|text| {
+                text.lines().any(|line| {
+                    let trimmed = line.trim();
+                    trimmed.contains("\"remote.prefs.recommended\"") && trimmed.contains("false")
+                })
+            })
+    })
+}
+
 /// Connects a listening browser to the relay and records it.
 fn attach(target: &Target, url: &str, prefs_added: bool) -> anyhow::Result<i32> {
     let key = firefox::driver_key(&target.profile);
@@ -491,6 +505,14 @@ fn attach(target: &Target, url: &str, prefs_added: bool) -> anyhow::Result<i32> 
     let browser = &answer["browser"];
     println!("✓ Connected {} ({}) to browse as `{}`. Ask your agent to open a page.", target.app.name, tilde(&target.profile), text(browser, "id"));
     println!("  While browse drives it, {} shows a robot icon in the address bar and pages see navigator.webdriver = true.", target.app.name);
+    if !prefs_added && !profile_disables_recommended_prefs(&target.profile) {
+        println!(
+            "  Note: {} was already running without remote.prefs.recommended = false; run `browse firefox --relaunch{}` (or `--dedicated{}`) to disable extra remote-testing globals.",
+            target.app.name,
+            target.app_flag(),
+            target.app_flag()
+        );
+    }
     Ok(0)
 }
 
@@ -623,6 +645,10 @@ fn attach_default_profile(app: &App, key: &str, url: &str) -> anyhow::Result<i32
     let browser = &answer["browser"];
     println!("✓ Connected {} (default profile) to browse as `{}`. Ask your agent to open a page.", app.name, text(browser, "id"));
     println!("  While browse drives it, {} shows a robot icon in the address bar and pages see navigator.webdriver = true.", app.name);
+    println!(
+        "  Note: browse couldn't access {}'s profile folder to disable remote.prefs.recommended; use `browse firefox --dedicated{flag}` for a profile with remote-testing globals off.",
+        app.name
+    );
     Ok(0)
 }
 
@@ -842,7 +868,14 @@ mod tests {
             std::fs::read_to_string(profile.join("user.js")).unwrap(),
             "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\n"
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(profile_disables_recommended_prefs(&profile));
+        let bare = dir.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(!profile_disables_recommended_prefs(&bare));
+        std::fs::write(bare.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", true);\n").unwrap();
+        assert!(!profile_disables_recommended_prefs(&bare));
+        std::fs::write(bare.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
+        assert!(profile_disables_recommended_prefs(&bare));        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
