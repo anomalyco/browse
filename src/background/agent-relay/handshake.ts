@@ -1,5 +1,6 @@
 import {
   defaultRelayPort,
+  extensionCapabilityDownloads,
   extensionCapabilityKeepOpen,
   extensionCapabilityNetQuiet,
   extensionCapabilityTabPages,
@@ -268,6 +269,7 @@ export function createRelayHandshake(
             extensionCapabilityKeepOpen,
             extensionCapabilityTabPages,
             extensionCapabilityNetQuiet,
+            extensionCapabilityDownloads,
           ],
           profileId: profile.id,
           profileName: profile.name ?? "browse",

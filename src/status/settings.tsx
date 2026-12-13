@@ -4,7 +4,7 @@
 // until opened, for the relay's address and pairing code, reconnect and diagnostics. Each row is a chrome.storage.local
 // key the background reads when it needs it (or sends to the relay, for input); a setting the relay's environment fixes
 // is shown as such.
-import { createSignal, Show, type JSX } from "solid-js"
+import { createSignal, onCleanup, Show, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { Button } from "@opencode/ui/button"
 import { Icon } from "@opencode/ui/icon"
@@ -22,6 +22,7 @@ import {
   HANDOFF_NOTIFICATIONS_KEY,
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
+  LABS_DOWNLOADS_KEY,
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
   MUTE_TABS_KEY,
@@ -61,6 +62,42 @@ function Settings() {
   const [human, setHuman] = createStored(HUMAN_INPUT_KEY, humanInput)
   const [notifications, setNotifications] = createStored(HANDOFF_NOTIFICATIONS_KEY, handoffNotifications)
   const [labsPdf, setLabsPdf] = createStored(LABS_PDF_KEY, labToggle)
+  const [labsDownloads, setLabsDownloads] = createStored(LABS_DOWNLOADS_KEY, labToggle)
+  const [hasDownloadsPerm, setHasDownloadsPerm] = createSignal(false)
+  const refreshDownloadsPerm = () => {
+    void chrome.permissions
+      ?.contains({ permissions: ["downloads"] })
+      .then((granted) => setHasDownloadsPerm(granted))
+      .catch(() => setHasDownloadsPerm(false))
+  }
+  refreshDownloadsPerm()
+  const onPermissionsAdded = (perms: chrome.permissions.Permissions) => {
+    if (perms.permissions?.includes("downloads")) setHasDownloadsPerm(true)
+  }
+  const onPermissionsRemoved = (perms: chrome.permissions.Permissions) => {
+    if (perms.permissions?.includes("downloads")) setHasDownloadsPerm(false)
+  }
+  chrome.permissions?.onAdded.addListener(onPermissionsAdded)
+  chrome.permissions?.onRemoved.addListener(onPermissionsRemoved)
+  onCleanup(() => {
+    chrome.permissions?.onAdded.removeListener(onPermissionsAdded)
+    chrome.permissions?.onRemoved.removeListener(onPermissionsRemoved)
+  })
+  // Request chrome.permissions synchronously inside the user gesture handler (no await before request()).
+  const toggleLabsDownloads = (on: boolean) => {
+    if (on) {
+      chrome.permissions.request({ permissions: ["downloads"] }).then(
+        (granted) => {
+          setHasDownloadsPerm(granted)
+          if (granted) setLabsDownloads("on")
+        },
+        () => setHasDownloadsPerm(false),
+      )
+    } else {
+      setLabsDownloads("off")
+      void chrome.permissions.remove({ permissions: ["downloads"] }).catch(() => undefined)
+    }
+  }
   const [labsProfileNames, setLabsProfileNames] = createStored(LABS_PROFILE_NAMES_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
@@ -235,6 +272,14 @@ function Settings() {
         >
           <Switch hideLabel checked={labsPdf() === "on"} onChange={(on) => setLabsPdf(on ? "on" : "off")}>
             Save pages as PDF
+          </Switch>
+        </Row>
+        <Row
+          label="Capture downloads"
+          description="Experimental. Lets agents receive completed downloads from agent tabs as copies in browse’s temporary files folder. Asks Chrome for the downloads permission only when turned on."
+        >
+          <Switch hideLabel checked={labsDownloads() === "on" && hasDownloadsPerm()} onChange={toggleLabsDownloads}>
+            Capture downloads
           </Switch>
         </Row>
         <Row

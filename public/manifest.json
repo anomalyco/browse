@@ -37,6 +37,9 @@
     "scripting",
     "notifications"
   ],
+  "optional_permissions": [
+    "downloads"
+  ],
   "host_permissions": [
     "<all_urls>"
   ]

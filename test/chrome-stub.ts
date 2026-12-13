@@ -119,7 +119,52 @@ export function createChrome() {
     notifications: new Map<string, unknown>(),
     /** Every chrome.notifications.create call, so tests can see a burst coalesce (the map only keeps the last). */
     notificationCreates: 0,
+    /** Granted optional permissions (empty by default, like real Chrome before the user opts in). */
+    permissions: new Set<string>(),
+    /** When true, chrome.downloads evaluates to undefined (matching Chrome MV3 before optional permission grant). */
+    downloadsApiHidden: false,
+    /** Download items stored for chrome.downloads.search({ id }). */
+    downloads: new Map<number, Record<string, unknown>>(),
   }
+  const permissionsOnAdded = new StubEvent()
+  const permissionsOnRemoved = new StubEvent()
+  const permissionsApi = lenient({
+    onAdded: permissionsOnAdded,
+    onRemoved: permissionsOnRemoved,
+    async contains(query: { permissions?: string[] }) {
+      return (query.permissions ?? []).every((perm) => state.permissions.has(perm))
+    },
+    async request(query: { permissions?: string[] }) {
+      const added: string[] = []
+      for (const perm of query.permissions ?? []) {
+        if (!state.permissions.has(perm)) {
+          state.permissions.add(perm)
+          added.push(perm)
+        }
+      }
+      if (added.length) permissionsOnAdded.emit({ permissions: added })
+      return true
+    },
+    async remove(query: { permissions?: string[] }) {
+      const removed: string[] = []
+      for (const perm of query.permissions ?? []) {
+        if (state.permissions.delete(perm)) removed.push(perm)
+      }
+      if (removed.length) permissionsOnRemoved.emit({ permissions: removed })
+      return true
+    },
+  })
+  const downloadsApi = lenient({
+    onCreated: new StubEvent(),
+    onChanged: new StubEvent(),
+    async search(query: { id?: number } = {}) {
+      if (query.id !== undefined) {
+        const item = state.downloads.get(query.id)
+        return item ? [{ ...item }] : []
+      }
+      return [...state.downloads.values()].map((item) => ({ ...item }))
+    },
+  })
   const tabsOf = (windowId: number) => [...tabs.values()].filter((tab) => tab.windowId === windowId).map((tab) => ({ ...tab }))
   const windowsApi = lenient({
     WINDOW_ID_NONE: -1,
@@ -321,6 +366,10 @@ export function createChrome() {
         return state.notifications.delete(id)
       },
     }),
+    permissions: permissionsApi,
+    get downloads() {
+      return state.downloadsApiHidden ? undefined : downloadsApi
+    },
   }, true)
   /** Chrome removes a group when its last tab is removed or ungrouped. Saved groups aren't modelled. */
   const dropEmptyGroups = () => {

@@ -11,7 +11,9 @@
     "webNavigation",
     "webRequest"
   ],
-  "optional_permissions": [],
+  "optional_permissions": [
+    "downloads"
+  ],
   "host_permissions": ["<all_urls>"],
   "optional_host_permissions": [],
   "content_scripts": [],

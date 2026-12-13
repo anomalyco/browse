@@ -18,6 +18,8 @@ export const extensionCapabilityKeepOpen = "keep-open"
 export const extensionCapabilityTabPages = "tab-pages"
 /** The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed. */
 export const extensionCapabilityNetQuiet = "net-quiet"
+/** The extension observes browser-managed downloads on agent tabs when Labs downloads is enabled. */
+export const extensionCapabilityDownloads = "downloads"
 
 export const unpackedExtensionId = "afeafocngkodbmaipcngoamamfmekgfo"
 export const unpackedReloadAdvice = "Reload browse on your browser's extensions page (↻)."

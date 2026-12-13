@@ -13,6 +13,7 @@ import {
 import {
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
+  LABS_DOWNLOADS_KEY,
   LABS_PDF_KEY,
   MUTE_TABS_KEY,
   humanInput,
@@ -30,6 +31,7 @@ import { emptyRelayInfo, initialRelayState, relaySnapshot, type RelayContext } f
 import { createRelayDebugger } from "./agent-relay/debugger"
 import { discoveredKeys, discoveredRelay, isDeliberateClose, provenDiscovered } from "./agent-relay/discovered"
 import { createRelayDiscovery, relayTarget } from "./agent-relay/discovery"
+import { createRelayDownloads } from "./agent-relay/downloads"
 import { createRelayGrouping } from "./agent-relay/grouping"
 import { AgentGroups } from "./agent-relay/groups"
 import { createRelayHandshake } from "./agent-relay/handshake"
@@ -193,22 +195,30 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     canceledAgentTabs.delete(tabId)
   }
 
+  const downloads = createRelayDownloads(ctx)
+  const hasDownloadsPermission = () =>
+    chrome.permissions?.contains({ permissions: ["downloads"] }).catch(() => false) ?? Promise.resolve(false)
+
   // The relay-side settings apply as soon as they change; the relay answers with what its environment fixes.
-  const sendSettings = async () => {
+  const syncDownloadsAndSettings = async () => {
+    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_DOWNLOADS_KEY, IDLE_MINUTES_KEY])
+    const downloadsEnabled = labToggle(stored[LABS_DOWNLOADS_KEY]) === "on" && (await hasDownloadsPermission())
+    downloads.setEnabled(downloadsEnabled)
     if (!ctx.open()) return
-    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, IDLE_MINUTES_KEY])
     const settings: RelaySettings = {
       humanInput: humanInput(stored[HUMAN_INPUT_KEY]),
-      labs: { pdf: labToggle(stored[LABS_PDF_KEY]) },
+      labs: { pdf: labToggle(stored[LABS_PDF_KEY]), downloads: downloadsEnabled ? "on" : "off" },
       idleMinutes: idleMinutesSetting(stored[IDLE_MINUTES_KEY]),
     }
     ctx.log.add("settings", {
       humanInput: settings.humanInput,
       labsPdf: settings.labs.pdf,
+      labsDownloads: settings.labs.downloads,
       idleMinutes: settings.idleMinutes,
     })
     ctx.send({ method: "settings", params: settings })
   }
+  const sendSettings = syncDownloadsAndSettings
 
   const grouping = createRelayGrouping(ctx)
   const debuggerOps = createRelayDebugger(ctx)
@@ -385,12 +395,14 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   // Listeners live as long as the worker, not a connection, so reconnects never add more.
   chrome.debugger.onEvent.addListener((source, method, params) => {
     if (source.tabId === undefined || !ctx.relayTabs.has(source.tabId)) return
+    const payload = isJsonObject(params) ? params : {}
+    downloads.onDebuggerEvent(source.tabId, method, payload)
     ctx.send({
       method: "debugger.event",
       params: {
         tabId: source.tabId,
         method,
-        params: isJsonObject(params) ? params : {},
+        params: payload,
         ...(source.sessionId === undefined ? {} : { sessionId: source.sessionId }),
       },
     })
@@ -419,6 +431,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     ctx.send({ method: "debugger.detached", params: { tabId, reason } })
   })
   chrome.tabs.onUpdated.addListener((tabId, change) => {
+    if (change.url) downloads.onTabUrl(tabId, change.url)
     if (change.url && ctx.relayTabs.has(tabId)) void grouping.renameForPage(tabId, change.url)
     if (change.groupId !== undefined) grouping.recountShared()
   })
@@ -461,6 +474,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   AgentGroups.keepOpenWhile((tabId) => ctx.pageStatuses.get(tabId)?.state === "waiting")
   const tabRemoved = (tabId: number) => {
     canceledAgentTabs.delete(tabId)
+    downloads.onTabRemoved(tabId)
     if (ctx.relayTabs.has(tabId)) ctx.log.add("tab.removed", { tabId })
     ctx.forget(tabId)
     pending.onTabClosed(tabId)
@@ -478,11 +492,17 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (alarm.name === ALARM) void connect("alarm")
   })
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && (HUMAN_INPUT_KEY in changes || LABS_PDF_KEY in changes || IDLE_MINUTES_KEY in changes))
-      void sendSettings()
+    if (
+      area === "local" &&
+      (HUMAN_INPUT_KEY in changes || LABS_PDF_KEY in changes || LABS_DOWNLOADS_KEY in changes || IDLE_MINUTES_KEY in changes)
+    )
+      void syncDownloadsAndSettings()
     if (area === "local" && MUTE_TABS_KEY in changes)
       void TabCleanup.setMuted(muteTabs(changes[MUTE_TABS_KEY]?.newValue) === "on").catch(() => undefined)
   })
+  chrome.permissions?.onAdded?.addListener(() => void syncDownloadsAndSettings())
+  chrome.permissions?.onRemoved?.addListener(() => void syncDownloadsAndSettings())
+  void syncDownloadsAndSettings()
   // A code entered on the status page, a new relay address or a new name takes effect on a fresh connection.
   chrome.storage.onChanged.addListener(handshake.onPairingStorageChanged)
   installPopupAdoption(ctx, { countShared: grouping.countShared })

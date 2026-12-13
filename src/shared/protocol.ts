@@ -246,13 +246,15 @@ export const handoffNotifications = (value: unknown): HandoffNotifications => (v
 
 /** browse Labs: experimental features, each "off" unless the user turns it on. pdf: agents can save pages as PDF. */
 export const LABS_PDF_KEY = "labsPdf"
+/** browse Labs: observe browser-managed downloads on agent tabs and report completion to the relay. */
+export const LABS_DOWNLOADS_KEY = "labsDownloads"
 /** browse Labs: name this browser after its profile ("Chrome – Work") when no name is set. Sent in the hello. */
 export const LABS_PROFILE_NAMES_KEY = "labsProfileNames"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 
 /** The settings the relay applies, sent to it after pairing and whenever they change (the `settings` event). */
-export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle }; idleMinutes: number }
+export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; downloads: LabToggle }; idleMinutes: number }
 
 /** Settings the relay's environment fixes, whatever the status page says (the relay's `relay.settings` answer). */
 export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput }
