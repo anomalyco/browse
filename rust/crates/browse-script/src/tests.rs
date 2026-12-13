@@ -292,10 +292,22 @@ async fn timers_state_and_limits() {
     let busy = err("while (true) {}").await;
     assert!(busy.contains("Synchronous JavaScript ran for more than 2 seconds"), "{busy}");
     assert!(started.elapsed() < Duration::from_secs(5));
-    // A state change saved before a host call survives a later busy-loop stop.
-    let (_, _) = run_in(&ctx, json!({ "code": "state.mark = 'x'; await browse.echo({}); while (true) {}", "tab": 7 })).await;
+    // The loop's state change before it was stopped is kept.
+    let (_, _) = run_in(&ctx, json!({ "code": "state.mark = 'x'; while (true) {}", "tab": 7 })).await;
     let (kept, _) = run_in(&ctx, json!({ "code": "state.mark", "tab": 7 })).await;
     assert_eq!(kept, "tab: 7\n\nx");
+
+    // Mutations after the last host call also survive unsettled-promise termination, including nested objects and arrays.
+    let (_, _) = run_in(
+        &ctx,
+        json!({ "code": "state.nested = { a: 1 }; state.nested.b = 2; state.list = [1]; state.list.push(2); await new Promise(() => {})", "tab": 7 }),
+    )
+    .await;
+    let (nested, _) = run_in(&ctx, json!({ "code": "return { nested: state.nested, list: state.list, keys: Object.keys(state).sort() }", "tab": 7 })).await;
+    assert!(
+        nested.contains(r#""nested":{"a":1,"b":2}"#) && nested.contains(r#""list":[1,2]"#) && nested.contains(r#""mark""#),
+        "{nested}"
+    );
 
     let (slow, output) = run_in(&ctx, json!({ "code": "state.slow = 1; await new Promise((r) => setTimeout(r, 5000))", "timeoutMs": 200, "tab": 7 })).await;
     assert!(output.is_error && slow.contains("timed out after 200 ms"), "{slow}");
@@ -507,6 +519,25 @@ async fn missing_method_and_non_function_calls_are_named() {
         multiline.contains("TypeError: ({}).bar is not a function") && multiline.contains("execute.js:3"),
         "{multiline}"
     );
+
+    // Chained calls followed by computed members must name the failing expression, not the leading call.
+    let chained = err("const f = () => [1]; f()[0]()").await;
+    assert!(
+        chained.contains("TypeError: f()[0] is not a function"),
+        "expected f()[0], got: {chained}"
+    );
+
+    let deep_chain = err("const a = () => ({ b: () => [1] }); a().b()[0]()").await;
+    assert!(
+        deep_chain.contains("TypeError: a().b()[0] is not a function"),
+        "expected a().b()[0], got: {deep_chain}"
+    );
+
+    let iife_chain = err("(() => [1])()[0]()").await;
+    assert!(
+        iife_chain.contains("TypeError: (() => [1])()[0] is not a function"),
+        "expected (() => [1])()[0], got: {iife_chain}"
+    );
 }
 
 #[tokio::test]
@@ -555,17 +586,44 @@ async fn files_read_and_write_bytes_utf8_and_base64() {
 
 #[tokio::test]
 async fn cancellation_and_abort_stops_running_script_promptly() {
-    let tool = execute();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PendingTool {
+        dropped: Arc<AtomicUsize>,
+    }
+    struct DropFlag(Arc<AtomicUsize>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[async_trait]
+    impl Tool for PendingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "hang".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            let _flag = DropFlag(self.dropped.clone());
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let pending_exec = crate::tools(&[Arc::new(PendingTool { dropped: dropped.clone() }) as Arc<dyn Tool>]).pop().unwrap();
     let started = Instant::now();
     let timed = tokio::time::timeout(
         Duration::from_millis(80),
-        tool.call(context(), json!({ "code": "await new Promise((r) => setTimeout(r, 10000))", "timeoutMs": 0 })),
+        pending_exec.call(context(), json!({ "code": "await browse.hang({})", "timeoutMs": 0 })),
     )
     .await;
     assert!(timed.is_err(), "outer timeout should cancel the script future");
     assert!(started.elapsed() < Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "pending tool future must be dropped on cancellation");
 
-    // Aborting a spawned task running a tight CPU loop must not block the tokio runtime.
+    // Aborting a spawned task running a tight CPU loop must cancel promptly without blocking Tokio.
+    let started = Instant::now();
     let handle = tokio::spawn({
         let tool = execute();
         async move {
@@ -574,7 +632,28 @@ async fn cancellation_and_abort_stops_running_script_promptly() {
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
     handle.abort();
-    let _ = handle.await;
+    let err_res = handle.await.unwrap_err();
+    assert!(err_res.is_cancelled(), "expected JoinError::is_cancelled");
+    assert!(started.elapsed() < Duration::from_secs(1), "CPU loop abort took {:?}", started.elapsed());
+
+    // Catastrophic regex backtracking must not stall overall timeoutMs or outer future cancellation.
+    let tool = execute();
+    let started = Instant::now();
+    let regex_out = tool
+        .call(context(), json!({ "code": r#"/(a+)+b/.test("a".repeat(23))"#, "timeoutMs": 80 }))
+        .await
+        .unwrap();
+    assert!(regex_out.is_error, "expected timeout error");
+    assert!(started.elapsed() < Duration::from_millis(600), "regex timeout stalled: {:?}", started.elapsed());
+
+    let started = Instant::now();
+    let regex_outer = tokio::time::timeout(
+        Duration::from_millis(80),
+        tool.call(context(), json!({ "code": r#"/(a+)+b/.test("a".repeat(23))"#, "timeoutMs": 0 })),
+    )
+    .await;
+    assert!(regex_outer.is_err(), "outer timeout should return promptly during regex backtracking");
+    assert!(started.elapsed() < Duration::from_millis(600), "outer regex cancel stalled: {:?}", started.elapsed());
 
     // clearTimeout cancels the underlying sleep so an otherwise unsettled promise is detected immediately.
     let started = Instant::now();
@@ -647,4 +726,75 @@ async fn console_logs_levels_and_caps() {
 
     let capped = ok("for (let i = 0; i < 205; i++) console.log(i); return 'ok'").await;
     assert!(capped.contains("… 5 more lines not shown"), "{capped}");
+}
+
+#[tokio::test]
+async fn syntax_error_preserves_tab_and_state_without_claiming_closure() {
+    let ctx = context();
+    let (seeded, out) = run_in(&ctx, json!({ "code": "state.keep = 'yes'; return 1", "tab": 7 })).await;
+    assert!(!out.is_error, "{seeded}");
+
+    let (syntax, out) = run_in(&ctx, json!({ "code": "return (", "tab": 7 })).await;
+    assert!(out.is_error, "{syntax}");
+    assert!(syntax.starts_with("tab: 7\n"), "syntax error lost continuation tab: {syntax}");
+    assert!(syntax.contains("SyntaxError"), "{syntax}");
+    assert!(!syntax.contains("the page closed"), "syntax error falsely reported page closure: {syntax}");
+
+    let (kept, out) = run_in(&ctx, json!({ "code": "state.keep", "tab": 7 })).await;
+    assert!(!out.is_error, "{kept}");
+    assert_eq!(kept, "tab: 7\n\nyes");
+}
+
+#[tokio::test]
+async fn ordinary_async_function_wrapper_and_global_this_facade() {
+    let expected = crate::engine::GLOBALS.len().to_string();
+    assert_eq!(ok("arguments.length").await, expected);
+
+    let globals_ok = ok(r#"
+      const timerValue = await new Promise((resolve) => globalThis.setTimeout(() => resolve(42), 5))
+      const t = globalThis.setTimeout(() => {}, 60000)
+      globalThis.clearTimeout(t)
+      return {
+        sameSetTimeout: globalThis.setTimeout === setTimeout,
+        sameClearTimeout: globalThis.clearTimeout === clearTimeout,
+        sameSelf: globalThis.globalThis === globalThis,
+        hasPage: globalThis.page === page,
+        timerValue,
+      }
+    "#).await;
+    let v: Value = serde_json::from_str(&globals_ok).unwrap();
+    assert_eq!(v["sameSetTimeout"], true);
+    assert_eq!(v["sameClearTimeout"], true);
+    assert_eq!(v["sameSelf"], true);
+    assert_eq!(v["hasPage"], true);
+    assert_eq!(v["timerValue"], 42);
+
+    let gfetch = err("await globalThis.fetch('https://example.com')").await;
+    assert!(gfetch.contains("page.evaluate"), "{gfetch}");
+}
+
+#[tokio::test]
+async fn pending_host_payload_quota_rejects_unbounded_queuing() {
+    struct SlowTool;
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "slow".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+    let exec = crate::tools(&[Arc::new(SlowTool) as Arc<dyn Tool>]).pop().unwrap();
+    // Queue 20 concurrent calls each carrying ~512 KiB (> 8 MiB aggregate cap) without awaiting individually.
+    let code = r#"
+      const big = "x".repeat(512 * 1024)
+      const jobs = Array.from({ length: 20 }, () => browse.slow({ data: big }))
+      await Promise.all(jobs)
+    "#;
+    let out = exec.call(context(), json!({ "code": code, "timeoutMs": 5000 })).await.unwrap();
+    let text = out.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
+    assert!(out.is_error, "expected quota error, got: {text}");
+    assert!(text.contains("exceed 8 MB limit"), "{text}");
 }

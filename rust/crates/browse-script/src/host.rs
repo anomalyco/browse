@@ -3,12 +3,12 @@
 //! (paused while a handoff waits on the user), and collects logs, images and what happened to the page.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use browse_core::{Content, TabId, Tool, ToolContext};
 use psychoscript::{HostError, HostFunction, HostValue, Returned};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::engine::{self, Finished, Job};
@@ -18,9 +18,32 @@ const MAX_LOGS: usize = 200;
 const MAX_LOG_CHARS: usize = 2_000;
 /// Caps concurrent in-flight tool calls launched by one script (e.g. `Promise.all` loops).
 const MAX_INFLIGHT_TOOLS: usize = 16;
+/// Caps concurrent blocking script compilations across runs so huge sources cannot saturate Tokio's blocking pool.
+const MAX_CONCURRENT_COMPILES: usize = 4;
+/// Caps queued async host calls (tools, queries, timers) per run outside the VM heap budget.
+const MAX_PENDING_CALLS: usize = 256;
+/// Caps aggregate raw JSON payload bytes held by queued host calls outside the VM heap budget.
+const MAX_PENDING_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// Bounds the host-side `state` mirror kept for termination-time capture (matches `lib::MAX_STATE` plus headroom).
+const MAX_STATE_MIRROR_BYTES: usize = 1024 * 1024 + 65_536;
 /// Bounds how many screenshots one `execute` run keeps in memory (returned results already cap at 20).
 const MAX_RETAINED_IMAGES: usize = 32;
 const MAX_RETAINED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+static COMPILE_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_COMPILES)));
+
+/// Cancels the dedicated VM driver thread when dropped (timeout, abort, or outer future cancellation) so Tokio
+/// workers are never blocked by synchronous JS work or uninterruptible native ops (such as regex backtracking).
+struct CancelDriver(Option<oneshot::Sender<()>>);
+
+impl Drop for CancelDriver {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
 
 pub struct Image {
     pub mime_type: String,
@@ -152,6 +175,111 @@ impl Drop for HandoffGuard {
     }
 }
 
+/// Bounds queued async host calls and their aggregate payload memory outside the VM heap limit.
+#[derive(Default)]
+struct PendingQuota {
+    inner: Mutex<(usize, usize)>,
+}
+
+impl PendingQuota {
+    fn try_acquire(self: &Arc<Self>, bytes: usize) -> Result<PendingGuard, HostValue> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let (calls, total_bytes) = &mut *guard;
+        if *calls >= MAX_PENDING_CALLS {
+            return Err(HostError::new(format!(
+                "too many pending host calls ({MAX_PENDING_CALLS} limit); await earlier calls before starting more"
+            ))
+            .into());
+        }
+        if total_bytes.saturating_add(bytes) > MAX_PENDING_PAYLOAD_BYTES {
+            return Err(HostError::new(format!(
+                "pending host call payloads exceed {} MB limit; await earlier calls before queueing more",
+                MAX_PENDING_PAYLOAD_BYTES / (1024 * 1024)
+            ))
+            .into());
+        }
+        *calls += 1;
+        *total_bytes += bytes;
+        Ok(PendingGuard { quota: self.clone(), bytes })
+    }
+}
+
+struct PendingGuard {
+    quota: Arc<PendingQuota>,
+    bytes: usize,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut guard = self.quota.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.0 = guard.0.saturating_sub(1);
+        guard.1 = guard.1.saturating_sub(self.bytes);
+    }
+}
+
+/// Host-side mirror of `state` updated synchronously by reactive setters so mutations survive fatal termination
+/// (`SliceExceeded`, unsettled promise deadlock, `MemoryLimitExceeded`, overall timeout).
+#[derive(Default)]
+struct StateMirror {
+    map: Map<String, Value>,
+    key_bytes: HashMap<String, usize>,
+    approx_bytes: usize,
+    dirty: bool,
+    too_large: bool,
+}
+
+impl StateMirror {
+    fn from_initial(raw: &str) -> Self {
+        let mut mirror = Self::default();
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
+            for (k, v) in obj {
+                let entry_bytes = k.len() + v.to_string().len() + 4;
+                mirror.approx_bytes = mirror.approx_bytes.saturating_add(entry_bytes);
+                mirror.key_bytes.insert(k.clone(), entry_bytes);
+                mirror.map.insert(k, v);
+            }
+        }
+        mirror
+    }
+
+    fn set_key(&mut self, key: String, raw_json: &str) {
+        self.dirty = true;
+        if self.too_large {
+            return;
+        }
+        let entry_bytes = key.len().saturating_add(raw_json.len()).saturating_add(4);
+        let prev_bytes = self.key_bytes.get(&key).copied().unwrap_or(0);
+        let next_total = self.approx_bytes.saturating_sub(prev_bytes).saturating_add(entry_bytes);
+        if next_total > MAX_STATE_MIRROR_BYTES {
+            self.too_large = true;
+            self.map.clear();
+            self.key_bytes.clear();
+            self.approx_bytes = 0;
+            return;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(raw_json) {
+            self.approx_bytes = next_total;
+            self.key_bytes.insert(key.clone(), entry_bytes);
+            self.map.insert(key, val);
+        }
+    }
+
+    fn delete_key(&mut self, key: &str) {
+        self.dirty = true;
+        if let Some(prev) = self.key_bytes.remove(key) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev);
+        }
+        self.map.remove(key);
+    }
+
+    fn to_json_if_dirty(&self) -> Option<String> {
+        if !self.dirty || self.too_large {
+            return None;
+        }
+        Some(Value::Object(self.map.clone()).to_string())
+    }
+}
+
 #[derive(Default)]
 struct Collected {
     logs: Vec<(String, String)>,
@@ -159,7 +287,7 @@ struct Collected {
     warnings: Vec<String>,
     images: ImageStore,
     aftermath: Aftermath,
-    last_state: Option<String>,
+    state_mirror: StateMirror,
 }
 
 enum CancelSlot {
@@ -173,18 +301,13 @@ struct RunHost {
     ctx: ToolContext,
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
     slots: Arc<Semaphore>,
+    quota: Arc<PendingQuota>,
     budget: Arc<TimeoutBudget>,
     collected: Mutex<Collected>,
     cancels: Mutex<HashMap<u64, CancelSlot>>,
 }
 
 impl RunHost {
-    fn save_state(&self, state: Option<String>) {
-        if let Some(json) = state {
-            self.collected.lock().unwrap_or_else(|p| p.into_inner()).last_state = Some(json);
-        }
-    }
-
     fn log(&self, level: String, text: String) {
         let mut col = self.collected.lock().unwrap_or_else(|p| p.into_inner());
         if col.logs.len() >= MAX_LOGS {
@@ -294,42 +417,76 @@ impl RunHost {
         let h_async = self.clone();
         let async_fn = HostFunction::new_async(move |args, _call| {
             let host = h_async.clone();
-            async move {
-                let (op, payload, state) = parse_call_args(&args)?;
-                host.save_state(state);
-                if op == "sleep" {
-                    let ms = payload["ms"].as_f64().unwrap_or(0.0).clamp(0.0, 24.0 * 3600.0 * 1000.0);
-                    if let Some(cancel_id) = payload["cancelId"].as_u64() {
-                        let rx = {
-                            let mut map = host.cancels.lock().unwrap_or_else(|p| p.into_inner());
-                            if matches!(map.get(&cancel_id), Some(CancelSlot::Cancelled)) {
-                                map.remove(&cancel_id);
-                                None
-                            } else {
-                                let (tx, rx) = oneshot::channel();
-                                map.insert(cancel_id, CancelSlot::Waiting(tx));
-                                Some(rx)
-                            }
-                        };
-                        if let Some(rx) = rx {
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(ms as u64)) => {}
-                                _ = rx => {}
-                            }
-                            host.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&cancel_id);
+            // Parse arguments and enforce quota synchronously, then drop `args` before creating the async future so
+            // queued calls never retain raw HostValue vectors across awaits.
+            enum Prepared {
+                Sleep { ms: u64, cancel_id: Option<u64>, _guard: PendingGuard },
+                Call { op: String, payload: Value, _guard: PendingGuard },
+                Err(HostValue),
+            }
+            let prepared = match parse_call_args(&args) {
+                Err(err) => Prepared::Err(err),
+                Ok((op, payload, raw_bytes)) => {
+                    if op == "sleep" {
+                        let ms = payload["ms"].as_f64().unwrap_or(0.0).clamp(0.0, 24.0 * 3600.0 * 1000.0) as u64;
+                        let cancel_id = payload["cancelId"].as_u64();
+                        drop(payload);
+                        match host.quota.try_acquire(0) {
+                            Ok(guard) => Prepared::Sleep { ms, cancel_id, _guard: guard },
+                            Err(err) => Prepared::Err(err),
                         }
                     } else {
-                        tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+                        match host.quota.try_acquire(raw_bytes) {
+                            Ok(guard) => Prepared::Call { op, payload, _guard: guard },
+                            Err(err) => Prepared::Err(err),
+                        }
                     }
-                    return Ok(HostValue::from("null"));
                 }
-                let user = is_handoff(&op, &payload);
-                let _handoff = user.then(|| host.budget.enter_handoff());
-                let _permit = if op == "tool" && !user { host.slots.clone().acquire_owned().await.ok() } else { None };
-                let result = run_async(host.ctx.clone(), host.tools.clone(), &op, payload).await;
-                match result {
-                    Ok(value) => Ok(HostValue::from(host.absorb(value).to_string())),
-                    Err(message) => Err(HostError::new(message).into()),
+            };
+            drop(args);
+
+            async move {
+                match prepared {
+                    Prepared::Err(err) => Err(err),
+                    Prepared::Sleep { ms, cancel_id, _guard } => {
+                        if let Some(cancel_id) = cancel_id {
+                            let rx = {
+                                let mut map = host.cancels.lock().unwrap_or_else(|p| p.into_inner());
+                                if matches!(map.get(&cancel_id), Some(CancelSlot::Cancelled)) {
+                                    map.remove(&cancel_id);
+                                    None
+                                } else {
+                                    let (tx, rx) = oneshot::channel();
+                                    map.insert(cancel_id, CancelSlot::Waiting(tx));
+                                    Some(rx)
+                                }
+                            };
+                            if let Some(rx) = rx {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                                    _ = rx => {}
+                                }
+                                host.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&cancel_id);
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                        }
+                        Ok(HostValue::from("null"))
+                    }
+                    Prepared::Call { op, payload, _guard } => {
+                        let user = is_handoff(&op, &payload);
+                        let _handoff = user.then(|| host.budget.enter_handoff());
+                        let _permit = if op == "tool" && !user {
+                            host.slots.clone().acquire_owned().await.ok()
+                        } else {
+                            None
+                        };
+                        let result = run_async(host.ctx.clone(), host.tools.clone(), &op, payload).await;
+                        match result {
+                            Ok(value) => Ok(HostValue::from(host.absorb(value).to_string())),
+                            Err(message) => Err(HostError::new(message).into()),
+                        }
+                    }
                 }
             }
         });
@@ -337,10 +494,13 @@ impl RunHost {
         let h_sync = self.clone();
         let sync_fn = HostFunction::new(move |args, _call| {
             let host = h_sync.clone();
-            let parsed = parse_call_args(&args);
+            let parsed = parse_call_args(&args).and_then(|(op, payload, raw_bytes)| {
+                let guard = host.quota.try_acquire(raw_bytes)?;
+                Ok((op, payload, guard))
+            });
+            drop(args);
             Returned::Block(Box::pin(async move {
-                let (op, payload, state) = parsed?;
-                host.save_state(state);
+                let (op, payload, _guard) = parsed?;
                 match host.run_sync(&op, payload).await {
                     Ok(value) => Ok(HostValue::from(value.to_string())),
                     Err(message) => Err(HostError::new(message).into()),
@@ -379,22 +539,86 @@ impl RunHost {
             HostValue::Undefined
         });
 
+        let reactive_fn = HostFunction::direct(|ctx, args| {
+            ctx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
+        });
+
+        let h_state_set = self.clone();
+        let state_set_fn = HostFunction::new(move |args, _call| {
+            if let Some(key) = args.first().and_then(HostValue::as_str) {
+                let mut col = h_state_set.collected.lock().unwrap_or_else(|p| p.into_inner());
+                match args.get(1).and_then(HostValue::as_str) {
+                    Some(raw_json) => col.state_mirror.set_key(key.to_string(), raw_json),
+                    None => col.state_mirror.delete_key(key),
+                }
+            }
+            HostValue::Undefined
+        });
+
+        let h_state_del = self.clone();
+        let state_del_fn = HostFunction::new(move |args, _call| {
+            if let Some(key) = args.first().and_then(HostValue::as_str) {
+                h_state_del
+                    .collected
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .state_mirror
+                    .delete_key(key);
+            }
+            HostValue::Undefined
+        });
+
         HostValue::object([
             ("async", HostValue::from(async_fn)),
             ("sync", HostValue::from(sync_fn)),
             ("cancel", HostValue::from(cancel_fn)),
             ("log", HostValue::from(log_fn)),
+            ("reactive", HostValue::from(reactive_fn)),
+            ("stateSet", HostValue::from(state_set_fn)),
+            ("stateDelete", HostValue::from(state_del_fn)),
         ])
     }
 }
 
-fn parse_call_args(args: &[HostValue]) -> Result<(String, Value, Option<String>), HostValue> {
+fn parse_call_args(args: &[HostValue]) -> Result<(String, Value, usize), HostValue> {
     let op = args.first().and_then(HostValue::as_str).unwrap_or_default().to_string();
     let raw = args.get(1).and_then(HostValue::as_str).unwrap_or("null");
+    let raw_bytes = raw.len();
+    if raw_bytes > MAX_PENDING_PAYLOAD_BYTES {
+        return Err(HostError::new(format!(
+            "host call payload exceeds {} MB limit",
+            MAX_PENDING_PAYLOAD_BYTES / (1024 * 1024)
+        ))
+        .into());
+    }
     let payload: Value = serde_json::from_str(raw)
         .map_err(|e| HostValue::from(HostError::named("TypeError", e.to_string())))?;
-    let state = args.get(2).and_then(HostValue::as_str).map(str::to_string);
-    Ok((op, payload, state))
+    Ok((op, payload, raw_bytes))
+}
+
+async fn compile_bounded(
+    code: String,
+    budget: &TimeoutBudget,
+) -> Option<Result<(psychoscript::Compiled, (u32, u32)), psychoscript::Diagnostic>> {
+    let permit = match budget.deadline() {
+        Some(until) => tokio::time::timeout_at(until, COMPILE_SLOTS.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()?,
+        None => COMPILE_SLOTS.clone().acquire_owned().await.ok()?,
+    };
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        engine::compile(&code)
+    });
+    match budget.deadline() {
+        Some(until) => match tokio::time::timeout_at(until, handle).await {
+            Ok(Ok(res)) => Some(res),
+            Ok(Err(_)) => None,
+            Err(_) => None,
+        },
+        None => handle.await.ok(),
+    }
 }
 
 pub struct Host {
@@ -408,17 +632,36 @@ impl Host {
         let job_tab = job.tab;
         let code = job.code.clone();
         let initial_state = job.state.clone();
+        // Start overall wall-clock budget before compilation so compilation is accounted against `timeoutMs`.
+        let budget = TimeoutBudget::new(timeout_ms);
         let start_url = self.current_url(job.tab).await;
 
-        let (compiled, program_lines) = match engine::compile(&job.code) {
-            Ok(compiled) => compiled,
-            Err(diag) => {
-                let mut aftermath = Aftermath { start_url, end_url: self.current_url(job_tab).await, ..Default::default() };
+        let compiled_result = compile_bounded(job.code.clone(), &budget).await;
+        let (compiled, program_lines) = match compiled_result {
+            None => {
+                let mut aftermath =
+                    Aftermath { start_url, end_url: self.current_url(job_tab).await, ..Default::default() };
                 if job_tab.is_none() {
                     aftermath.start_url = None;
                 }
                 return Outcome {
-                    finished: Some(engine::compile_error_finished(&diag, initial_state)),
+                    finished: Some(Finished { report: None, stopped: None, state: None }),
+                    timed_out: Some(timeout_ms),
+                    logs: Vec::new(),
+                    dropped_logs: 0,
+                    warnings: Vec::new(),
+                    images: ImageStore::default(),
+                    aftermath,
+                };
+            }
+            Some(Err(diag)) => {
+                let mut aftermath =
+                    Aftermath { start_url, end_url: self.current_url(job_tab).await, ..Default::default() };
+                if job_tab.is_none() {
+                    aftermath.start_url = None;
+                }
+                return Outcome {
+                    finished: Some(engine::compile_error_finished(&diag, initial_state, job_tab)),
                     timed_out: None,
                     logs: Vec::new(),
                     dropped_logs: 0,
@@ -427,27 +670,88 @@ impl Host {
                     aftermath,
                 };
             }
+            Some(Ok(compiled)) => compiled,
         };
 
-        let budget = TimeoutBudget::new(timeout_ms);
+        if budget.is_expired() {
+            let mut aftermath =
+                Aftermath { start_url, end_url: self.current_url(job_tab).await, ..Default::default() };
+            if job_tab.is_none() {
+                aftermath.start_url = None;
+            }
+            return Outcome {
+                finished: Some(Finished { report: None, stopped: None, state: None }),
+                timed_out: Some(timeout_ms),
+                logs: Vec::new(),
+                dropped_logs: 0,
+                warnings: Vec::new(),
+                images: ImageStore::default(),
+                aftermath,
+            };
+        }
+
         let run_host = Arc::new(RunHost {
             ctx: self.ctx.clone(),
             tools: self.tools.clone(),
             slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS)),
+            quota: Arc::new(PendingQuota::default()),
             budget: budget.clone(),
-            collected: Mutex::new(Collected::default()),
+            collected: Mutex::new(Collected {
+                state_mirror: StateMirror::from_initial(&initial_state),
+                ..Default::default()
+            }),
             cancels: Mutex::new(HashMap::new()),
         });
         let host_for_rt = run_host.clone();
         let rt = engine::runtime_for(move || host_for_rt.to_host_value(), program_lines);
         let options = engine::program_options(&job);
-        let mut prog = Box::pin(rt.program(&compiled, &options).run_async());
+        let program = rt.program(&compiled, &options);
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let mut cancel_driver = CancelDriver(Some(cancel_tx));
+
+        let spawn_res = std::thread::Builder::new().name("browse-script-vm".into()).spawn(move || {
+            let res = rt_handle.block_on(async move {
+                let mut prog = Box::pin(program.run_async());
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx => None,
+                    res = &mut prog => Some(res),
+                }
+            });
+            let _ = done_tx.send(res);
+        });
+        if let Err(err) = spawn_res {
+            let mut aftermath =
+                Aftermath { start_url, end_url: self.current_url(job_tab).await, ..Default::default() };
+            if job_tab.is_none() {
+                aftermath.start_url = None;
+            }
+            return Outcome {
+                finished: Some(Finished {
+                    report: None,
+                    stopped: Some(format!("failed to start script thread: {err}")),
+                    state: None,
+                }),
+                timed_out: None,
+                logs: Vec::new(),
+                dropped_logs: 0,
+                warnings: Vec::new(),
+                images: ImageStore::default(),
+                aftermath,
+            };
+        }
 
         let run_result = loop {
             let deadline = budget.deadline();
             tokio::select! {
                 biased;
-                res = &mut prog => break Some(res),
+                res = &mut done_rx => {
+                    cancel_driver.0 = None;
+                    break res.ok().flatten();
+                }
                 _ = async {
                     match deadline {
                         Some(until) => tokio::time::sleep_until(until).await,
@@ -455,7 +759,7 @@ impl Host {
                     }
                 } => {
                     if budget.is_expired() {
-                        drop(prog);
+                        drop(cancel_driver);
                         break None;
                     }
                 }
@@ -466,11 +770,15 @@ impl Host {
         let mut col = std::mem::take(&mut *run_host.collected.lock().unwrap_or_else(|p| p.into_inner()));
         let (finished, timed_out) = match run_result {
             None => (
-                Some(Finished { report: None, stopped: None, state: col.last_state.take() }),
+                Some(Finished { report: None, stopped: None, state: col.state_mirror.to_json_if_dirty() }),
                 Some(timeout_ms),
             ),
             Some(Err(_interrupted)) => (
-                Some(Finished { report: None, stopped: Some("cancelled".into()), state: col.last_state.take() }),
+                Some(Finished {
+                    report: None,
+                    stopped: Some("cancelled".into()),
+                    state: col.state_mirror.to_json_if_dirty(),
+                }),
                 None,
             ),
             Some(Ok(ps_outcome)) => {
@@ -485,12 +793,11 @@ impl Host {
                         let state = report
                             .as_object_mut()
                             .and_then(|map| map.remove("state"))
-                            .and_then(|v| v.as_str().map(str::to_string))
-                            .or_else(|| col.last_state.take());
+                            .and_then(|v| v.as_str().map(str::to_string));
                         engine::enrich_report_error(&mut report, &code);
                         Finished { report: Some(report), stopped: None, state }
                     }
-                    Err(diag) => engine::fatal_finished(&diag, col.last_state.take()),
+                    Err(diag) => engine::fatal_finished(&diag, col.state_mirror.to_json_if_dirty(), job_tab),
                 };
                 (Some(finished), None)
             }

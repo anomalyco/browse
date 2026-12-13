@@ -4,6 +4,11 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{CallExpression, Expression};
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::{ParseOptions, Parser};
+use oxc_span::{GetSpan, SourceType};
 use psychoscript::{
     CompileOptions, Compiled, Diagnostic, DiagnosticKind, HostValue, Limits, ProgramOptions, Runtime,
     Translate, TranslateFunctions,
@@ -97,8 +102,8 @@ pub fn compile(code: &str) -> Result<(Compiled, (u32, u32)), Diagnostic> {
     let trimmed = code.trim_end().trim_end_matches(';');
     let expr_prefix = format!(
         "return await ((__p, __h, __c, __s) => {{\n\
-         const __b = __p(__h, __c, __s); const {{ setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone }} = __b;\n\
-         return __b.start((() => {{ const __browsePrelude = undefined, __browseHost = undefined, __browseConfig = undefined, __browseState = undefined; return async ({params}) => {{\n\
+         const __b = __p(__h, __c, __s); const {{ globalThis, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone }} = __b;\n\
+         return __b.start((() => {{ const __browsePrelude = undefined, __browseHost = undefined, __browseConfig = undefined, __browseState = undefined; return async function ({params}) {{\n\
          \"use strict\"; return await (\n"
     );
     let expr_offset = expr_prefix.matches('\n').count() as u32;
@@ -112,8 +117,8 @@ pub fn compile(code: &str) -> Result<(Compiled, (u32, u32)), Diagnostic> {
 
     let stmt_prefix = format!(
         "return await ((__p, __h, __c, __s) => {{\n\
-         const __b = __p(__h, __c, __s); const {{ setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone }} = __b;\n\
-         return __b.start((() => {{ const __browsePrelude = undefined, __browseHost = undefined, __browseConfig = undefined, __browseState = undefined; return async ({params}) => {{\n\
+         const __b = __p(__h, __c, __s); const {{ globalThis, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone }} = __b;\n\
+         return __b.start((() => {{ const __browsePrelude = undefined, __browseHost = undefined, __browseConfig = undefined, __browseState = undefined; return async function ({params}) {{\n\
          \"use strict\";\n"
     );
     let stmt_offset = stmt_prefix.matches('\n').count() as u32;
@@ -138,22 +143,31 @@ pub fn program_options(job: &Job) -> ProgramOptions {
     ])
 }
 
-/// Converts a compile error diagnostic into a failed prelude report (keeping `state` intact).
-pub fn compile_error_finished(diag: &Diagnostic, state: String) -> Finished {
+fn synthetic_error_report(diag: &Diagnostic, tab: Option<i64>) -> Value {
+    let mut report = json!({
+        "ok": false,
+        "error": format_compile_error(diag),
+        "images": [],
+        "warnings": [],
+        "tabs": tab.into_iter().collect::<Vec<_>>(),
+    });
+    if let Some(tab) = tab {
+        report["tab"] = json!(tab);
+    }
+    report
+}
+
+/// Converts a compile error diagnostic into a failed prelude report (keeping `state` and `tab` intact).
+pub fn compile_error_finished(diag: &Diagnostic, state: String, tab: Option<i64>) -> Finished {
     Finished {
-        report: Some(json!({
-            "ok": false,
-            "error": format_compile_error(diag),
-            "images": [],
-            "warnings": [],
-        })),
+        report: Some(synthetic_error_report(diag, tab)),
         stopped: None,
         state: Some(state),
     }
 }
 
 /// Maps a fatal psychoscript diagnostic into `Finished` (stopped vs syntax/unsupported report).
-pub fn fatal_finished(diag: &Diagnostic, fallback_state: Option<String>) -> Finished {
+pub fn fatal_finished(diag: &Diagnostic, fallback_state: Option<String>, tab: Option<i64>) -> Finished {
     match diag.kind {
         DiagnosticKind::SliceExceeded => Finished {
             report: None,
@@ -173,12 +187,7 @@ pub fn fatal_finished(diag: &Diagnostic, fallback_state: Option<String>) -> Fini
             state: fallback_state,
         },
         DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax => Finished {
-            report: Some(json!({
-                "ok": false,
-                "error": format_compile_error(diag),
-                "images": [],
-                "warnings": [],
-            })),
+            report: Some(synthetic_error_report(diag, tab)),
             stopped: None,
             state: fallback_state,
         },
@@ -234,7 +243,7 @@ fn format_compile_error(diag: &Diagnostic) -> String {
 
 /// Enriches psychoscript's generic `TypeError: The called value is not a function.` with the exact callee
 /// expression from `code` at the first `execute.js:<line>:<col>` stack frame (e.g. `(await files.read('a.txt')).trim`
-/// or `({}).foo`). Simple identifiers and member chains are already named by psychoscript's compiler.
+/// or `f()[0]`). Simple identifiers and member chains are already named by psychoscript's compiler.
 pub fn enrich_report_error(report: &mut Value, code: &str) {
     let Some(error) = report.get("error").and_then(Value::as_str) else { return };
     const GENERIC: &str = "TypeError: The called value is not a function.";
@@ -280,69 +289,91 @@ fn byte_offset_for_utf16_pos(code: &str, line: u32, col: u32) -> Option<usize> {
     None
 }
 
-/// Scans forward from the start of a callee expression until the call's opening `(` (or `?.(`),
-/// tracking balanced `()`, `[]`, `{}` and string/template literals.
-fn extract_callee_at(code: &str, line: u32, col: u32) -> Option<String> {
-    let start = byte_offset_for_utf16_pos(code, line, col)?;
-    let slice = &code[start..];
-    let mut depth_paren = 0usize;
-    let mut depth_bracket = 0usize;
-    let mut depth_brace = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut call_end = None;
+/// Mirrors psychoscript's `compiler::callee_name`: returns true when the compiler already names `e` natively
+/// (identifiers, member chains with plain or string-literal keys, and calls of those).
+fn is_natively_named_callee(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::Identifier(_) => true,
+        Expression::CallExpression(c) => is_natively_named_callee(&c.callee),
+        Expression::StaticMemberExpression(m) => is_natively_named_callee(&m.object),
+        Expression::ComputedMemberExpression(m) => {
+            matches!(&m.expression, Expression::StringLiteral(_)) && is_natively_named_callee(&m.object)
+        }
+        _ => false,
+    }
+}
 
-    for (i, ch) in slice.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' | '`' => quote = Some(ch),
-            '(' => {
-                if i > 0 && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 {
-                    call_end = Some(i);
-                    break;
-                }
-                depth_paren += 1;
-            }
-            ')' => {
-                if depth_paren == 0 {
-                    return None;
-                }
-                depth_paren -= 1;
-            }
-            '[' => depth_bracket += 1,
-            ']' => {
-                if depth_bracket == 0 {
-                    return None;
-                }
-                depth_bracket -= 1;
-            }
-            '{' => depth_brace += 1,
-            '}' => {
-                if depth_brace == 0 {
-                    return None;
-                }
-                depth_brace -= 1;
-            }
-            ';' | ',' if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => return None,
-            _ => {}
-        }
+/// Extracts the exact failing callee expression at `(line, col)` using `oxc_parser`'s AST so chained calls followed by
+/// computed members (e.g. `f()[0]()`) blame `f()[0]` rather than `f`.
+fn extract_callee_at(code: &str, line: u32, col: u32) -> Option<String> {
+    let trimmed = code.trim_end().trim_end_matches(';');
+    let expr_prefix = "(async function () {\nreturn await (\n";
+    let expr_wrapped = format!("{expr_prefix}{trimmed}\n)\n}})");
+    if let Some(found) = extract_callee_from_wrapped(&expr_wrapped, expr_prefix.len(), trimmed, line, col) {
+        return Some(found);
     }
 
-    let raw = slice[..call_end?].trim().trim_end_matches("?.").trim();
-    if raw.is_empty() {
+    let stmt_prefix = "(async function () {\n";
+    let stmt_wrapped = format!("{stmt_prefix}{code}\n}})");
+    extract_callee_from_wrapped(&stmt_wrapped, stmt_prefix.len(), code, line, col)
+}
+
+fn extract_callee_from_wrapped(
+    wrapped: &str,
+    prefix_len: usize,
+    user_code: &str,
+    line: u32,
+    col: u32,
+) -> Option<String> {
+    let user_offset = byte_offset_for_utf16_pos(user_code, line, col)?;
+    let target_start = (prefix_len + user_offset) as u32;
+
+    let allocator = Allocator::default();
+    let options = ParseOptions {
+        allow_return_outside_function: true,
+        preserve_parens: true,
+        ..ParseOptions::default()
+    };
+    let parsed = Parser::new(&allocator, wrapped, SourceType::mjs())
+        .with_options(options)
+        .parse();
+    if !parsed.diagnostics.is_empty() {
         return None;
     }
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() > 80 {
+
+    struct CalleeFinder<'s> {
+        source: &'s str,
+        target_start: u32,
+        matches: Vec<String>,
+    }
+
+    impl<'a> Visit<'a> for CalleeFinder<'_> {
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            let inner = call.callee.without_parentheses();
+            let matches_start =
+                inner.span().start == self.target_start || call.callee.span().start == self.target_start;
+            let always_callable =
+                matches!(inner, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_));
+            if matches_start && !always_callable && !is_natively_named_callee(inner) {
+                let span = call.callee.span();
+                if let Some(raw) = self.source.get(span.start as usize..span.end as usize) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        self.matches.push(trimmed.to_string());
+                    }
+                }
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    let mut finder = CalleeFinder { source: wrapped, target_start, matches: Vec::new() };
+    finder.visit_program(&parsed.program);
+    if finder.matches.len() != 1 {
+        return None;
+    }
+    let collapsed: String = finder.matches[0].split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.len() > 80 {
         return None;
     }
     Some(collapsed)

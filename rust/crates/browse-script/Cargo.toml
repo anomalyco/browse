@@ -10,6 +10,11 @@ async-trait.workspace = true
 base64.workspace = true
 browse-core.workspace = true
 browse-page.workspace = true
+oxc_allocator = "0.159"
+oxc_ast = "0.159"
+oxc_ast_visit = "0.159"
+oxc_parser = { version = "0.159", default-features = false }
+oxc_span = "0.159"
 serde_json.workspace = true
 tokio.workspace = true
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "0dec2e3196072e559439b90e69416b3b641874e3", default-features = false, features = ["compiler"] }

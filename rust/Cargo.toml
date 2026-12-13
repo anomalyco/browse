@@ -55,4 +55,3 @@ opt-level = 3
 
 [profile.release.package.base64]
 opt-level = 3
-

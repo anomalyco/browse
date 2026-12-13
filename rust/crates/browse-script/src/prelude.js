@@ -1,18 +1,93 @@
 // The execute globals: browse's tools as async functions, a Playwright-style page/locator layer on top of them, the
 // TS execute helpers (snapshot, ref, handoff, files, ...), console capture and timers. Everything that leaves the
-// engine goes through `host`: host.async(op, json, stateJson) → Promise<json>, host.sync(op, json, stateJson) → json,
-// host.cancel(id), host.log(level, ...text).
+// engine goes through `host`: host.async(op, json) → Promise<json>, host.sync(op, json) → json,
+// host.cancel(id), host.log(level, ...text), host.reactive(...), host.stateSet(k, json), host.stateDelete(k).
 return { __browsePrelude: function (host, configJson, stateJson) {
   "use strict"
   const config = JSON.parse(configJson)
   const warnings = []
   const warn = (text) => { if (!warnings.includes(text)) warnings.push(text) }
 
-  let state
-  try { state = JSON.parse(stateJson) } catch { state = {} }
-  if (!state || typeof state !== "object" || Array.isArray(state)) state = {}
-  function snapshotState() {
-    try { return JSON.stringify(state) } catch { return null }
+  let initialState
+  try { initialState = JSON.parse(stateJson) } catch { initialState = {} }
+  if (!initialState || typeof initialState !== "object" || Array.isArray(initialState)) initialState = {}
+
+  const stateBacking = Object.create(null)
+  const arrayMutators = ["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]
+  function syncTopKey(rootKey) {
+    if (!Object.prototype.hasOwnProperty.call(state, rootKey)) {
+      host.stateDelete(rootKey)
+      return
+    }
+    try {
+      const serialized = JSON.stringify(stateBacking[rootKey])
+      if (serialized === undefined) host.stateDelete(rootKey)
+      else host.stateSet(rootKey, serialized)
+    } catch {}
+  }
+  function wrapStateValue(val, rootKey, depth) {
+    if (val === null || typeof val !== "object" || depth > 32) return val
+    if (Array.isArray(val)) {
+      const arr = val.map((item) => wrapStateValue(item, rootKey, depth + 1))
+      for (const method of arrayMutators) {
+        Object.defineProperty(arr, method, {
+          enumerable: false,
+          configurable: true,
+          writable: true,
+          value: function (...args) {
+            const mapped = method === "push" || method === "unshift"
+              ? args.map((item) => wrapStateValue(item, rootKey, depth + 1))
+              : method === "splice" && args.length > 2
+                ? [args[0], args[1], ...args.slice(2).map((item) => wrapStateValue(item, rootKey, depth + 1))]
+                : args
+            const res = Array.prototype[method].apply(this, mapped)
+            syncTopKey(rootKey)
+            return res
+          },
+        })
+      }
+      return arr
+    }
+    const proto = Object.getPrototypeOf(val)
+    if (proto !== Object.prototype && proto !== null) return val
+    const backing = Object.create(null)
+    const obj = host.reactive(
+      proto,
+      () => undefined,
+      function (key, next) {
+        defineTracked(this, backing, key, next, rootKey, depth + 1)
+        syncTopKey(rootKey)
+      },
+      () => true,
+    )
+    for (const key of Object.keys(val)) {
+      defineTracked(obj, backing, key, val[key], rootKey, depth + 1)
+    }
+    return obj
+  }
+  function defineTracked(target, backing, key, val, rootKey, depth) {
+    backing[key] = wrapStateValue(val, rootKey, depth)
+    Object.defineProperty(target, key, {
+      enumerable: true,
+      configurable: true,
+      get() { return backing[key] },
+      set(next) {
+        backing[key] = wrapStateValue(next, rootKey, depth)
+        syncTopKey(rootKey)
+      },
+    })
+  }
+  const state = host.reactive(
+    Object.prototype,
+    () => undefined,
+    function (key, next) {
+      defineTracked(this, stateBacking, key, next, key, 1)
+      syncTopKey(key)
+    },
+    () => true,
+  )
+  for (const key of Object.keys(initialState)) {
+    defineTracked(state, stateBacking, key, initialState[key], key, 1)
   }
 
   // ---------------------------------------------------------------- host calls
@@ -28,7 +103,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     const trace = new Error()
     const raw = JSON.stringify(payload ?? null)
     try {
-      return JSON.parse(await host.async(op, raw, snapshotState()))
+      return JSON.parse(await host.async(op, raw))
     } catch (error) {
       throw makeError(error && error.message !== undefined ? error.message : error, trace)
     }
@@ -36,7 +111,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
   function hostSync(op, payload) {
     const raw = JSON.stringify(payload ?? null)
     try {
-      return JSON.parse(host.sync(op, raw, snapshotState()))
+      return JSON.parse(host.sync(op, raw))
     } catch (error) {
       throw makeError(error && error.message !== undefined ? error.message : error)
     }
@@ -137,7 +212,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     const schedule = () => {
       const token = nextTimerToken++
       timers.set(handle, token)
-      host.async("sleep", JSON.stringify({ ms: delay, cancelId: token }), snapshotState()).then(
+      host.async("sleep", JSON.stringify({ ms: delay, cancelId: token })).then(
         () => {
           if (timers.get(handle) !== token) return
           if (repeat) schedule()
@@ -902,10 +977,31 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     return report
   }
 
+  const globalValues = {
+    console: consoleObject, browser: browserObject, context: contextObject, page: defaultPage, state, browse, files,
+    snapshot, ariaSnapshot, ref, handoff, demonstrate, screenshotWithLabels, screenshotDiff, network, pageConsole,
+    webmcp, fillInput, fillInputs,
+  }
+  const globalThisFacade = {
+    setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone,
+    Object, Function, Array, Number, String, Boolean, Symbol, BigInt, Math, Date, RegExp,
+    Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError, AggregateError,
+    Map, Set, WeakMap, WeakSet, Promise, JSON, URL, URLSearchParams, Headers, TextEncoder, TextDecoder,
+    ArrayBuffer, DataView, Uint8Array, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+    Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, Buffer,
+    crypto, atob, btoa, parseInt, parseFloat, isNaN, isFinite,
+    encodeURI, encodeURIComponent, decodeURI, decodeURIComponent, Infinity, NaN, undefined,
+    ...globalValues,
+  }
+  Object.defineProperty(globalThisFacade, "globalThis", {
+    enumerable: false,
+    configurable: true,
+    get() { return globalThisFacade },
+  })
+
   async function start(fn) {
-    const values = { console: consoleObject, browser: browserObject, context: contextObject, page: defaultPage, state, browse, files, snapshot, ariaSnapshot, ref, handoff, demonstrate, screenshotWithLabels, screenshotDiff, network, pageConsole, webmcp, fillInput, fillInputs }
     try {
-      let value = await fn(...config.globals.map((name) => values[name]))
+      let value = await fn(...config.globals.map((name) => globalValues[name]))
       // `async (page) => { ... }`, as other Playwright tools take it.
       if (typeof value === "function" && /^\s*(async\s*)?(function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(String(value))) value = await value(defaultPage)
       const images = []
@@ -923,5 +1019,5 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     }
   }
 
-  return { start, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone }
+  return { start, globalThis: globalThisFacade, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone }
 } }
