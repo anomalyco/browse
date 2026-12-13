@@ -201,7 +201,8 @@ fn other_browses(entry: &Path) -> Vec<(PathBuf, bool)> {
             }
             if canonical(&file) == mine || file == entry {
                 seen_mine = true;
-            } else if !found.iter().any(|(f, _)| canonical(f) == canonical(&file)) {
+            } else if !found.iter().any(|(f, _)| canonical(f) == canonical(&file)) && is_browse(&file) {
+                // Only real browse executables: Debian's xdg-utils ships /usr/bin/browse as an alias of xdg-open.
                 found.push((file, !seen_mine));
             }
         }
@@ -608,5 +609,23 @@ mod tests {
         let nothing = [location("opencode", false), location("claude", false)];
         assert_eq!(plan(&nothing, &none, true, None, None), (true, vec!["opencode"]));
         assert_eq!(plan(&nothing, &none, false, None, None), (false, vec![]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_browse_versions_count() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("browse-is-browse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, output: &str| {
+            let file = dir.join(name);
+            std::fs::write(&file, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        };
+        // xdg-utils on Debian/Ubuntu installs /usr/bin/browse as a link to xdg-open.
+        assert!(!is_browse(&script("xdg", "xdg-open 1.1.3")));
+        assert!(is_browse(&script("real", "0.4.0")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
