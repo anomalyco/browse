@@ -140,3 +140,71 @@ async fn navigate_propagates_err_aborted_when_lab_is_off_or_no_download_starts()
     assert!(out2.is_error);
     assert!(text(&out2).contains("was aborted"), "{}", text(&out2));
 }
+
+#[tokio::test]
+async fn navigate_rejects_unrelated_existing_download_and_enforces_single_deadline() {
+    // 1. An unrelated pre-existing in-flight download completes during an aborted navigation:
+    // navigate MUST NOT attribute it to this navigation and must still return ERR_ABORTED.
+    let cdp = FakeCdp::new(Some("net::ERR_ABORTED"));
+    let driver = CdpTabDriver::new(cdp);
+    let downloads = Arc::new(TestDownloads::default());
+    downloads.start(InFlightDownload {
+        id: "dl-preexisting".into(),
+        suggested_filename: "unrelated.zip".into(),
+        url: Some("https://app.example/unrelated.zip".into()),
+    });
+    let browser = Arc::new(SingleTabBrowser::new(driver).with_labs(true).with_downloads(downloads.clone()));
+    let ctx = ToolContext { browser, file_roots: vec![] };
+
+    let q = downloads.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        q.finish(DownloadResult {
+            id: "dl-preexisting".into(),
+            seq: 0,
+            tab: 1,
+            status: DownloadStatus::Completed,
+            suggested_filename: "unrelated.zip".into(),
+            bytes: 999,
+            path: Some("/tmp/agent/downloads/old-unrelated.zip".into()),
+            mime: Some("application/zip".into()),
+            url: Some("https://app.example/unrelated.zip".into()),
+            error: None,
+        });
+    });
+
+    let nav = navigate_tool();
+    let out = nav
+        .call(ctx, json!({ "tab": 1, "url": "https://app.example/aborted-nav", "timeout": 150 }))
+        .await
+        .unwrap();
+    assert!(out.is_error, "unrelated existing download must not satisfy aborted navigate: {}", text(&out));
+    assert!(text(&out).contains("was aborted"), "{}", text(&out));
+
+    // 2. Single absolute deadline: a small timeout (80 ms) with a new download that never finishes
+    // must NOT stall for the old forced 500 ms minimum!
+    let cdp2 = FakeCdp::new(Some("net::ERR_ABORTED"));
+    let driver2 = CdpTabDriver::new(cdp2);
+    let downloads2 = Arc::new(TestDownloads::default());
+    let browser2 = Arc::new(SingleTabBrowser::new(driver2).with_labs(true).with_downloads(downloads2.clone()));
+    let ctx2 = ToolContext { browser: browser2, file_roots: vec![] };
+
+    let q2 = downloads2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        q2.start(InFlightDownload {
+            id: "dl-stalled".into(),
+            suggested_filename: "never.bin".into(),
+            url: Some("https://app.example/never.bin".into()),
+        });
+    });
+
+    let started = std::time::Instant::now();
+    let out2 = nav
+        .call(ctx2, json!({ "tab": 1, "url": "https://app.example/never.bin", "timeout": 80 }))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(out2.is_error);
+    assert!(elapsed < Duration::from_millis(350), "navigate exceeded small timeout deadline: {elapsed:?}");
+}

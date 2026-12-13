@@ -110,6 +110,7 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "downloads.started" => {
             if let Some(tab) = tab
+                && link.supports(crate::protocol::CAPABILITY_DOWNLOADS)
                 && link.lab_enabled("downloads")
             {
                 relay.downloads.on_started(tab, &params);
@@ -117,6 +118,7 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "downloads.completed" => {
             if let Some(tab) = tab
+                && link.supports(crate::protocol::CAPABILITY_DOWNLOADS)
                 && link.lab_enabled("downloads")
             {
                 relay.downloads.clone().on_completed(tab, link.local, relay.file_roots.clone(), params);

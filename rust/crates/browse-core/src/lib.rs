@@ -308,8 +308,30 @@ pub trait Browser: Send + Sync {
     ) -> anyhow::Result<Option<DownloadResult>> {
         Ok(None)
     }
-    /// Whether any download is currently in flight or has finished with `seq > after_seq` on `tab`.
-    async fn has_download_activity(&self, _tab: TabId, _after_seq: u64) -> bool {
+    /// Monotonic download-start sequence number on `tab`, used to distinguish downloads started by a specific action
+    /// from downloads that were already in flight before it.
+    async fn download_start_seq(&self, _tab: TabId) -> u64 {
+        0
+    }
+    /// Completed and in-flight downloads on `tab` that started after `after_start_seq`.
+    async fn downloads_started_since(
+        &self,
+        _tab: TabId,
+        _after_start_seq: u64,
+    ) -> (Vec<DownloadResult>, Vec<InFlightDownload>) {
+        (Vec::new(), Vec::new())
+    }
+    /// Waits up to `timeout` for a download on `tab` that started after `after_start_seq` to finish.
+    async fn wait_for_download_started_since(
+        &self,
+        _tab: TabId,
+        _after_start_seq: u64,
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<Option<DownloadResult>> {
+        Ok(None)
+    }
+    /// Whether any download started after `after_start_seq` is currently in flight or has finished on `tab`.
+    async fn has_download_activity(&self, _tab: TabId, _after_start_seq: u64) -> bool {
         false
     }
 }

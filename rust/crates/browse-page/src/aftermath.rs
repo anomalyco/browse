@@ -17,13 +17,13 @@ pub struct Before {
     started: Instant,
     /// The main document's generation: a navigation that really replaced the document changes it.
     generation: Option<u64>,
-    /// Download sequence cursor before the action, present only when Labs `downloads` is enabled on this tab.
-    download_seq: Option<u64>,
+    /// Download-start sequence cursor before the action, present only when Labs `downloads` is enabled on this tab.
+    download_start_seq: Option<u64>,
 }
 
 impl Before {
-    pub(crate) fn download_seq(&self) -> Option<u64> {
-        self.download_seq
+    pub(crate) fn download_start_seq(&self) -> Option<u64> {
+        self.download_start_seq
     }
 
     pub(crate) fn started(&self) -> Instant {
@@ -42,12 +42,12 @@ async fn popups_of(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Vec<browse_c
 
 pub async fn before(ctx: &ToolContext, page: &Arc<TabPage>) -> Before {
     let tabs = popups_of(ctx, page.tab()).await.map(|tabs| tabs.into_iter().map(|t| t.tab).collect()).unwrap_or_default();
-    let download_seq = if ctx.browser.lab_enabled(page.tab(), "downloads").await {
-        Some(ctx.browser.downloads_since(page.tab(), u64::MAX).await.0)
+    let download_start_seq = if ctx.browser.lab_enabled(page.tab(), "downloads").await {
+        Some(ctx.browser.download_start_seq(page.tab()).await)
     } else {
         None
     };
-    Before { seq: page.event_seq(), url: page.main_url(), tabs, started: Instant::now(), generation: generation(page), download_seq }
+    Before { seq: page.event_seq(), url: page.main_url(), tabs, started: Instant::now(), generation: generation(page), download_start_seq }
 }
 
 #[derive(Clone, Copy)]
@@ -104,17 +104,15 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
             page.wait_until(remaining, Duration::from_millis(100), |page| page.lifecycle_has(&main, browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()).await;
         }
     }
-    if let Some(after_seq) = before.download_seq
+    if let Some(after_start_seq) = before.download_start_seq
         && page.dialog().is_none()
-        && ctx.browser.has_download_activity(page.tab(), after_seq).await
+        && ctx.browser.has_download_activity(page.tab(), after_start_seq).await
     {
-        let (_, finished, _) = ctx.browser.downloads_since(page.tab(), after_seq).await;
+        let (finished, _) = ctx.browser.downloads_started_since(page.tab(), after_start_seq).await;
         if finished.is_empty() {
-            let remaining = options
-                .navigation_timeout
-                .saturating_sub(before.started.elapsed())
-                .max(Duration::from_millis(500));
-            let _ = ctx.browser.wait_for_download(page.tab(), after_seq, remaining).await;
+            let deadline = before.started + options.navigation_timeout;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = ctx.browser.wait_for_download_started_since(page.tab(), after_start_seq, remaining).await;
         }
     }
     describe(ctx, page, before, options).await
@@ -200,8 +198,8 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             out.insert("newTabs".into(), json!(popups));
         }
     }
-    if let Some(after_seq) = before.download_seq {
-        let (_, finished, inflight) = ctx.browser.downloads_since(page.tab(), after_seq).await;
+    if let Some(after_start_seq) = before.download_start_seq {
+        let (finished, inflight) = ctx.browser.downloads_started_since(page.tab(), after_start_seq).await;
         if !finished.is_empty() {
             if let Ok(value) = serde_json::to_value(&finished) {
                 out.insert("downloads".into(), value);
@@ -328,6 +326,20 @@ mod tests {
         .await;
         assert!(!a2.contains_key("downloads"));
         assert!(a2["warning"].as_str().unwrap().contains("downloads"));
+
+        // 2b. Subsequent ordinary click while "dl-slow" is STILL in flight must NOT block or report stale download state.
+        let b_click = before(&ctx, &page).await;
+        let click_started = Instant::now();
+        let a_click = after(
+            &ctx,
+            &page,
+            &b_click,
+            AfterOptions { expect_navigation: false, navigation_timeout: Duration::from_secs(2), detect_challenge: false },
+        )
+        .await;
+        assert!(click_started.elapsed() < Duration::from_millis(250), "ordinary click blocked on previous inflight download");
+        assert!(!a_click.contains_key("downloads"));
+        assert!(!a_click.contains_key("warning"));
         page.release().await;
 
         // 3. Lab OFF -> zero downloads key or warning.
@@ -340,7 +352,7 @@ mod tests {
         let ctx_off = ToolContext { browser: browser_off, file_roots: vec![] };
         let page_off = TabPage::attach(1, driver_off).await.unwrap();
         let b3 = before(&ctx_off, &page_off).await;
-        assert!(b3.download_seq().is_none());
+        assert!(b3.download_start_seq().is_none());
         let a3 = after(
             &ctx_off,
             &page_off,

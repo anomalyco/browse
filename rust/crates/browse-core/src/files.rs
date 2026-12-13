@@ -507,40 +507,83 @@ pub fn commit(roots: &[PathBuf], partial: &Path, path: &Path, operation: &str) -
 /// Maximum byte length of a sanitized download filename (excluding any unique prefix added by the caller).
 const MAX_DOWNLOAD_NAME_BYTES: usize = 120;
 
-/// Turns a browser-supplied download filename into a safe single-component basename.
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Turns a browser-supplied download filename into a cross-platform safe single-component basename.
 ///
-/// Strips directory components, ASCII control characters, path separators, and leading dots/spaces,
+/// Strips directory components and ASCII control characters, normalizes Windows-invalid filename characters
+/// (`< > : " | ? *`), trims leading/trailing dots and whitespace, prefixes Windows reserved device names,
 /// falls back to `"download"` when nothing safe remains, and caps length while preserving a short extension.
 pub fn sanitize_download_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
-        .filter(|&c| {
+        .filter_map(|c| {
             let code = c as u32;
-            code >= 0x20 && code != 0x7F && c != '/' && c != '\\'
+            if code < 0x20 || code == 0x7F || c == '/' || c == '\\' {
+                None
+            } else if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                Some('_')
+            } else {
+                Some(c)
+            }
         })
         .collect();
-    let trimmed = cleaned.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end();
+    let trim_edge = |c: char| c == '.' || c.is_whitespace();
+    let trimmed = cleaned.trim_start_matches(trim_edge).trim_end_matches(trim_edge);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "download".to_string();
     }
-    if trimmed.len() <= MAX_DOWNLOAD_NAME_BYTES {
-        return trimmed.to_string();
+    let candidate = if is_windows_reserved_stem(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if candidate.len() <= MAX_DOWNLOAD_NAME_BYTES {
+        return candidate;
     }
     // Preserve a short extension (e.g. ".csv", ".pdf") when truncating long names.
-    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+    if let Some((stem, ext)) = candidate.rsplit_once('.')
         && !stem.is_empty()
         && !ext.is_empty()
         && ext.len() <= 16
         && ext.len() + 1 < MAX_DOWNLOAD_NAME_BYTES
     {
         let budget = MAX_DOWNLOAD_NAME_BYTES - ext.len() - 1;
-        let truncated_stem = truncate_utf8(stem, budget).trim_end();
+        let truncated_stem = truncate_utf8(stem, budget).trim_end_matches(trim_edge);
         if !truncated_stem.is_empty() {
             return format!("{truncated_stem}.{ext}");
         }
     }
-    let truncated = truncate_utf8(trimmed, MAX_DOWNLOAD_NAME_BYTES).trim_end();
+    let truncated = truncate_utf8(&candidate, MAX_DOWNLOAD_NAME_BYTES).trim_end_matches(trim_edge);
     if truncated.is_empty() { "download".to_string() } else { truncated.to_string() }
 }
 
@@ -782,6 +825,19 @@ mod tests {
         let sanitized_unicode = sanitize_download_name(&unicode);
         assert!(sanitized_unicode.len() <= MAX_DOWNLOAD_NAME_BYTES);
         assert!(sanitized_unicode.ends_with(".txt"), "{sanitized_unicode}");
+        // Platform-independent Windows compatibility fixtures: reserved chars, trailing dots/spaces, device names.
+        assert_eq!(sanitize_download_name(r#"a<b>c:d"e|f?g*h.csv"#), "a_b_c_d_e_f_g_h.csv");
+        assert_eq!(sanitize_download_name("report.csv...   "), "report.csv");
+        assert_eq!(sanitize_download_name("trailing-dots..."), "trailing-dots");
+        assert_eq!(sanitize_download_name("CON"), "_CON");
+        assert_eq!(sanitize_download_name("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_download_name("LPT1.pdf"), "_LPT1.pdf");
+        assert_eq!(sanitize_download_name("com9"), "_com9");
+        assert_eq!(sanitize_download_name("console.txt"), "console.txt");
+        let trailing_after_trunc = format!("{}..{}", "a".repeat(MAX_DOWNLOAD_NAME_BYTES - 1), "z");
+        let sanitized_trunc = sanitize_download_name(&trailing_after_trunc);
+        assert!(sanitized_trunc.len() <= MAX_DOWNLOAD_NAME_BYTES);
+        assert!(!sanitized_trunc.ends_with('.') && !sanitized_trunc.ends_with(' '), "{sanitized_trunc}");
     }
 
     #[test]

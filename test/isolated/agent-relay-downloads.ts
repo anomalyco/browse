@@ -388,12 +388,153 @@ describe("download per-tab attribution & reconciliation", () => {
     expect(failed.sourcePath).toBeUndefined()
   })
 
-  test("hydrates claimed downloads from chrome.storage.session across MV3 worker restart", async () => {
+  test("defers ambiguous concurrent downloads with identical URL/filename/referrer and reversed order until terminal bytes disambiguate", async () => {
     await enableDownloadsLab()
-    // Simulate a fresh worker instance waking up with a persisted claimed download in storage.session.
+    socket().received.length = 0
+    // Both tabs are on the exact same URL (identical referrer), downloading the exact same URL and filename.
+    const tabA = await agentTab("https://app.example/shared")
+    const tabB = await agentTab("https://app.example/shared")
+
+    // Reversed ordering: CDP A begins, then DownloadItem B arrives BEFORE CDP B begins!
+    event("debugger.onEvent").emit({ tabId: tabA }, "Page.downloadWillBegin", {
+      frameId: "f1",
+      guid: "guid-rev-a",
+      url: "https://app.example/export",
+      suggestedFilename: "report.csv",
+    })
+    const itemB = {
+      id: 801,
+      url: "https://app.example/export",
+      finalUrl: "https://app.example/export",
+      referrer: "https://app.example/shared",
+      filename: "/Users/me/Downloads/report (1).csv",
+      state: "in_progress",
+      bytesReceived: 0,
+      fileSize: -1,
+    }
+    const itemA = {
+      id: 802,
+      url: "https://app.example/export",
+      finalUrl: "https://app.example/export",
+      referrer: "https://app.example/shared",
+      filename: "/Users/me/Downloads/report.csv",
+      state: "in_progress",
+      bytesReceived: 0,
+      fileSize: -1,
+    }
+    stub.state.downloads.set(801, itemB)
+    stub.state.downloads.set(802, itemA)
+    event("downloads.onCreated").emit(itemB)
+    // CDP B arrives after itemB was created — provisional pairing must reopen so neither is misattributed!
+    event("debugger.onEvent").emit({ tabId: tabB }, "Page.downloadWillBegin", {
+      frameId: "f2",
+      guid: "guid-rev-b",
+      url: "https://app.example/export",
+      suggestedFilename: "report.csv",
+    })
+    event("downloads.onCreated").emit(itemA)
+
+    // Terminal evidence arrives: distinct byte sizes resolve the exact bijection (itemB=777 -> tabB, itemA=333 -> tabA).
+    stub.state.downloads.set(801, { ...itemB, state: "complete", fileSize: 777, bytesReceived: 777, mime: "text/csv" })
+    stub.state.downloads.set(802, { ...itemA, state: "complete", fileSize: 333, bytesReceived: 333, mime: "text/csv" })
+    event("debugger.onEvent").emit({ tabId: tabA }, "Page.downloadProgress", { guid: "guid-rev-a", receivedBytes: 333, totalBytes: 333, state: "completed" })
+    event("debugger.onEvent").emit({ tabId: tabB }, "Page.downloadProgress", { guid: "guid-rev-b", receivedBytes: 777, totalBytes: 777, state: "completed" })
+    event("downloads.onChanged").emit({ id: 801, state: { previous: "in_progress", current: "complete" } })
+    event("downloads.onChanged").emit({ id: 802, state: { previous: "in_progress", current: "complete" } })
+
+    await until(() => downloadEvents("downloads.completed").length === 2)
+    const done = downloadEvents("downloads.completed")
+    expect(done.find((e) => e.tabId === tabA)).toMatchObject({ id: "guid-rev-a", status: "completed", bytes: 333, sourcePath: "/Users/me/Downloads/report.csv" })
+    expect(done.find((e) => e.tabId === tabB)).toMatchObject({ id: "guid-rev-b", status: "completed", bytes: 777, sourcePath: "/Users/me/Downloads/report (1).csv" })
+  })
+
+  test("fails indeterminate concurrent downloads explicitly instead of guessing ownership", async () => {
+    await enableDownloadsLab()
+    socket().received.length = 0
+    const tabA = await agentTab("https://app.example/same")
+    const tabB = await agentTab("https://app.example/same")
+
+    event("debugger.onEvent").emit({ tabId: tabA }, "Page.downloadWillBegin", {
+      frameId: "f1",
+      guid: "guid-indet-a",
+      url: "https://app.example/identical",
+      suggestedFilename: "data.csv",
+    })
+    event("debugger.onEvent").emit({ tabId: tabB }, "Page.downloadWillBegin", {
+      frameId: "f2",
+      guid: "guid-indet-b",
+      url: "https://app.example/identical",
+      suggestedFilename: "data.csv",
+    })
+    // Identical URL, identical filename, identical referrer, AND identical byte size -> genuinely indeterminate!
+    const item1 = { id: 811, url: "https://app.example/identical", finalUrl: "https://app.example/identical", referrer: "https://app.example/same", filename: "/Users/me/Downloads/data.csv", state: "complete", fileSize: 500, bytesReceived: 500 }
+    const item2 = { id: 812, url: "https://app.example/identical", finalUrl: "https://app.example/identical", referrer: "https://app.example/same", filename: "/Users/me/Downloads/data (1).csv", state: "complete", fileSize: 500, bytesReceived: 500 }
+    stub.state.downloads.set(811, item1)
+    stub.state.downloads.set(812, item2)
+    event("downloads.onCreated").emit(item1)
+    event("downloads.onCreated").emit(item2)
+    event("debugger.onEvent").emit({ tabId: tabA }, "Page.downloadProgress", { guid: "guid-indet-a", receivedBytes: 500, totalBytes: 500, state: "completed" })
+    event("debugger.onEvent").emit({ tabId: tabB }, "Page.downloadProgress", { guid: "guid-indet-b", receivedBytes: 500, totalBytes: 500, state: "completed" })
+    event("downloads.onChanged").emit({ id: 811, state: { previous: "in_progress", current: "complete" } })
+    event("downloads.onChanged").emit({ id: 812, state: { previous: "in_progress", current: "complete" } })
+
+    await until(() => downloadEvents("downloads.completed").length === 2)
+    const done = downloadEvents("downloads.completed")
+    for (const ev of done) {
+      expect(ev.status).toBe("failed")
+      expect(ev.error).toBe("AMBIGUOUS_DOWNLOAD_ATTRIBUTION")
+      expect(ev.sourcePath).toBeUndefined()
+    }
+  })
+
+  test("finalizes terminal downloads whose completion arrived before Page.downloadWillBegin", async () => {
+    await enableDownloadsLab()
+    socket().received.length = 0
+    const tabId = await agentTab("https://app.example/early-complete")
+
+    const item = {
+      id: 821,
+      url: "https://cdn.example/instant.csv",
+      finalUrl: "https://cdn.example/instant.csv",
+      referrer: "https://app.example/early-complete",
+      filename: "/Users/me/Downloads/instant.csv",
+      state: "complete",
+      fileSize: 64,
+      bytesReceived: 64,
+      mime: "text/csv",
+    }
+    stub.state.downloads.set(821, item)
+    // Both onCreated AND terminal onChanged fire BEFORE Page.downloadWillBegin arrives!
+    event("downloads.onCreated").emit(item)
+    event("downloads.onChanged").emit({ id: 821, state: { previous: "in_progress", current: "complete" } })
+    for (let i = 0; i < 10; i++) await settle()
+    expect(downloadEvents("downloads.completed")).toEqual([])
+
+    event("debugger.onEvent").emit({ tabId }, "Page.downloadWillBegin", {
+      frameId: "f1",
+      guid: "guid-after-terminal",
+      url: "https://cdn.example/instant.csv",
+      suggestedFilename: "instant.csv",
+    })
+
+    await until(() => downloadEvents("downloads.completed").length === 1)
+    expect(downloadEvents("downloads.completed")[0]).toMatchObject({
+      tabId,
+      id: "guid-after-terminal",
+      status: "completed",
+      suggestedFilename: "instant.csv",
+      bytes: 64,
+      sourcePath: "/Users/me/Downloads/instant.csv",
+    })
+  })
+
+  test("hydrates already-terminal downloads on worker restart without another onChanged and waits for authenticated settings sync", async () => {
+    await enableDownloadsLab()
     const sent: Record<string, unknown>[] = []
+    let socketOpen = false
     const freshCtx = {
       relayTabs: new Set<number>([777]),
+      open: () => (socketOpen ? ({} as WebSocket) : undefined),
       send: (msg: Record<string, unknown>) => sent.push(msg),
     } as any
 
@@ -409,7 +550,7 @@ describe("download per-tab attribution & reconciliation", () => {
       },
     ]
     await stub.chrome.storage.session.set({ [ACTIVE_DOWNLOADS_STORAGE_KEY]: persisted })
-    const item = {
+    stub.state.downloads.set(701, {
       id: 701,
       url: "https://cdn.example/archive.tar.gz",
       finalUrl: "https://cdn.example/archive.tar.gz",
@@ -418,13 +559,21 @@ describe("download per-tab attribution & reconciliation", () => {
       fileSize: 4096,
       bytesReceived: 4096,
       mime: "application/gzip",
-    }
-    stub.state.downloads.set(701, item)
+    })
 
     const freshDownloads = createRelayDownloads(freshCtx)
+    // Worker starts and hydrates while socket is still disconnected & settings unsynced: MUST NOT drop or emit yet!
     freshDownloads.setEnabled(true)
-    event("downloads.onChanged").emit({ id: 701, state: { previous: "in_progress", current: "complete" } })
+    for (let i = 0; i < 15; i++) await settle()
+    expect(sent).toEqual([])
 
+    // Even when socket opens, delivery waits until settings are synchronized (setRelayReady(true)).
+    socketOpen = true
+    for (let i = 0; i < 5; i++) await settle()
+    expect(sent).toEqual([])
+
+    // Once settings are synced over the authenticated connection, recovered completion flushes WITHOUT any onChanged event!
+    freshDownloads.setRelayReady(true)
     await until(() => sent.some((m) => m.method === "downloads.completed"))
     expect(sent.find((m) => m.method === "downloads.completed")?.params).toMatchObject({
       tabId: 777,
@@ -435,5 +584,75 @@ describe("download per-tab attribution & reconciliation", () => {
       sourcePath: "/Users/me/Downloads/archive.tar.gz",
     })
     freshDownloads.setEnabled(false)
+  })
+
+  test("emits terminal failure when an unclaimed CDP download record expires and clears state on revocation", async () => {
+    await enableDownloadsLab()
+    let now = 1_000_000
+    let nextTimer = 1
+    const timers = new Map<number, { at: number; run: () => void }>()
+    const fakeClock = {
+      now: () => now,
+      setTimeout: (run: () => void, ms: number) => {
+        const id = nextTimer++
+        timers.set(id, { at: now + ms, run })
+        return id
+      },
+      clearTimeout: (handle: unknown) => {
+        if (typeof handle === "number") timers.delete(handle)
+      },
+    }
+    const advance = (ms: number) => {
+      now += ms
+      for (const [id, t] of [...timers.entries()]) {
+        if (t.at <= now) {
+          timers.delete(id)
+          t.run()
+        }
+      }
+    }
+
+    const sent: Record<string, unknown>[] = []
+    const ctx = {
+      relayTabs: new Set<number>([901]),
+      open: () => ({} as WebSocket),
+      send: (msg: Record<string, unknown>) => sent.push(msg),
+    } as any
+
+    const dl = createRelayDownloads(ctx, { clock: fakeClock })
+    dl.setEnabled(true)
+    dl.setRelayReady(true)
+
+    dl.onDebuggerEvent(901, "Page.downloadWillBegin", {
+      frameId: "f1",
+      guid: "guid-expires",
+      url: "https://cdn.example/ghost.bin",
+      suggestedFilename: "ghost.bin",
+    })
+    expect(sent.some((m) => m.method === "downloads.started")).toBe(true)
+
+    // Advance past CDP_TTL_MS without any chrome.downloads item -> must emit terminal failure, never stall relay!
+    advance(16_000)
+    const completed = sent.find((m) => m.method === "downloads.completed")?.params as Record<string, unknown> | undefined
+    expect(completed).toMatchObject({
+      tabId: 901,
+      id: "guid-expires",
+      status: "failed",
+      error: "DOWNLOAD_TRACKING_EXPIRED",
+    })
+
+    // Start another download and revoke/disable mid-flight -> pending timers and session storage clear cleanly.
+    sent.length = 0
+    dl.onDebuggerEvent(901, "Page.downloadWillBegin", {
+      frameId: "f1",
+      guid: "guid-revoked",
+      url: "https://cdn.example/active.bin",
+      suggestedFilename: "active.bin",
+    })
+    dl.setEnabled(false)
+    advance(20_000)
+    expect(sent.filter((m) => m.method === "downloads.completed")).toEqual([])
+    const persisted = await stub.chrome.storage.session.get(ACTIVE_DOWNLOADS_STORAGE_KEY)
+    expect(persisted[ACTIVE_DOWNLOADS_STORAGE_KEY]).toBeUndefined()
   })
 })

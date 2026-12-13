@@ -31,16 +31,26 @@ fn max_download_bytes() -> u64 {
 
 struct TabDownloads {
     seq: u64,
+    start_seq: u64,
+    cleared_epoch: u64,
     version: u64,
-    completed: VecDeque<DownloadResult>,
-    inflight: HashMap<String, InFlightDownload>,
+    completed: VecDeque<(u64, DownloadResult)>,
+    inflight: HashMap<String, (u64, InFlightDownload)>,
     notify: watch::Sender<u64>,
 }
 
 impl Default for TabDownloads {
     fn default() -> Self {
         let (notify, _) = watch::channel(0);
-        Self { seq: 0, version: 0, completed: VecDeque::new(), inflight: HashMap::new(), notify }
+        Self {
+            seq: 0,
+            start_seq: 0,
+            cleared_epoch: 0,
+            version: 0,
+            completed: VecDeque::new(),
+            inflight: HashMap::new(),
+            notify,
+        }
     }
 }
 
@@ -76,7 +86,15 @@ impl Store {
 
         let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
         let entry = tabs.entry(tab).or_default();
-        entry.inflight.insert(id.to_string(), InFlightDownload { id: id.to_string(), suggested_filename, url });
+        let started_seq = if let Some((existing_seq, _)) = entry.inflight.get(id) {
+            *existing_seq
+        } else {
+            entry.start_seq += 1;
+            entry.start_seq
+        };
+        entry
+            .inflight
+            .insert(id.to_string(), (started_seq, InFlightDownload { id: id.to_string(), suggested_filename, url }));
         entry.bump();
     }
 
@@ -143,7 +161,10 @@ impl Store {
 
         let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
         let entry = tabs.entry(tab).or_default();
-        entry.inflight.remove(&id);
+        let started_seq = entry.inflight.remove(&id).map(|(s, _)| s).unwrap_or_else(|| {
+            entry.start_seq += 1;
+            entry.start_seq
+        });
         entry.seq += 1;
         let result = DownloadResult {
             id,
@@ -157,11 +178,30 @@ impl Store {
             url,
             error,
         };
-        entry.completed.push_back(result);
+        entry.completed.push_back((started_seq, result));
         while entry.completed.len() > MAX_PER_TAB {
             entry.completed.pop_front();
         }
         entry.bump();
+    }
+
+    /// Clears outstanding in-flight downloads for `tab_ids` (e.g. when Labs `downloads` is disabled or revoked)
+    /// and wakes any waiters so subsequent actions are never blocked by stale state.
+    pub fn clear_tabs(&self, tab_ids: &[TabId]) {
+        let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+        for &tab in tab_ids {
+            if let Some(entry) = tabs.get_mut(&tab) {
+                entry.inflight.clear();
+                entry.cleared_epoch = entry.cleared_epoch.wrapping_add(1);
+                entry.bump();
+            }
+        }
+    }
+
+    /// Monotonic download-start sequence number for `tab`.
+    pub fn start_seq(&self, tab: TabId) -> u64 {
+        let tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+        tabs.get(&tab).map_or(0, |entry| entry.start_seq)
     }
 
     /// Finished downloads on `tab` with `seq > after_seq`, plus the tab's current sequence number and in-flight downloads.
@@ -170,26 +210,40 @@ impl Store {
         let Some(entry) = tabs.get(&tab) else {
             return (0, Vec::new(), Vec::new());
         };
-        let finished = entry.completed.iter().filter(|d| d.seq > after_seq).cloned().collect();
-        let inflight = entry.inflight.values().cloned().collect();
+        let finished = entry.completed.iter().filter(|(_, d)| d.seq > after_seq).map(|(_, d)| d.clone()).collect();
+        let inflight = entry.inflight.values().map(|(_, d)| d.clone()).collect();
         (entry.seq, finished, inflight)
     }
 
-    /// Whether any download is in flight or has finished with `seq > after_seq` on `tab`.
-    pub fn has_activity(&self, tab: TabId, after_seq: u64) -> bool {
+    /// Completed and in-flight downloads on `tab` that started after `after_start_seq`.
+    pub fn started_since(&self, tab: TabId, after_start_seq: u64) -> (Vec<DownloadResult>, Vec<InFlightDownload>) {
         let tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
-        tabs.get(&tab).is_some_and(|entry| !entry.inflight.is_empty() || entry.seq > after_seq)
+        let Some(entry) = tabs.get(&tab) else {
+            return (Vec::new(), Vec::new());
+        };
+        let finished = entry.completed.iter().filter(|(s, _)| *s > after_start_seq).map(|(_, d)| d.clone()).collect();
+        let inflight = entry.inflight.values().filter(|(s, _)| *s > after_start_seq).map(|(_, d)| d.clone()).collect();
+        (finished, inflight)
+    }
+
+    /// Whether any download started after `after_start_seq` is currently in flight or has finished on `tab`.
+    pub fn has_activity(&self, tab: TabId, after_start_seq: u64) -> bool {
+        let tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+        tabs.get(&tab).is_some_and(|entry| {
+            entry.inflight.values().any(|(s, _)| *s > after_start_seq)
+                || entry.completed.iter().any(|(s, _)| *s > after_start_seq)
+        })
     }
 
     /// Waits up to `timeout` for a finished download on `tab` with `seq > after_seq`.
     pub async fn wait_for(&self, tab: TabId, after_seq: u64, timeout: Duration) -> Option<DownloadResult> {
-        let mut rx = {
+        let (initial_cleared, mut rx) = {
             let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
             let entry = tabs.entry(tab).or_default();
-            if let Some(found) = entry.completed.iter().find(|d| d.seq > after_seq).cloned() {
+            if let Some(found) = entry.completed.iter().find(|(_, d)| d.seq > after_seq).map(|(_, d)| d.clone()) {
                 return Some(found);
             }
-            entry.notify.subscribe()
+            (entry.cleared_epoch, entry.notify.subscribe())
         };
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -200,8 +254,49 @@ impl Store {
             match tokio::time::timeout(remaining, rx.changed()).await {
                 Ok(Ok(())) => {
                     let tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(found) = tabs.get(&tab).and_then(|e| e.completed.iter().find(|d| d.seq > after_seq)).cloned() {
+                    let entry = tabs.get(&tab)?;
+                    if let Some(found) = entry.completed.iter().find(|(_, d)| d.seq > after_seq).map(|(_, d)| d.clone()) {
                         return Some(found);
+                    }
+                    if entry.cleared_epoch != initial_cleared {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for a download on `tab` that started after `after_start_seq` to finish.
+    pub async fn wait_for_started_since(
+        &self,
+        tab: TabId,
+        after_start_seq: u64,
+        timeout: Duration,
+    ) -> Option<DownloadResult> {
+        let (initial_cleared, mut rx) = {
+            let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = tabs.entry(tab).or_default();
+            if let Some(found) = entry.completed.iter().find(|(s, _)| *s > after_start_seq).map(|(_, d)| d.clone()) {
+                return Some(found);
+            }
+            (entry.cleared_epoch, entry.notify.subscribe())
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => {
+                    let tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+                    let entry = tabs.get(&tab)?;
+                    if let Some(found) = entry.completed.iter().find(|(s, _)| *s > after_start_seq).map(|(_, d)| d.clone()) {
+                        return Some(found);
+                    }
+                    if entry.cleared_epoch != initial_cleared {
+                        return None;
                     }
                 }
                 _ => return None,

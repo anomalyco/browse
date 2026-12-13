@@ -204,7 +204,10 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_DOWNLOADS_KEY, IDLE_MINUTES_KEY])
     const downloadsEnabled = labToggle(stored[LABS_DOWNLOADS_KEY]) === "on" && (await hasDownloadsPermission())
     downloads.setEnabled(downloadsEnabled)
-    if (!ctx.open()) return
+    if (!ctx.open()) {
+      downloads.setRelayReady(false)
+      return
+    }
     const settings: RelaySettings = {
       humanInput: humanInput(stored[HUMAN_INPUT_KEY]),
       labs: { pdf: labToggle(stored[LABS_PDF_KEY]), downloads: downloadsEnabled ? "on" : "off" },
@@ -217,6 +220,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       idleMinutes: settings.idleMinutes,
     })
     ctx.send({ method: "settings", params: settings })
+    downloads.setRelayReady(downloadsEnabled)
   }
   const sendSettings = syncDownloadsAndSettings
 
@@ -345,6 +349,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       clearTimeout(timeout)
       current.onopen = current.onmessage = current.onclose = null
       if (ctx.socket !== current) return
+      downloads.setRelayReady(false)
       ctx.socket = undefined
       connectedAt = undefined
       clearInterval(keepalive)

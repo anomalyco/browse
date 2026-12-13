@@ -71,6 +71,10 @@ async fn start_harness() -> Harness {
 }
 
 async fn pair_extension(port: u16, paths: &Paths, profile: &str) -> Socket {
+    pair_extension_with_caps(port, paths, profile, &["tab-release", "tab-windows", "keep-open", CAPABILITY_DOWNLOADS]).await
+}
+
+async fn pair_extension_with_caps(port: u16, paths: &Paths, profile: &str, caps: &[&str]) -> Socket {
     let token = pairing::issue_browser_token(paths, profile, None, None).unwrap();
     let mut req = format!("ws://127.0.0.1:{port}/extension").into_client_request().unwrap();
     req.headers_mut().insert("Origin", stable_unpacked_origin().parse().unwrap());
@@ -88,7 +92,7 @@ async fn pair_extension(port: u16, paths: &Paths, profile: &str) -> Socket {
                     "version": "9.9.9",
                     "build": "test",
                     "protocolVersion": 3,
-                    "capabilities": ["tab-release", "tab-windows", "keep-open", CAPABILITY_DOWNLOADS],
+                    "capabilities": caps,
                     "profileId": profile,
                     "profileName": "browse",
                     "browser": "Chrome",
@@ -383,4 +387,117 @@ async fn lab_off_hides_tool_and_drops_events_while_lab_on_copies_concurrent_iden
         assert!(err.contains("not a regular file"), "{err}");
         assert!(!err.contains("personal-downloads-secret"), "leaked personal path: {err}");
     }
+
+    // 5. Revoking/disabling Labs downloads mid-flight clears outstanding inflight state and unblocks waiters cleanly.
+    events
+        .send(json!({
+            "method": "downloads.started",
+            "params": { "tabId": tab_a, "id": "guid-revoked-mid", "suggestedFilename": "slow.bin", "url": "https://example.com/slow.bin" }
+        }))
+        .unwrap();
+    for _ in 0..50 {
+        if !browser.downloads_since(tab_a, u64::MAX).await.2.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!browser.downloads_since(tab_a, u64::MAX).await.2.is_empty());
+
+    let wait_handle = {
+        let b = browser.clone();
+        let after = browser.downloads_since(tab_a, u64::MAX).await.0;
+        tokio::spawn(async move { b.wait_for_download(tab_a, after, Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    events
+        .send(json!({
+            "method": "settings",
+            "params": { "humanInput": "on", "labs": { "pdf": "off", "downloads": "off" }, "idleMinutes": 10 }
+        }))
+        .unwrap();
+    for _ in 0..50 {
+        if !browser.lab_enabled(tab_a, "downloads").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!browser.lab_enabled(tab_a, "downloads").await);
+    assert!(browser.downloads_since(tab_a, u64::MAX).await.2.is_empty(), "inflight downloads must clear on disable");
+    let waited = tokio::time::timeout(Duration::from_millis(500), wait_handle).await.unwrap().unwrap().unwrap();
+    assert!(waited.is_none(), "waiter must unblock cleanly when downloads lab is disabled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protocol_v3_extension_without_downloads_capability_cannot_enable_lab_or_send_events() {
+    let harness = start_harness().await;
+    let socket = pair_extension_with_caps(
+        harness.handle.port(),
+        &harness.paths,
+        "dl-no-cap-profile",
+        &["tab-release", "tab-windows", "keep-open"],
+    )
+    .await;
+    let events = spawn_fake_extension(socket, 600);
+    events.send(json!({ "method": "ready" })).unwrap();
+
+    let browser = harness.handle.browser();
+    let mut tab = None;
+    for _ in 0..50 {
+        if let Ok(info) = browser.open_tab(None, &TabOptions::default()).await {
+            tab = Some(info.tab);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let tab = tab.expect("opened tab on extension without downloads capability");
+
+    // Extension tries to advertise labs.downloads = "on" without announcing CAPABILITY_DOWNLOADS.
+    events
+        .send(json!({
+            "method": "settings",
+            "params": { "humanInput": "on", "labs": { "pdf": "on", "downloads": "on" }, "idleMinutes": 10 }
+        }))
+        .unwrap();
+    // Wait until the sibling pdf lab setting is applied so we know the settings message was processed.
+    for _ in 0..50 {
+        if browser.lab_enabled(tab, "pdf").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(browser.lab_enabled(tab, "pdf").await);
+    assert!(!browser.lab_enabled(tab, "downloads").await, "downloads lab must require CAPABILITY_DOWNLOADS");
+
+    let tools = get_tool_names(harness.handle.port(), &harness.handle.relay.token).await;
+    assert!(!tools.contains(&"downloads".to_string()), "downloads tool must stay hidden without capability: {tools:?}");
+
+    // Download events from this extension must also be ignored.
+    let src = harness.personal_dir.join("ignored-no-cap.csv");
+    std::fs::write(&src, b"nope").unwrap();
+    events
+        .send(json!({
+            "method": "downloads.started",
+            "params": { "tabId": tab, "id": "no-cap-1", "suggestedFilename": "ignored.csv", "url": "https://example.com/x" }
+        }))
+        .unwrap();
+    events
+        .send(json!({
+            "method": "downloads.completed",
+            "params": {
+                "tabId": tab,
+                "id": "no-cap-1",
+                "status": "completed",
+                "suggestedFilename": "ignored.csv",
+                "sourcePath": src.to_string_lossy(),
+                "bytes": 4,
+                "fileSize": 4
+            }
+        }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (seq, finished, inflight) = browser.downloads_since(tab, 0).await;
+    assert_eq!(seq, 0);
+    assert!(finished.is_empty());
+    assert!(inflight.is_empty());
 }

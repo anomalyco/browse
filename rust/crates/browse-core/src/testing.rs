@@ -14,8 +14,10 @@ use crate::{
 #[derive(Default)]
 struct DownloadBook {
     seq: u64,
-    completed: Vec<DownloadResult>,
-    inflight: Vec<InFlightDownload>,
+    start_seq: u64,
+    cleared_epoch: u64,
+    completed: Vec<(u64, DownloadResult)>,
+    inflight: Vec<(u64, InFlightDownload)>,
 }
 
 /// In-memory download queue for `SingleTabBrowser` tests across capture, page, and script crates.
@@ -34,8 +36,10 @@ impl Default for TestDownloads {
 impl TestDownloads {
     pub fn start(&self, item: InFlightDownload) {
         let mut book = self.book.lock().unwrap();
-        if !book.inflight.iter().any(|existing| existing.id == item.id) {
-            book.inflight.push(item);
+        if !book.inflight.iter().any(|(_, existing)| existing.id == item.id) {
+            book.start_seq += 1;
+            let s = book.start_seq;
+            book.inflight.push((s, item));
         }
         let next = self.notify.borrow().wrapping_add(1);
         let _ = self.notify.send(next);
@@ -44,39 +48,94 @@ impl TestDownloads {
     /// Appends a finished download (assigning the next monotonic `seq` if `result.seq == 0`) and wakes waiters.
     pub fn finish(&self, mut result: DownloadResult) -> DownloadResult {
         let mut book = self.book.lock().unwrap();
-        book.inflight.retain(|item| item.id != result.id);
+        let started_seq = if let Some(pos) = book.inflight.iter().position(|(_, item)| item.id == result.id) {
+            book.inflight.remove(pos).0
+        } else {
+            book.start_seq += 1;
+            book.start_seq
+        };
         book.seq += 1;
         if result.seq == 0 {
             result.seq = book.seq;
         } else {
             book.seq = book.seq.max(result.seq);
         }
-        book.completed.push(result.clone());
+        book.completed.push((started_seq, result.clone()));
         let next = self.notify.borrow().wrapping_add(1);
         let _ = self.notify.send(next);
         result
     }
 
-    pub fn since(&self, after_seq: u64) -> (u64, Vec<DownloadResult>, Vec<InFlightDownload>) {
-        let book = self.book.lock().unwrap();
-        let finished = book.completed.iter().filter(|d| d.seq > after_seq).cloned().collect();
-        (book.seq, finished, book.inflight.clone())
+    pub fn clear_inflight(&self) {
+        let mut book = self.book.lock().unwrap();
+        book.inflight.clear();
+        book.cleared_epoch = book.cleared_epoch.wrapping_add(1);
+        let next = self.notify.borrow().wrapping_add(1);
+        let _ = self.notify.send(next);
     }
 
-    pub fn has_activity(&self, after_seq: u64) -> bool {
+    pub fn start_seq(&self) -> u64 {
+        self.book.lock().unwrap().start_seq
+    }
+
+    pub fn since(&self, after_seq: u64) -> (u64, Vec<DownloadResult>, Vec<InFlightDownload>) {
         let book = self.book.lock().unwrap();
-        !book.inflight.is_empty() || book.completed.iter().any(|d| d.seq > after_seq)
+        let finished = book.completed.iter().filter(|(_, d)| d.seq > after_seq).map(|(_, d)| d.clone()).collect();
+        let inflight = book.inflight.iter().map(|(_, d)| d.clone()).collect();
+        (book.seq, finished, inflight)
+    }
+
+    pub fn started_since(&self, after_start_seq: u64) -> (Vec<DownloadResult>, Vec<InFlightDownload>) {
+        let book = self.book.lock().unwrap();
+        let finished = book.completed.iter().filter(|(s, _)| *s > after_start_seq).map(|(_, d)| d.clone()).collect();
+        let inflight = book.inflight.iter().filter(|(s, _)| *s > after_start_seq).map(|(_, d)| d.clone()).collect();
+        (finished, inflight)
+    }
+
+    pub fn has_activity(&self, after_start_seq: u64) -> bool {
+        let book = self.book.lock().unwrap();
+        book.inflight.iter().any(|(s, _)| *s > after_start_seq)
+            || book.completed.iter().any(|(s, _)| *s > after_start_seq)
     }
 
     pub async fn wait_for(&self, after_seq: u64, timeout: Duration) -> Option<DownloadResult> {
+        let initial_cleared = self.book.lock().unwrap().cleared_epoch;
         let mut rx = self.notify.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(found) = {
+            {
                 let book = self.book.lock().unwrap();
-                book.completed.iter().find(|d| d.seq > after_seq).cloned()
-            } {
-                return Some(found);
+                if let Some(found) = book.completed.iter().find(|(_, d)| d.seq > after_seq).map(|(_, d)| d.clone()) {
+                    return Some(found);
+                }
+                if book.cleared_epoch != initial_cleared {
+                    return None;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    pub async fn wait_for_started_since(&self, after_start_seq: u64, timeout: Duration) -> Option<DownloadResult> {
+        let initial_cleared = self.book.lock().unwrap().cleared_epoch;
+        let mut rx = self.notify.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            {
+                let book = self.book.lock().unwrap();
+                if let Some(found) = book.completed.iter().find(|(s, _)| *s > after_start_seq).map(|(_, d)| d.clone()) {
+                    return Some(found);
+                }
+                if book.cleared_epoch != initial_cleared {
+                    return None;
+                }
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -213,7 +272,28 @@ impl Browser for SingleTabBrowser {
         Ok(self.downloads.wait_for(after_seq, timeout).await)
     }
 
-    async fn has_download_activity(&self, _tab: TabId, after_seq: u64) -> bool {
-        self.downloads.has_activity(after_seq)
+    async fn download_start_seq(&self, _tab: TabId) -> u64 {
+        self.downloads.start_seq()
+    }
+
+    async fn downloads_started_since(
+        &self,
+        _tab: TabId,
+        after_start_seq: u64,
+    ) -> (Vec<DownloadResult>, Vec<InFlightDownload>) {
+        self.downloads.started_since(after_start_seq)
+    }
+
+    async fn wait_for_download_started_since(
+        &self,
+        _tab: TabId,
+        after_start_seq: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<DownloadResult>> {
+        Ok(self.downloads.wait_for_started_since(after_start_seq, timeout).await)
+    }
+
+    async fn has_download_activity(&self, _tab: TabId, after_start_seq: u64) -> bool {
+        self.downloads.has_activity(after_start_seq)
     }
 }

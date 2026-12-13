@@ -616,8 +616,13 @@ impl Relay {
             *link.labs.lock().unwrap() = crate::settings::LABS
                 .iter()
                 .filter(|lab| labs.get(**lab).and_then(Value::as_str) == Some("on"))
+                .filter(|&&lab| lab != "downloads" || link.supports(crate::protocol::CAPABILITY_DOWNLOADS))
                 .map(|lab| lab.to_string())
                 .collect();
+            if !link.lab_enabled("downloads") {
+                let tabs: Vec<i64> = self.st().tabs.values().filter(|t| t.link_key == link.key).map(|t| t.id).collect();
+                self.downloads.clear_tabs(&tabs);
+            }
         }
         if let Some(minutes) = params.get("idleMinutes").and_then(Value::as_u64) {
             link.set_idle_ttl((minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60))));
