@@ -1,13 +1,94 @@
 // The execute globals: browse's tools as async functions, a Playwright-style page/locator layer on top of them, the
 // TS execute helpers (snapshot, ref, handoff, files, ...), console capture and timers. Everything that leaves the
-// engine goes through `host`: host.async(op, json) → id (settled later through settle), host.sync(op, json) → json,
-// host.cancel(id), host.log(level, ...text), host.finish(json).
-(function (host, configJson, stateJson) {
+// engine goes through `host`: host.async(op, json) → Promise<json>, host.sync(op, json) → json,
+// host.cancel(id), host.log(level, ...text), host.reactive(...), host.stateSet(k, json), host.stateDelete(k).
+return { __browsePrelude: function (host, configJson, stateJson) {
   "use strict"
   const config = JSON.parse(configJson)
-  const pending = new Map()
   const warnings = []
   const warn = (text) => { if (!warnings.includes(text)) warnings.push(text) }
+
+  let initialState
+  try { initialState = JSON.parse(stateJson) } catch { initialState = {} }
+  if (!initialState || typeof initialState !== "object" || Array.isArray(initialState)) initialState = {}
+
+  const stateBacking = Object.create(null)
+  const arrayMutators = ["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]
+  function syncTopKey(rootKey) {
+    if (!Object.prototype.hasOwnProperty.call(state, rootKey)) {
+      host.stateDelete(rootKey)
+      return
+    }
+    try {
+      const serialized = JSON.stringify(stateBacking[rootKey])
+      if (serialized === undefined) host.stateDelete(rootKey)
+      else host.stateSet(rootKey, serialized)
+    } catch {}
+  }
+  function wrapStateValue(val, rootKey, depth) {
+    if (val === null || typeof val !== "object" || depth > 32) return val
+    if (Array.isArray(val)) {
+      const arr = val.map((item) => wrapStateValue(item, rootKey, depth + 1))
+      for (const method of arrayMutators) {
+        Object.defineProperty(arr, method, {
+          enumerable: false,
+          configurable: true,
+          writable: true,
+          value: function (...args) {
+            const mapped = method === "push" || method === "unshift"
+              ? args.map((item) => wrapStateValue(item, rootKey, depth + 1))
+              : method === "splice" && args.length > 2
+                ? [args[0], args[1], ...args.slice(2).map((item) => wrapStateValue(item, rootKey, depth + 1))]
+                : args
+            const res = Array.prototype[method].apply(this, mapped)
+            syncTopKey(rootKey)
+            return res
+          },
+        })
+      }
+      return arr
+    }
+    const proto = Object.getPrototypeOf(val)
+    if (proto !== Object.prototype && proto !== null) return val
+    const backing = Object.create(null)
+    const obj = host.reactive(
+      proto,
+      () => undefined,
+      function (key, next) {
+        defineTracked(this, backing, key, next, rootKey, depth + 1)
+        syncTopKey(rootKey)
+      },
+      () => true,
+    )
+    for (const key of Object.keys(val)) {
+      defineTracked(obj, backing, key, val[key], rootKey, depth + 1)
+    }
+    return obj
+  }
+  function defineTracked(target, backing, key, val, rootKey, depth) {
+    backing[key] = wrapStateValue(val, rootKey, depth)
+    Object.defineProperty(target, key, {
+      enumerable: true,
+      configurable: true,
+      get() { return backing[key] },
+      set(next) {
+        backing[key] = wrapStateValue(next, rootKey, depth)
+        syncTopKey(rootKey)
+      },
+    })
+  }
+  const state = host.reactive(
+    Object.prototype,
+    () => undefined,
+    function (key, next) {
+      defineTracked(this, stateBacking, key, next, key, 1)
+      syncTopKey(key)
+    },
+    () => true,
+  )
+  for (const key of Object.keys(initialState)) {
+    defineTracked(state, stateBacking, key, initialState[key], key, 1)
+  }
 
   // ---------------------------------------------------------------- host calls
 
@@ -18,35 +99,30 @@
     if (timeoutPattern.test(error.message)) error.name = "TimeoutError"
     return error
   }
-  function hostAsync(op, payload) {
+  async function hostAsync(op, payload) {
     const trace = new Error()
-    return new Promise((resolve, reject) => {
-      const id = host.async(op, JSON.stringify(payload ?? null))
-      pending.set(id, { resolve, reject, trace })
-    })
+    const raw = JSON.stringify(payload ?? null)
+    try {
+      return JSON.parse(await host.async(op, raw))
+    } catch (error) {
+      throw makeError(error && error.message !== undefined ? error.message : error, trace)
+    }
   }
   function hostSync(op, payload) {
+    const raw = JSON.stringify(payload ?? null)
     try {
-      return JSON.parse(host.sync(op, JSON.stringify(payload ?? null)))
+      return JSON.parse(host.sync(op, raw))
     } catch (error) {
       throw makeError(error && error.message !== undefined ? error.message : error)
     }
   }
-  function settle(id, ok, json) {
-    const entry = pending.get(id)
-    if (!entry) return
-    pending.delete(id)
-    const value = JSON.parse(json)
-    if (ok) entry.resolve(value)
-    else entry.reject(makeError(value, entry.trace))
-  }
 
   // ---------------------------------------------------------------- images and tool results
 
-  const imageId = Symbol("image")
+  const imageIds = new WeakMap()
   class BrowseImage {
     constructor(info) {
-      Object.defineProperty(this, imageId, { value: info.id })
+      imageIds.set(this, info.id)
       this.type = "image"
       this.mimeType = info.mimeType
       this.size = info.size
@@ -54,7 +130,7 @@
     get length() { return this.size }
     get byteLength() { return this.size }
     toString(encoding) {
-      if (encoding === "base64") return hostSync("image", { id: this[imageId] })
+      if (encoding === "base64") return hostSync("image", { id: imageIds.get(this) })
       return `[image ${this.mimeType}, ${this.size} bytes]`
     }
     toJSON() { return { type: "image", mimeType: this.mimeType, size: this.size } }
@@ -128,43 +204,44 @@
 
   const timers = new Map()
   let nextTimer = 1
+  let nextTimerToken = 1
   function setTimer(callback, ms, args, repeat) {
     if (typeof callback !== "function") throw new TypeError("setTimeout needs a function")
     const handle = nextTimer++
+    const delay = Math.max(0, Number(ms) || 0)
     const schedule = () => {
-      const trace = undefined
-      const id = host.async("sleep", JSON.stringify({ ms: Math.max(0, Number(ms) || 0) }))
-      timers.set(handle, id)
-      pending.set(id, {
-        trace,
-        resolve: () => {
-          if (!timers.has(handle)) return
+      const token = nextTimerToken++
+      timers.set(handle, token)
+      host.async("sleep", JSON.stringify({ ms: delay, cancelId: token })).then(
+        () => {
+          if (timers.get(handle) !== token) return
           if (repeat) schedule()
           else timers.delete(handle)
           try { callback(...args) } catch (error) { host.log("error", "Uncaught in timer:", format(error)) }
         },
-        reject: () => timers.delete(handle),
-      })
+        () => {
+          if (timers.get(handle) === token) timers.delete(handle)
+        },
+      )
     }
     schedule()
     return handle
   }
   function clearTimer(handle) {
-    const id = timers.get(handle)
-    if (id === undefined) return
+    const token = timers.get(handle)
+    if (token === undefined) return
     timers.delete(handle)
-    pending.delete(id)
-    host.cancel(id)
+    host.cancel(token)
   }
-  globalThis.setTimeout = (callback, ms, ...args) => setTimer(callback, ms, args, false)
-  globalThis.setInterval = (callback, ms, ...args) => setTimer(callback, Math.max(10, Number(ms) || 0), args, true)
-  globalThis.clearTimeout = clearTimer
-  globalThis.clearInterval = clearTimer
-  globalThis.queueMicrotask = (callback) => { Promise.resolve().then(callback) }
+  const setTimeout = (callback, ms, ...args) => setTimer(callback, ms, args, false)
+  const setInterval = (callback, ms, ...args) => setTimer(callback, Math.max(10, Number(ms) || 0), args, true)
+  const clearTimeout = clearTimer
+  const clearInterval = clearTimer
+  const queueMicrotask = (callback) => { Promise.resolve().then(callback) }
   const unavailable = (name, instead) => { throw new Error(`${name} is not available in execute; ${instead}`) }
-  globalThis.fetch = () => unavailable("fetch", "it belongs to the page: page.evaluate(() => fetch(url).then((r) => r.text()))")
-  globalThis.require = (name) => unavailable(`require(${JSON.stringify(name)})`, "there are no Node modules; use the browse globals (page, files, browse.*)")
-  globalThis.structuredClone = (value) => JSON.parse(JSON.stringify(value))
+  const fetch = () => unavailable("fetch", "it belongs to the page: page.evaluate(() => fetch(url).then((r) => r.text()))")
+  const require = (name) => unavailable(`require(${JSON.stringify(name)})`, "there are no Node modules; use the browse globals (page, files, browse.*)")
+  const structuredClone = (value) => JSON.parse(JSON.stringify(value))
 
   // ---------------------------------------------------------------- selectors
 
@@ -228,24 +305,24 @@
 
   // ---------------------------------------------------------------- locators
 
-  const pageOf = Symbol("page")
+  const pageOf = new WeakMap()
   class Locator {
     constructor(page, selector, ref) {
-      Object.defineProperty(this, pageOf, { value: page })
+      pageOf.set(this, page)
       this._selector = selector
       this._ref = ref
     }
     _target(extra) {
       const target = this._ref ? { ref: this._ref } : { selector: this._selector }
-      return this[pageOf]._args({ ...target, ...extra })
+      return pageOf.get(this)._args({ ...target, ...extra })
     }
-    _timeout(options) { return options && options.timeout !== undefined ? options.timeout : this[pageOf]._timeout }
+    _timeout(options) { return options && options.timeout !== undefined ? options.timeout : pageOf.get(this)._timeout }
     _chain(selector) {
       if (this._ref) throw new Error(`ref("${this._ref}") can't be chained; take a selector from the snapshot (e.g. role=button[name="..."]) instead`)
-      return new Locator(this[pageOf], `${this._selector} >> ${selector}`)
+      return new Locator(pageOf.get(this), `${this._selector} >> ${selector}`)
     }
     toString() { return this._ref ? `ref(${this._ref})` : `locator(${this._selector})` }
-    page() { return this[pageOf] }
+    page() { return pageOf.get(this) }
 
     locator(selector, options) {
       if (selector instanceof Locator) return this._chain(`internal:chain=${JSON.stringify(selectorOf(selector))}`)
@@ -257,8 +334,8 @@
     first() { return this._ref ? this : this._chain("nth=0") }
     last() { return this._ref ? this : this._chain("nth=-1") }
     nth(index) { return this._ref && index === 0 ? this : this._chain(`nth=${index}`) }
-    frameLocator(selector) { return new FrameLocator(this[pageOf], this._chain(String(selector))._selector) }
-    contentFrame() { return new FrameLocator(this[pageOf], selectorOf(this)) }
+    frameLocator(selector) { return new FrameLocator(pageOf.get(this), this._chain(String(selector))._selector) }
+    contentFrame() { return new FrameLocator(pageOf.get(this), selectorOf(this)) }
 
     async click(options = {}) {
       if (options.trial) return this.waitFor({ timeout: options.timeout })
@@ -317,24 +394,24 @@
       if (this._ref) {
         try { return await tool("eval", this._target({ expression: "(el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' }", timeout: 1000 })) } catch { return false }
       }
-      return this[pageOf]._query(this._selector, "(els, a, h) => els.length > 0 && h.visible(els[0])")
+      return pageOf.get(this)._query(this._selector, "(els, a, h) => els.length > 0 && h.visible(els[0])")
     }
     async isHidden() { return !(await this.isVisible()) }
     async count() {
       if (this._ref) { try { await tool("eval", this._target({ expression: "(el) => 1", timeout: 1000 })); return 1 } catch { return 0 } }
-      return this[pageOf]._query(this._selector, "(els) => els.length")
+      return pageOf.get(this)._query(this._selector, "(els) => els.length")
     }
     async all() {
       if (this._ref) return [this]
       const n = await this.count()
       return Array.from({ length: n }, (_, i) => this.nth(i))
     }
-    allTextContents() { return this[pageOf]._query(selectorOf(this), "(els) => els.map((e) => e.textContent ?? '')") }
-    allInnerTexts() { return this[pageOf]._query(selectorOf(this), "(els) => els.map((e) => e.innerText ?? '')") }
+    allTextContents() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.textContent ?? '')") }
+    allInnerTexts() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.innerText ?? '')") }
     evaluateAll(fn, arg) {
       const src = source(fn)
       if (src === null) throw new TypeError("evaluateAll needs a function")
-      return this[pageOf]._query(selectorOf(this), `(els, __a) => (${src})(els, __a.v)`, box(arg))
+      return pageOf.get(this)._query(selectorOf(this), `(els, __a) => (${src})(els, __a.v)`, box(arg))
     }
     async waitFor(options = {}) {
       await tool("wait_for", this._target({ state: options.state, timeout: this._timeout(options) }))
@@ -345,12 +422,12 @@
     dragTo(target, options = {}) {
       const end = target._ref ? { ref: target._ref } : { selector: selectorOf(target) }
       const start = this._ref ? { ref: this._ref } : { selector: this._selector }
-      return tool("drag", this[pageOf]._args({ from: start, to: end, force: options.force, timeout: this._timeout(options) }))
+      return tool("drag", pageOf.get(this)._args({ from: start, to: end, force: options.force, timeout: this._timeout(options) }))
     }
     evaluateHandle() { unsupported("locator.evaluateHandle", "use locator.evaluate and return plain data") }
     elementHandle() { return Promise.resolve(this) }
     elementHandles() { return this.all() }
-    ariaSnapshot(options = {}) { return snapshotFn({ mode: "aria", within: this._ref || this._selector, ...this[pageOf]._args({}), ...options }) }
+    ariaSnapshot(options = {}) { return snapshotFn({ mode: "aria", within: this._ref || this._selector, ...pageOf.get(this)._args({}), ...options }) }
   }
   for (const [name, build] of Object.entries(builders)) {
     Locator.prototype[name] = function (...args) { return this._chain(build(...args)) }
@@ -629,19 +706,19 @@
   }
 
   class Keyboard {
-    constructor(page) { this._page = page }
-    press(key, options = {}) { return tool("press", this._page._args({ key })) }
-    type(text, options = {}) { return tool("type", this._page._args({ text: String(text), delay: options.delay })) }
-    insertText(text) { return tool("type", this._page._args({ text: String(text) })) }
+    constructor(page) { pageOf.set(this, page) }
+    press(key, options = {}) { return tool("press", pageOf.get(this)._args({ key })) }
+    type(text, options = {}) { return tool("type", pageOf.get(this)._args({ text: String(text), delay: options.delay })) }
+    insertText(text) { return tool("type", pageOf.get(this)._args({ text: String(text) })) }
     down(key) { unsupported(`keyboard.down(${JSON.stringify(key)})`, 'press a combination instead: keyboard.press("Shift+ArrowDown")') }
     up(key) { unsupported(`keyboard.up(${JSON.stringify(key)})`, 'press a combination instead: keyboard.press("Shift+ArrowDown")') }
   }
   class Mouse {
-    constructor(page) { this._page = page }
-    click(x, y, options = {}) { return tool("click", this._page._args({ x, y, button: options.button, clickCount: options.clickCount })) }
+    constructor(page) { pageOf.set(this, page) }
+    click(x, y, options = {}) { return tool("click", pageOf.get(this)._args({ x, y, button: options.button, clickCount: options.clickCount })) }
     dblclick(x, y, options = {}) { return this.click(x, y, { ...options, clickCount: 2 }) }
-    move(x, y) { return tool("hover", this._page._args({ x, y })) }
-    wheel(deltaX, deltaY) { return tool("scroll", this._page._args({ deltaX, deltaY })) }
+    move(x, y) { return tool("hover", pageOf.get(this)._args({ x, y })) }
+    wheel(deltaX, deltaY) { return tool("scroll", pageOf.get(this)._args({ deltaX, deltaY })) }
     down() { unsupported("mouse.down()", "use locator.dragTo(), page.dragAndDrop() or browse.drag({ from, to })") }
     up() { unsupported("mouse.up()", "use locator.dragTo(), page.dragAndDrop() or browse.drag({ from, to })") }
   }
@@ -845,10 +922,6 @@
     return bytes
   }
 
-  let state
-  try { state = JSON.parse(stateJson) } catch { state = {} }
-  if (!state || typeof state !== "object" || Array.isArray(state)) state = {}
-
   // ---------------------------------------------------------------- results
 
   function jsonSafe(value, images, reasons) {
@@ -858,7 +931,7 @@
       if (typeof v === "number") return Number.isFinite(v) ? v : null
       if (typeof v === "bigint") return String(v)
       if (v === undefined || typeof v === "function" || typeof v === "symbol") return undefined
-      if (v instanceof BrowseImage) { images.push(v[imageId]); return v.toJSON() }
+      if (v instanceof BrowseImage) { images.push(imageIds.get(v)); return v.toJSON() }
       if (seen.has(v)) { reasons.add("circular reference"); return undefined }
       if (depth > 32) { reasons.add("maximum object depth exceeded"); return undefined }
       seen.add(v)
@@ -882,27 +955,53 @@
   const frameLine = /execute\.js:\d+/
   function errorText(error) {
     if (error instanceof Error) {
-      const frames = String(error.stack || "").split("\n").filter((line) => frameLine.test(line)).map((line) => "    " + line.trim())
+      const frames = String(error.stack || "").replace(/<program>:/g, "execute.js:").split("\n").filter((line) => frameLine.test(line)).map((line) => "    " + line.trim())
       const head = `${error.name || "Error"}: ${error.message}`
       return frames.length ? `${head}\n${frames.join("\n")}` : head
     }
-    // QuickJS throws null when it can't even allocate the out-of-memory error.
     if (error === null) return "Thrown: null (most likely out of memory: execute code has 64 MB; keep large data in the page or write it to a file)"
     return `Thrown: ${format(error)}`
   }
 
+  function saveState() {
+    try { return JSON.stringify(state) } catch (error) { warn(`state could not be saved as JSON: ${error.message}`); return null }
+  }
+
   function finish(report) {
+    const saved = saveState()
     report.warnings = warnings
     // The tab `page` ended on, and every tab this execute worked in, so the next execute can continue there.
     if (defaultPage._hasTab()) report.tab = defaultPage._tab
     report.tabs = [...pages.keys()]
-    host.finish(JSON.stringify(report))
+    if (saved !== null) report.state = saved
+    return report
   }
 
+  const globalValues = {
+    console: consoleObject, browser: browserObject, context: contextObject, page: defaultPage, state, browse, files,
+    snapshot, ariaSnapshot, ref, handoff, demonstrate, screenshotWithLabels, screenshotDiff, network, pageConsole,
+    webmcp, fillInput, fillInputs,
+  }
+  const globalThisFacade = {
+    setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone,
+    Object, Function, Array, Number, String, Boolean, Symbol, BigInt, Math, Date, RegExp,
+    Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError, AggregateError,
+    Map, Set, WeakMap, WeakSet, Promise, JSON, URL, URLSearchParams, Headers, TextEncoder, TextDecoder,
+    ArrayBuffer, DataView, Uint8Array, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+    Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, Buffer,
+    crypto, atob, btoa, parseInt, parseFloat, isNaN, isFinite,
+    encodeURI, encodeURIComponent, decodeURI, decodeURIComponent, Infinity, NaN, undefined,
+    ...globalValues,
+  }
+  Object.defineProperty(globalThisFacade, "globalThis", {
+    enumerable: false,
+    configurable: true,
+    get() { return globalThisFacade },
+  })
+
   async function start(fn) {
-    const values = { console: consoleObject, browser: browserObject, context: contextObject, page: defaultPage, state, browse, files, snapshot, ariaSnapshot, ref, handoff, demonstrate, screenshotWithLabels, screenshotDiff, network, pageConsole, webmcp, fillInput, fillInputs }
     try {
-      let value = await fn(...config.globals.map((name) => values[name]))
+      let value = await fn(...config.globals.map((name) => globalValues[name]))
       // `async (page) => { ... }`, as other Playwright tools take it.
       if (typeof value === "function" && /^\s*(async\s*)?(function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(String(value))) value = await value(defaultPage)
       const images = []
@@ -914,17 +1013,11 @@
       else if (safe === undefined) text = String(value)
       else text = JSON.stringify(safe)
       if (value !== undefined && reasons.size) warn(`Parts of the result could not be represented as JSON and were left out: ${[...reasons].join(", ")}`)
-      finish({ ok: true, text, images })
+      return finish({ ok: true, text, images })
     } catch (error) {
-      finish({ ok: false, error: errorText(error), images: [] })
+      return finish({ ok: false, error: errorText(error), images: [] })
     }
   }
-  function fail(error) {
-    finish({ ok: false, error: errorText(error), images: [] })
-  }
-  function saveState() {
-    try { return JSON.stringify(state) } catch (error) { warn(`state could not be saved as JSON: ${error.message}`); return null }
-  }
 
-  return { settle, start, fail, saveState }
-})
+  return { start, globalThis: globalThisFacade, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask, fetch, require, structuredClone }
+} }

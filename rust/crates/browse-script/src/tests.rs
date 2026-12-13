@@ -153,6 +153,9 @@ async fn tools_and_errors() {
     assert_eq!(ok("page.url()").await, "about:blank", "a page without a tab is blank");
     let fetched = err("await fetch('https://example.com')").await;
     assert!(fetched.contains("page.evaluate"), "{fetched}");
+    let required = err("require('fs')").await;
+    assert!(required.contains("no Node modules"), "{required}");
+    assert_eq!(ok("typeof __browseHost + ',' + typeof __browsePrelude").await, "undefined,undefined");
     // A result cut to fit (eval over its cap) fails the call instead of handing the script the cut JSON text.
     let cut = err("const r = await browse.cut({}); return r.length").await;
     assert!(cut.contains("cut: the result is 300002 characters") && cut.contains("call once per part"), "{cut}");
@@ -293,6 +296,18 @@ async fn timers_state_and_limits() {
     let (_, _) = run_in(&ctx, json!({ "code": "state.mark = 'x'; while (true) {}", "tab": 7 })).await;
     let (kept, _) = run_in(&ctx, json!({ "code": "state.mark", "tab": 7 })).await;
     assert_eq!(kept, "tab: 7\n\nx");
+
+    // Mutations after the last host call also survive unsettled-promise termination, including nested objects and arrays.
+    let (_, _) = run_in(
+        &ctx,
+        json!({ "code": "state.nested = { a: 1 }; state.nested.b = 2; state.list = [1]; state.list.push(2); await new Promise(() => {})", "tab": 7 }),
+    )
+    .await;
+    let (nested, _) = run_in(&ctx, json!({ "code": "return { nested: state.nested, list: state.list, keys: Object.keys(state).sort() }", "tab": 7 })).await;
+    assert!(
+        nested.contains(r#""nested":{"a":1,"b":2}"#) && nested.contains(r#""list":[1,2]"#) && nested.contains(r#""mark""#),
+        "{nested}"
+    );
 
     let (slow, output) = run_in(&ctx, json!({ "code": "state.slow = 1; await new Promise((r) => setTimeout(r, 5000))", "timeoutMs": 200, "tab": 7 })).await;
     assert!(output.is_error && slow.contains("timed out after 200 ms"), "{slow}");
@@ -446,4 +461,340 @@ async fn new_page_keeps_the_options_of_its_tab() {
     let (text, failed, calls) = run(json!({ "code": "await context.newPage({ allowedOrigins: ['example.org'] })", "tab": 5 })).await;
     assert!(!failed, "{text}");
     assert_eq!(calls, vec![json!({ "action": "new", "allowedOrigins": ["example.org"] })]);
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "browse-script-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn missing_method_and_non_function_calls_are_named() {
+    let dir = TempDir::new("issue558");
+    std::fs::write(dir.0.join("a.txt"), "  hello  ").unwrap();
+    let ctx = ToolContext { browser: Arc::new(FakeBrowser::default()), file_roots: vec![dir.0.clone()] };
+
+    // #558 primary repro: files.read() without encoding returns Uint8Array, which has no .trim().
+    let (read_trim, out) = run_in(&ctx, json!({ "code": "(await files.read('a.txt')).trim()" })).await;
+    assert!(out.is_error, "{read_trim}");
+    assert!(
+        read_trim.contains("TypeError: (await files.read('a.txt')).trim is not a function"),
+        "expected named callee error, got: {read_trim}"
+    );
+
+    let obj_lit = err("({}).foo()").await;
+    assert!(obj_lit.contains("TypeError: ({}).foo is not a function"), "{obj_lit}");
+
+    let num_call = err("const n = 5; n()").await;
+    assert!(num_call.contains("TypeError: n is not a function"), "{num_call}");
+
+    let member = err("const obj = {}; obj.missing()").await;
+    assert!(member.contains("TypeError: obj.missing is not a function"), "{member}");
+
+    let indexed = err("const arr = [1]; arr[0]()").await;
+    assert!(indexed.contains("TypeError: arr[0] is not a function"), "{indexed}");
+
+    let optional = err("({ foo: 5 }).foo?.()").await;
+    assert!(optional.contains("TypeError: ({ foo: 5 }).foo is not a function"), "{optional}");
+
+    let multiline = err("const x = 1;\nconst y = 2;\n({}).bar()").await;
+    assert!(
+        multiline.contains("TypeError: ({}).bar is not a function") && multiline.contains("execute.js:3"),
+        "{multiline}"
+    );
+
+    // Chained calls followed by computed members must name the failing expression, not the leading call.
+    let chained = err("const f = () => [1]; f()[0]()").await;
+    assert!(
+        chained.contains("TypeError: f()[0] is not a function"),
+        "expected f()[0], got: {chained}"
+    );
+
+    let deep_chain = err("const a = () => ({ b: () => [1] }); a().b()[0]()").await;
+    assert!(
+        deep_chain.contains("TypeError: a().b()[0] is not a function"),
+        "expected a().b()[0], got: {deep_chain}"
+    );
+
+    let iife_chain = err("(() => [1])()[0]()").await;
+    assert!(
+        iife_chain.contains("TypeError: (() => [1])()[0] is not a function"),
+        "expected (() => [1])()[0], got: {iife_chain}"
+    );
+}
+
+#[tokio::test]
+async fn files_read_and_write_bytes_utf8_and_base64() {
+    let dir = TempDir::new("files");
+    let ctx = ToolContext { browser: Arc::new(FakeBrowser::default()), file_roots: vec![dir.0.clone()] };
+
+    let code = r#"
+      const p = await files.write("hello.txt", "hi 世界")
+      const asUtf8 = await files.read("hello.txt", "utf8")
+      const asBytes = await files.read("hello.txt")
+      const asB64 = await files.read("hello.txt", "base64")
+      await files.write("bin.dat", new Uint8Array([0, 1, 2, 255]))
+      const binBytes = await files.read("bin.dat")
+      const binB64 = await files.read("bin.dat", "base64")
+      const shot = await browse.picture()
+      await files.write("shot.png", shot)
+      const shotB64 = await files.read("shot.png", "base64")
+      return {
+        hasPath: p === files.path("hello.txt"),
+        hasDir: typeof files.dir === "string" && files.roots.length === 1,
+        asUtf8,
+        isUint8: asBytes instanceof Uint8Array,
+        utf8Len: asBytes.length,
+        asB64,
+        binIsUint8: binBytes instanceof Uint8Array,
+        binVals: Array.from(binBytes),
+        binB64,
+        shotB64,
+      }
+    "#;
+    let (text, out) = run_in(&ctx, json!({ "code": code })).await;
+    assert!(!out.is_error, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["hasPath"], true);
+    assert_eq!(v["hasDir"], true);
+    assert_eq!(v["asUtf8"], "hi 世界");
+    assert_eq!(v["isUint8"], true);
+    assert_eq!(v["utf8Len"], 9); // "hi " (3) + "世界" (6)
+    assert_eq!(v["asB64"], "aGkg5LiW55WM");
+    assert_eq!(v["binIsUint8"], true);
+    assert_eq!(v["binVals"], json!([0, 1, 2, 255]));
+    assert_eq!(v["binB64"], "AAEC/w==");
+    assert_eq!(v["shotB64"], "iVBORw0KGgo=");
+}
+
+#[tokio::test]
+async fn cancellation_and_abort_stops_running_script_promptly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PendingTool {
+        dropped: Arc<AtomicUsize>,
+    }
+    struct DropFlag(Arc<AtomicUsize>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[async_trait]
+    impl Tool for PendingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "hang".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            let _flag = DropFlag(self.dropped.clone());
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let pending_exec = crate::tools(&[Arc::new(PendingTool { dropped: dropped.clone() }) as Arc<dyn Tool>]).pop().unwrap();
+    let started = Instant::now();
+    let timed = tokio::time::timeout(
+        Duration::from_millis(80),
+        pending_exec.call(context(), json!({ "code": "await browse.hang({})", "timeoutMs": 0 })),
+    )
+    .await;
+    assert!(timed.is_err(), "outer timeout should cancel the script future");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "pending tool future must be dropped on cancellation");
+
+    // Aborting a spawned task running a tight CPU loop must cancel promptly without blocking Tokio.
+    let started = Instant::now();
+    let handle = tokio::spawn({
+        let tool = execute();
+        async move {
+            let _ = tool.call(context(), json!({ "code": "while (true) {}", "timeoutMs": 0 })).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    handle.abort();
+    let err_res = handle.await.unwrap_err();
+    assert!(err_res.is_cancelled(), "expected JoinError::is_cancelled");
+    assert!(started.elapsed() < Duration::from_secs(1), "CPU loop abort took {:?}", started.elapsed());
+
+    // Catastrophic regex backtracking must not stall overall timeoutMs or outer future cancellation.
+    let tool = execute();
+    let started = Instant::now();
+    let regex_out = tool
+        .call(context(), json!({ "code": r#"/(a+)+b/.test("a".repeat(23))"#, "timeoutMs": 80 }))
+        .await
+        .unwrap();
+    assert!(regex_out.is_error, "expected timeout error");
+    assert!(started.elapsed() < Duration::from_millis(600), "regex timeout stalled: {:?}", started.elapsed());
+
+    let started = Instant::now();
+    let regex_outer = tokio::time::timeout(
+        Duration::from_millis(80),
+        tool.call(context(), json!({ "code": r#"/(a+)+b/.test("a".repeat(23))"#, "timeoutMs": 0 })),
+    )
+    .await;
+    assert!(regex_outer.is_err(), "outer timeout should return promptly during regex backtracking");
+    assert!(started.elapsed() < Duration::from_millis(600), "outer regex cancel stalled: {:?}", started.elapsed());
+
+    // clearTimeout cancels the underlying sleep so an otherwise unsettled promise is detected immediately.
+    let started = Instant::now();
+    let never = err("const t = setTimeout(() => {}, 60000); clearTimeout(t); await new Promise(() => {})").await;
+    assert!(never.contains("nothing will ever settle"), "{never}");
+    assert!(started.elapsed() < Duration::from_secs(1), "cancelled timer kept run alive: {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn cross_tab_promise_all_runs_concurrently_without_deadlock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowEcho {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    #[async_trait]
+    impl Tool for SlowEcho {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "slow".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ToolOutput::text(args.to_string()))
+        }
+    }
+
+    let slow = Arc::new(SlowEcho { active: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+    let exec = crate::tools(&[slow.clone() as Arc<dyn Tool>]).pop().unwrap();
+    let ctx = context();
+
+    // 20 concurrent calls in Promise.all across two tabs: must run in parallel and respect MAX_INFLIGHT_TOOLS (16).
+    let code = r#"
+      const jobs = Array.from({ length: 20 }, (_, i) => browse.slow({ tab: i % 2 === 0 ? 7 : 8, idx: i }))
+      const results = await Promise.all(jobs)
+      return results.map((r) => r.idx)
+    "#;
+    let started = Instant::now();
+    let out = exec.call(ctx.clone(), json!({ "code": code, "tab": 7 })).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(!out.is_error, "{out:?}");
+    let peak = slow.peak.load(Ordering::SeqCst);
+    assert!((4..=16).contains(&peak), "expected bounded parallel fan-out 4..=16, got peak={peak}");
+    assert!(elapsed < Duration::from_millis(900), "Promise.all ran serially ({elapsed:?})");
+
+    // Two concurrent execute calls on different tabs complete in parallel without deadlocking.
+    let started = Instant::now();
+    let (a, b) = tokio::join!(
+        exec.call(ctx.clone(), json!({ "code": "const r = await browse.slow({ n: 1 }); state.a = r.n; return state.a", "tab": 7 })),
+        exec.call(ctx.clone(), json!({ "code": "const r = await browse.slow({ n: 2 }); state.b = r.n; return state.b", "tab": 8 })),
+    );
+    assert!(!a.unwrap().is_error && !b.unwrap().is_error);
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn console_logs_levels_and_caps() {
+    let code = r#"
+      console.log("one", 2, 3n)
+      console.warn("careful")
+      console.error(new TypeError("bad"))
+      console.assert(false, "nope")
+      return "ok"
+    "#;
+    let out = ok(code).await;
+    assert!(out.contains("Console:\none 2 \"3\"\n[warn] careful\n[error] TypeError: bad\n[error] Assertion failed nope"), "{out}");
+
+    let capped = ok("for (let i = 0; i < 205; i++) console.log(i); return 'ok'").await;
+    assert!(capped.contains("… 5 more lines not shown"), "{capped}");
+}
+
+#[tokio::test]
+async fn syntax_error_preserves_tab_and_state_without_claiming_closure() {
+    let ctx = context();
+    let (seeded, out) = run_in(&ctx, json!({ "code": "state.keep = 'yes'; return 1", "tab": 7 })).await;
+    assert!(!out.is_error, "{seeded}");
+
+    let (syntax, out) = run_in(&ctx, json!({ "code": "return (", "tab": 7 })).await;
+    assert!(out.is_error, "{syntax}");
+    assert!(syntax.starts_with("tab: 7\n"), "syntax error lost continuation tab: {syntax}");
+    assert!(syntax.contains("SyntaxError"), "{syntax}");
+    assert!(!syntax.contains("the page closed"), "syntax error falsely reported page closure: {syntax}");
+
+    let (kept, out) = run_in(&ctx, json!({ "code": "state.keep", "tab": 7 })).await;
+    assert!(!out.is_error, "{kept}");
+    assert_eq!(kept, "tab: 7\n\nyes");
+}
+
+#[tokio::test]
+async fn ordinary_async_function_wrapper_and_global_this_facade() {
+    let expected = crate::engine::GLOBALS.len().to_string();
+    assert_eq!(ok("arguments.length").await, expected);
+
+    let globals_ok = ok(r#"
+      const timerValue = await new Promise((resolve) => globalThis.setTimeout(() => resolve(42), 5))
+      const t = globalThis.setTimeout(() => {}, 60000)
+      globalThis.clearTimeout(t)
+      return {
+        sameSetTimeout: globalThis.setTimeout === setTimeout,
+        sameClearTimeout: globalThis.clearTimeout === clearTimeout,
+        sameSelf: globalThis.globalThis === globalThis,
+        hasPage: globalThis.page === page,
+        timerValue,
+      }
+    "#).await;
+    let v: Value = serde_json::from_str(&globals_ok).unwrap();
+    assert_eq!(v["sameSetTimeout"], true);
+    assert_eq!(v["sameClearTimeout"], true);
+    assert_eq!(v["sameSelf"], true);
+    assert_eq!(v["hasPage"], true);
+    assert_eq!(v["timerValue"], 42);
+
+    let gfetch = err("await globalThis.fetch('https://example.com')").await;
+    assert!(gfetch.contains("page.evaluate"), "{gfetch}");
+}
+
+#[tokio::test]
+async fn pending_host_payload_quota_rejects_unbounded_queuing() {
+    struct SlowTool;
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "slow".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+    let exec = crate::tools(&[Arc::new(SlowTool) as Arc<dyn Tool>]).pop().unwrap();
+    // Queue 20 concurrent calls each carrying ~512 KiB (> 8 MiB aggregate cap) without awaiting individually.
+    let code = r#"
+      const big = "x".repeat(512 * 1024)
+      const jobs = Array.from({ length: 20 }, () => browse.slow({ data: big }))
+      await Promise.all(jobs)
+    "#;
+    let out = exec.call(context(), json!({ "code": code, "timeoutMs": 5000 })).await.unwrap();
+    let text = out.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
+    assert!(out.is_error, "expected quota error, got: {text}");
+    assert!(text.contains("exceed 8 MB limit"), "{text}");
 }
