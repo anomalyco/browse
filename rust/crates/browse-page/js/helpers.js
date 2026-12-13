@@ -31,6 +31,8 @@
     const style = getComputedStyle(element)
     return style.display === "none" || style.visibility === "hidden"
   }
+  // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
+  const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
   const nextFrame = () => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
     let done = false
@@ -615,6 +617,14 @@
           selection.addRange(range)
         }
       } catch {}
+    },
+    // Whether a person would click the element to type into it: text fields, textareas and contenteditable. A click
+    // on a button, link, checkbox or select activates it, so press/type focus those without one.
+    isTextEntry(element) {
+      const target = this.inj.retarget(element, "follow-label") || element
+      if (target instanceof HTMLTextAreaElement) return true
+      if (target instanceof HTMLInputElement) return !clickActivatedInputTypes.has(target.type.toLowerCase())
+      return target.isContentEditable === true
     },
     // Whether a fill result may show the value: not for passwords and one-time codes.
     isSecret(element) {
