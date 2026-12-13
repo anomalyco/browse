@@ -12,8 +12,7 @@ browse-core.workspace = true
 browse-page.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-rquickjs = { version = "0.14", default-features = false, features = ["std"] }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "0dec2e3196072e559439b90e69416b3b641874e3", default-features = false, features = ["compiler"] }
 
 [dev-dependencies]
 browse-capture.workspace = true

@@ -1,5 +1,5 @@
 //! `execute`: JavaScript for MCP clients without a code mode of their own (Claude Code, Codex, Cursor, ...). The code
-//! runs in an embedded QuickJS on its own thread and drives the browser through browse's own tools, with a
+//! runs in an embedded pure-Rust JavaScript engine (psychoscript) and drives the browser through browse's own tools, with a
 //! Playwright-style `page`/`locator` layer on top so scripts agents write from memory mostly work as they are.
 //! No Node, no Playwright, no host access beyond browse calls, timers and `files` inside the file roots.
 
