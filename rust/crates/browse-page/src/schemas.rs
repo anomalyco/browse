@@ -116,7 +116,7 @@ pub(crate) fn fill_schema() -> Value {
     object(p, &[])
 }
 
-pub(crate) const TYPE: &str = "Type text key by key into the focused element, or into ref/selector after focusing it (with human input on, it clicks into it first). Unlike fill it does not clear the field, and fires real key events; use it for search boxes with suggestions, editors and key handlers. submit presses Enter afterwards.";
+pub(crate) const TYPE: &str = "Type text key by key into the focused element, or into ref/selector after focusing it (with human input on, it clicks into a text field first). Unlike fill it does not clear the field, and fires real key events; use it for search boxes with suggestions, editors and key handlers. submit presses Enter afterwards.";
 
 pub(crate) fn type_schema() -> Value {
     object(

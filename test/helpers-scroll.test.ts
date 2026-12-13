@@ -120,6 +120,7 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
       this.autocomplete = autocomplete
     }
   }
+  class FakeTextArea {}
   const factory = new Function(
     "window",
     "document",
@@ -131,6 +132,7 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     "IntersectionObserver",
     "MutationObserver",
     "HTMLInputElement",
+    "HTMLTextAreaElement",
     "requestAnimationFrame",
     `return (${src})`,
   )
@@ -145,6 +147,7 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     FakeIntersectionObserver,
     FakeMutationObserver,
     FakeInput,
+    FakeTextArea,
     (cb: () => void) => {
       rafCalled++
       setTimeout(cb, 16)
@@ -156,6 +159,7 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     checkStates: (el: FakeEl & { isConnected: boolean }, states: string[]) => Promise<string>
     domQuiet: (quietMs: number, maxMs: number) => Promise<{ epoch: number; hidden?: boolean }>
     isLoginField: (el: unknown) => boolean
+    isTextEntry: (el: unknown) => boolean
   }
   helpers.inj = {
     elementState: () => ({ matches: true }),
@@ -165,6 +169,7 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     helpers,
     body,
     FakeInput,
+    FakeTextArea,
     getIoCalled: () => ioCalled,
     getRafCalled: () => rafCalled,
     triggerMutation: () => {
@@ -254,5 +259,19 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(helpers.isLoginField(new FakeInput("search"))).toBe(false)
     expect(helpers.isLoginField(new FakeInput("date", "one-time-code"))).toBe(false)
     expect(helpers.isLoginField({ tagName: "TEXTAREA" })).toBe(false)
+  })
+
+  test("isTextEntry is true for fields a person clicks into, false for controls a click would activate", () => {
+    const { helpers, FakeInput, FakeTextArea } = loadHelpers("visible")
+    for (const type of ["", "text", "search", "email", "password", "number", "tel", "url", "date"]) {
+      expect(helpers.isTextEntry(new FakeInput(type))).toBe(true)
+    }
+    expect(helpers.isTextEntry(new FakeTextArea())).toBe(true)
+    expect(helpers.isTextEntry({ isContentEditable: true })).toBe(true)
+    for (const type of ["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"]) {
+      expect(helpers.isTextEntry(new FakeInput(type))).toBe(false)
+    }
+    expect(helpers.isTextEntry({ tagName: "BUTTON", isContentEditable: false })).toBe(false)
+    expect(helpers.isTextEntry({ tagName: "A" })).toBe(false)
   })
 })

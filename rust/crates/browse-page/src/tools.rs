@@ -584,9 +584,10 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
 async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Option<Value>> {
     let Some(spec) = Spec::from_args(args) else { return Ok(None) };
     let timeout = timeout_arg(args, ACTION_TIMEOUT_MS);
-    if input.human() {
-        // A person clicks into the field before typing, unless it already has focus.
-        let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
+    // A person clicks into a text field before typing, unless it already has focus. A click on a button, link,
+    // checkbox or select would activate it before the key does, so those only take focus.
+    let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
+    if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
         if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
             return Ok(Some(target_label(&spec, &resolved.label)));
         }
@@ -607,7 +608,6 @@ async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Op
         }
         return Ok(Some(label));
     }
-    let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&spec, &resolved.label);
     let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
     if focused.as_str() == Some("error:notconnected") {
