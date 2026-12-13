@@ -8,8 +8,17 @@ use browse_core::files as rules;
 use serde_json::{Value, json};
 
 const MAX_READ: usize = 25 * 1024 * 1024;
+const DEFAULT_MAX_COPY: u64 = 512 * 1024 * 1024;
 
-/// `{ op: "info" | "path" | "write" | "read", target?, text?, base64?, encoding? }`.
+fn max_copy_bytes() -> u64 {
+    std::env::var("OPENCODE_BROWSER_MAX_DOWNLOAD_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(DEFAULT_MAX_COPY)
+}
+
+/// `{ op: "info" | "path" | "write" | "read" | "copy", target?, source?, text?, base64?, encoding? }`.
 pub fn run(roots: &[PathBuf], payload: &Value) -> Result<Value> {
     let target = payload["target"].as_str().unwrap_or_default();
     match payload["op"].as_str().unwrap_or_default() {
@@ -35,6 +44,16 @@ pub fn run(roots: &[PathBuf], payload: &Value) -> Result<Value> {
                 Some(_) => json!({ "text": String::from_utf8_lossy(&bytes) }),
                 None => json!({ "base64": base64::engine::general_purpose::STANDARD.encode(&bytes) }),
             })
+        }
+        "copy" => {
+            let source = payload["source"].as_str().unwrap_or_default();
+            if source.is_empty() {
+                bail!("files.copy needs a source path");
+            }
+            let real_source = rules::check_upload(source, roots).context("files.copy: invalid source path")?;
+            let dest = rules::output_path(roots, target, "files.copy")?;
+            rules::copy_verified(roots, &real_source, &dest, None, max_copy_bytes(), "files.copy")?;
+            Ok(Value::String(dest.display().to_string()))
         }
         other => bail!("unknown files operation {other}"),
     }

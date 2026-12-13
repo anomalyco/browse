@@ -1,9 +1,7 @@
-//! Capture tools: screenshots (labels, element clips, full page, diff), PDF export (Labs), network capture with
-//! redaction, opt-in page console capture and screen recording (CDP screencast → MJPEG Matroska, optionally transcoded
-//! with ffmpeg).
-//! Downloads aren't offered: Chrome refuses Page/Browser.setDownloadBehavior through chrome.debugger, and the browser
-//! may run on another machine than the relay. Everything runs over `TabDriver` and `CaptureDriver` through
-//! `ToolContext::browser`; nothing enables the Runtime or Console domains unless the agent starts a console capture.
+//! Capture tools: screenshots (labels, element clips, full page, diff), PDF export (Labs), download capture (Labs),
+//! network capture with redaction, opt-in page console capture and screen recording (CDP screencast → MJPEG Matroska,
+//! optionally transcoded with ffmpeg). Everything runs over `TabDriver`, `CaptureDriver`, and `ToolContext::browser`;
+//! nothing enables the Runtime or Console domains unless the agent starts a console capture.
 
 use std::sync::Arc;
 
@@ -16,6 +14,7 @@ pub(crate) use browse_core::time::now_iso;
 pub(crate) use browse_core::{UserError, bail_user, tab_schema};
 
 mod console;
+mod downloads;
 mod labels;
 pub mod mkv;
 mod network;
@@ -37,6 +36,7 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(screenshot::ScreenshotTool),
         Arc::new(screenshot::ScreenshotDiffTool),
         Arc::new(pdf::PdfTool),
+        Arc::new(downloads::DownloadsTool),
         Arc::new(network::NetworkTool),
         Arc::new(console::ConsoleTool),
         Arc::new(recording::RecordingTool),

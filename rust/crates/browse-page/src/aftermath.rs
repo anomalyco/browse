@@ -17,6 +17,18 @@ pub struct Before {
     started: Instant,
     /// The main document's generation: a navigation that really replaced the document changes it.
     generation: Option<u64>,
+    /// Download sequence cursor before the action, present only when Labs `downloads` is enabled on this tab.
+    download_seq: Option<u64>,
+}
+
+impl Before {
+    pub(crate) fn download_seq(&self) -> Option<u64> {
+        self.download_seq
+    }
+
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
 }
 
 fn generation(page: &TabPage) -> Option<u64> {
@@ -30,7 +42,12 @@ async fn popups_of(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Vec<browse_c
 
 pub async fn before(ctx: &ToolContext, page: &Arc<TabPage>) -> Before {
     let tabs = popups_of(ctx, page.tab()).await.map(|tabs| tabs.into_iter().map(|t| t.tab).collect()).unwrap_or_default();
-    Before { seq: page.event_seq(), url: page.main_url(), tabs, started: Instant::now(), generation: generation(page) }
+    let download_seq = if ctx.browser.lab_enabled(page.tab(), "downloads").await {
+        Some(ctx.browser.downloads_since(page.tab(), u64::MAX).await.0)
+    } else {
+        None
+    };
+    Before { seq: page.event_seq(), url: page.main_url(), tabs, started: Instant::now(), generation: generation(page), download_seq }
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +102,19 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
             let main = page.main_frame();
             let remaining = options.navigation_timeout.saturating_sub(before.started.elapsed()).max(Duration::from_millis(500));
             page.wait_until(remaining, Duration::from_millis(100), |page| page.lifecycle_has(&main, browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()).await;
+        }
+    }
+    if let Some(after_seq) = before.download_seq
+        && page.dialog().is_none()
+        && ctx.browser.has_download_activity(page.tab(), after_seq).await
+    {
+        let (_, finished, _) = ctx.browser.downloads_since(page.tab(), after_seq).await;
+        if finished.is_empty() {
+            let remaining = options
+                .navigation_timeout
+                .saturating_sub(before.started.elapsed())
+                .max(Duration::from_millis(500));
+            let _ = ctx.browser.wait_for_download(page.tab(), after_seq, remaining).await;
         }
     }
     describe(ctx, page, before, options).await
@@ -170,6 +200,18 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             out.insert("newTabs".into(), json!(popups));
         }
     }
+    if let Some(after_seq) = before.download_seq {
+        let (_, finished, inflight) = ctx.browser.downloads_since(page.tab(), after_seq).await;
+        if !finished.is_empty() {
+            if let Ok(value) = serde_json::to_value(&finished) {
+                out.insert("downloads".into(), value);
+            }
+        } else if !inflight.is_empty() {
+            out.entry("warning").or_insert_with(|| {
+                json!("A download is still in progress; call downloads with action \"wait\" to wait for it to finish.")
+            });
+        }
+    }
     if navigated && options.detect_challenge && page.dialog().is_none()
         && let Some(outcome) = challenge::detect(page, Duration::from_millis(challenge::wait_ms())).await {
             let warning = challenge::warning(&outcome);
@@ -187,4 +229,127 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             }
         }
     out
+}
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
+    use browse_core::testing::{SingleTabBrowser, TestDownloads};
+    use browse_core::{DownloadResult, DownloadStatus, InFlightDownload, ToolContext};
+    use serde_json::{Value, json};
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    struct StubCdp(broadcast::Sender<CdpEvent>);
+
+    impl StubCdp {
+        fn new() -> Arc<Self> {
+            let (tx, _) = broadcast::channel(32);
+            Arc::new(Self(tx))
+        }
+    }
+
+    #[async_trait]
+    impl Cdp for StubCdp {
+        async fn send(&self, method: &str, _params: Value, _session: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "https://app.example/" } } })),
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.0.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn aftermath_reports_completed_downloads_and_inflight_warning_only_when_lab_is_on() {
+        let downloads = Arc::new(TestDownloads::default());
+        let driver = CdpTabDriver::new(StubCdp::new());
+        let browser = Arc::new(
+            SingleTabBrowser::new(driver.clone())
+                .with_labs(true)
+                .with_downloads(downloads.clone()),
+        );
+        let ctx = ToolContext { browser, file_roots: vec![] };
+        let page = TabPage::attach(1, driver).await.unwrap();
+
+        // 1. Download starts during action and finishes shortly after -> aftermath waits and includes `downloads`.
+        let b1 = before(&ctx, &page).await;
+        downloads.start(InFlightDownload {
+            id: "dl-after-1".into(),
+            suggested_filename: "invoice.pdf".into(),
+            url: Some("https://app.example/invoice.pdf".into()),
+        });
+        let q = downloads.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            q.finish(DownloadResult {
+                id: "dl-after-1".into(),
+                seq: 0,
+                tab: 1,
+                status: DownloadStatus::Completed,
+                suggested_filename: "invoice.pdf".into(),
+                bytes: 2048,
+                path: Some("/tmp/agent/downloads/xyz-invoice.pdf".into()),
+                mime: Some("application/pdf".into()),
+                url: Some("https://app.example/invoice.pdf".into()),
+                error: None,
+            });
+        });
+        let a1 = after(
+            &ctx,
+            &page,
+            &b1,
+            AfterOptions { expect_navigation: false, navigation_timeout: Duration::from_secs(2), detect_challenge: false },
+        )
+        .await;
+        assert_eq!(a1["downloads"][0]["status"], "completed");
+        assert_eq!(a1["downloads"][0]["suggestedFilename"], "invoice.pdf");
+        assert_eq!(a1["downloads"][0]["bytes"], 2048);
+
+        // 2. Download stays in flight without completing -> describe emits warning.
+        let b2 = before(&ctx, &page).await;
+        downloads.start(InFlightDownload {
+            id: "dl-slow".into(),
+            suggested_filename: "huge.iso".into(),
+            url: None,
+        });
+        let a2 = describe(
+            &ctx,
+            &page,
+            &b2,
+            AfterOptions { expect_navigation: false, navigation_timeout: Duration::from_millis(50), detect_challenge: false },
+        )
+        .await;
+        assert!(!a2.contains_key("downloads"));
+        assert!(a2["warning"].as_str().unwrap().contains("downloads"));
+        page.release().await;
+
+        // 3. Lab OFF -> zero downloads key or warning.
+        let driver_off = CdpTabDriver::new(StubCdp::new());
+        let browser_off = Arc::new(
+            SingleTabBrowser::new(driver_off.clone())
+                .with_labs(false)
+                .with_downloads(downloads),
+        );
+        let ctx_off = ToolContext { browser: browser_off, file_roots: vec![] };
+        let page_off = TabPage::attach(1, driver_off).await.unwrap();
+        let b3 = before(&ctx_off, &page_off).await;
+        assert!(b3.download_seq().is_none());
+        let a3 = after(
+            &ctx_off,
+            &page_off,
+            &b3,
+            AfterOptions { expect_navigation: false, navigation_timeout: Duration::from_millis(50), detect_challenge: false },
+        )
+        .await;
+        assert!(!a3.contains_key("downloads"));
+        assert!(!a3.contains_key("warning"));
+        page_off.release().await;
+    }
 }

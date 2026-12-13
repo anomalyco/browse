@@ -12,6 +12,18 @@ use crate::page::{TabEvent, TabPage, v};
 use crate::state::PageTab;
 use crate::target::{self, ResolveOptions, Spec};
 
+/// Returned when Chrome aborts a navigation (e.g. a response that triggered a browser-managed download).
+#[derive(Debug)]
+pub(crate) struct Aborted(pub String);
+
+impl std::fmt::Display for Aborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Aborted {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitUntil {
     None,
@@ -209,10 +221,12 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
                 "Navigation to the data: URL failed ({}): browsers block some top-level data: URL navigations. Serve the content from a real URL, or set it with eval (document.body.innerHTML = …)",
                 nav_err.detail
             ),
-            NavigationErrorKind::Aborted => bail!(
-                "Navigation to {url} was aborted ({}): the response may be a download (check downloads), or the page cancelled it",
-                nav_err.detail
-            ),
+            NavigationErrorKind::Aborted => {
+                return Err(anyhow::Error::new(Aborted(format!(
+                    "Navigation to {url} was aborted ({}): the response may be a download (check downloads), or the page cancelled it",
+                    nav_err.detail
+                ))));
+            }
             NavigationErrorKind::Failed => {
                 // Chrome still commits its error page for a failed navigation, a moment after the failure: wait for
                 // it, so its commit isn't taken for a navigation (or a redirect) of the next command.

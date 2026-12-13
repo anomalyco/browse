@@ -292,7 +292,32 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
         "goto" => {
             let url = str_arg(args, "url").ok_or_else(|| anyhow!("navigate needs a url"))?;
             let url = navigation::normalize_url(url)?;
-            Some(navigation::goto(&c.page, &url, wait, timeout, str_arg(args, "referrer")).await?)
+            match navigation::goto(&c.page, &url, wait, timeout, str_arg(args, "referrer")).await {
+                Ok(nav) => Some(nav),
+                Err(err) if err.is::<navigation::Aborted>() => {
+                    if let Some(after_seq) = before.download_seq() {
+                        let tab = c.page.tab();
+                        let detect_until = std::time::Instant::now() + timeout.min(Duration::from_millis(500));
+                        while !c.ctx.browser.has_download_activity(tab, after_seq).await
+                            && std::time::Instant::now() < detect_until
+                        {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        if c.ctx.browser.has_download_activity(tab, after_seq).await {
+                            let remaining = timeout
+                                .saturating_sub(before.started().elapsed())
+                                .max(Duration::from_millis(500));
+                            if let Ok(Some(result)) = c.ctx.browser.wait_for_download(tab, after_seq, remaining).await {
+                                let url = c.page.main_url();
+                                c.page.release().await;
+                                return Ok(json_output(json!({ "tab": tab, "url": url, "downloads": [result] })));
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
         "back" | "forward" => {
             let nav = navigation::history(&c.page, if action == "back" { -1 } else { 1 }, wait, timeout).await?;

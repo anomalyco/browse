@@ -60,6 +60,23 @@
     toJSON() { return { type: "image", mimeType: this.mimeType, size: this.size } }
   }
 
+  class Download {
+    constructor(data) { this._data = data }
+    url() { return this._data.url ?? "" }
+    suggestedFilename() { return this._data.suggestedFilename }
+    status() { return this._data.status }
+    bytes() { return this._data.bytes }
+    mime() { return this._data.mime ?? null }
+    error() { return this._data.error ?? null }
+    async path() { return this._data.path ?? null }
+    async failure() { return this._data.status === "completed" ? null : (this._data.error ?? this._data.status) }
+    async saveAs(target) {
+      if (!this._data.path) throw makeError(`download.saveAs(): download did not complete (${this._data.error ?? this._data.status})`)
+      return hostSync("files", { op: "copy", source: this._data.path, target: String(target) })
+    }
+    toJSON() { return { ...this._data } }
+  }
+
   function toolValue(result) {
     let value = result.text
     if (typeof value === "string" && value.length) {
@@ -551,7 +568,27 @@
         await sleep(interval)
       }
     }
-    waitForEvent(event) {
+    waitForEvent(event, optionsOrPredicate) {
+      if (event === "download") {
+        const opts = typeof optionsOrPredicate === "function"
+          ? { predicate: optionsOrPredicate }
+          : (optionsOrPredicate ?? {})
+        const timeout = typeof opts.timeout === "number" ? opts.timeout : 30000
+        // Synchronously verify Labs is enabled and capture cursor BEFORE a following click starts.
+        const { seq } = toolSync("downloads", this._args({ action: "list" }))
+        return (async () => {
+          let cursor = seq
+          const deadline = Date.now() + timeout
+          for (;;) {
+            const remaining = Math.max(1, deadline - Date.now())
+            const raw = await tool("downloads", this._args({ action: "wait", afterSeq: cursor, timeout: remaining }))
+            const dl = new Download(raw)
+            if (!opts.predicate || (await opts.predicate(dl))) return dl
+            cursor = raw.seq
+            if (Date.now() >= deadline) throw makeError(`page.waitForEvent("download") timed out after ${timeout} ms`)
+          }
+        })()
+      }
       if (event === "filechooser") unsupported(`page.waitForEvent(${JSON.stringify(event)})`, `call setInputFiles on the button that opens the chooser instead (page.locator("#attach").setInputFiles(path) or browse.upload({ selector, files }))`)
       unsupported(`page.waitForEvent(${JSON.stringify(event)})`, "wait for what the event changes instead (page.waitForURL, locator.waitFor, browse.wait_for)")
     }

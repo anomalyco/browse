@@ -16,6 +16,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+browse-core = { workspace = true, features = ["testing"] }
 browse-capture.workspace = true
 browse-cdp.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
