@@ -148,6 +148,25 @@ mod tests {
         Close,
     }
 
+    /// Transition the kernel socket out of `TCP_LISTEN` immediately so a duplicate fd held by a concurrently
+    /// spawned child on another test thread (between `fork()`/`fdcopy()` and `exec()`) cannot keep the port
+    /// accepting connections after `FakeServer::stop()` closes our fd.
+    #[cfg(unix)]
+    fn shutdown_listener(listener: &TcpListener) {
+        use std::os::fd::AsRawFd;
+        let fd = listener.as_raw_fd();
+        // SAFETY: `listener` owns a valid open socket descriptor for the duration of this call.
+        unsafe {
+            // On macOS/Darwin, `shutdown(SHUT_RDWR)` on an unconnected listening socket returns ENOTCONN and leaves
+            // it listening; `disconnectx` disconnects the listening socket in the kernel immediately. On Linux,
+            // `shutdown(SHUT_RDWR)` transitions `TCP_LISTEN` directly to `TCP_CLOSE`.
+            #[cfg(target_vendor = "apple")]
+            libc::disconnectx(fd, libc::SAE_ASSOCID_ANY, libc::SAE_CONNID_ANY);
+            #[cfg(not(target_vendor = "apple"))]
+            libc::shutdown(fd, libc::SHUT_RDWR);
+        }
+    }
+
     /// One HTTP server on a free loopback port (never 19988–19997), handling every request with `reply` until stopped.
     struct FakeServer {
         endpoint: String,
@@ -170,6 +189,10 @@ mod tests {
 
         fn serve(reply: Reply) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            Self::serve_listener(listener, reply)
+        }
+
+        fn serve_listener(listener: TcpListener, reply: Reply) -> Self {
             listener.set_nonblocking(true).unwrap();
             let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
             let stop = Arc::new(AtomicBool::new(false));
@@ -204,6 +227,8 @@ mod tests {
                         Err(_) => break,
                     }
                 }
+                #[cfg(unix)]
+                shutdown_listener(&listener);
             });
             Self { endpoint, stop, thread: Some(thread) }
         }
@@ -257,5 +282,50 @@ mod tests {
     fn a_relay_that_closes_the_connection_is_not_gone_while_it_may_still_be_stopping() {
         let closing = FakeServer::closing();
         assert!(!gone(&closing.endpoint, "legacy-instance"));
+    }
+
+    /// Even if another thread's child spawn holds a duplicate of the listening socket fd across `stop()` before
+    /// `exec()`, `shutdown_listener()` transitions the kernel socket out of `TCP_LISTEN` immediately so `gone()`
+    /// gets `ECONNREFUSED` instead of queuing in an orphaned listen backlog.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_stopped_server_is_immediately_gone_even_with_a_cloned_listener_fd() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let inherited = listener.try_clone().unwrap();
+        let mut legacy = FakeServer::serve_listener(listener, Reply::Body(LEGACY));
+        legacy.stop();
+        assert!(gone(&legacy.endpoint, "legacy-instance"));
+        drop(inherited);
+    }
+
+    /// Stopping a fake server while another thread spawns child processes must still leave its port immediately
+    /// unreachable, never queuing probes in a fork-inherited listener fd.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_server_is_immediately_gone_under_concurrent_child_spawns() {
+        let true_bin = browse_core::sys::on_path("true").expect("true on PATH");
+        let done = Arc::new(AtomicBool::new(false));
+        let spawner_done = done.clone();
+        let spawner = std::thread::spawn(move || {
+            while !spawner_done.load(Ordering::Relaxed) {
+                let _ = std::process::Command::new(&true_bin)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        });
+        let mut failed = false;
+        for _ in 0..20 {
+            let mut legacy = FakeServer::start(LEGACY);
+            legacy.stop();
+            if !gone(&legacy.endpoint, "legacy-instance") {
+                failed = true;
+                break;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let _ = spawner.join();
+        assert!(!failed, "stopped FakeServer should be immediately gone even during concurrent child spawns");
     }
 }
