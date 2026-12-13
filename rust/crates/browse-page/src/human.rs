@@ -5,7 +5,7 @@
 //! travels a curved, eased path from the pointer's last position (a cubic Bezier with a perpendicular bow,
 //! minimum-jerk velocity, ~60-120 Hz samples, tremor that nudges whole pixels, an occasional overshoot), its
 //! duration growing with distance (Fitts' law); presses land a few pixels off center, settle before pressing and
-//! hold 60-140 ms; key presses are spaced 30-110 ms; wheel scrolls glide in eased ~60 Hz bursts.
+//! hold 55-145 ms; key presses are spaced 30-110 ms; wheel scrolls glide in eased ~60 Hz bursts.
 
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,18 @@ fn noise(scale: f64) -> f64 {
     (unit() + unit() + unit() - 1.5) * scale
 }
 
+/// Mutually exclusive overshoot range `(min_px, max_px)` for a pointer move of `distance` px and uniform `roll` in [0, 1).
+/// Long moves (> 250 px) overshoot 25% of the time by 4-12 px; medium moves (100..=250 px) overshoot 15% of the time by 2-6 px.
+fn overshoot_range(distance: f64, roll: f64) -> Option<(f64, f64)> {
+    if distance > 250.0 {
+        (roll < 0.25).then_some((4.0, 12.0))
+    } else if distance > 100.0 {
+        (roll < 0.15).then_some((2.0, 6.0))
+    } else {
+        None
+    }
+}
+
 /// Minimum-jerk position profile: slow start, fast middle, slow arrival.
 fn minimum_jerk(t: f64) -> f64 {
     t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
@@ -110,13 +122,7 @@ pub fn trajectory(from: Point, to: Point) -> Vec<(Point, f64)> {
     let c2_factor = random(-0.25, 0.85);
     let c1 = Point { x: from.x + dx * random(0.18, 0.36) + normal.x * bow, y: from.y + dy * random(0.18, 0.36) + normal.y * bow };
     let c2 = Point { x: from.x + dx * random(0.64, 0.82) + normal.x * bow * c2_factor, y: from.y + dy * random(0.64, 0.82) + normal.y * bow * c2_factor };
-    let overshoot_px = if distance > 250.0 && unit() < 0.25 {
-        Some(random(4.0, 12.0))
-    } else if distance > 100.0 && unit() < 0.15 {
-        Some(random(2.0, 6.0))
-    } else {
-        None
-    };
+    let overshoot_px = overshoot_range(distance, unit()).map(|(lo, hi)| random(lo, hi));
     let end = match overshoot_px {
         Some(px) => Point { x: to.x + (dx / distance) * px, y: to.y + (dy / distance) * px },
         None => to,
@@ -361,10 +367,24 @@ mod tests {
     }
 
     #[test]
+    fn overshoot_bands_are_mutually_exclusive_without_fallthrough() {
+        assert_eq!(overshoot_range(80.0, 0.0), None);
+        assert_eq!(overshoot_range(100.0, 0.0), None);
+        assert_eq!(overshoot_range(180.0, 0.14), Some((2.0, 6.0)));
+        assert_eq!(overshoot_range(180.0, 0.15), None);
+        assert_eq!(overshoot_range(250.0, 0.14), Some((2.0, 6.0)));
+        assert_eq!(overshoot_range(250.0, 0.20), None);
+        assert_eq!(overshoot_range(400.0, 0.24), Some((4.0, 12.0)));
+        // Long moves that miss the 25% roll must NOT fall through into the medium-distance band.
+        assert_eq!(overshoot_range(400.0, 0.25), None);
+        assert_eq!(overshoot_range(400.0, 0.30), None);
+    }
+
+    #[test]
     fn hover_and_press_hold_timings_are_right_skewed_within_human_bounds() {
-        let mut settles: Vec<f64> = (0..400).map(|_| hover_settle_ms()).collect();
-        let mut holds: Vec<f64> = (0..400).map(|_| press_hold_ms()).collect();
-        let mut steps: Vec<f64> = (0..400).map(|_| move_step_ms()).collect();
+        let mut settles: Vec<f64> = (0..2000).map(|_| hover_settle_ms()).collect();
+        let mut holds: Vec<f64> = (0..2000).map(|_| press_hold_ms()).collect();
+        let mut steps: Vec<f64> = (0..2000).map(|_| move_step_ms()).collect();
         for (name, samples, lo, hi) in [
             ("hover_settle", &mut settles, 45.0, 140.0),
             ("press_hold", &mut holds, 55.0, 145.0),

@@ -37,7 +37,11 @@ const SIZE_JITTER = { width: 48, height: 36 }
 
 /** Per-window dimensions jittered around 1280x900 to avoid identical outer-window geometry clustering. */
 export function windowSize(rand: () => number = Math.random): { width: number; height: number } {
-  const offset = (span: number) => Math.round((rand() * 2 - 1) * span)
+  const sample = () => {
+    const value = rand()
+    return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.5
+  }
+  const offset = (span: number) => Math.round((sample() * 2 - 1) * span)
   return {
     width: SIZE.width + offset(SIZE_JITTER.width),
     height: SIZE.height + offset(SIZE_JITTER.height),

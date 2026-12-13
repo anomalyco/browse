@@ -443,6 +443,9 @@ describe("AgentWindow.openTab", () => {
     expect(AgentWindow.windowSize(() => 0)).toEqual({ width: 1232, height: 864 })
     expect(AgentWindow.windowSize(() => 0.5)).toEqual({ width: 1280, height: 900 })
     expect(AgentWindow.windowSize(() => 1)).toEqual({ width: 1328, height: 936 })
+    expect(AgentWindow.windowSize(() => -5)).toEqual({ width: 1232, height: 864 })
+    expect(AgentWindow.windowSize(() => 5)).toEqual({ width: 1328, height: 936 })
+    expect(AgentWindow.windowSize(() => Number.NaN)).toEqual({ width: 1280, height: 900 })
     const sizes = new Set(Array.from({ length: 40 }, () => {
       const s = AgentWindow.windowSize()
       expect(Number.isInteger(s.width)).toBe(true)

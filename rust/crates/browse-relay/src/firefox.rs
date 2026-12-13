@@ -747,13 +747,38 @@ pub const PREFS_MARKER: &str = "// browse: keeps Firefox's defaults (password au
 const RECOMMENDED_OFF: &str = "user_pref(\"remote.prefs.recommended\", false);";
 const RESUME_ONCE: &str = "user_pref(\"browser.sessionstore.resume_session_once\", true);";
 
-/// A pref's value as prefs.js sets it (the last line wins).
-fn pref_value(text: &str, name: &str) -> Option<String> {
-    let needle = format!("user_pref(\"{name}\",");
+/// A pref's value as `prefs.js` or `user.js` sets it (ignoring comment lines; the last active `user_pref` line wins).
+pub fn pref_value(text: &str, name: &str) -> Option<String> {
     text.lines().rev().find_map(|line| {
-        let rest = line.trim().strip_prefix(&needle)?;
-        Some(rest.trim().trim_end_matches(';').trim().trim_end_matches(')').trim().to_string())
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("user_pref")?;
+        let rest = rest.trim_start().strip_prefix('(')?.trim_start();
+        let (quote, rest) = if let Some(after) = rest.strip_prefix('"') {
+            ('"', after)
+        } else {
+            ('\'', rest.strip_prefix('\'')?)
+        };
+        let rest = rest.strip_prefix(name)?.strip_prefix(quote)?.trim_start().strip_prefix(',')?;
+        let code = rest.split("//").next().unwrap_or(rest).trim();
+        let value = code.strip_suffix(';').unwrap_or(code).trim().strip_suffix(')')?.trim();
+        Some(value.to_string())
     })
+}
+
+/// Whether `profile`'s effective `remote.prefs.recommended` setting is `false`.
+///
+/// Firefox loads `prefs.js` and then applies `user.js` on top of it, with last-line-wins within each file.
+/// Therefore `user.js` takes precedence whenever it explicitly sets `remote.prefs.recommended`.
+pub fn recommended_prefs_disabled(profile: &Path) -> bool {
+    if let Ok(text) = std::fs::read_to_string(profile.join("user.js"))
+        && let Some(value) = pref_value(&text, "remote.prefs.recommended")
+    {
+        return value == "false";
+    }
+    std::fs::read_to_string(profile.join("prefs.js"))
+        .ok()
+        .and_then(|text| pref_value(&text, "remote.prefs.recommended"))
+        .is_some_and(|value| value == "false")
 }
 
 fn refuse_running(profile: &Path) -> io::Result<()> {

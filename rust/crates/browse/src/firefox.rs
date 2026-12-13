@@ -203,7 +203,7 @@ enum Choice {
 fn run(target: Target, relaunch: bool) -> anyhow::Result<i32> {
     let name = target.app.name.clone();
     match firefox::state(&target.profile) {
-        ProfileState::Listening { url, .. } => attach(&target, &url, false),
+        ProfileState::Listening { url, .. } => attach(&target, &url, false, true),
         ProfileState::Unreadable(detail) => {
             eprintln!("{}", unreadable(&name, &detail));
             Ok(1)
@@ -282,7 +282,7 @@ fn ensure_dedicated_prefs(profile: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::write(&user, DEDICATED_PREFS),
         Err(error) => Err(error),
         Ok(text) if text.trim().is_empty() => std::fs::write(&user, DEDICATED_PREFS),
-        Ok(text) if text.lines().any(|line| line.trim() == RECOMMENDED_OFF) => Ok(()),
+        Ok(text) if firefox::pref_value(&text, "remote.prefs.recommended").as_deref() == Some("false") => Ok(()),
         Ok(mut text) => {
             if !text.ends_with('\n') {
                 text.push('\n');
@@ -317,7 +317,7 @@ fn launch_and_attach(target: &Target, prefs_added: bool) -> anyhow::Result<i32> 
     println!("Starting {}{mode} with the profile at {}…", target.app.name, tilde(&target.profile));
     launch(target)?;
     match wait_listening(&target.profile)? {
-        Some(url) => attach(target, &url, prefs_added),
+        Some(url) => attach(target, &url, prefs_added, false),
         None => {
             eprintln!("! {} didn't start listening for browse within {} s. Close it and run `browse firefox` again.", target.app.name, WAIT.as_secs());
             Ok(1)
@@ -459,22 +459,35 @@ fn relaunch_now(target: &Target, pid: Option<u32>) -> anyhow::Result<i32> {
     launch_and_attach(target, prefs_added)
 }
 
-/// Whether `prefs.js` or `user.js` in `profile` disables Firefox's recommended remote-testing prefs.
-fn profile_disables_recommended_prefs(profile: &Path) -> bool {
-    ["user.js", "prefs.js"].iter().any(|file| {
-        std::fs::read_to_string(profile.join(file))
-            .ok()
-            .is_some_and(|text| {
-                text.lines().any(|line| {
-                    let trimmed = line.trim();
-                    trimmed.contains("\"remote.prefs.recommended\"") && trimmed.contains("false")
-                })
-            })
-    })
+/// Note shown after attaching when `remote.prefs.recommended = false` is not active for `target`.
+fn recommended_prefs_note(target: &Target, already_running: bool, disabled: bool) -> Option<String> {
+    if disabled {
+        return None;
+    }
+    if already_running {
+        if target.dedicated {
+            return Some(format!(
+                "  Note: browse's dedicated {} profile was already running without remote.prefs.recommended = false; quit it and re-run `browse firefox --dedicated{}` to disable extra remote-testing globals.",
+                target.app.name,
+                target.app_flag()
+            ));
+        }
+        return Some(format!(
+            "  Note: {} was already running without remote.prefs.recommended = false; run `browse firefox --relaunch{}` (or `--dedicated{}`) to disable extra remote-testing globals.",
+            target.app.name,
+            target.app_flag(),
+            target.app_flag()
+        ));
+    }
+    Some(format!(
+        "  Note: {}'s profile overrides remote.prefs.recommended = true (for example in user.js); remove that override or use `browse firefox --dedicated{}` to disable extra remote-testing globals.",
+        target.app.name,
+        target.app_flag()
+    ))
 }
 
 /// Connects a listening browser to the relay and records it.
-fn attach(target: &Target, url: &str, prefs_added: bool) -> anyhow::Result<i32> {
+fn attach(target: &Target, url: &str, prefs_added: bool, already_running: bool) -> anyhow::Result<i32> {
     let key = firefox::driver_key(&target.profile);
     let body = json!({ "protocol": "webdriver-bidi", "url": url, "key": key, "name": target.app.name });
     let (status, answer) = relay::drivers("connect", &body)?;
@@ -505,13 +518,8 @@ fn attach(target: &Target, url: &str, prefs_added: bool) -> anyhow::Result<i32> 
     let browser = &answer["browser"];
     println!("✓ Connected {} ({}) to browse as `{}`. Ask your agent to open a page.", target.app.name, tilde(&target.profile), text(browser, "id"));
     println!("  While browse drives it, {} shows a robot icon in the address bar and pages see navigator.webdriver = true.", target.app.name);
-    if !prefs_added && !profile_disables_recommended_prefs(&target.profile) {
-        println!(
-            "  Note: {} was already running without remote.prefs.recommended = false; run `browse firefox --relaunch{}` (or `--dedicated{}`) to disable extra remote-testing globals.",
-            target.app.name,
-            target.app_flag(),
-            target.app_flag()
-        );
+    if let Some(note) = recommended_prefs_note(target, already_running, firefox::recommended_prefs_disabled(&target.profile)) {
+        println!("{note}");
     }
     Ok(0)
 }
@@ -868,14 +876,46 @@ mod tests {
             std::fs::read_to_string(profile.join("user.js")).unwrap(),
             "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\n"
         );
-        assert!(profile_disables_recommended_prefs(&profile));
+        assert!(firefox::recommended_prefs_disabled(&profile));
+
+        // Dedicated profile whose user.js flipped remote.prefs.recommended back to true gets false appended.
+        std::fs::write(profile.join("user.js"), "user_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"remote.prefs.recommended\", true);\n").unwrap();
+        assert!(!firefox::recommended_prefs_disabled(&profile));
+        ensure_dedicated_prefs(&profile).unwrap();
+        assert!(firefox::recommended_prefs_disabled(&profile));
+
         let bare = dir.join("bare");
         std::fs::create_dir_all(&bare).unwrap();
-        assert!(!profile_disables_recommended_prefs(&bare));
-        std::fs::write(bare.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", true);\n").unwrap();
-        assert!(!profile_disables_recommended_prefs(&bare));
+        assert!(!firefox::recommended_prefs_disabled(&bare));
+        // Commented-out lines must not count as disabling recommended prefs.
+        std::fs::write(bare.join("prefs.js"), "// user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
+        assert!(!firefox::recommended_prefs_disabled(&bare));
+        // Last line wins in prefs.js.
+        std::fs::write(
+            bare.join("prefs.js"),
+            "user_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"remote.prefs.recommended\", true);\n",
+        )
+        .unwrap();
+        assert!(!firefox::recommended_prefs_disabled(&bare));
         std::fs::write(bare.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
-        assert!(profile_disables_recommended_prefs(&bare));        std::fs::remove_dir_all(dir).unwrap();
+        assert!(firefox::recommended_prefs_disabled(&bare));
+        // user.js overrides prefs.js on Firefox startup.
+        std::fs::write(bare.join("user.js"), "user_pref(\"remote.prefs.recommended\", true);\n").unwrap();
+        assert!(!firefox::recommended_prefs_disabled(&bare));
+
+        // recommended_prefs_note distinguishes already-running real, already-running dedicated, and fresh user.js override.
+        let app = App { kind: AppKind::Firefox, name: "Firefox".into(), exe: PathBuf::from("/usr/bin/firefox"), bundle: None };
+        let real_target = Target { app: app.clone(), profile: bare.clone(), dedicated: false, headless: false };
+        let dedicated_target = Target { app, profile: profile.clone(), dedicated: true, headless: false };
+        assert_eq!(recommended_prefs_note(&real_target, true, true), None);
+        let real_running = recommended_prefs_note(&real_target, true, false).unwrap();
+        assert!(real_running.contains("--relaunch") && real_running.contains("was already running"), "{real_running}");
+        let ded_running = recommended_prefs_note(&dedicated_target, true, false).unwrap();
+        assert!(!ded_running.contains("--relaunch") && ded_running.contains("--dedicated"), "{ded_running}");
+        let fresh_override = recommended_prefs_note(&real_target, false, false).unwrap();
+        assert!(!fresh_override.contains("was already running") && fresh_override.contains("user.js"), "{fresh_override}");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

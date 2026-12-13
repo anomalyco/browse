@@ -411,10 +411,15 @@ fn driver_info() -> browse_core::DriverInfo {
 
 #[tokio::test]
 async fn watchdog_ignores_transient_about_blank_during_non_blank_navigation() {
-    let fake = Fake::new(|method, params| {
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probes_seen = probes.clone();
+    let fake = Fake::new(move |method, params| {
         if method == "script.evaluate"
-            && params["expression"].as_str().is_some_and(|expr| expr.contains("__browseDocument"))
+            && params["expression"]
+                .as_str()
+                .is_some_and(|expr| expr.contains("Object.getOwnPropertyDescriptor(globalThis, \"_d"))
         {
+            probes_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Some(Ok(json!({
                 "type": "success",
                 "result": {
@@ -438,8 +443,8 @@ async fn watchdog_ignores_transient_about_blank_during_non_blank_navigation() {
     // Let the bfcache watchdog fire at least once while the document swap transiently reports about:blank.
     tokio::time::sleep(Duration::from_millis(350)).await;
     assert!(
-        !fake.sent("script.evaluate").is_empty(),
-        "watchdog should have probed the pending navigation"
+        probes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "watchdog probe should have matched the neutral _d document tag expression"
     );
     assert!(
         matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
