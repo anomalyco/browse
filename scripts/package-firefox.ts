@@ -7,9 +7,6 @@ import path from "node:path"
 import { applyManifestVersion } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
-const srcDir = path.join(root, "firefox-ext")
-const distDir = path.join(root, "dist-firefox")
-const releaseDir = path.join(root, "release")
 const pageJsDir = path.join(root, "rust", "crates", "browse-page", "js")
 
 export async function buildHelpersBundle(jsDir = pageJsDir): Promise<string> {
@@ -35,10 +32,13 @@ export async function buildHelpersBundle(jsDir = pageJsDir): Promise<string> {
   ].join("\n")
 }
 
-export async function packageFirefox(at = root): Promise<{ distDir: string; zip: string; version: string }> {
+export async function packageFirefox(
+  at = root,
+  options: { distDir?: string; releaseDir?: string } = {},
+): Promise<{ distDir: string; zip: string; version: string }> {
   const src = path.join(at, "firefox-ext")
-  const dist = path.join(at, "dist-firefox")
-  const release = path.join(at, "release")
+  const dist = options.distDir ?? path.join(at, "dist-firefox")
+  const release = options.releaseDir ?? path.join(at, "release")
   const version: string = (await Bun.file(path.join(at, "cli", "package.json")).json()).version
 
   await rm(dist, { recursive: true, force: true })

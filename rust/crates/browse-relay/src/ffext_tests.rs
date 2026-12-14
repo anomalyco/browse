@@ -1,7 +1,9 @@
 //! Integration tests for `/firefox-extension`: origin checks, pre-auth quarantine, ECDH code pairing,
-//! token reconnect, cross-route replay rejection, duplicate replacement, and revocation.
+//! token reconnect, cross-route replay rejection, duplicate replacement, revocation, cold-start target_for,
+//! named/unnamed reconnect waits, and multi-relay transport isolation.
 
 use super::*;
+use crate::browser::BrowserRef;
 use crate::protocol::{EXTENSION_ROUTE, FIREFOX_EXTENSION_ROUTE};
 
 const FF_ORIGIN: &str = "moz-extension://123e4567-e89b-12d3-a456-426614174000";
@@ -34,7 +36,7 @@ fn ff_hello(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>) -> Value
             "profileId": profile,
             "profileName": "browse",
             "browser": "Firefox",
-            "browserVersion": "136.0",
+            "browserVersion": "145.0",
             "pairing": pairing,
         }
     })
@@ -110,31 +112,26 @@ async fn firefox_extension_rejects_bad_origins_and_pre_auth_frames() {
     let h = harness().await;
     let port = h.handle.port();
 
-    // Origin enforcement
     assert_eq!(connect_ff(port, None).await.unwrap_err(), 403);
     assert_eq!(connect_ff(port, Some("https://evil.example")).await.unwrap_err(), 403);
     assert_eq!(connect_ff(port, Some(&crate::protocol::stable_unpacked_origin())).await.unwrap_err(), 403);
     assert_eq!(connect_ff(port, Some("moz-extension://not-a-uuid")).await.unwrap_err(), 403);
 
-    // Pre-auth raw prototype plaintext-token hello is rejected (4002), nothing registers
     let mut raw = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
     send(&mut raw, json!({ "type": "hello", "token": "plaintext", "browser": "Firefox" })).await;
     assert_eq!(next(&mut raw).await["close"], 4002);
     assert!(h.handle.relay.st().drivers.is_empty());
 
-    // Pre-auth RPC command is rejected (4002), nothing registers
     let mut rpc = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
     send(&mut rpc, json!({ "id": 1, "method": "tabs.create", "params": {} })).await;
     assert_eq!(next(&mut rpc).await["close"], 4002);
     assert!(h.handle.relay.st().drivers.is_empty());
 
-    // Legacy mode is refused on /firefox-extension
     let mut legacy = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
     let nonce = b64url(&random_bytes::<32>());
     send(&mut legacy, ff_hello("ff-legacy", "legacy", &nonce, None)).await;
     assert_eq!(next(&mut legacy).await["close"], 4002);
 
-    // Cross-route replay: a proof computed for /extension is rejected on /firefox-extension
     let token = pairing::issue_browser_token(&h.paths, "ff-replay", None, None).unwrap();
     let mut replay = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
     let nonce = b64url(&random_bytes::<32>());
@@ -148,11 +145,10 @@ async fn firefox_extension_rejects_bad_origins_and_pre_auth_frames() {
 }
 
 #[tokio::test]
-async fn firefox_extension_pairs_reconnects_replaces_and_revokes() {
+async fn firefox_extension_pairs_reconnects_replaces_revokes_and_routes_without_cold_start_stall() {
     let h = harness().await;
     let port = h.handle.port();
 
-    // POST /drivers/connect rejects removed prototype protocol "firefox-webext"
     let (status, _) = crate::drivers::connect(&h.handle.relay, &json!({ "protocol": "firefox-webext", "url": "ws://127.0.0.1:9999" })).await;
     assert_eq!(status, hyper::StatusCode::BAD_REQUEST);
 
@@ -162,28 +158,74 @@ async fn firefox_extension_pairs_reconnects_replaces_and_revokes() {
     let browser_id = ready["params"]["browserId"].as_str().unwrap().to_string();
     assert!(!browser_id.is_empty());
 
-    // Appears in /extension/status as firefox-webext and recorded in browser-tokens.json
+    // Reports pairingState == "connected" (never false "paired-offline") and target_for(None) returns immediately
     let status = h.handle.relay.extension_status();
     assert_eq!(status["browserConnected"], true);
+    assert_eq!(status["pairingState"], "connected");
     let browsers = status["browsers"].as_array().unwrap();
     let ff = browsers.iter().find(|b| b["protocol"] == "firefox-webext").expect("firefox-webext listed");
     assert_eq!(ff["connected"], true);
-    assert_eq!(ff["version"], "136.0");
+    assert_eq!(ff["version"], "145.0");
+
+    let t0 = std::time::Instant::now();
+    assert!(matches!(h.handle.relay.target_for(None).await.unwrap(), BrowserRef::Direct(e) if e.id == browser_id));
+    assert!(t0.elapsed() < Duration::from_secs(1), "target_for(None) must not stall 35s when only Firefox WebExtension is paired");
 
     let stored = pairing::read_browser_pairings(&h.paths);
     let entry = stored.get("ff-profile-1").expect("paired profile stored");
     assert_eq!(entry.receipt.as_deref(), Some("rcpt-1"));
+    assert_eq!(entry.driver.as_deref(), Some("firefox-webext"));
     assert!(entry.last_seen.is_some());
 
     // 2. Reconnect with token replaces the first socket (4001) cleanly
-    let (mut second_ws, ready2) = pair_ff_with_token(port, "ff-profile-1", &token).await;
+    let (second_ws, ready2) = pair_ff_with_token(port, "ff-profile-1", &token).await;
     assert_eq!(ready2["params"]["browserId"].as_str(), Some(browser_id.as_str()));
     assert_eq!(next(&mut first_ws).await["close"], 4001);
     assert_eq!(h.handle.relay.st().drivers.len(), 1);
 
-    // 3. Revoking drops the driver immediately with WebSocket close 4006
+    // 3. Disconnect and verify BOTH unnamed and named target_for wait for reconnect
+    drop(second_ws);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !h.handle.relay.st().drivers.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let relay_unnamed = h.handle.relay.clone();
+    let wait_unnamed = tokio::spawn(async move { relay_unnamed.target_for(None).await });
+    let relay_named = h.handle.relay.clone();
+    let named_id = browser_id.clone();
+    let wait_named = tokio::spawn(async move { relay_named.target_for(Some(&named_id)).await });
+
+    let (mut third_ws, _) = pair_ff_with_token(port, "ff-profile-1", &token).await;
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(5), wait_unnamed).await.unwrap().unwrap().unwrap(), BrowserRef::Direct(e) if e.id == browser_id));
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(5), wait_named).await.unwrap().unwrap().unwrap(), BrowserRef::Direct(e) if e.id == browser_id));
+
+    // 4. Revoking drops the driver immediately with WebSocket close 4006
     assert!(pairing::revoke_browser_token(&h.paths, "ff-profile-1").unwrap());
     assert!(crate::ffext::revoke(&h.handle.relay, "ff-profile-1").await);
-    assert_eq!(next(&mut second_ws).await["close"], 4006);
+    assert_eq!(next(&mut third_ws).await["close"], 4006);
     assert!(h.handle.relay.st().drivers.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_relays_isolate_ffext_transports_for_same_profile_id() {
+    let h1 = harness().await;
+    let h2 = harness().await;
+    let code1 = pairing::mint_pairing_code(&h1.paths, pairing::PAIRING_CODE_TTL_MS, None).unwrap();
+    let code2 = pairing::mint_pairing_code(&h2.paths, pairing::PAIRING_CODE_TTL_MS, None).unwrap();
+
+    let (mut ws1, _tok1, _) = pair_ff_with_code(h1.handle.port(), "shared-profile", &code1).await;
+    let (mut ws2, _tok2, _) = pair_ff_with_code(h2.handle.port(), "shared-profile", &code2).await;
+
+    // Revoking on h1 must close ONLY h1's socket, leaving h2 untouched
+    assert!(crate::ffext::revoke(&h1.handle.relay, "shared-profile").await);
+    assert_eq!(next(&mut ws1).await["close"], 4006);
+    assert_eq!(h2.handle.relay.st().drivers.len(), 1);
+
+    // Revoking on h2 still cleanly closes h2's socket with 4006
+    assert!(crate::ffext::revoke(&h2.handle.relay, "shared-profile").await);
+    assert_eq!(next(&mut ws2).await["close"], 4006);
 }

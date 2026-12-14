@@ -2,6 +2,8 @@
 (() => {
   const trackedTabs = new Set();
   const networkCaptureTabs = new Set();
+  const requestHops = new Map();
+  const MAX_HOPS = 2000;
 
   function normalizeHeaders(list) {
     if (!Array.isArray(list)) return [];
@@ -23,19 +25,36 @@
     return null;
   }
 
+  function currentHopId(rawId) {
+    const state = requestHops.get(rawId);
+    return state ? `${rawId}:r${state.hop}` : rawId;
+  }
+
+  function clearAll() {
+    trackedTabs.clear();
+    networkCaptureTabs.clear();
+    requestHops.clear();
+  }
+
   function attachListeners(emit) {
     browser.tabs.onCreated.addListener((tab) => {
+      // Only forward popups opened by an already-tracked agent tab; never forward unrelated user tabs.
+      if (typeof tab.openerTabId !== "number" || !trackedTabs.has(tab.openerTabId)) return;
       emit("tab.created", {
         tabId: tab.id,
-        openerTabId: typeof tab.openerTabId === "number" ? tab.openerTabId : null,
+        openerTabId: tab.openerTabId,
         windowId: tab.windowId,
         url: tab.url || tab.pendingUrl || "about:blank",
       });
     });
 
     browser.tabs.onRemoved.addListener((tabId) => {
-      trackedTabs.delete(tabId);
+      const wasTracked = trackedTabs.delete(tabId);
       networkCaptureTabs.delete(tabId);
+      if (!wasTracked) return;
+      if (globalThis.BfxRelay && typeof globalThis.BfxRelay.updateBadge === "function") {
+        globalThis.BfxRelay.updateBadge();
+      }
       emit("tab.removed", { tabId });
     });
 
@@ -78,11 +97,16 @@
 
     browser.webRequest.onBeforeRequest.addListener((d) => {
       if (d.tabId < 0 || !trackedTabs.has(d.tabId)) return;
+      const rawId = String(d.requestId);
+      const prev = requestHops.get(rawId);
+      const reqId = prev ? `${rawId}:r${prev.hop}` : rawId;
+      const redirectOf = prev ? prev.previousUrl : null;
       if (networkCaptureTabs.has(d.tabId)) {
         emit("net.request", {
           tabId: d.tabId,
           frameId: d.frameId,
-          requestId: String(d.requestId),
+          requestId: reqId,
+          redirectOf,
           url: d.url,
           method: d.method || "GET",
           resourceType: d.type || "other",
@@ -91,7 +115,7 @@
       } else {
         emit("net.started", {
           tabId: d.tabId,
-          requestId: String(d.requestId),
+          requestId: reqId,
           resourceType: d.type || "other",
         });
       }
@@ -101,16 +125,46 @@
       if (d.tabId < 0 || !networkCaptureTabs.has(d.tabId)) return;
       emit("net.sendHeaders", {
         tabId: d.tabId,
-        requestId: String(d.requestId),
+        requestId: currentHopId(String(d.requestId)),
         headers: normalizeHeaders(d.requestHeaders),
       });
     }, reqFilter, ["requestHeaders"]);
+
+    browser.webRequest.onBeforeRedirect.addListener((d) => {
+      if (d.tabId < 0 || !trackedTabs.has(d.tabId)) return;
+      const rawId = String(d.requestId);
+      const prev = requestHops.get(rawId);
+      const reqId = prev ? `${rawId}:r${prev.hop}` : rawId;
+      if (networkCaptureTabs.has(d.tabId)) {
+        const headers = normalizeHeaders(d.responseHeaders);
+        emit("net.response", {
+          tabId: d.tabId,
+          requestId: reqId,
+          status: d.statusCode || 0,
+          statusText: d.statusLine || "",
+          headers,
+        });
+        emit("net.finished", {
+          tabId: d.tabId,
+          requestId: reqId,
+          status: d.statusCode || 0,
+          headers,
+        });
+      } else {
+        emit("net.done", { tabId: d.tabId, requestId: reqId });
+      }
+      if (requestHops.size >= MAX_HOPS) {
+        const oldest = requestHops.keys().next().value;
+        if (oldest !== undefined) requestHops.delete(oldest);
+      }
+      requestHops.set(rawId, { hop: (prev ? prev.hop : 0) + 1, previousUrl: d.url || "" });
+    }, reqFilter, ["responseHeaders"]);
 
     browser.webRequest.onResponseStarted.addListener((d) => {
       if (d.tabId < 0 || !networkCaptureTabs.has(d.tabId)) return;
       emit("net.response", {
         tabId: d.tabId,
-        requestId: String(d.requestId),
+        requestId: currentHopId(String(d.requestId)),
         status: d.statusCode || 0,
         statusText: d.statusLine || "",
         headers: normalizeHeaders(d.responseHeaders),
@@ -119,31 +173,37 @@
 
     browser.webRequest.onCompleted.addListener((d) => {
       if (d.tabId < 0 || !trackedTabs.has(d.tabId)) return;
+      const rawId = String(d.requestId);
+      const reqId = currentHopId(rawId);
+      requestHops.delete(rawId);
       if (networkCaptureTabs.has(d.tabId)) {
         emit("net.finished", {
           tabId: d.tabId,
-          requestId: String(d.requestId),
+          requestId: reqId,
           status: d.statusCode || 0,
           headers: normalizeHeaders(d.responseHeaders),
         });
       } else {
-        emit("net.done", { tabId: d.tabId, requestId: String(d.requestId) });
+        emit("net.done", { tabId: d.tabId, requestId: reqId });
       }
     }, reqFilter, ["responseHeaders"]);
 
     browser.webRequest.onErrorOccurred.addListener((d) => {
       if (d.tabId < 0 || !trackedTabs.has(d.tabId)) return;
+      const rawId = String(d.requestId);
+      const reqId = currentHopId(rawId);
+      requestHops.delete(rawId);
       if (networkCaptureTabs.has(d.tabId)) {
         emit("net.failed", {
           tabId: d.tabId,
-          requestId: String(d.requestId),
+          requestId: reqId,
           error: d.error || "request failed",
         });
       } else {
-        emit("net.done", { tabId: d.tabId, requestId: String(d.requestId) });
+        emit("net.done", { tabId: d.tabId, requestId: reqId });
       }
     }, reqFilter);
   }
 
-  globalThis.BfxNetwork = { trackedTabs, networkCaptureTabs, attachListeners };
+  globalThis.BfxNetwork = { trackedTabs, networkCaptureTabs, clearAll, attachListeners };
 })();

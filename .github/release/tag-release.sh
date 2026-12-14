@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tag-release.sh: in a checkout of the dispatched dev commit, commits the release version (cli/package.json,
-# package.json, public/manifest.json) and changelog/<version>.md (from BROWSE_RELEASE_NOTES), and pushes only the
+# package.json, public/manifest.json, firefox-ext/manifest.json) and changelog/<version>.md (from BROWSE_RELEASE_NOTES), and pushes only the
 # v<version> tag at it. Writes sha=<commit> to $GITHUB_OUTPUT. Runs git and jq only, with hooks disabled; no
 # repository code.
 . "$(dirname "$0")/lib.sh"
@@ -10,7 +10,7 @@ tag="v$BROWSE_VERSION"
 
 # The top-level "version" (two-space indent) of each file, edited in place so nothing else is reformatted; a stable
 # manifest has no version_name.
-for file in cli/package.json package.json public/manifest.json; do
+for file in cli/package.json package.json public/manifest.json firefox-ext/manifest.json; do
   sed -i -E "s/^  \"version\": \"[^\"]+\",$/  \"version\": \"$BROWSE_VERSION\",/; /^  \"version_name\": /d" "$file"
   [ "$(jq -r '.version' "$file")" = "$BROWSE_VERSION" ] || die "Couldn't set the version in $file"
   jq -e 'has("version_name") | not' "$file" > /dev/null || die "Couldn't remove version_name from $file"
@@ -52,8 +52,8 @@ if [ ! -e "$changelog" ]; then
   git add "$changelog"
 fi
 
-if git diff --cached --name-only HEAD | grep -vxE "cli/package\.json|package\.json|public/manifest\.json|rust/Cargo\.(toml|lock)|changelog/$BROWSE_VERSION\.md" ||
-  git diff --name-only | grep -vxE 'cli/package\.json|package\.json|public/manifest\.json|rust/Cargo\.(toml|lock)'; then
+if git diff --cached --name-only HEAD | grep -vxE "cli/package\.json|package\.json|public/manifest\.json|firefox-ext/manifest\.json|rust/Cargo\.(toml|lock)|changelog/$BROWSE_VERSION\.md" ||
+  git diff --name-only | grep -vxE 'cli/package\.json|package\.json|public/manifest\.json|firefox-ext/manifest\.json|rust/Cargo\.(toml|lock)'; then
   die "The release commit may only change versions and the changelog"
 fi
 

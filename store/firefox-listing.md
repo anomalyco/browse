@@ -13,4 +13,11 @@ Add-on ID: `browse@opencode.ai` (Manifest V2, persistent background page).
 
 ## Data collection
 
-`data_collection_permissions.required = ["none"]`. The add-on communicates exclusively with the user's local loopback `browse` relay (`127.0.0.1` / `localhost` / `[::1]`) after mutual cryptographic pairing and transmits no telemetry or analytics to external servers.
+`strict_min_version = "140.0"` (Firefox built-in data collection consent UI) and `data_collection_permissions.required = ["browsingActivity", "websiteContent"]`.
+
+Per Mozilla's add-on data policy (which covers data handled outside the local browser, including a local companion application):
+
+- **`browsingActivity`**: URLs and navigation lifecycle events for tracked agent tabs are sent to the user's paired local `browse` relay so the user's coding agent can navigate and inspect those tabs. Unrelated user tabs are not forwarded.
+- **`websiteContent`**: Accessibility snapshots, DOM query results, screenshots, and optional observe-only request/response metadata for tracked agent tabs are sent to the user's paired local `browse` relay on explicit tool calls.
+
+All communication stays on the user's local loopback relay (`127.0.0.1` / `localhost` / `[::1]`) after mutual cryptographic pairing. The add-on sends no telemetry, analytics, or browsing data to external servers.

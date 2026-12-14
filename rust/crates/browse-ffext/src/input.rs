@@ -1,5 +1,7 @@
 //! Pointer, keyboard, drag, viewport, and screenshot operations for `FfExtTabDriver`.
 
+use std::collections::HashSet;
+
 use base64::Engine;
 use browse_core::{
     DragOutcome, DriverError, DriverResult, Image, ImageFormat, KeyEvent, Modifiers, PointerEvent, PointerStep,
@@ -10,28 +12,44 @@ use serde_json::{Value, json};
 use crate::tab::FfExtTabDriver;
 use crate::transport::RpcError;
 
+const MAX_FRAME_DEPTH: usize = 16;
+
 impl FfExtTabDriver {
-    async fn active_input_frame(&self) -> i64 {
-        if self.has_child_frames()
-            && let Ok(act) = self
+    async fn active_input_frame(&self) -> DriverResult<i64> {
+        let mut current = 0i64;
+        if !self.has_child_frames() {
+            return Ok(current);
+        }
+        let mut visited = HashSet::new();
+        visited.insert(current);
+        for _ in 0..MAX_FRAME_DEPTH {
+            let act = self
                 .shared
                 .transport
                 .send(
                     "frame.rpc",
-                    json!({ "tabId": self.shared.tab_id, "frameId": 0, "action": "activeIframe", "payload": {} }),
+                    json!({ "tabId": self.shared.tab_id, "frameId": current, "action": "activeIframe", "payload": {} }),
                 )
                 .await
-            && act.get("isIframe").and_then(Value::as_bool).unwrap_or(false)
-        {
-            let src = act.get("src").and_then(Value::as_str).unwrap_or("");
-            let name = act.get("name").and_then(Value::as_str).unwrap_or("");
-            if let Some(child) = self.resolve_child_frame(&self.shared.top, src, name).await
-                && let Ok(child_raw) = self.shared.parse_frame_id(&child)
-            {
-                return child_raw;
+                .map_err(RpcError::into_driver_error)?;
+            if !act.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
+                return Ok(current);
             }
+            let child_raw = if let Some(fid) = act.get("frameId").and_then(Value::as_i64).filter(|&id| id >= 0) {
+                fid
+            } else {
+                let parent_fid = self.shared.frame_id(current);
+                let src = act.get("src").and_then(Value::as_str).unwrap_or("");
+                let name = act.get("name").and_then(Value::as_str).unwrap_or("");
+                let child = self.resolve_child_frame(&parent_fid, src, name).await.ok_or(DriverError::Stale)?;
+                self.shared.parse_frame_id(&child)?
+            };
+            if !visited.insert(child_raw) {
+                return Err(DriverError::Stale);
+            }
+            current = child_raw;
         }
-        0
+        Ok(current)
     }
 
     pub(crate) async fn do_pointer(&self, event: PointerEvent) -> DriverResult<()> {
@@ -44,22 +62,39 @@ impl FfExtTabDriver {
         };
 
         let mut target_frame_id = 0i64;
-        if self.has_child_frames()
-            && let Ok(hit) = self
-                .shared
-                .transport
-                .send(
-                    "frame.rpc",
-                    json!({ "tabId": self.shared.tab_id, "frameId": 0, "action": "iframeHit", "payload": { "x": x, "y": y } }),
-                )
-                .await
-            && hit.get("isIframe").and_then(Value::as_bool).unwrap_or(false)
-        {
-            let src = hit.get("src").and_then(Value::as_str).unwrap_or("");
-            let name = hit.get("name").and_then(Value::as_str).unwrap_or("");
-            if let Some(child) = self.resolve_child_frame(&self.shared.top, src, name).await
-                && let Ok(child_raw) = self.shared.parse_frame_id(&child)
-            {
+        if self.has_child_frames() {
+            let mut visited = HashSet::new();
+            visited.insert(target_frame_id);
+            for _ in 0..MAX_FRAME_DEPTH {
+                let hit = self
+                    .shared
+                    .transport
+                    .send(
+                        "frame.rpc",
+                        json!({
+                            "tabId": self.shared.tab_id,
+                            "frameId": target_frame_id,
+                            "action": "iframeHit",
+                            "payload": { "x": x, "y": y }
+                        }),
+                    )
+                    .await
+                    .map_err(RpcError::into_driver_error)?;
+                if !hit.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
+                    break;
+                }
+                let child_raw = if let Some(fid) = hit.get("frameId").and_then(Value::as_i64).filter(|&id| id >= 0) {
+                    fid
+                } else {
+                    let parent_fid = self.shared.frame_id(target_frame_id);
+                    let src = hit.get("src").and_then(Value::as_str).unwrap_or("");
+                    let name = hit.get("name").and_then(Value::as_str).unwrap_or("");
+                    let child = self.resolve_child_frame(&parent_fid, src, name).await.ok_or(DriverError::Stale)?;
+                    self.shared.parse_frame_id(&child)?
+                };
+                if !visited.insert(child_raw) {
+                    return Err(DriverError::Stale);
+                }
                 x -= hit.get("left").and_then(Value::as_f64).unwrap_or(0.0);
                 y -= hit.get("top").and_then(Value::as_f64).unwrap_or(0.0);
                 target_frame_id = child_raw;
@@ -84,7 +119,7 @@ impl FfExtTabDriver {
 
     pub(crate) async fn do_key(&self, event: KeyEvent) -> DriverResult<()> {
         self.shared.ensure_open()?;
-        let target_frame_id = self.active_input_frame().await;
+        let target_frame_id = self.active_input_frame().await?;
         self.shared
             .transport
             .send(
@@ -109,7 +144,7 @@ impl FfExtTabDriver {
 
     pub(crate) async fn do_insert_text(&self, text: &str) -> DriverResult<()> {
         self.shared.ensure_open()?;
-        let target_frame_id = self.active_input_frame().await;
+        let target_frame_id = self.active_input_frame().await?;
         self.shared
             .transport
             .send(
@@ -197,17 +232,29 @@ impl FfExtTabDriver {
             ImageFormat::Jpeg => "jpeg",
             ImageFormat::Png | ImageFormat::Webp => "png",
         };
+        let mut params = json!({
+            "tabId": self.shared.tab_id,
+            "format": req_fmt,
+            "quality": shot.quality,
+        });
+        if let ScreenshotArea::Clip { rect, .. } = shot.area {
+            params["rect"] = json!({
+                "x": rect.x,
+                "y": rect.y,
+                "width": rect.width,
+                "height": rect.height,
+            });
+        }
+        // `shot.scale` is relative to native device pixels (e.g. `1 / dpr` for CSS pixels), whereas Firefox's
+        // `extensionTypes.ImageDetails.scale` is pixels-per-CSS-pixel (defaulting to `devicePixelRatio`).
+        if (shot.scale - 1.0).abs() > 0.001 && shot.scale > 0.0 {
+            let dpr = self.do_viewport().await.map(|v| v.device_pixel_ratio).unwrap_or(1.0);
+            params["scale"] = json!(shot.scale * dpr);
+        }
         let res = self
             .shared
             .transport
-            .send(
-                "tabs.screenshot",
-                json!({
-                    "tabId": self.shared.tab_id,
-                    "format": req_fmt,
-                    "quality": shot.quality,
-                }),
-            )
+            .send("tabs.screenshot", params)
             .await
             .map_err(RpcError::into_driver_error)?;
         let b64 = res
@@ -222,17 +269,12 @@ impl FfExtTabDriver {
         } else {
             ImageFormat::Png
         };
-        let mut notes = Vec::new();
-        if matches!(shot.area, ScreenshotArea::Clip { beyond_viewport: true, .. }) {
-            notes.push("captured visible viewport only (Firefox WebExtension captureTab cannot capture beyond viewport)");
-        }
-        if shot.format == ImageFormat::Webp {
-            notes.push("returned PNG (Firefox WebExtension supports PNG/JPEG)");
-        }
-        let note = (!notes.is_empty()).then(|| notes.join("; "));
+        let note = (shot.format == ImageFormat::Webp)
+            .then(|| "returned PNG (Firefox WebExtension supports PNG/JPEG)".to_string());
         Ok(Image { bytes, format, note })
     }
 }
+
 fn pointer_payload(event: &PointerEvent, x: f64, y: f64) -> Value {
     match event {
         PointerEvent::Move { modifiers, .. } => {

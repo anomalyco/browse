@@ -4,8 +4,8 @@
 //! it hands the WebSocket transport here to register a `DriverEntry` (`protocol = "firefox-webext"`)
 //! alongside `cdp-extension` links and `webdriver-bidi` drivers.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use browse_core::BrowserDriver;
 use browse_ffext::{FfExtBrowserDriver, FfExtTransport, HelloInfo};
@@ -18,8 +18,6 @@ use crate::rlog;
 
 pub const KEY_PREFIX: &str = "driver:ffext:";
 
-static TRANSPORTS: LazyLock<Mutex<HashMap<String, Weak<FfExtTransport>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
 pub fn driver_key(profile_id: &str) -> String {
     format!("{KEY_PREFIX}{profile_id}")
 }
@@ -28,14 +26,15 @@ pub fn profile_key(key: &str) -> Option<&str> {
     key.strip_prefix(KEY_PREFIX)
 }
 
-fn remember_transport(key: &str, transport: &Arc<FfExtTransport>) {
-    let mut map = TRANSPORTS.lock().unwrap_or_else(|p| p.into_inner());
+fn remember_transport(relay: &Relay, key: &str, transport: &Arc<FfExtTransport>) {
+    let mut map = relay.ffext_transports.lock().unwrap_or_else(|p| p.into_inner());
     map.retain(|_, weak| weak.strong_count() > 0);
     map.insert(key.to_string(), Arc::downgrade(transport));
 }
 
-fn close_transport(key: &str, code: u16, reason: &str) {
-    let transport = TRANSPORTS
+fn close_transport(relay: &Relay, key: &str, code: u16, reason: &str) {
+    let transport = relay
+        .ffext_transports
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(key)
@@ -62,15 +61,15 @@ pub async fn register(
         .unwrap_or("Firefox")
         .to_string();
     let browser_version = str_field(params, "browserVersion")
-        .or_else(|| str_field(params, "version"))
         .map(str::trim)
+        .filter(|v| !v.is_empty())
         .unwrap_or("")
         .to_string();
     let key = driver_key(&profile_id);
 
     let existing = relay.st().drivers.iter().find(|d| d.key == key).cloned();
     if let Some(existing) = existing {
-        close_transport(&key, 4001, "Extension replaced");
+        close_transport(relay, &key, 4001, "Extension replaced");
         relay.disconnect_driver(&existing, false).await;
     }
 
@@ -79,12 +78,15 @@ pub async fn register(
     let driver_trait: Arc<dyn BrowserDriver> = driver;
     let endpoint = Some(format!("ws://127.0.0.1:{}{FIREFOX_EXTENSION_ROUTE}", relay.port));
     let entry = relay.register_driver(driver_trait, key.clone(), name, version, endpoint, local).await?;
-    remember_transport(&key, &transport);
+    remember_transport(relay, &key, &transport);
 
     let paths = relay.paths.clone();
     let id = entry.id.clone();
     let display_name = entry.name.clone();
-    let _ = tokio::task::spawn_blocking(move || pairing::touch_browser_pairing(&paths, &profile_id, &id, &display_name)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        pairing::touch_browser_pairing_for_driver(&paths, &profile_id, &id, &display_name, Some("firefox-webext"))
+    })
+    .await;
 
     transport.send_raw(&json!({
         "type": "event",
@@ -112,7 +114,7 @@ pub async fn revoke(relay: &Arc<Relay>, key_or_profile: &str) -> bool {
     }
     for entry in matches {
         rlog!("extension.revoked", browser = entry.id.clone());
-        close_transport(&entry.key, 4006, "Pairing revoked: run `pair` and enter the code to pair again");
+        close_transport(relay, &entry.key, 4006, "Pairing revoked: run `pair` and enter the code to pair again");
         relay.disconnect_driver(&entry, false).await;
     }
     true
@@ -130,7 +132,7 @@ pub async fn drop_revoked(relay: &Arc<Relay>, pairings: &BTreeMap<String, Browse
         .collect();
     for entry in revoked {
         rlog!("extension.revoked", browser = entry.id.clone());
-        close_transport(&entry.key, 4006, "Pairing revoked: run `pair` and enter the code to pair again");
+        close_transport(relay, &entry.key, 4006, "Pairing revoked: run `pair` and enter the code to pair again");
         relay.disconnect_driver(&entry, false).await;
     }
 }

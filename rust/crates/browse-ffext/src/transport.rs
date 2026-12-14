@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct ExtEvent {
@@ -57,7 +58,16 @@ impl RpcError {
             }
             "refused" => DriverError::Refused(self.message),
             "timeout" => DriverError::Timeout(RPC_TIMEOUT),
-            _ => DriverError::Protocol(self.message),
+            _ => {
+                let lower = self.message.to_lowercase();
+                if lower.contains("invalid tab id") || lower.contains("no tab with id") {
+                    DriverError::Closed(CloseReason::Closed)
+                } else if lower.contains("invalid window id") || lower.contains("no window with id") {
+                    DriverError::Stale
+                } else {
+                    DriverError::Protocol(self.message)
+                }
+            }
         }
     }
 
@@ -81,14 +91,33 @@ pub struct HelloInfo {
     pub version: String,
 }
 
+struct PendingState {
+    closed: bool,
+    map: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
+}
+
+struct PendingGuard<'a> {
+    transport: &'a FfExtTransport,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.transport.pending.lock().unwrap_or_else(|p| p.into_inner()).map.remove(&self.id);
+        }
+    }
+}
+
 pub struct FfExtTransport {
-    outgoing: mpsc::UnboundedSender<Message>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>,
+    outgoing: Mutex<Option<mpsc::UnboundedSender<Message>>>,
+    pending: Mutex<PendingState>,
     events: broadcast::Sender<ExtEvent>,
     next_id: AtomicU64,
     closed: AtomicBool,
     reader: Mutex<Option<tokio::task::AbortHandle>>,
-    writer: Mutex<Option<tokio::task::AbortHandle>>,
+    writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl FfExtTransport {
@@ -102,11 +131,12 @@ impl FfExtTransport {
         let writer = tokio::spawn(async move {
             while let Some(message) = outgoing_rx.recv().await {
                 let closing = matches!(message, Message::Close(_));
-                if sink.send(message).await.is_err() || closing {
+                let sent = tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await;
+                if !matches!(sent, Ok(Ok(()))) || closing {
                     break;
                 }
             }
-            let _ = sink.close().await;
+            let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await;
         });
         Self::from_split(outgoing_tx, stream, writer)
     }
@@ -123,13 +153,13 @@ impl FfExtTransport {
     {
         let (events_tx, _) = broadcast::channel(512);
         let transport = Arc::new(Self {
-            outgoing,
-            pending: Mutex::new(HashMap::new()),
+            outgoing: Mutex::new(Some(outgoing)),
+            pending: Mutex::new(PendingState { closed: false, map: HashMap::new() }),
             events: events_tx,
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             reader: Mutex::new(None),
-            writer: Mutex::new(Some(writer.abort_handle())),
+            writer: Mutex::new(Some(writer)),
         });
 
         let read_transport = transport.clone();
@@ -142,7 +172,7 @@ impl FfExtTransport {
                 };
                 let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
                 if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                    let waiter = read_transport.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                    let waiter = read_transport.pending.lock().unwrap_or_else(|p| p.into_inner()).map.remove(&id);
                     if let Some(tx) = waiter {
                         if let Some(err) = value.get("error") {
                             let rpc_err = RpcError {
@@ -179,39 +209,50 @@ impl FfExtTransport {
         self.closed.load(Ordering::Acquire)
     }
 
+    fn enqueue(&self, message: Message) -> bool {
+        let guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().is_some_and(|tx| tx.send(message).is_ok())
+    }
+
     /// Sends a JSON message directly over the authenticated socket without expecting an RPC response.
     pub fn send_raw(&self, value: &Value) {
         if self.is_closed() {
             return;
         }
-        let _ = self.outgoing.send(Message::Text(value.to_string().into()));
+        let _ = self.enqueue(Message::Text(value.to_string().into()));
     }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        if self.is_closed() {
-            return Err(disconnected_error());
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
+        {
+            let mut st = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed {
+                return Err(disconnected_error());
+            }
+            st.map.insert(id, tx);
+        }
+        let mut guard = PendingGuard { transport: self, id, armed: true };
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        if self.outgoing.send(Message::Text(payload.into())).is_err() {
-            self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        if !self.enqueue(Message::Text(payload.into())) {
             return Err(disconnected_error());
         }
         match tokio::time::timeout(RPC_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(disconnected_error()),
-            Err(_) => {
-                self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                Err(RpcError {
-                    code: "timeout".into(),
-                    message: format!("Firefox extension RPC '{method}' timed out"),
-                    name: None,
-                    stack: None,
-                    is_syntax: false,
-                })
+            Ok(Ok(result)) => {
+                guard.armed = false;
+                result
             }
+            Ok(Err(_)) => {
+                guard.armed = false;
+                Err(disconnected_error())
+            }
+            Err(_) => Err(RpcError {
+                code: "timeout".into(),
+                message: format!("Firefox extension RPC '{method}' timed out"),
+                name: None,
+                stack: None,
+                is_syntax: false,
+            }),
         }
     }
 
@@ -221,17 +262,19 @@ impl FfExtTransport {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        let _ = self.outgoing.send(Message::Text(payload.into()));
+        let _ = self.enqueue(Message::Text(payload.into()));
     }
 
     /// Sends a WebSocket Close frame with the given code and reason, fails pending RPCs, and stops reading.
-    /// Leaves the writer task alive long enough to flush the Close frame to the peer.
+    /// Drops the outgoing channel right after queueing Close so the writer task flushes it and terminates cleanly.
     pub fn close(&self, code: u16, reason: &str) {
-        let frame = Message::Close(Some(CloseFrame {
-            code: CloseCode::from(code),
-            reason: reason.to_string().into(),
-        }));
-        let _ = self.outgoing.send(frame);
+        if let Some(tx) = self.outgoing.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let frame = Message::Close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.to_string().into(),
+            }));
+            let _ = tx.send(frame);
+        }
         self.mark_closed();
         if let Some(reader) = self.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {
             reader.abort();
@@ -239,10 +282,15 @@ impl FfExtTransport {
     }
 
     fn mark_closed(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        let pending = {
+            let mut st = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed {
+                return;
+            }
+            st.closed = true;
+            self.closed.store(true, Ordering::Release);
+            std::mem::take(&mut st.map)
+        };
         for (_, tx) in pending {
             let _ = tx.send(Err(disconnected_error()));
         }
@@ -252,16 +300,27 @@ impl FfExtTransport {
     pub fn shutdown(&self) {
         self.close(1000, "");
     }
+
+    /// Closes the transport and waits briefly for the writer task to flush the Close frame.
+    pub async fn shutdown_and_wait(&self) {
+        self.close(1000, "");
+        let writer = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mut handle) = writer
+            && tokio::time::timeout(WRITE_TIMEOUT, &mut handle).await.is_err()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl Drop for FfExtTransport {
     fn drop(&mut self) {
+        // Drop outgoing first so the writer drains any already-queued Close frame and exits under WRITE_TIMEOUT
+        // without aborting a Close 4001/4006 mid-flush.
+        let _ = self.outgoing.lock().unwrap_or_else(|p| p.into_inner()).take();
         self.mark_closed();
         if let Some(reader) = self.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {
             reader.abort();
-        }
-        if let Some(writer) = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            writer.abort();
         }
     }
 }

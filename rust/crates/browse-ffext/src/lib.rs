@@ -191,6 +191,6 @@ impl BrowserDriver for FfExtBrowserDriver {
     }
 
     async fn shutdown(&self) {
-        self.transport.shutdown();
+        self.transport.shutdown_and_wait().await;
     }
 }

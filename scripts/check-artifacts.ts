@@ -19,6 +19,8 @@ import { manifestVersionFields } from "./version.ts"
 const root = path.resolve(import.meta.dir, "..")
 export const PACKAGE_NAME = "@opencode/browse"
 export const FIREFOX_EXTENSION_ID = "browse@opencode.ai"
+export const FIREFOX_MIN_VERSION = 140
+export const FIREFOX_DATA_COLLECTION_REQUIRED = ["browsingActivity", "websiteContent"] as const
 const DEFAULT_RELAY_PORT = "19988"
 
 /** Strings that only development or test builds contain. */
@@ -193,10 +195,15 @@ export async function checkFirefoxZip(zip: string, version: string, allowlist?: 
     const bss = manifest.browser_specific_settings as { gecko?: { id?: unknown; strict_min_version?: unknown; data_collection_permissions?: { required?: unknown } } } | undefined
     if (bss?.gecko?.id !== FIREFOX_EXTENSION_ID)
       problems.push(`${label}: browser_specific_settings.gecko.id is ${String(bss?.gecko?.id)}, expected ${FIREFOX_EXTENSION_ID}`)
-    if (typeof bss?.gecko?.strict_min_version !== "string" || !bss.gecko.strict_min_version)
-      problems.push(`${label}: missing browser_specific_settings.gecko.strict_min_version`)
-    if (JSON.stringify(bss?.gecko?.data_collection_permissions?.required) !== JSON.stringify(["none"]))
-      problems.push(`${label}: browser_specific_settings.gecko.data_collection_permissions.required must be ["none"]`)
+    const minVer = typeof bss?.gecko?.strict_min_version === "string" ? Number.parseFloat(bss.gecko.strict_min_version) : Number.NaN
+    if (!Number.isFinite(minVer) || minVer < FIREFOX_MIN_VERSION)
+      problems.push(`${label}: browser_specific_settings.gecko.strict_min_version must be >= ${FIREFOX_MIN_VERSION}.0 (got ${String(bss?.gecko?.strict_min_version)})`)
+    const requiredData = Array.isArray(bss?.gecko?.data_collection_permissions?.required)
+      ? [...bss.gecko.data_collection_permissions.required].sort()
+      : null
+    const expectedData = [...FIREFOX_DATA_COLLECTION_REQUIRED].sort()
+    if (JSON.stringify(requiredData) !== JSON.stringify(expectedData))
+      problems.push(`${label}: browser_specific_settings.gecko.data_collection_permissions.required must be ${JSON.stringify(expectedData)}`)
     for (const name of names) if (!STORE_FILE_TYPES.test(name)) problems.push(`${label}: unexpected file type ${name}`)
     for (const required of FIREFOX_REQUIRED_FILES) if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
     problems.push(...versionProblems(manifest, version, label), ...capabilityProblems(manifest, allowed, label))

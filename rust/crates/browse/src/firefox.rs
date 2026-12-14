@@ -75,8 +75,11 @@ pub fn parse(args: &[String]) -> anyhow::Result<Options> {
     if options.relaunch && options.dedicated {
         bail!("--relaunch restarts your own profile; it can't be combined with --dedicated or --headless");
     }
-    if options.webext && (options.url.is_some() || options.dedicated || options.headless || options.relaunch || options.profile.is_some()) {
-        bail!("--webext pairs the Firefox WebExtension directly; omit --url, --dedicated, --headless, --relaunch and --profile");
+    if options.ext_dir.is_some() && !options.webext {
+        bail!("--ext-dir can only be used with --webext");
+    }
+    if options.webext && (options.app.is_some() || options.url.is_some() || options.dedicated || options.headless || options.relaunch || options.profile.is_some()) {
+        bail!("--webext pairs the Firefox WebExtension directly; omit --app, --url, --dedicated, --headless, --relaunch and --profile");
     }
     Ok(options)
 }

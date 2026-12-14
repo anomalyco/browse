@@ -1,8 +1,7 @@
 //! `TabDriver` state, lifecycle, frame tracking, navigation, and trait dispatch for `FfExtTabDriver`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +18,15 @@ use tokio::sync::{broadcast, watch};
 use crate::quiet::NetActivity;
 use crate::transport::{ExtEvent, FfExtTransport, RpcError};
 
+#[derive(Default)]
+pub(crate) struct NetCaptureState {
+    pub(crate) refs: usize,
+    pub(crate) enabled: bool,
+}
+
 pub(crate) struct TabState {
     pub(crate) frames: HashMap<FrameId, Frame>,
+    pub(crate) frame_epoch: u64,
     pub(crate) net: NetActivity,
     pub(crate) closed: Option<CloseReason>,
     pub(crate) pending_nav: Option<NavigationId>,
@@ -33,8 +39,30 @@ pub(crate) struct SharedTab {
     pub(crate) state: Mutex<TabState>,
     pub(crate) events: broadcast::Sender<PageEvent>,
     pub(crate) net_wake: watch::Sender<u64>,
-    pub(crate) doc_wake: watch::Sender<u64>,
-    pub(crate) net_capture_refs: AtomicUsize,
+    pub(crate) net_capture: tokio::sync::Mutex<NetCaptureState>,
+}
+
+/// Removes all descendants of `parent` from `frames` and returns the direct children that were detached.
+fn remove_descendants(frames: &mut HashMap<FrameId, Frame>, parent: &FrameId) -> Vec<FrameId> {
+    let direct: Vec<FrameId> = frames
+        .values()
+        .filter(|f| f.parent.as_ref() == Some(parent))
+        .map(|f| f.id.clone())
+        .collect();
+    if direct.is_empty() {
+        return direct;
+    }
+    let mut queue: VecDeque<FrameId> = direct.iter().cloned().collect();
+    while let Some(cur) = queue.pop_front() {
+        frames.remove(&cur);
+        let kids: Vec<FrameId> = frames
+            .values()
+            .filter(|f| f.parent.as_ref() == Some(&cur))
+            .map(|f| f.id.clone())
+            .collect();
+        queue.extend(kids);
+    }
+    direct
 }
 
 impl SharedTab {
@@ -56,6 +84,9 @@ impl SharedTab {
         if let Some(reason) = self.state.lock().unwrap_or_else(|p| p.into_inner()).closed.clone() {
             return Err(DriverError::Closed(reason));
         }
+        if self.transport.is_closed() {
+            return Err(DriverError::Closed(CloseReason::BrowserDisconnected));
+        }
         Ok(())
     }
 
@@ -64,10 +95,10 @@ impl SharedTab {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.closed.is_none() {
                 st.closed = Some(CloseReason::BrowserDisconnected);
+                st.frame_epoch = st.frame_epoch.wrapping_add(1);
                 drop(st);
                 let _ = self.events.send(PageEvent::Closed(CloseReason::BrowserDisconnected));
                 self.net_wake.send_modify(|n| *n += 1);
-                self.doc_wake.send_modify(|n| *n += 1);
             }
             return;
         }
@@ -79,10 +110,10 @@ impl SharedTab {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if st.closed.is_none() {
                     st.closed = Some(CloseReason::Closed);
+                    st.frame_epoch = st.frame_epoch.wrapping_add(1);
                     drop(st);
                     let _ = self.events.send(PageEvent::Closed(CloseReason::Closed));
                     self.net_wake.send_modify(|n| *n += 1);
-                    self.doc_wake.send_modify(|n| *n += 1);
                 }
             }
             "nav.started" => {
@@ -95,6 +126,7 @@ impl SharedTab {
                 let navigation;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.frame_epoch = st.frame_epoch.wrapping_add(1);
                     if !st.frames.contains_key(&fid) {
                         let frame = Frame {
                             id: fid.clone(),
@@ -121,9 +153,12 @@ impl SharedTab {
                 let parent = (raw_parent >= 0).then(|| self.frame_id(raw_parent));
                 let doc = DocumentId::next();
                 let mut attached = None;
+                let detached;
                 let navigation;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.frame_epoch = st.frame_epoch.wrapping_add(1);
+                    detached = remove_descendants(&mut st.frames, &fid);
                     if let Some(existing) = st.frames.get_mut(&fid) {
                         existing.url = url.clone();
                         existing.document = doc;
@@ -145,6 +180,9 @@ impl SharedTab {
                         navigation = None;
                     }
                 }
+                for child in detached {
+                    let _ = self.events.send(PageEvent::FrameDetached(child));
+                }
                 if let Some(frame) = attached {
                     let _ = self.events.send(PageEvent::FrameAttached(frame));
                 }
@@ -155,7 +193,6 @@ impl SharedTab {
                     url,
                     name: String::new(),
                 });
-                self.doc_wake.send_modify(|n| *n += 1);
                 if raw_fid == 0 {
                     self.net_wake.send_modify(|n| *n += 1);
                 }
@@ -203,6 +240,22 @@ impl SharedTab {
     }
 }
 
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn take(&mut self) -> tokio::task::AbortHandle {
+        self.0.take().expect("abort handle already taken")
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub struct FfExtTabDriver {
     pub(crate) shared: Arc<SharedTab>,
     pump: tokio::task::AbortHandle,
@@ -210,34 +263,37 @@ pub struct FfExtTabDriver {
 
 impl FfExtTabDriver {
     pub async fn attach(transport: Arc<FfExtTransport>, tab_id: i64) -> DriverResult<Arc<Self>> {
-        let info = transport
-            .send("tabs.attach", json!({ "tabId": tab_id }))
-            .await
-            .map_err(RpcError::into_driver_error)?;
-        let top_url = info.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string();
+        if transport.is_closed() {
+            return Err(DriverError::Closed(CloseReason::BrowserDisconnected));
+        }
 
+        // Subscribe BEFORE `tabs.attach` so a tab closing or navigating while attach is in flight is never missed.
+        let mut raw = transport.events();
         let top = FrameId::from(format!("{tab_id}:0"));
         let mut frames = HashMap::new();
         frames.insert(
             top.clone(),
-            Frame { id: top.clone(), parent: None, url: top_url, name: String::new(), document: DocumentId::next() },
+            Frame { id: top.clone(), parent: None, url: "about:blank".into(), name: String::new(), document: DocumentId::next() },
         );
 
         let (events, _) = broadcast::channel(256);
         let (net_wake, _) = watch::channel(0u64);
-        let (doc_wake, _) = watch::channel(0u64);
         let shared = Arc::new(SharedTab {
             tab_id,
-            top,
+            top: top.clone(),
             transport: transport.clone(),
-            state: Mutex::new(TabState { frames, net: NetActivity::default(), closed: None, pending_nav: None }),
+            state: Mutex::new(TabState {
+                frames,
+                frame_epoch: 0,
+                net: NetActivity::default(),
+                closed: None,
+                pending_nav: None,
+            }),
             events,
             net_wake,
-            doc_wake,
-            net_capture_refs: AtomicUsize::new(0),
+            net_capture: tokio::sync::Mutex::new(NetCaptureState::default()),
         });
 
-        let mut raw = transport.events();
         let pump_shared = shared.clone();
         let pump = tokio::spawn(async move {
             loop {
@@ -248,52 +304,112 @@ impl FfExtTabDriver {
                 }
             }
         });
+        let mut pump_guard = AbortOnDrop(Some(pump.abort_handle()));
 
-        let driver = Arc::new(Self { shared, pump: pump.abort_handle() });
-        let _ = driver.refresh_frames().await;
+        let info = transport
+            .send("tabs.attach", json!({ "tabId": tab_id }))
+            .await
+            .map_err(RpcError::into_driver_error)?;
+        let top_url = info.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string();
+        {
+            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(reason) = st.closed.clone() {
+                return Err(DriverError::Closed(reason));
+            }
+            if st.frame_epoch == 0
+                && let Some(top_frame) = st.frames.get_mut(&top)
+            {
+                top_frame.url = top_url;
+            }
+        }
+
+        let driver = Arc::new(Self { shared, pump: pump_guard.take() });
+        driver.refresh_frames().await?;
+        driver.shared.ensure_open()?;
         Ok(driver)
     }
 
     pub(crate) async fn refresh_frames(&self) -> DriverResult<Vec<Frame>> {
         self.shared.ensure_open()?;
-        let raw = self
-            .shared
-            .transport
-            .send("tabs.frames", json!({ "tabId": self.shared.tab_id }))
-            .await
-            .map_err(RpcError::into_driver_error)?;
-        let list = raw.as_array().cloned().unwrap_or_default();
-        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        let mut next_map: HashMap<FrameId, Frame> = HashMap::new();
-        for item in &list {
-            let raw_fid = item.get("frameId").and_then(Value::as_i64).unwrap_or(0);
-            let raw_parent = item.get("parentFrameId").and_then(Value::as_i64).unwrap_or(-1);
-            let url = item.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-            let fid = self.shared.frame_id(raw_fid);
-            let parent = (raw_parent >= 0).then(|| self.shared.frame_id(raw_parent));
-            let doc = st.frames.get(&fid).map(|f| f.document).unwrap_or_else(DocumentId::next);
-            let name = st.frames.get(&fid).map(|f| f.name.clone()).unwrap_or_default();
-            next_map.insert(fid.clone(), Frame { id: fid, parent, url, name, document: doc });
-        }
-        if !next_map.contains_key(&self.shared.top) {
-            if let Some(existing) = st.frames.get(&self.shared.top) {
-                next_map.insert(self.shared.top.clone(), existing.clone());
-            } else {
-                next_map.insert(
-                    self.shared.top.clone(),
-                    Frame {
-                        id: self.shared.top.clone(),
-                        parent: None,
-                        url: "about:blank".into(),
-                        name: String::new(),
-                        document: DocumentId::next(),
-                    },
-                );
+        for attempt in 0..2 {
+            let before_epoch = {
+                let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(reason) = st.closed.clone() {
+                    return Err(DriverError::Closed(reason));
+                }
+                st.frame_epoch
+            };
+            let raw = self
+                .shared
+                .transport
+                .send("tabs.frames", json!({ "tabId": self.shared.tab_id }))
+                .await
+                .map_err(RpcError::into_driver_error)?;
+            let list = raw.as_array().cloned().unwrap_or_default();
+
+            let (ordered, detached, stale_snapshot) = {
+                let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(reason) = st.closed.clone() {
+                    return Err(DriverError::Closed(reason));
+                }
+                if st.frame_epoch != before_epoch {
+                    let current = order_frames(&st.frames, self.shared.top.clone(), |f| f.parent.as_ref(), Clone::clone);
+                    (current, Vec::new(), true)
+                } else {
+                    let mut next_map: HashMap<FrameId, Frame> = HashMap::new();
+                    for item in &list {
+                        let raw_fid = item.get("frameId").and_then(Value::as_i64).unwrap_or(0);
+                        let raw_parent = item.get("parentFrameId").and_then(Value::as_i64).unwrap_or(-1);
+                        let url = item.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+                        let reported_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let fid = self.shared.frame_id(raw_fid);
+                        let parent = (raw_parent >= 0).then(|| self.shared.frame_id(raw_parent));
+                        let doc = st.frames.get(&fid).map(|f| f.document).unwrap_or_else(DocumentId::next);
+                        let name = if !reported_name.is_empty() {
+                            reported_name.to_string()
+                        } else {
+                            st.frames.get(&fid).map(|f| f.name.clone()).unwrap_or_default()
+                        };
+                        next_map.insert(fid.clone(), Frame { id: fid, parent, url, name, document: doc });
+                    }
+                    if !next_map.contains_key(&self.shared.top) {
+                        if let Some(existing) = st.frames.get(&self.shared.top) {
+                            next_map.insert(self.shared.top.clone(), existing.clone());
+                        } else {
+                            next_map.insert(
+                                self.shared.top.clone(),
+                                Frame {
+                                    id: self.shared.top.clone(),
+                                    parent: None,
+                                    url: "about:blank".into(),
+                                    name: String::new(),
+                                    document: DocumentId::next(),
+                                },
+                            );
+                        }
+                    }
+                    let detached: Vec<FrameId> = st
+                        .frames
+                        .keys()
+                        .filter(|fid| *fid != &self.shared.top && !next_map.contains_key(*fid))
+                        .cloned()
+                        .collect();
+                    st.frames = next_map;
+                    let ordered = order_frames(&st.frames, self.shared.top.clone(), |f| f.parent.as_ref(), Clone::clone);
+                    (ordered, detached, false)
+                }
+            };
+
+            if stale_snapshot && attempt == 0 {
+                continue;
             }
+            for fid in detached {
+                let _ = self.shared.events.send(PageEvent::FrameDetached(fid));
+            }
+            return Ok(ordered);
         }
-        st.frames = next_map;
-        let ordered = order_frames(&st.frames, self.shared.top.clone(), |f| f.parent.as_ref(), Clone::clone);
-        Ok(ordered)
+        let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(order_frames(&st.frames, self.shared.top.clone(), |f| f.parent.as_ref(), Clone::clone))
     }
 
     pub(crate) fn decode_eval(&self, frame: &FrameId, world: World, doc: DocumentId, value: Value) -> Evaluated {
@@ -314,11 +430,17 @@ impl FfExtTabDriver {
     pub(crate) async fn resolve_child_frame(&self, parent: &FrameId, src: &str, name: &str) -> Option<FrameId> {
         let frames = self.refresh_frames().await.ok()?;
         let children: Vec<&Frame> = frames.iter().filter(|f| f.parent.as_ref() == Some(parent)).collect();
-        if let Some(found) = children.iter().find(|f| !src.is_empty() && f.url == src) {
-            return Some(found.id.clone());
+        if !name.is_empty() {
+            let by_name: Vec<&Frame> = children.iter().copied().filter(|f| f.name == name).collect();
+            if by_name.len() == 1 {
+                return Some(by_name[0].id.clone());
+            }
         }
-        if let Some(found) = children.iter().find(|f| !name.is_empty() && f.name == name) {
-            return Some(found.id.clone());
+        if !src.is_empty() {
+            let by_src: Vec<&Frame> = children.iter().copied().filter(|f| f.url == src).collect();
+            if by_src.len() == 1 {
+                return Some(by_src[0].id.clone());
+            }
         }
         if children.len() == 1 {
             return Some(children[0].id.clone());

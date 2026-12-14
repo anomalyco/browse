@@ -936,6 +936,8 @@ pub struct Relay {
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
     pub(crate) firefox_busy: Mutex<Vec<String>>,
+    /// Active Firefox WebExtension transports owned by this relay instance (keyed by `driver:ffext:<profile>`).
+    pub(crate) ffext_transports: Mutex<HashMap<String, Weak<browse_ffext::FfExtTransport>>>,
 }
 
 pub struct RelayConfig {
@@ -1039,6 +1041,7 @@ impl Relay {
             profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
+            ffext_transports: Mutex::new(HashMap::new()),
         }))
     }
 

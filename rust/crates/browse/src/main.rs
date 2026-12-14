@@ -96,6 +96,7 @@ SETUP
     --headless                A dedicated profile with no window (browse disconnect quits it)
     --url <ws://...>          Connect a WebDriver BiDi endpoint that's already listening
     --webext                  Pair Firefox via the WebExtension add-on (no --remote-debugging-port)
+    --ext-dir <dir>           Write relay-pairing.json into an unpacked Firefox WebExtension directory (with --webext)
   disconnect [browser]        Let a directly connected browser go; browse stops reconnecting it
   pair [--wait-seconds <s>]   Print a one-time pairing code and wait for the browser that redeems it
     --list                    Show paired browsers

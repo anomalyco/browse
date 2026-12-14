@@ -271,7 +271,8 @@ impl Handshake {
         };
         let receipt = pairing::consume_pairing_code(&paths, &code_key);
         let challenge = self.challenge.as_mut().expect("still pending");
-        let token = pairing::issue_browser_token(&paths, &challenge.key, None, receipt).map_err(|e| Closing(1011, format!("Could not store the token: {e}")))?;
+        let driver = (self.route == Route::FirefoxWebExt).then_some("firefox-webext");
+        let token = pairing::issue_browser_token_for_driver(&paths, &challenge.key, None, receipt, driver).map_err(|e| Closing(1011, format!("Could not store the token: {e}")))?;
         rlog!("extension.paired", profile = str_field(&challenge.hello["params"], "profileName"));
         let wrapped = pairing::wrap_token(&session, &token);
         let proof = pairing::session_proof(&session, "relay");
@@ -352,11 +353,12 @@ where
     let writer = tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
             let closing = matches!(message, Message::Close(_));
-            if sink.send(message).await.is_err() || closing {
+            let sent = tokio::time::timeout(Duration::from_secs(2), sink.send(message)).await;
+            if !matches!(sent, Ok(Ok(()))) || closing {
                 break;
             }
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
     });
     let mut lookup = Some(tokio::spawn(computer_name(peer)));
     let mut handshake = Handshake { relay: relay.clone(), peer, origin, route, challenge: None, out: out.clone() };

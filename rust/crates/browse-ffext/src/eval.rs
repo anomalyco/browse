@@ -77,7 +77,12 @@ impl FfExtTabDriver {
                     )
                     .await;
                 match res {
-                    Ok(value) => Ok(Ok(self.decode_eval(&realm.frame, World::Main, doc, value))),
+                    Ok(value) => {
+                        if self.shared.current_doc(&realm.frame) != Some(doc) {
+                            return Err(DriverError::Stale);
+                        }
+                        Ok(Ok(self.decode_eval(&realm.frame, World::Main, doc, value)))
+                    }
                     Err(e) if e.code == "js_error" => Ok(Err(e.into_js_error())),
                     Err(e) => Err(e.into_driver_error()),
                 }
@@ -175,7 +180,12 @@ impl FfExtTabDriver {
                     )
                     .await;
                 match res {
-                    Ok(value) => Ok(Ok(self.decode_eval(&frame, World::Main, expected_doc, value))),
+                    Ok(value) => {
+                        if self.shared.current_doc(&frame) != Some(expected_doc) {
+                            return Err(DriverError::Stale);
+                        }
+                        Ok(Ok(self.decode_eval(&frame, World::Main, expected_doc, value)))
+                    }
                     Err(e) if e.code == "js_error" => Ok(Err(e.into_js_error())),
                     Err(e) => Err(e.into_driver_error()),
                 }
@@ -187,6 +197,7 @@ impl FfExtTabDriver {
         let mut by_frame: HashMap<i64, Vec<String>> = HashMap::new();
         for r in refs {
             if r.world == World::Isolated
+                && self.shared.current_doc(&r.frame) == Some(r.document)
                 && let Ok(fid) = self.shared.parse_frame_id(&r.frame)
             {
                 by_frame.entry(fid).or_default().push(r.token().to_string());
@@ -214,6 +225,7 @@ impl FfExtTabDriver {
 
     pub(crate) async fn do_frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef> {
         self.shared.ensure_open()?;
+        let target_raw = self.shared.parse_frame_id(frame)?;
         let (parent, url, name) = {
             let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
             let info = st.frames.get(frame).ok_or(DriverError::Stale)?;
@@ -231,11 +243,14 @@ impl FfExtTabDriver {
                     "tabId": self.shared.tab_id,
                     "frameId": parent_raw,
                     "action": "findFrameElement",
-                    "payload": { "url": url, "name": name },
+                    "payload": { "frameId": target_raw, "url": url, "name": name },
                 }),
             )
             .await
             .map_err(RpcError::into_driver_error)?;
+        if self.shared.current_doc(&parent) != Some(parent_doc) {
+            return Err(DriverError::Stale);
+        }
         match self.decode_eval(&parent, World::Isolated, parent_doc, res) {
             Evaluated::Node(r) | Evaluated::Object(r) => Ok(r),
             Evaluated::Json(_) => Err(DriverError::Stale),
@@ -244,6 +259,9 @@ impl FfExtTabDriver {
 
     pub(crate) async fn do_content_frame(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
         self.shared.ensure_open()?;
+        if self.shared.current_doc(&node.frame) != Some(node.document) {
+            return Err(DriverError::Stale);
+        }
         let raw_fid = self.shared.parse_frame_id(&node.frame)?;
         let info = self
             .shared
@@ -259,8 +277,20 @@ impl FfExtTabDriver {
             )
             .await
             .map_err(RpcError::into_driver_error)?;
+        if self.shared.current_doc(&node.frame) != Some(node.document) {
+            return Err(DriverError::Stale);
+        }
         if !info.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
             return Ok(None);
+        }
+        if let Some(child_raw) = info.get("frameId").and_then(Value::as_i64).filter(|&id| id >= 0) {
+            let child_fid = self.shared.frame_id(child_raw);
+            let known = self.shared.state.lock().unwrap_or_else(|p| p.into_inner()).frames.contains_key(&child_fid);
+            if known {
+                return Ok(Some(child_fid));
+            }
+            let frames = self.refresh_frames().await?;
+            return Ok(frames.iter().any(|f| f.id == child_fid).then_some(child_fid));
         }
         let src = info.get("src").and_then(Value::as_str).unwrap_or("");
         let name = info.get("name").and_then(Value::as_str).unwrap_or("");

@@ -88,6 +88,13 @@
     }
   }
 
+  function clearConnectionState() {
+    if (globalThis.BfxNetwork && typeof globalThis.BfxNetwork.clearAll === "function") {
+      globalThis.BfxNetwork.clearAll();
+    }
+    updateBadge();
+  }
+
   function setStatus(next, error = null) {
     state.status = next;
     state.lastError = error;
@@ -214,6 +221,7 @@
     const prev = socket;
     socket = null;
     trustedSocket = null;
+    clearConnectionState();
     if (prev) {
       try { prev.close(1000, "Reconnecting"); } catch {}
     }
@@ -252,7 +260,6 @@
 
     ws.onopen = async () => {
       if (socket !== ws) return;
-      reconnectDelay = BACKOFF_MIN_MS;
       if (!cred) {
         sendJson(ws, { method: "protocol", params: { protocolVersion: C.PROTOCOL_VERSION, unpaired: true } });
         setStatus("unpaired", null);
@@ -382,6 +389,7 @@
 
       // Post-auth messages
       if (msg.type === "event" && msg.event === "relay.ready" && msg.params) {
+        reconnectDelay = BACKOFF_MIN_MS;
         state.browserId = typeof msg.params.browserId === "string" ? msg.params.browserId : null;
         state.browserName = typeof msg.params.browserName === "string" ? msg.params.browserName : null;
         setStatus("connected", null);
@@ -389,10 +397,12 @@
         return;
       }
       if (typeof msg.id !== "number" || !rpcHandler) return;
+      const isCurrent = () => socket === ws && trustedSocket === ws && attempt === generation;
       try {
-        const result = await rpcHandler(msg.method, msg.params || {});
-        sendJson(ws, { id: msg.id, result });
+        const result = await rpcHandler(msg.method, msg.params || {}, isCurrent);
+        if (isCurrent()) sendJson(ws, { id: msg.id, result });
       } catch (err) {
+        if (!isCurrent()) return;
         const code = err && typeof err === "object" && err.code ? String(err.code) : "protocol";
         const message = err && typeof err === "object" && err.message ? String(err.message) : String(err);
         sendJson(ws, {
@@ -414,9 +424,11 @@
       if (trustedSocket === ws) trustedSocket = null;
       if (socket !== ws) return;
       socket = null;
+      clearConnectionState();
       const code = ev && typeof ev.code === "number" ? ev.code : 1006;
       const reason = ev && typeof ev.reason === "string" && ev.reason ? ev.reason : null;
 
+      let shouldReconnect = false;
       if (code === 4006) {
         if (cred && cred.kind === "code" && !wasTrusted) {
           await spendCode(cred.code).catch(() => {});
@@ -429,9 +441,10 @@
         setStatus("unpaired", null);
       } else {
         setStatus("offline", reason);
+        shouldReconnect = true;
       }
       settleWaiters(attempt);
-      scheduleReconnect();
+      if (shouldReconnect) scheduleReconnect();
     };
 
     ws.onerror = () => {

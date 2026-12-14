@@ -6,8 +6,23 @@
   globalThis[GUARD] = true;
 
   const input = globalThis.__browseFfextInput;
+  const docToken =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : "d" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  const tokenPrefix = docToken + ":";
   const handles = new Map();
   let nextHandleId = 1;
+
+  function safeGetFrameId(el) {
+    if (!el || !browser.runtime || typeof browser.runtime.getFrameId !== "function") return null;
+    try {
+      const id = browser.runtime.getFrameId(el);
+      return typeof id === "number" && id >= 0 ? id : null;
+    } catch {
+      return null;
+    }
+  }
 
   function toJsonSafe(value) {
     if (value === undefined || value === null) return null;
@@ -35,7 +50,7 @@
     if (value === null || value === undefined) return { kind: "json", value: null };
     const t = typeof value;
     if (t !== "object" && t !== "function") return { kind: "json", value: toJsonSafe(value) };
-    const token = "h" + nextHandleId++;
+    const token = tokenPrefix + "h" + nextHandleId++;
     handles.set(token, value);
     return { kind: isDomNode(value) ? "node" : "object", token };
   }
@@ -88,12 +103,18 @@
     const el = document.elementFromPoint(x, y);
     if (el && (el.tagName === "IFRAME" || el.tagName === "FRAME")) {
       const r = el.getBoundingClientRect();
+      const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+      const borderLeft = cs ? (parseFloat(cs.borderLeftWidth) || 0) : (el.clientLeft || 0);
+      const borderTop = cs ? (parseFloat(cs.borderTopWidth) || 0) : (el.clientTop || 0);
+      const padLeft = cs ? (parseFloat(cs.paddingLeft) || 0) : 0;
+      const padTop = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
       return {
         isIframe: true,
+        frameId: safeGetFrameId(el),
         src: el.src || el.getAttribute("src") || "",
         name: el.name || el.getAttribute("name") || "",
-        left: r.left,
-        top: r.top,
+        left: r.left + borderLeft + padLeft,
+        top: r.top + borderTop + padTop,
       };
     }
     return { isIframe: false };
@@ -104,6 +125,7 @@
     if (el && (el.tagName === "IFRAME" || el.tagName === "FRAME")) {
       return {
         isIframe: true,
+        frameId: safeGetFrameId(el),
         src: el.src || el.getAttribute("src") || "",
         name: el.name || el.getAttribute("name") || "",
       };
@@ -111,12 +133,29 @@
     return { isIframe: false };
   }
 
-  function handleFindFrameElement(frameUrl, frameName) {
-    const frames = document.querySelectorAll("iframe, frame");
+  function handleFindFrameElement(targetFrameId, frameUrl, frameName) {
+    const frames = Array.from(document.querySelectorAll("iframe, frame"));
     let matched = null;
-    for (const f of frames) {
-      if (frameName && f.name === frameName) { matched = f; break; }
-      if (frameUrl && (f.src === frameUrl || f.getAttribute("src") === frameUrl)) { matched = f; break; }
+    if (typeof targetFrameId === "number" && targetFrameId >= 0) {
+      for (const f of frames) {
+        if (safeGetFrameId(f) === targetFrameId) {
+          matched = f;
+          break;
+        }
+      }
+      if (!matched && typeof browser.runtime.getFrameId === "function") {
+        const err = new Error("iframe element not found for frameId " + targetFrameId);
+        err.__bfxStale = true;
+        throw err;
+      }
+    }
+    if (!matched && frameName) {
+      const byName = frames.filter((f) => (f.name || f.getAttribute("name") || "") === frameName);
+      if (byName.length === 1) matched = byName[0];
+    }
+    if (!matched && frameUrl) {
+      const byUrl = frames.filter((f) => f.src === frameUrl || f.getAttribute("src") === frameUrl);
+      if (byUrl.length === 1) matched = byUrl[0];
     }
     if (!matched && frames.length === 1) matched = frames[0];
     if (!matched) {
@@ -137,6 +176,7 @@
     if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME")) return { isIframe: false };
     return {
       isIframe: true,
+      frameId: safeGetFrameId(el),
       src: el.src || el.getAttribute("src") || "",
       name: el.name || el.getAttribute("name") || "",
     };
@@ -145,7 +185,7 @@
   async function dispatch(action, payload) {
     switch (action) {
       case "ping":
-        return { ok: true, href: location.href, name: window.name || "" };
+        return { ok: true, href: location.href, name: window.name || "", docToken };
       case "installHelpers": {
         if (typeof globalThis.__browseFfextCreateHelpers !== "function") {
           throw new Error("bundled helpers-bundle.js is not loaded in this frame");
@@ -175,7 +215,11 @@
         return encodeResult(val, Boolean(payload.returnsRef));
       }
       case "release": {
-        for (const t of payload.tokens || []) handles.delete(t);
+        for (const t of payload.tokens || []) {
+          if (typeof t === "string" && t.startsWith(tokenPrefix)) {
+            handles.delete(t);
+          }
+        }
         return { ok: true };
       }
       case "viewport":
@@ -196,7 +240,7 @@
       case "activeIframe":
         return handleActiveIframe();
       case "findFrameElement":
-        return handleFindFrameElement(payload.url, payload.name);
+        return handleFindFrameElement(payload.frameId, payload.url, payload.name);
       case "iframeInfo":
         return handleIframeInfo(payload.token);
       case "historyGo": {

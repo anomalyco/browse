@@ -180,6 +180,8 @@ pub struct BrowserPairing {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
 }
 
 fn valid_token(token: &str) -> bool {
@@ -208,16 +210,42 @@ pub fn new_browser_token() -> String {
 
 /// A token for the browser with this profile key (the given one, or a new one), replacing any it had.
 pub fn issue_browser_token(paths: &Paths, key: &str, token: Option<String>, receipt: Option<String>) -> std::io::Result<String> {
+    issue_browser_token_for_driver(paths, key, token, receipt, None)
+}
+
+/// Like `issue_browser_token`, recording which driver protocol paired this profile (e.g. `"firefox-webext"`).
+pub fn issue_browser_token_for_driver(
+    paths: &Paths,
+    key: &str,
+    token: Option<String>,
+    receipt: Option<String>,
+    driver: Option<&str>,
+) -> std::io::Result<String> {
     let lock = pairing_write_lock(paths);
     let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let token = token.unwrap_or_else(new_browser_token);
     let mut pairings = read_browser_pairings(paths);
-    pairings.insert(key.to_string(), BrowserPairing { token: token.clone(), paired_at: now_ms(), receipt, last_seen: None, id: None, name: None });
+    pairings.insert(
+        key.to_string(),
+        BrowserPairing {
+            token: token.clone(),
+            paired_at: now_ms(),
+            receipt,
+            last_seen: None,
+            id: None,
+            name: None,
+            driver: driver.map(str::to_string),
+        },
+    );
     write_browser_pairings(paths, &pairings)?;
     Ok(token)
 }
 
 pub fn touch_browser_pairing(paths: &Paths, key: &str, id: &str, name: &str) {
+    touch_browser_pairing_for_driver(paths, key, id, name, None);
+}
+
+pub fn touch_browser_pairing_for_driver(paths: &Paths, key: &str, id: &str, name: &str, driver: Option<&str>) {
     let lock = pairing_write_lock(paths);
     let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut pairings = read_browser_pairings(paths);
@@ -225,6 +253,9 @@ pub fn touch_browser_pairing(paths: &Paths, key: &str, id: &str, name: &str) {
         entry.last_seen = Some(now_ms());
         entry.id = Some(id.to_string());
         entry.name = Some(name.to_string());
+        if let Some(driver) = driver {
+            entry.driver = Some(driver.to_string());
+        }
         let _ = write_browser_pairings(paths, &pairings);
     }
 }
