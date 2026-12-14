@@ -9,8 +9,8 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 #   push to dev                        dev:    <next>-dev.<run> to the release service (extension + every binary
 #                                              target) and npm dist-tag dev
 #   dispatch on dev, bump or version   stable: tag v<version>, the release service (extension + every binary target),
-#                                              npm latest, the Chrome Web Store, the GitHub release;
-#                                              repository admins and maintainers only, release_notes required
+#                                              npm latest, the Chrome Web Store, Mozilla Add-ons (optional), the GitHub
+#                                              release; repository admins and maintainers only, release_notes required
 #   dispatch without bump or version   check:  builds, checks and attests the stable artifacts; every publish script
 #                                              runs as a dry run and publishes nothing
 #
@@ -25,9 +25,10 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 # - attest and every publish job check out only .github/release/, verify each artifact against the digest of the job
 #   that made it (and the attestation), and run those scripts on the artifacts as data. They never execute repository
 #   code. Jobs that hold a secret or publish run in environment release, which admits only dev.
-# - the jobs that need an AWS secret (tag, sign-macos, publish-cws, push-release-to-dev) assume
+# - the jobs that need an AWS secret (tag, sign-macos, publish-cws, publish-amo, push-release-to-dev) assume
 #   arn:aws:iam::604439173067:role/github/browse-release over GitHub OIDC in environment release and read only the
-#   secrets they use from AWS Secrets Manager; the Chrome Web Store ids are repository variables.
+#   secrets they use from AWS Secrets Manager; the Chrome Web Store ids and AMO addon id/channel are repository
+#   variables.
 # .github/ (CODEOWNERS) is the security boundary for releases.
 
 on:
@@ -672,16 +673,89 @@ jobs:
           name: attestation
           path: ${{ runner.temp }}/attestation
 
+  # OPTIONAL, off by default: signs/submits browse-firefox-<version>.zip on Mozilla Add-ons (AMO) once the repository
+  # variable AMO_SIGNING is true (stable and check only; dev pushes never burn AMO version numbers). Unlisted builds
+  # download the signed .xpi and upload firefox-signed so publish-release-service publishes extension/firefox alongside
+  # extension/chromium.
+  publish-amo:
+    name: Sign and submit to Mozilla Add-ons (optional)
+    needs: [plan, build, attest]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.channel == 'latest'
+      && needs.attest.result == 'success' && vars.AMO_SIGNING == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download
+        uses: ./.github/release/download
+        with:
+          pattern: build
+          digests: build=${{ needs.build.outputs.digest }}
+      - name: Configure AWS credentials
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/browse-release
+          role-session-name: browse-${{ github.run_id }}
+          aws-region: us-east-1
+      # A dry run fetches none: publish-amo.sh checks the zip and manifest and uploads nothing without credentials.
+      - name: Read the AMO credentials
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
+        with:
+          secret-ids: |
+            AMO_JWT_ISSUER,browse/release/AMO_JWT_ISSUER
+            AMO_JWT_SECRET,browse/release/AMO_JWT_SECRET
+          parse-json-secrets: false
+      - id: amo
+        name: Sign and submit to Mozilla Add-ons
+        run: |
+          out="$RUNNER_TEMP/firefox-signed"
+          bash .github/release/publish-amo.sh "$RUNNER_TEMP/in/build" "$out"
+          if [ -s "$out/browse-firefox-$BROWSE_VERSION.xpi" ]; then
+            echo "has_xpi=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_xpi=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BROWSE_VERSION: ${{ needs.plan.outputs.version }}
+          BROWSE_DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          AMO_ADDON_ID: ${{ vars.AMO_ADDON_ID }}
+          AMO_CHANNEL: ${{ vars.AMO_CHANNEL }}
+      - id: upload
+        name: Upload signed Firefox extension
+        if: steps.amo.outputs.has_xpi == 'true'
+        uses: ./.github/release/upload
+        with:
+          name: firefox-signed
+          path: ${{ runner.temp }}/firefox-signed
+
   # Every channel: the extension zip and the CLI binaries to Anomaly's release service. Dev publishes from every push
   # to dev; stable from a dispatch on dev; a check run prints the same list as a dry run. The job's OIDC token is the
   # only credential; the service checks it against registry/browse.json (workflow, refs/heads/dev, environment release).
   publish-release-service:
     name: Publish to the release service
-    needs: [plan, build, build-binaries, sign-macos, sign-windows, attest]
+    needs: [plan, build, build-binaries, sign-macos, sign-windows, attest, publish-amo]
     if: >-
       ${{ !cancelled() && needs.attest.result == 'success'
       && (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped')
-      && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') }}
+      && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
+      && (needs.publish-amo.result == 'success' || needs.publish-amo.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
@@ -700,20 +774,25 @@ jobs:
       - name: Download
         uses: ./.github/release/download
         with:
-          pattern: "{build,binaries,binaries-signed,binaries-windows-signed}"
+          pattern: "{build,binaries,binaries-signed,binaries-windows-signed,firefox-signed}"
           digests: >-
             build=${{ needs.build.outputs.digest }} binaries=${{ needs.build-binaries.outputs.digest }}
             binaries-signed=${{ needs.sign-macos.outputs.digest }}
             binaries-windows-signed=${{ needs.sign-windows.outputs.digest }}
+            firefox-signed=${{ needs.publish-amo.outputs.digest }}
       - name: Publish
         run: |
-          macos= windows=
+          macos= windows= firefox=
           if [ "$SIGN_MACOS" = success ]; then macos="$RUNNER_TEMP/in/binaries-signed"; fi
           if [ "$SIGN_WINDOWS" = success ]; then windows="$RUNNER_TEMP/in/binaries-windows-signed"; fi
-          bash .github/release/publish-release-service.sh "$RUNNER_TEMP/in/build" "$RUNNER_TEMP/in/binaries" "$macos" "$windows"
+          if [ "$PUBLISH_AMO" = success ] && [ -s "$RUNNER_TEMP/in/firefox-signed/browse-firefox-$BROWSE_VERSION.xpi" ]; then
+            firefox="$RUNNER_TEMP/in/firefox-signed"
+          fi
+          bash .github/release/publish-release-service.sh "$RUNNER_TEMP/in/build" "$RUNNER_TEMP/in/binaries" "$macos" "$windows" "$firefox"
         env:
           SIGN_MACOS: ${{ needs.sign-macos.result }}
           SIGN_WINDOWS: ${{ needs.sign-windows.result }}
+          PUBLISH_AMO: ${{ needs.publish-amo.result }}
           GH_TOKEN: ${{ github.token }}
           BROWSE_VERSION: ${{ needs.plan.outputs.version }}
           BROWSE_CHANNEL: ${{ needs.plan.outputs.channel }}
@@ -821,11 +900,14 @@ jobs:
           CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
           CWS_ITEM_ID: ${{ vars.CWS_ITEM_ID }}
 
-  # Once npm and the store both have the version: the GitHub release on the tag the tag job pushed.
+  # Once npm and the stores have the version: the GitHub release on the tag the tag job pushed.
   publish-github-release:
     name: GitHub release
-    needs: [plan, build, attest, publish-npm, publish-cws]
-    if: ${{ !cancelled() && needs.plan.outputs.channel == 'latest' && needs.publish-npm.result == 'success' && needs.publish-cws.result == 'success' }}
+    needs: [plan, build, attest, publish-npm, publish-cws, publish-amo]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.channel == 'latest'
+      && needs.publish-npm.result == 'success' && needs.publish-cws.result == 'success'
+      && (needs.publish-amo.result == 'success' || needs.publish-amo.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}

@@ -28,7 +28,7 @@ secrets locally, and nothing is built, tagged or published from a laptop. Work l
 | Mode | Starts from | Version | Publishes |
 | --- | --- | --- | --- |
 | dev | every push to `dev` (not Markdown-only) | `<next patch>-dev.<run>`, e.g. `0.2.1-dev.57` | the [release service](#the-release-service) channel `dev` (`browse-extension-<version>.zip`, loaded unpacked, and every CLI binary target), then npm dist-tag `dev` (the binaries, then `@opencode/browse`) |
-| stable | **Actions → Release → Run workflow** on `dev` with a bump or version and release notes | `x.y.z` | tag `v<version>`, the [release service](#the-release-service) channel `stable` (the extension zip and every CLI binary target), npm `latest`, the public Chrome Web Store item (`browse-extension-<version>.zip`), the GitHub release |
+| stable | **Actions → Release → Run workflow** on `dev` with a bump or version and release notes | `x.y.z` | tag `v<version>`, the [release service](#the-release-service) channel `stable` (the extension zip, optional AMO-signed Firefox `.xpi`, and every CLI binary target), npm `latest`, the public Chrome Web Store item (`browse-extension-<version>.zip`), optional Mozilla Add-ons signing (`browse-firefox-<version>.zip`), the GitHub release |
 | check | the same button with bump `check` and no version, on any branch (`gh workflow run release.yml --ref <branch>`) | `cli/package.json` | nothing: builds, checks and attests the stable artifacts and runs every publish script, the release service included, as a dry run |
 
 There's no `production` branch: browse has no website. If it gets one, the site deploys from `production`, as in
@@ -62,8 +62,11 @@ sign-macos      optional (repository variable MACOS_SIGNING=true): Developer ID 
 sign-windows    optional (repository variable WINDOWS_SIGNING=true): Authenticode signs the Windows binaries (Azure
         Trusted Signing; Smart App Control blocks an unsigned browse.exe); skipped now
 attest  build provenance for the zip and every tarball (Sigstore)
-publish-release-service       the extension and every CLI binary target to the release service (channel dev or
-        stable); a check run prints the list and publishes nothing
+publish-amo     optional (repository variable AMO_SIGNING=true, stable/check only): signs/submits
+        browse-firefox-<version>.zip on Mozilla Add-ons; unlisted builds upload the signed .xpi
+publish-release-service       the extension (chromium, plus firefox when publish-amo produced a signed .xpi) and every
+        CLI binary target to the release service (channel dev or stable); a check run prints the list and publishes
+        nothing
 publish-npm  +  publish-cws   npm latest (--ignore-scripts, provenance; the platform packages first, then
         @opencode/browse) and Chrome Web Store upload + submit (none when the extension is unchanged)
 publish-github-release        the release on v<version>: notes, zip, tarball, SHA256SUMS, attestation
@@ -124,6 +127,7 @@ checks the token against `registry/browse.json` there ([scripts/release-registry
 | Artifact | Target | File | Latest link |
 | --- | --- | --- | --- |
 | `extension` | `chromium` | `browse-extension-<version>.zip` (the store build on stable, unpacked on dev); `opencode-browser-<version>.zip` on releases before the rename | https://anoma.ly/release/browse/extension/stable/chromium |
+| `extension` | `firefox` | optional (when `AMO_SIGNING=true` on `unlisted`): `browse-firefox-<version>.xpi` (AMO-signed) | https://anoma.ly/release/browse/extension/stable/firefox |
 | `cli` | `linux-x64`, `linux-x64-baseline`, `linux-arm64`, `linux-x64-musl`, `linux-x64-baseline-musl`, `linux-arm64-musl` | `opencode-browse-<target>-<version>.tgz` | https://anoma.ly/release/browse/cli/stable/linux-x64 |
 | `cli` | `macos-arm64`, `macos-x64`, `macos-x64-baseline` (files say `darwin-*`) | `opencode-browse-darwin-<arch>-<version>.tgz` | https://anoma.ly/release/browse/cli/stable/macos-arm64 |
 | `cli` | `windows-x64`, `windows-x64-baseline` | `opencode-browse-windows-<arch>-<version>.tgz` | https://anoma.ly/release/browse/cli/stable/windows-x64 |
@@ -209,6 +213,18 @@ older installers: relative `url`s, flat target objects, and `release.version` be
     job signs every `browse.exe` in the Windows tarballs over OIDC (no secret), checks each signature and repacks them,
     and publish-npm and the release service take the Windows packages only from it. macOS and Windows signing are
     independent; either, both or neither can be on.
+12. **Mozilla Add-ons / Firefox signing (optional).** Off until `AMO_SIGNING=true`. Runs only on `stable` (and
+    `check` as a dry run), so dev pushes never burn AMO version numbers. Zero infrastructure changes are needed in
+    `anomalyco/secrets` (the existing `role/github/browse-release` IAM role already reads `browse/release/*`) or
+    `anomalyco/release` (the `extension` artifact already admits arbitrary target names such as `firefox`). To enable:
+    - Register the add-on once in the [AMO Developer Hub](https://addons.mozilla.org/developers/) (matching the
+      extension's `browser_specific_settings.gecko.id`) and generate an API key pair under
+      **Tools → Manage API Keys**.
+    - Store the key pair in AWS Secrets Manager from [anomalyco/secrets](https://github.com/anomalyco/secrets):
+      `bun set browse release AMO_JWT_ISSUER` and `bun set browse release AMO_JWT_SECRET`.
+    - Set the repository variables: `gh variable set AMO_ADDON_ID --body <gecko-id>`, optionally
+      `gh variable set AMO_CHANNEL --body unlisted` (default `unlisted`; set `listed` for a public AMO listing),
+      and `gh variable set AMO_SIGNING --body true`.
 
 ## Secrets
 
@@ -223,10 +239,12 @@ publishing).
 | --- | --- |
 | `browse/release/RELEASE_TAG_KEY` | the release deploy key: `tag` pushes `v<version>`, `push-release-to-dev` pushes the release commit |
 | `browse/release/CWS_CLIENT_SECRET`, `browse/release/CWS_REFRESH_TOKEN`, var `CWS_CLIENT_ID` | the Chrome Web Store API (`publish-cws`) |
+| `browse/release/AMO_JWT_ISSUER`, `browse/release/AMO_JWT_SECRET` | Mozilla Add-ons API v5 JWT credentials (`publish-amo`, when `AMO_SIGNING` is true) |
 | `shared/APPLE_SIGNING_CERTIFICATE` | `sign-macos`, when the repository variable `MACOS_SIGNING` is true |
 
 The Chrome Web Store ids are repository variables, not secrets: `CWS_CLIENT_ID`, `CWS_PUBLISHER_ID` and `CWS_ITEM_ID`, as
-are the signing switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`) and the Azure ids the Windows signer logs in with.
+are the AMO settings (`AMO_ADDON_ID`, optional `AMO_CHANNEL`), the signing switches (`MACOS_SIGNING`,
+`WINDOWS_SIGNING`, `AMO_SIGNING`), and the Azure ids the Windows signer logs in with.
 
 ## Undoing a bad release
 
@@ -234,6 +252,8 @@ are the signing switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`) and the Azure ids 
   warns new installs; a user can rerun the installer with `--version <good>` (which installs from npm) to go back.
 - **Chrome Web Store.** Roll back in the dashboard ([how](https://developer.chrome.com/docs/webstore/rollback)), or
   cancel a pending review.
+- **Mozilla Add-ons (AMO).** Disable the bad version in the AMO Developer Hub; AMO version numbers are immutable, so
+  release a fixed patch version.
 - **Release service.** Binary installs follow the channel's current release: `promote` an earlier release with
   `client.sh action ... --action promote` (anomalyco/release docs/publishing.md), or publish a fixed patch. Because
   versions are never ordered, promoting the earlier one is a rollback even though its version is lower.

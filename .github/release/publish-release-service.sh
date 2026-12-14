@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# publish-release-service.sh <build dir> <binaries dir> [<macOS signed dir>] [<Windows signed dir>]: publishes this run
-# to Anomaly's release service, https://anoma.ly/release (github.com/anomalyco/release, docs/publishing.md), through its
-# shared client: a one-hour publish session from the job's GitHub OIDC token (no secrets), content-addressed uploads,
-# retries, and a check of every published file. The service admits this workflow on refs/heads/dev in environment release
-# (scripts/release-registry.json, registered there as registry/browse.json).
+# publish-release-service.sh <build dir> <binaries dir> [<macOS signed dir>] [<Windows signed dir>] [<Firefox signed dir>]:
+# publishes this run to Anomaly's release service, https://anoma.ly/release (github.com/anomalyco/release,
+# docs/publishing.md), through its shared client: a one-hour publish session from the job's GitHub OIDC token (no
+# secrets), content-addressed uploads, retries, and a check of every published file. The service admits this workflow on
+# refs/heads/dev in environment release (scripts/release-registry.json, registered there as registry/browse.json).
 #
 # Every channel publishes both artifacts:
 #
 #   extension  chromium   the extension zip: browse-extension-<version>.zip, the store build on stable and the unpacked
 #                         one on dev
+#              firefox    optional: browse-firefox-<version>.xpi from <Firefox signed dir> (AMO-signed unlisted build)
 #   cli        one target per binary (the same eleven targets as @opencode/browse-<target>), npm's darwin is the
 #              service's macos: opencode-browse-<target>-<version>.tgz
 #
@@ -24,6 +25,7 @@ build_dir=$1
 binaries_dir=$2
 signed_dir=${3:-}
 signed_windows_dir=${4:-}
+signed_firefox_dir=${5:-}
 : "${NOTES_URL:?Set NOTES_URL}"
 case "$BROWSE_CHANNEL" in
   dev) channel=dev ;;
@@ -68,15 +70,22 @@ for target in $targets; do
 done
 test -s "$build_dir/$extension" || die "Missing $build_dir/$extension"
 files="$build_dir/$extension$files"
+firefox_file=""
+if [ -n "$signed_firefox_dir" ]; then
+  firefox_file="$signed_firefox_dir/browse-firefox-$BROWSE_VERSION.xpi"
+  test -s "$firefox_file" || die "Missing $firefox_file"
+fi
 
 if dry_run; then
   summary "### Release service (dry run)" "" "Would publish $BROWSE_VERSION to $release/browse ($channel):"
   summary "- extension $channel chromium $(basename "$build_dir/$extension")"
+  [ -z "$firefox_file" ] || summary "- extension $channel firefox $(basename "$firefox_file")"
   for target in $targets; do
     summary "- cli $channel $(service_target "$target") $(basename "$(target_file "$target")")"
   done
   exit 0
 fi
+# Attest build artifacts (the AMO-signed .xpi is produced after attest and verified via SHA256SUMS digest on download).
 for file in $files; do verify_attestation "$file"; done
 
 work=$(mktemp -d)
@@ -108,16 +117,27 @@ publish() { # <artifact> <target=file>...
     delay=30
   done
 }
-publish extension --target "chromium=$build_dir/$extension"
+if [ -n "$firefox_file" ]; then
+  publish extension --target "chromium=$build_dir/$extension" --target "firefox=$firefox_file"
+else
+  publish extension --target "chromium=$build_dir/$extension"
+fi
 set --
 for target in $targets; do
   set -- "$@" --target "$(service_target "$target")=$(target_file "$target")"
 done
 publish cli "$@"
 
-summary "### Release service ($channel)" "" \
-  "- Extension: $release/browse/extension/$channel/chromium" \
-  "- CLI: $release/browse/cli/$channel/<target>"
+if [ -n "$firefox_file" ]; then
+  summary "### Release service ($channel)" "" \
+    "- Extension (Chromium): $release/browse/extension/$channel/chromium" \
+    "- Extension (Firefox): $release/browse/extension/$channel/firefox" \
+    "- CLI: $release/browse/cli/$channel/<target>"
+else
+  summary "### Release service ($channel)" "" \
+    "- Extension: $release/browse/extension/$channel/chromium" \
+    "- CLI: $release/browse/cli/$channel/<target>"
+fi
 for manifest in "$work"/manifest-*.json; do
   summary "" "#### $(basename "$manifest")" '```json' "$(cat "$manifest")" '```'
 done
