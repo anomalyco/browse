@@ -133,6 +133,7 @@ function workspace(options: {
   geckoId?: string | null
   sourceArchive?: "valid" | "missing" | "empty" | "corrupt"
   failAttestationFor?: string
+  extraPayloadEntries?: ZipEntrySpec[]
   signedXpiEntries?: (payload: ZipEntrySpec[]) => ZipEntrySpec[]
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-publish-amo-"))
@@ -149,7 +150,7 @@ function workspace(options: {
   if (options.geckoId !== null) {
     manifest.browser_specific_settings = { gecko: { id: options.geckoId ?? addonId } }
   }
-  const payload = defaultPayloadEntries(manifest)
+  const payload = [...defaultPayloadEntries(manifest), ...(options.extraPayloadEntries ?? [])]
   writeZip(path.join(build, "browse-firefox-0.1.1.zip"), payload)
 
   const sourceMode = options.sourceArchive ?? "valid"
@@ -523,6 +524,14 @@ describe("publish-amo.sh", () => {
         ],
       },
       {
+        label: "VMS ;digits version suffix masquerading as required payload file",
+        expectedErr: "missing payload file(s)",
+        builder: (payload) => [
+          ...payload.map((e) => (e.name === "background.js" ? { ...e, name: "background.js;1" } : e)),
+          ...mozillaMetaInfEntries,
+        ],
+      },
+      {
         label: "unsigned archive missing META-INF signature",
         expectedErr: "missing Mozilla signing metadata",
         builder: (payload) => [...payload],
@@ -539,6 +548,44 @@ describe("publish-amo.sh", () => {
       expect(fs.existsSync(path.join(result.out, "browse-firefox-0.1.1.xpi")), `${c.label}: no xpi written`).toBe(false)
       expect(fs.existsSync(path.join(result.out, "SHA256SUMS")), `${c.label}: no SHA256SUMS written`).toBe(false)
     }
+  })
+
+  test("verifies payload entry named '-' and subsequent entries without sha256sum consuming stdin", async () => {
+    const dashEntry: ZipEntrySpec = { name: "-", data: "dash-payload\n" }
+
+    const ok = await run({
+      existingSignedDownload: true,
+      workspace: { extraPayloadEntries: [dashEntry] },
+    })
+    expect(ok.code, ok.stderr).toBe(0)
+
+    const tamperedAfterDash = await run({
+      existingSignedDownload: true,
+      workspace: {
+        extraPayloadEntries: [dashEntry],
+        signedXpiEntries: (payload) => [
+          ...payload.map((e) => (e.name === "background.js" ? { ...e, data: "console.log('tampered');\n" } : e)),
+          ...mozillaMetaInfEntries,
+        ],
+      },
+    })
+    expect(tamperedAfterDash.code).toBe(1)
+    expect(tamperedAfterDash.stderr).toContain("payload differs from attested build ZIP")
+    expect(tamperedAfterDash.stderr).toContain("background.js")
+
+    const tamperedDash = await run({
+      existingSignedDownload: true,
+      workspace: {
+        extraPayloadEntries: [dashEntry],
+        signedXpiEntries: (payload) => [
+          ...payload.map((e) => (e.name === "-" ? { ...e, data: "tampered-dash\n" } : e)),
+          ...mozillaMetaInfEntries,
+        ],
+      },
+    })
+    expect(tamperedDash.code).toBe(1)
+    expect(tamperedDash.stderr).toContain("payload differs from attested build ZIP")
+    expect(tamperedDash.stderr).toContain("modified: -")
   })
 
   test("is idempotent when listed version is already awaiting review", async () => {

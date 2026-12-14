@@ -135,14 +135,16 @@ wait_for_signed() {
   die "Timed out waiting for AMO to sign $BROWSE_VERSION (last file status: ${file_status:-unknown}); rerun this job once signing finishes."
 }
 
-# unpack_safe <archive> <dest>: validates archive entries (no traversal, symlinks, special files, or duplicates)
-# and unpacks regular files into <dest>.
+# unpack_safe <archive> <dest> <entries file>: validates archive entries (no traversal, symlinks, special files,
+# or duplicates), unpacks regular files into <dest> preserving original entry names, verifies the unpacked file
+# tree matches the ZIP's original entry names byte-for-byte, and writes sorted regular-file entry names to <entries file>.
 unpack_safe() {
-  local archive=$1 dest=$2
+  local archive=$1 dest=$2 entries_out=$3
   local header declared_count entry_count listing_count
   local dups mode entry line bad zip_files unpacked_files
   local list_file="$work/unpack-listing.txt"
   local entry_file="$work/unpack-entries.txt"
+  local unpacked_list="$work/unpacked-files.txt"
 
   unzip -tq "$archive" > /dev/null 2>&1 || die "Invalid zip archive: $archive"
 
@@ -195,16 +197,23 @@ unpack_safe() {
         ;;
     esac
   done 3< "$list_file" 4< "$entry_file"
+
+  sed '\|/$|d' "$entry_file" | LC_ALL=C sort > "$entries_out"
   rm -f "$list_file" "$entry_file"
 
   mkdir -p "$dest"
-  unzip -q -n "$archive" -d "$dest" < /dev/null || die "Failed to unpack $archive"
+  # -V preserves VMS ;digits suffixes so renamed entries cannot masquerade as required payload files.
+  unzip -q -n -V "$archive" -d "$dest" < /dev/null || die "Failed to unpack $archive"
 
   bad=$(find "$dest" ! -type f ! -type d)
   [ -z "$bad" ] || die "Archive $archive unpacked disallowed non-regular entry: ${bad#"$dest"/}"
-  unpacked_files=$(find "$dest" -type f | wc -l | tr -d '[:space:]')
+  (cd "$dest" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$unpacked_list"
+  unpacked_files=$(wc -l < "$unpacked_list" | tr -d '[:space:]')
   [ "$unpacked_files" = "$zip_files" ] ||
     die "Archive $archive unpacked $unpacked_files files, expected $zip_files"
+  cmp -s "$entries_out" "$unpacked_list" ||
+    die "Archive $archive unpacked filenames do not match ZIP entry names"
+  rm -f "$unpacked_list"
 }
 
 # verify_signed_xpi_payload <attested zip> <signed xpi>: unpacks both archives safely and verifies that every file
@@ -217,11 +226,9 @@ verify_signed_xpi_payload() {
   local missing extra rel changed
 
   rm -rf "$build_unpacked" "$signed_unpacked"
-  unpack_safe "$attested_zip" "$build_unpacked"
-  unpack_safe "$signed_xpi" "$signed_unpacked"
+  unpack_safe "$attested_zip" "$build_unpacked" "$work/build-files.txt"
+  unpack_safe "$signed_xpi" "$signed_unpacked" "$work/signed-files.txt"
 
-  (cd "$build_unpacked" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$work/build-files.txt"
-  (cd "$signed_unpacked" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$work/signed-files.txt"
   test -s "$work/build-files.txt" || die "Attested build archive $attested_zip contains no files"
 
   missing=$(LC_ALL=C comm -23 "$work/build-files.txt" "$work/signed-files.txt")
@@ -242,18 +249,18 @@ verify_signed_xpi_payload() {
   (
     cd "$build_unpacked" || exit 1
     while IFS= read -r rel; do
-      sha256 -- "$rel"
+      sha256 -- "./$rel" < /dev/null
     done < "$work/build-files.txt"
   ) > "$work/build-sums.txt"
   (
     cd "$signed_unpacked" || exit 1
     while IFS= read -r rel; do
-      sha256 -- "$rel"
+      sha256 -- "./$rel" < /dev/null
     done < "$work/build-files.txt"
   ) > "$work/signed-sums.txt"
 
   if ! diff -u "$work/build-sums.txt" "$work/signed-sums.txt" > "$work/payload.diff"; then
-    changed=$(awk '/^\+/ && !/^\+\+\+/ {if (++n <= 5) printf "%s%s", (n > 1 ? ", " : ""), substr($0, 68)}' "$work/payload.diff")
+    changed=$(awk '/^\+/ && !/^\+\+\+/ {f = substr($0, 68); sub(/^\.\//, "", f); if (++n <= 5) printf "%s%s", (n > 1 ? ", " : ""), f}' "$work/payload.diff")
     die "Signed XPI payload differs from attested build ZIP (modified: ${changed:-unknown})"
   fi
 
