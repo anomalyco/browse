@@ -33,7 +33,7 @@ const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 /// `instructions`; every other client gets `instructions` and no skill.
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://browse/SKILL.md";
-const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse's tools: tabs, snapshot refs, verifying each step, handing logins to the user and closing tabs. Read it before using browse's tools.";
+const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse's tools: tabs, snapshot refs, verifying each step, when to hand a login to the user and closing tabs. Read it before using browse's tools.";
 
 #[derive(Default)]
 struct Running {
