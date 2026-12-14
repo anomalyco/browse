@@ -29,6 +29,8 @@ pub struct InputState {
     pub pointer: Option<Point>,
     /// Mouse buttons held, as CDP's `buttons` bitmask.
     pub buttons: i64,
+    /// Pressed buttons left behind by a cancelled input future that bypassed `reset()`.
+    pub(crate) abandoned_buttons: i64,
     aim: Option<Aim>,
     pre_aimed: Option<Point>,
     arrived_at: Option<Instant>,

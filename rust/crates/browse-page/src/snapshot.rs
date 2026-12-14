@@ -645,13 +645,20 @@ async fn capture_main(
     diff: bool,
     settle: bool,
 ) -> Result<Capture> {
+    struct FallbackCapture { main: String, main_gen: Option<u64>, frame: String, frame_gen: Option<u64>, capture: Capture }
     let mut attempts = 0;
     let mut gone = 0;
-    let mut fallback: Option<(String, Option<u64>, String, Capture)> = None;
+    let mut fallback: Option<FallbackCapture> = None;
+    let frame_changed = |m: &str, m_gen: Option<u64>, f: &str, f_gen: Option<u64>| {
+        page.main_frame() != m
+            || page.frame(m).map(|info| info.generation) != m_gen
+            || page.frame(f).map(|info| info.generation) != f_gen
+    };
     loop {
         let main = page.main_frame();
         let frame = if scope.follows_main { main.clone() } else { scope.frame.clone() };
         let start_generation = page.frame(&main).map(|f| f.generation);
+        let start_frame_generation = page.frame(&frame).map(|f| f.generation);
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
                 (Some(id), Some((selector, role, name))) => {
@@ -676,7 +683,7 @@ async fn capture_main(
             serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
         })
         .await;
-        let navigated = page.frame(&main).map(|f| f.generation) != start_generation || page.main_frame() != main;
+        let navigated = frame_changed(&main, start_generation, &frame, start_frame_generation);
         match result {
             Ok(capture) => {
                 if navigated {
@@ -695,7 +702,7 @@ async fn capture_main(
                         let recapture = tokio::time::timeout(wait_budget, settle::wait_needs_settle(page, &frame, capture.epoch, max_wait))
                             .await
                             .unwrap_or(false);
-                        if page.frame(&main).map(|f| f.generation) != start_generation || page.main_frame() != main {
+                        if frame_changed(&main, start_generation, &frame, start_frame_generation) {
                             if !diff && attempts < 3 && Instant::now() + RETRY_DELAY < deadline {
                                 tokio::time::sleep(RETRY_DELAY).await;
                                 continue;
@@ -703,7 +710,7 @@ async fn capture_main(
                             bail!("Page navigated while snapshot was capturing; call snapshot again");
                         }
                         if recapture {
-                            fallback = Some((main, start_generation, frame, capture));
+                            fallback = Some(FallbackCapture { main, main_gen: start_generation, frame, frame_gen: start_frame_generation, capture });
                             continue;
                         }
                     }
@@ -715,12 +722,11 @@ async fn capture_main(
                 let message = error.to_string();
                 if !navigated
                     && (message == "timed out" || Instant::now() >= deadline)
-                    && let Some((saved_main, saved_gen, saved_frame, saved_capture)) = fallback.take()
-                    && page.main_frame() == saved_main
-                    && page.frame(&saved_main).map(|f| f.generation) == saved_gen
+                    && let Some(saved) = fallback.take()
+                    && !frame_changed(&saved.main, saved.main_gen, &saved.frame, saved.frame_gen)
                 {
-                    *captured_frame.lock().unwrap() = saved_frame;
-                    return Ok(saved_capture);
+                    *captured_frame.lock().unwrap() = saved.frame;
+                    return Ok(saved.capture);
                 }
                 if settings.root_selector.is_some() && scope.report_fallback && (message.contains("not a valid selector") || message.contains("querySelectorAll")) {
                     // A Playwright selector rather than CSS: resolve it with the injected script and capture from it.
@@ -1450,6 +1456,7 @@ mod tests {
         captures: std::sync::atomic::AtomicU32,
         dom_calls: std::sync::atomic::AtomicU32,
         current_doc: std::sync::atomic::AtomicU64,
+        target_frame: &'static str,
         hang_second_capture: bool,
         wake_on_second_dom_quiet: bool,
         navigate_on_first_dom_quiet: bool,
@@ -1461,23 +1468,30 @@ mod tests {
         fn base() -> Self {
             Self {
                 events: tokio::sync::broadcast::channel(16).0, captures: 0.into(), dom_calls: 0.into(), current_doc: 2.into(),
-                hang_second_capture: false, wake_on_second_dom_quiet: false, navigate_on_first_dom_quiet: false,
-                navigate_before_second_capture: false, unsupported_network_quiet: false,
+                target_frame: "top", hang_second_capture: false, wake_on_second_dom_quiet: false,
+                navigate_on_first_dom_quiet: false, navigate_before_second_capture: false, unsupported_network_quiet: false,
             }
         }
-        fn commit_doc(&self, doc: u64) {
+        fn commit_frame_doc(&self, frame: &str, doc: u64) {
             self.current_doc.store(doc, std::sync::atomic::Ordering::SeqCst);
             let _ = self.events.send(browse_core::PageEvent::Committed {
-                frame: browse_core::FrameId::from("top"), url: format!("https://example.test/doc-{doc}"),
+                frame: browse_core::FrameId::from(frame), url: format!("https://example.test/{frame}/doc-{doc}"),
                 name: String::new(), document: browse_core::DocumentId(doc), navigation: None,
             });
         }
+        fn commit_doc(&self, doc: u64) {
+            self.commit_frame_doc(self.target_frame, doc);
+        }
 
         async fn attach_doc2(self) -> (Arc<Self>, Arc<TabPage>) {
+            let target = self.target_frame;
             let tab = Arc::new(self);
             let page = TabPage::attach(1, tab.clone()).await.unwrap();
-            tab.commit_doc(2);
-            assert!(page.wait_until(Duration::from_millis(200), Duration::from_millis(5), |p| p.frame("top").map(|f| f.generation) == Some(2)).await);
+            tab.commit_frame_doc("top", 2);
+            if target != "top" {
+                tab.commit_frame_doc(target, 2);
+            }
+            assert!(page.wait_until(Duration::from_millis(200), Duration::from_millis(5), |p| p.frame(target).map(|f| f.generation) == Some(2)).await);
             (tab, page)
         }
     }
@@ -1493,7 +1507,11 @@ mod tests {
     impl browse_core::TabDriver for FakeSnapshotTab {
         fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.events.subscribe() }
         async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
-            Ok(vec![browse_core::Frame { id: "top".into(), parent: None, url: "https://example.test/".into(), name: String::new(), document: browse_core::DocumentId(1) }])
+            let mut list = vec![browse_core::Frame { id: "top".into(), parent: None, url: "https://example.test/".into(), name: String::new(), document: browse_core::DocumentId(1) }];
+            if self.target_frame != "top" {
+                list.push(browse_core::Frame { id: self.target_frame.into(), parent: Some("top".into()), url: "https://example.test/child".into(), name: String::new(), document: browse_core::DocumentId(1) });
+            }
+            Ok(list)
         }
         async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { Err(browse_core::DriverError::Unsupported("navigate")) }
         async fn reload(&self, _: bool) -> browse_core::DriverResult<()> { Err(browse_core::DriverError::Unsupported("reload")) }
@@ -1544,11 +1562,15 @@ mod tests {
         fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
     }
 
-    async fn run_test_capture(page: &Arc<TabPage>, deadline: Instant, settle: bool) -> Result<Capture> {
-        let scope = Scope { frame: "top".into(), follows_main: true, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
+    async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
+        let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
         let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false };
-        let captured_frame = std::sync::Mutex::new("top".to_string());
+        let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
+    }
+
+    async fn run_test_capture(page: &Arc<TabPage>, deadline: Instant, settle: bool) -> Result<Capture> {
+        run_test_capture_in(page, "top", true, deadline, settle).await
     }
 
     #[tokio::test]
@@ -1563,15 +1585,16 @@ mod tests {
         let cap = run_test_capture(&page, Instant::now() + Duration::from_millis(450), true).await.unwrap();
         assert_eq!((cap.entries[0].name.as_str(), tab.captures.load(std::sync::atomic::Ordering::SeqCst)), ("Skeleton", 2));
 
-        // Navigation during wait_needs_settle revalidates generation and captures the new document.
-        let (tab, page) = FakeSnapshotTab { navigate_on_first_dom_quiet: true, ..FakeSnapshotTab::base() }.attach_doc2().await;
-        let cap = run_test_capture(&page, Instant::now() + Duration::from_millis(1_500), true).await.unwrap();
-        assert_eq!((cap.entries[0].name.as_str(), tab.captures.load(std::sync::atomic::Ordering::SeqCst)), ("NewDoc", 2));
+        // Navigation during wait_needs_settle and before timed-out recapture must revalidate both main and scoped iframe generations.
+        for (target_frame, follows_main) in [("top", true), ("child", false)] {
+            let (tab, page) = FakeSnapshotTab { target_frame, navigate_on_first_dom_quiet: true, ..FakeSnapshotTab::base() }.attach_doc2().await;
+            let cap = run_test_capture_in(&page, target_frame, follows_main, Instant::now() + Duration::from_millis(1_500), true).await.unwrap();
+            assert_eq!((cap.entries[0].name.as_str(), tab.captures.load(std::sync::atomic::Ordering::SeqCst)), ("NewDoc", 2));
 
-        // Navigation before a timed-out recapture must NOT return the previous document's fallback.
-        let (_, page) = FakeSnapshotTab { hang_second_capture: true, wake_on_second_dom_quiet: true, navigate_before_second_capture: true, ..FakeSnapshotTab::base() }.attach_doc2().await;
-        let err = run_test_capture(&page, Instant::now() + Duration::from_millis(600), true).await.unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
+            let (_, page) = FakeSnapshotTab { target_frame, hang_second_capture: true, wake_on_second_dom_quiet: true, navigate_before_second_capture: true, ..FakeSnapshotTab::base() }.attach_doc2().await;
+            let err = run_test_capture_in(&page, target_frame, follows_main, Instant::now() + Duration::from_millis(600), true).await.unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{target_frame}: {err}");
+        }
     }
 
     #[tokio::test]

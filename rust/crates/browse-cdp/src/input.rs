@@ -228,7 +228,7 @@ impl crate::CdpTabDriver {
     }
 
     pub(crate) async fn dispatch_pointer(&self, event: PointerEvent) -> DriverResult<()> {
-        let mut commit_down: Option<i64> = None;
+        let mut commit_down: Option<(i64, u64)> = None;
         let params = match event {
             PointerEvent::Move { x, y, modifiers } => {
                 let buttons = self.shared.state.lock().unwrap().buttons;
@@ -245,8 +245,11 @@ impl crate::CdpTabDriver {
             }
             PointerEvent::Down { x, y, button, click_count, modifiers } => {
                 let bit = button_bit(button);
-                let buttons = self.shared.state.lock().unwrap().buttons | bit;
-                commit_down = Some(bit);
+                let (buttons, dialog_gen) = {
+                    let st = self.shared.state.lock().unwrap();
+                    (st.buttons | bit, st.dialog_generation)
+                };
+                commit_down = Some((bit, dialog_gen));
                 json!({
                     "type": "mousePressed",
                     "x": x,
@@ -287,9 +290,9 @@ impl crate::CdpTabDriver {
             }),
         };
         self.send_mouse(params).await?;
-        if let Some(bit) = commit_down {
+        if let Some((bit, dialog_gen)) = commit_down {
             let mut st = self.shared.state.lock().unwrap();
-            if st.dialog_scope.is_none() {
+            if !st.dialog_open && st.dialog_generation == dialog_gen {
                 st.buttons |= bit;
             }
         }
@@ -419,18 +422,25 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum DownMode { Fail, Pend, Ok }
+    enum DownMode { Fail, Pend, Gate, Ok }
 
     struct PointerCdp {
         events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
         sent: std::sync::Mutex<Vec<Value>>,
         down_mode: DownMode,
         down_sent: tokio::sync::Notify,
+        release_down: tokio::sync::Notify,
     }
 
     impl PointerCdp {
         fn driver(down_mode: DownMode) -> (std::sync::Arc<Self>, std::sync::Arc<crate::CdpTabDriver>) {
-            let cdp = std::sync::Arc::new(Self { events: tokio::sync::broadcast::channel(16).0, sent: std::sync::Mutex::new(Vec::new()), down_mode, down_sent: tokio::sync::Notify::new() });
+            let cdp = std::sync::Arc::new(Self {
+                events: tokio::sync::broadcast::channel(16).0,
+                sent: std::sync::Mutex::new(Vec::new()),
+                down_mode,
+                down_sent: tokio::sync::Notify::new(),
+                release_down: tokio::sync::Notify::new(),
+            });
             (cdp.clone(), crate::CdpTabDriver::new(cdp))
         }
     }
@@ -445,6 +455,7 @@ mod tests {
                     match self.down_mode {
                         DownMode::Fail => return Err(crate::CdpError::Protocol("press failed".into())),
                         DownMode::Pend => std::future::pending::<()>().await,
+                        DownMode::Gate => self.release_down.notified().await,
                         DownMode::Ok => {}
                     }
                 }
@@ -483,5 +494,24 @@ mod tests {
         let _ = cdp.events.send(crate::CdpEvent { session_id: None, method: "Page.javascriptDialogOpening".into(), params: json!({ "type": "alert", "message": "hi", "url": "about:blank" }) });
         let _ = tokio::time::timeout(Duration::from_millis(200), events.recv()).await.unwrap().unwrap();
         assert_move_unpressed(&cdp, &driver).await;
+
+        // A late Down ack after a root-tab dialog (session_id: None) opens—even if it also closes—never restores buttons.
+        for close_before_ack in [false, true] {
+            let (cdp, driver) = PointerCdp::driver(DownMode::Gate);
+            let mut events = driver.events();
+            let sent = cdp.down_sent.notified();
+            let d = driver.clone();
+            let task = tokio::spawn(async move { d.pointer(down).await });
+            sent.await;
+            let _ = cdp.events.send(crate::CdpEvent { session_id: None, method: "Page.javascriptDialogOpening".into(), params: json!({ "type": "alert", "message": "hi", "url": "about:blank" }) });
+            let _ = tokio::time::timeout(Duration::from_millis(200), events.recv()).await.unwrap().unwrap();
+            if close_before_ack {
+                let _ = cdp.events.send(crate::CdpEvent { session_id: None, method: "Page.javascriptDialogClosed".into(), params: json!({ "result": true }) });
+                let _ = tokio::time::timeout(Duration::from_millis(200), events.recv()).await.unwrap().unwrap();
+            }
+            cdp.release_down.notify_waiters();
+            task.await.unwrap().unwrap();
+            assert_move_unpressed(&cdp, &driver).await;
+        }
     }
 }
