@@ -216,17 +216,18 @@ impl Relay {
             }
             return self.link_for(Some(name)).await.map(BrowserRef::Extension);
         }
-        let direct = |st: &State| st.drivers.iter().find(|d| d.connected()).cloned();
         let wait = {
             let st = self.st();
-            if let Some(link) = st.links.iter().find(|l| l.connected()) {
-                return Ok(BrowserRef::Extension(link.clone()));
-            }
-            if direct(&st).is_none() {
-                None
-            } else {
-                let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
-                Some(self.extension_wait_window(&st, paired, Duration::ZERO))
+            match st.default_browser() {
+                Some(BrowserRef::Extension(link)) => return Ok(BrowserRef::Extension(link)),
+                Some(BrowserRef::Direct(entry)) if st.preferred_driver().is_some_and(|p| Arc::ptr_eq(&p, &entry)) => {
+                    return Ok(BrowserRef::Direct(entry));
+                }
+                Some(BrowserRef::Direct(_)) => {
+                    let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
+                    Some(self.extension_wait_window(&st, paired, Duration::ZERO))
+                }
+                None => None,
             }
         };
         let Some(wait) = wait else { return self.link_for(None).await.map(BrowserRef::Extension) };
@@ -234,10 +235,7 @@ impl Relay {
             self.wait_until(wait, State::connected).await;
         }
         let st = self.st();
-        if let Some(link) = st.links.iter().find(|l| l.connected()) {
-            return Ok(BrowserRef::Extension(link.clone()));
-        }
-        direct(&st).map(BrowserRef::Direct).ok_or_else(|| anyhow!("No browser is connected. Open the browser with the browse extension."))
+        st.default_browser().ok_or_else(|| anyhow!("No browser is connected. Open the browser with the browse extension."))
     }
 
     /// Says a keepOpen tab still closes when idle: the connected extension runs its own idle cleanup and can't hold
@@ -288,7 +286,7 @@ impl Relay {
             self.extension_wait_window(&st, paired, FIRST_CONNECTION_WAIT)
         };
         self.wait_until(wait, State::connected).await;
-        let link = self.st().links.iter().find(|l| l.connected()).cloned();
+        let link = self.st().default_link().filter(|l| l.connected());
         link.ok_or_else(|| anyhow!("{}", self.not_connected_advice()))
     }
 
@@ -430,22 +428,32 @@ impl Relay {
                 protocol::store_id()
             )),
         };
-        let default_direct = if default.as_ref().is_some_and(|l| l.connected()) { None } else { st.drivers.iter().find(|d| d.connected()).cloned() };
+        let default_browser = st.default_browser();
+        let preferred_link = st.preferred_link();
+        let preferred_driver = st.preferred_driver();
         let mut browsers: Vec<Value> = st
             .links
             .iter()
             .map(|link| {
+                let is_default = match &default_browser {
+                    Some(BrowserRef::Extension(d)) => Arc::ptr_eq(d, link),
+                    Some(BrowserRef::Direct(_)) => false,
+                    None => default.as_ref().is_some_and(|d| Arc::ptr_eq(d, link)),
+                };
                 let mut value = json!({
                     "id": link.id,
                     "name": link.name,
                     "driver": "cdp-extension",
                     "protocol": "cdp",
                     "transport": "extension",
-                    "default": default.as_ref().is_some_and(|d| Arc::ptr_eq(d, link)),
+                    "default": is_default,
                     "connected": link.connected(),
                     "version": link.version,
                     "tabs": st.tabs.values().filter(|t| t.link_key == link.key).count(),
                 });
+                if preferred_link.as_ref().is_some_and(|p| Arc::ptr_eq(p, link)) {
+                    value["preferred"] = true.into();
+                }
                 if link.unresponsive() {
                     value["unresponsive"] = true.into();
                 }
@@ -453,7 +461,8 @@ impl Relay {
             })
             .collect();
         browsers.extend(st.drivers.iter().map(|entry| {
-            json!({
+            let is_default = matches!(&default_browser, Some(BrowserRef::Direct(d)) if Arc::ptr_eq(d, entry));
+            let mut value = json!({
                 "id": entry.id,
                 "name": entry.name,
                 "driver": entry.protocol,
@@ -462,11 +471,15 @@ impl Relay {
                 "endpoint": entry.endpoint,
                 "local": entry.local,
                 "key": entry.key,
-                "default": default_direct.as_ref().is_some_and(|d| Arc::ptr_eq(d, entry)),
+                "default": is_default,
                 "connected": entry.connected(),
                 "version": entry.version,
                 "tabs": st.tabs.values().filter(|t| t.link_key == entry.key).count(),
-            })
+            });
+            if preferred_driver.as_ref().is_some_and(|p| Arc::ptr_eq(p, entry)) {
+                value["preferred"] = true.into();
+            }
+            value
         }));
         let mut status = json!({
             // The extension's alone: `browse install` polls it to see the extension pair.
@@ -484,6 +497,9 @@ impl Relay {
             "pairingFailures": st.handshake.pairing_failures,
             "activeTargets": st.tabs.len(),
         });
+        if let Some(preferred) = &st.preferred_browser {
+            status["preferredBrowser"] = preferred.clone().into();
+        }
         if let Some(next) = next.filter(|_| !any) {
             status["nextStep"] = format!("{next}{}", hint.unwrap_or_default()).into();
         }

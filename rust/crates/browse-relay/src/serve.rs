@@ -162,9 +162,8 @@ pub async fn serve_until(options: ServeOptions, tools: Vec<Arc<dyn Tool>>, stop:
 }
 
 fn relay_host(paths: &Paths) -> IpAddr {
-    let configured = crate::paths::read_json::<Value>(&paths.relay_config()).and_then(|v| v["hostname"].as_str().map(str::to_string));
-    match configured.as_deref().map(str::trim) {
-        Some("0.0.0.0") => IpAddr::from([0, 0, 0, 0]),
+    match crate::config::read_hostname(paths).as_str() {
+        "0.0.0.0" => IpAddr::from([0, 0, 0, 0]),
         _ => IpAddr::from([127, 0, 0, 1]),
     }
 }
@@ -575,6 +574,32 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             match relay.show_handoff_tab(tab).await {
                 Ok(shown) => json_response(StatusCode::OK, &shown),
                 Err((status, error)) => json_response(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), &json!({ "error": error })),
+            }
+        }
+        ("POST", "/config") => {
+            let body = match parsed() {
+                Ok(body) => body,
+                Err(response) => return finish(*response),
+            };
+            let preferred = match body.get("preferredBrowser") {
+                Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return finish(json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "preferredBrowser must be a string or null", "code": "invalid-request" }),
+                    ));
+                }
+                None => {
+                    return finish(json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "preferredBrowser is required", "code": "invalid-request" }),
+                    ));
+                }
+            };
+            match relay.set_preferred_browser(preferred) {
+                Ok(saved) => json_response(StatusCode::OK, &json!({ "preferredBrowser": saved })),
+                Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": format!("couldn't save relay config: {error}") })),
             }
         }
         ("POST", "/shutdown") => {
