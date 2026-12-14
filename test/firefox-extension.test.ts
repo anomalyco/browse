@@ -81,7 +81,7 @@ describe("Firefox WebExtension packaging, source archive, and reproducibility", 
     // Bundles are readable / unminified (contain multi-line formatting & clear identifiers).
     const bgBundle = fs.readFileSync(path.join(first.distDir, "background-bundle.js"), "utf8")
     expect(bgBundle.split("\n").length).toBeGreaterThan(200)
-    expect(bgBundle).toContain("requireAuthorizedTab")
+    expect(bgBundle).toContain("assertGrantStillValid")
 
     const manifest = JSON.parse(fs.readFileSync(path.join(first.distDir, "manifest.json"), "utf8"))
     const expected = manifestVersionFields(first.version)

@@ -81,16 +81,35 @@ function render(data: UiStatusResponse | undefined) {
   tabsList.textContent = ""
   for (const tab of tabs) {
     const li = document.createElement("li")
-    const title = document.createElement("div")
+    const info = document.createElement("div")
+    info.className = "tab-info"
+    const titleRow = document.createElement("div")
+    titleRow.className = "title-row"
+    const title = document.createElement("span")
     title.className = "title"
     title.textContent = tab.title || "(untitled)"
+    const badge = document.createElement("span")
+    badge.className = `tab-badge ${tab.source === "lent" ? "lent" : "agent"}`
+    badge.textContent = tab.source === "lent" ? "lent" : "agent"
+    titleRow.append(title, badge)
     const url = document.createElement("div")
     url.className = "url"
     url.textContent = tab.url || ""
-    li.append(title, url)
-    li.addEventListener("click", () => {
+    info.append(titleRow, url)
+    info.addEventListener("click", () => {
       void ffBrowser().runtime.sendMessage({ bfxUi: "focusTab", tabId: tab.id }).catch(() => {})
     })
+    const revokeBtn = document.createElement("button")
+    revokeBtn.type = "button"
+    revokeBtn.className = "revoke-btn"
+    revokeBtn.textContent = tab.source === "lent" ? "Release" : "Revoke"
+    revokeBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation()
+      revokeBtn.disabled = true
+      await ffBrowser().runtime.sendMessage({ bfxUi: "revokeTab", tabId: tab.id }).catch(() => {})
+      await refresh()
+    })
+    li.append(info, revokeBtn)
     tabsList.appendChild(li)
   }
 }

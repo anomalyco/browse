@@ -454,12 +454,10 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             Some(_) => bail_user!("{name} must be an array of strings"),
         }
     };
-    let filters = Filters {
-        url: arg_str(args, "urlFilter")?.filter(|text| !text.is_empty()).map(str::to_string),
-        resource_types: strings("resourceTypes")?,
-        methods: strings("methods")?,
-        bodies: arg_bool(args, "bodies")?.unwrap_or(true),
-    };
+    let explicit_bodies = arg_bool(args, "bodies")?;
+    let url = arg_str(args, "urlFilter")?.filter(|text| !text.is_empty()).map(str::to_string);
+    let resource_types = strings("resourceTypes")?;
+    let methods = strings("methods")?;
     let max_duration = arg_int(args, "maxDurationMs", 1_000, 24 * 60 * 60_000)?.unwrap_or(DEFAULT_MAX_DURATION_MS);
     let capture = state::get(ctx, tab).await?;
     let mut network = capture.network.lock().await;
@@ -467,7 +465,9 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
         bail_user!("network capture is already active in tab {tab}; stop or cancel it first");
     }
     let driver = ctx.browser.tab_driver(tab).await?;
-    let mut sub = driver.capture().network(NetworkOptions { bodies: filters.bodies }).await?;
+    let effective_bodies = explicit_bodies.unwrap_or_else(|| driver.capture().default_network_bodies());
+    let filters = Filters { url, resource_types, methods, bodies: effective_bodies };
+    let mut sub = driver.capture().network(NetworkOptions { bodies: explicit_bodies }).await?;
     let shared = Arc::new(Shared {
         driver,
         filters,
@@ -626,7 +626,7 @@ impl Tool for NetworkTool {
                     "urlFilter": { "type": "string", "description": "start: capture only URLs containing this text." },
                     "resourceTypes": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these resource types, e.g. [\"XHR\", \"Fetch\", \"Document\"]." },
                     "methods": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these HTTP methods, e.g. [\"POST\"]." },
-                    "bodies": { "type": "boolean", "description": "start: capture request and response bodies (default true)." },
+                    "bodies": { "type": "boolean", "description": "start: capture request and response bodies (default true; default false on Firefox WebExtension, which is metadata-only unless bodies: true is explicitly passed)." },
                     "maxDurationMs": { "type": "integer", "minimum": 1000, "maximum": 86_400_000, "description": "start: end and discard the capture after this long (default 1800000)." }
                 },
                 "required": ["tab", "action"],
@@ -809,5 +809,106 @@ mod tests {
             .expect("the redirect hop");
         assert_eq!(hop["response"]["status"], json!(302), "{stopped}");
         assert!(hop.get("failure").is_none(), "{stopped}");
+    }
+
+    /// Omitting `bodies` preserves None across CaptureDriver so metadata-only drivers (Firefox WebExtension)
+    /// do not capture bodies without explicit `bodies: true`, while explicit `bodies: true` enables capture.
+    #[tokio::test]
+    async fn omitted_bodies_respects_driver_default_while_explicit_opt_in_overrides() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use browse_core::{
+            Arg, CallOptions, CaptureDriver, ConsoleEvent, DragOutcome, DriverError, DriverResult, Eval, Frame,
+            FrameId, Image, KeyEvent, Modifiers, NavigationId, NetworkEvent, NetworkOptions, NetworkRequest,
+            PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screenshot, Subscription,
+            TabDriver, ToolContext, Viewport, World,
+        };
+        use tokio::sync::{broadcast, mpsc};
+
+        struct MetadataDefaultTab {
+            seen: Arc<StdMutex<Vec<Option<bool>>>>,
+            events: broadcast::Sender<PageEvent>,
+        }
+
+        #[async_trait]
+        impl CaptureDriver for MetadataDefaultTab {
+            fn default_network_bodies(&self) -> bool {
+                false
+            }
+            async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
+                Err(DriverError::Unsupported("console"))
+            }
+            async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
+                self.seen.lock().unwrap().push(opts.bodies);
+                let (tx, rx) = mpsc::unbounded_channel();
+                let _ = tx.send(NetworkEvent::Request(NetworkRequest {
+                    id: RequestId::from("r1"),
+                    redirect_of: None,
+                    frame: None,
+                    url: "https://example.test/login".into(),
+                    method: "POST".into(),
+                    headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+                    resource_type: "XHR".into(),
+                    post_data: opts.bodies.unwrap_or(false).then(|| "user=a&password=secret".into()),
+                    has_body: opts.bodies.unwrap_or(false),
+                }));
+                let _ = tx.send(NetworkEvent::Finished {
+                    id: RequestId::from("r1"),
+                    body_size: 0,
+                    request_headers: None,
+                    response_headers: None,
+                });
+                Ok(Subscription::new(rx, None, None))
+            }
+            async fn body(&self, _: &RequestId, _: BodyKind) -> DriverResult<Option<Vec<u8>>> {
+                Ok(None)
+            }
+        }
+
+        #[async_trait]
+        impl TabDriver for MetadataDefaultTab {
+            fn events(&self) -> broadcast::Receiver<PageEvent> { self.events.subscribe() }
+            async fn frames(&self) -> DriverResult<Vec<Frame>> { Ok(vec![]) }
+            async fn navigate(&self, _: &str, _: Option<&str>) -> DriverResult<Option<NavigationId>> { Ok(None) }
+            async fn reload(&self, _: bool) -> DriverResult<()> { Ok(()) }
+            async fn traverse_history(&self, _: i32) -> DriverResult<bool> { Ok(false) }
+            async fn evaluate(&self, _: &Realm, _: &str, _: CallOptions) -> Eval { Err(DriverError::Unsupported("eval")) }
+            async fn call(&self, _: &Receiver, _: &str, _: &[Arg], _: CallOptions) -> Eval { Err(DriverError::Unsupported("call")) }
+            async fn release(&self, _: Vec<RemoteRef>) {}
+            async fn adopt(&self, _: &RemoteRef, _: World) -> DriverResult<RemoteRef> { Err(DriverError::Unsupported("adopt")) }
+            async fn frame_element(&self, _: &FrameId) -> DriverResult<RemoteRef> { Err(DriverError::Unsupported("fe")) }
+            async fn content_frame(&self, _: &RemoteRef) -> DriverResult<Option<FrameId>> { Ok(None) }
+            async fn set_files(&self, _: &RemoteRef, _: &[std::path::PathBuf]) -> DriverResult<()> { Ok(()) }
+            async fn pointer(&self, _: PointerEvent) -> DriverResult<()> { Ok(()) }
+            async fn key(&self, _: KeyEvent) -> DriverResult<()> { Ok(()) }
+            async fn insert_text(&self, _: &str) -> DriverResult<()> { Ok(()) }
+            async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> DriverResult<DragOutcome> { Ok(DragOutcome::Dropped) }
+            async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> { Ok(()) }
+            async fn viewport(&self) -> DriverResult<Viewport> { Err(DriverError::Unsupported("vp")) }
+            async fn screenshot(&self, _: Screenshot) -> DriverResult<Image> { Err(DriverError::Unsupported("ss")) }
+            fn capture(&self) -> &dyn CaptureDriver { self }
+        }
+
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let driver: Arc<dyn TabDriver> = Arc::new(MetadataDefaultTab { seen: seen.clone(), events: broadcast::channel(8).0 });
+        let ctx = ToolContext {
+            browser: Arc::new(browse_core::testing::SingleTabBrowser::new(driver)),
+            file_roots: vec![],
+        };
+        let network = network_tool();
+
+        // 1. Omitted `bodies` -> passes None, metadata-only (no request body captured)
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        settle().await;
+        let (err1, out1) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!err1, "{out1}");
+        assert!(out1["exchanges"][0]["request"].get("body").is_none(), "omitted bodies must stay metadata-only: {out1}");
+
+        // 2. Explicit `bodies: true` -> passes Some(true), captures & redacts form password
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start", "bodies": true })).await.0);
+        settle().await;
+        let (err2, out2) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!err2, "{out2}");
+        assert_eq!(out2["exchanges"][0]["request"]["body"]["text"], json!("user=a&password=[redacted]"));
+        assert_eq!(*seen.lock().unwrap(), vec![None, Some(true)]);
     }
 }

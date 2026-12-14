@@ -168,7 +168,7 @@ async fn browser_driver_lifecycle_and_events() {
     let target = open_fut.await.unwrap();
     assert_eq!(target.as_str(), "42");
     match events.recv().await.unwrap() {
-        BrowserEvent::TabOpened { target, opener, url } => {
+        BrowserEvent::TabOpened { target, opener, url, .. } => {
             assert_eq!(target.as_str(), "43");
             assert_eq!(opener.as_ref().map(TargetId::as_str), Some("42"));
             assert_eq!(url, "https://example.com/popup");
@@ -480,14 +480,14 @@ async fn p0_capture_bodies_false_and_mid_flight_cancellation_cleanup_and_disarm(
     // Cancel capture enable mid-flight after peer received it
     let tab_cancel = tab.clone();
     let cancel_task = tokio::spawn(async move {
-        let _ = tab_cancel.capture().network(NetworkOptions { bodies: false }).await;
+        let _ = tab_cancel.capture().network(NetworkOptions { bodies: Some(false) }).await;
     });
     enable_received.notified().await;
     cancel_task.abort();
     let _ = cancel_task.await;
 
     // Start real bodies:false capture and verify postData & request headers are suppressed
-    let mut sub = tab.capture().network(NetworkOptions { bodies: false }).await.unwrap();
+    let mut sub = tab.capture().network(NetworkOptions { bodies: None }).await.unwrap();
     match sub.recv().await {
         Some(NetworkEvent::Request(r)) => {
             assert_eq!(r.post_data, None);
@@ -673,5 +673,133 @@ async fn capture_burst_does_not_starve_tab_removed_control_events() {
     let mut evs = tab.events();
     let closed = tokio::time::timeout(Duration::from_secs(3), evs.recv()).await.unwrap().unwrap();
     assert!(matches!(closed, PageEvent::Closed(CloseReason::Closed)));
+    let _peer = peer_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_events_apply_synchronously_before_stale_rpc_reply_and_missing_tokens_fail_closed() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport,
+        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
+    );
+
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 88, "windowId": 1, "url": "https://a.test" } })).await;
+        let frames1 = recv_json(&mut peer).await;
+        assert_eq!(frames1["method"], "tabs.frames");
+        send_json(&mut peer, json!({
+            "id": frames1["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://a.test", "name": "", "docToken": "tok-1" }]
+        })).await;
+
+        // 1. Reply missing docToken MUST fail closed with Stale.
+        let req_missing = recv_json(&mut peer).await;
+        assert_eq!(req_missing["method"], "frame.rpc");
+        send_json(&mut peer, json!({ "id": req_missing["id"], "result": { "result": { "kind": "json", "value": 0 } } })).await;
+
+        // 2. Wire-order race: nav.committed arrives IMMEDIATELY before an RPC reply carrying old tok-1.
+        // Because transport applies lifecycle transitions synchronously, the old-token reply MUST be rejected as Stale!
+        let req_race = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "type": "event",
+            "event": "nav.committed",
+            "params": { "tabId": 88, "frameId": 0, "parentFrameId": -1, "url": "https://b.test" }
+        })).await;
+        send_json(&mut peer, json!({
+            "id": req_race["id"],
+            "result": { "docToken": "tok-1", "result": { "kind": "json", "value": 0 } }
+        })).await;
+
+        // 3. Refresh establishes tok-2, then a subsequent refresh returns docToken: null -> MUST mint a new DocumentId
+        // and refuse to preserve tok-2 (so MAIN eval fails closed instead of running on uncertain identity).
+        let frames2 = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames2["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://b.test", "name": "", "docToken": "tok-2" }]
+        })).await;
+
+        let frames3 = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames3["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://b.test", "name": "", "docToken": null }]
+        })).await;
+
+        // Refresh attempt triggered by MAIN eval when docToken is missing also returns null -> must fail closed.
+        let frames4 = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames4["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://b.test", "name": "", "docToken": null }]
+        })).await;
+
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("88")).await.unwrap();
+    assert!(!tab.capture().default_network_bodies());
+
+    let iso = Realm { frame: browse_core::FrameId::from("88:0"), world: World::Isolated };
+    let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
+
+    // 1. Missing docToken in reply -> Stale
+    assert!(matches!(tab.evaluate(&iso, "0", opts).await, Err(DriverError::Stale)));
+
+    // 2. Synchronous nav.committed before old-token reply -> Stale
+    assert!(matches!(tab.evaluate(&iso, "0", opts).await, Err(DriverError::Stale)));
+
+    // 3. Establish tok-2 then lose docToken on refresh -> new DocumentId and MAIN eval fails closed
+    let f2 = tab.frames().await.unwrap();
+    let f3 = tab.frames().await.unwrap();
+    assert_ne!(f2[0].document, f3[0].document, "losing docToken must invalidate old DocumentId");
+    let main_realm = Realm { frame: f3[0].id.clone(), world: World::Main };
+    assert!(matches!(tab.evaluate(&main_realm, "1 + 1", opts).await, Err(DriverError::Stale)));
+
+    let _peer = peer_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_cleanup_closes_transport_when_disable_is_unacknowledged() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport.clone(),
+        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
+    );
+
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 91, "windowId": 1, "url": "https://example.com" } })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://example.com", "docToken": "d91" }]
+        })).await;
+        let cap_on = recv_json(&mut peer).await;
+        assert_eq!(cap_on["params"]["bodies"], false, "omitted bodies defaults to false on Firefox");
+        send_json(&mut peer, json!({ "id": cap_on["id"], "result": { "ok": true } })).await;
+
+        // Fail all 3 disable attempts so reconciliation must terminate the transport to revoke browser-side leases.
+        for _ in 0..3 {
+            let dis = recv_json(&mut peer).await;
+            assert_eq!(dis["method"], "tabs.captureNetwork");
+            assert_eq!(dis["params"]["enabled"], false);
+            send_json(&mut peer, json!({ "id": dis["id"], "error": { "code": "protocol", "message": "temporary failure" } })).await;
+        }
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("91")).await.unwrap();
+    let sub = tab.capture().network(NetworkOptions::default()).await.unwrap();
+    // Even if caller cancels stop() after 1ms, detached cleanup still runs to completion and closes transport!
+    let _ = tokio::time::timeout(Duration::from_millis(1), sub.stop()).await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !transport.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unacknowledged capture disable must close transport to revoke browser-side leases");
+
     let _peer = peer_task.await.unwrap();
 }

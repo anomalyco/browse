@@ -227,6 +227,8 @@ pub enum BrowserEvent {
         target: TargetId,
         opener: Option<TargetId>,
         url: String,
+        /// True when the user explicitly lent an existing tab (owned by the user, released without closing).
+        lent: bool,
     },
     TabClosed {
         target: TargetId,
@@ -267,6 +269,10 @@ pub trait BrowserDriver: Send + Sync {
         Ok(HashMap::new())
     }
     async fn close(&self, target: &TargetId) -> DriverResult<()>;
+    /// Releases a user-lent tab back to the user without closing it in the browser.
+    async fn release(&self, _target: &TargetId) -> DriverResult<()> {
+        Ok(())
+    }
     /// Attach to `target` and return a ready-to-use `TabDriver` (no separate init step).
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>>;
     /// Ends the protocol session and closes the transport, leaving the browser's tabs alone. Idempotent and
@@ -781,12 +787,18 @@ impl<T> Subscription<T> {
     }
 
     /// Stops the subscription and awaits its cleanup hook.
+    /// Runs cleanup in a detached Tokio task when a runtime is active so cancelling the caller's
+    /// `stop()` future cannot abort browser-side lease teardown.
     pub async fn stop(mut self) {
         if let Some(abort) = self.abort.take() {
             abort.abort();
         }
         if let Some(cleanup) = self.cleanup.take() {
-            cleanup().await;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let _ = handle.spawn(cleanup()).await;
+            } else {
+                cleanup().await;
+            }
         }
     }
 }
@@ -822,7 +834,9 @@ pub enum ConsoleEvent {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetworkOptions {
-    pub bodies: bool,
+    /// `None` preserves an omitted caller preference so each driver applies its own default
+    /// (`true` on Chrome/BiDi, metadata-only `false` on Firefox WebExtension).
+    pub bodies: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1023,6 +1037,10 @@ pub trait TabDriver: Send + Sync {
 pub trait CaptureDriver: Send + Sync {
     /// Page-world console messages and uncaught errors. Drivers filter out browse's isolated world where the
     /// protocol tells them apart (best effort: WebDriver BiDi attributes sandbox messages to the page).
+    /// Whether network capture records request/response bodies when the caller omits `bodies`.
+    fn default_network_bodies(&self) -> bool {
+        true
+    }
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>>;
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>>;
     async fn body(&self, request: &RequestId, kind: BodyKind) -> DriverResult<Option<Vec<u8>>>;

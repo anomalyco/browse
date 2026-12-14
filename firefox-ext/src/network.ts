@@ -14,7 +14,7 @@ import {
 } from "./browser"
 
 export type TabGrantSource = "created" | "popup" | "lent"
-export type TabGrant = { readonly source: TabGrantSource; readonly grantedAt: number }
+export type TabGrant = { readonly id: symbol; readonly source: TabGrantSource; readonly grantedAt: number }
 
 export type CaptureLease = {
   readonly leaseId: string
@@ -79,30 +79,103 @@ function normalizeHeaders(list: BrowserHttpHeader[] | undefined, metadataOnly: b
   return out
 }
 
-/** Caps request body bytes BEFORE UTF-8 decoding or JSON serialization. */
+const UTF8_ENCODER = new TextEncoder()
+
+function formEncodeUtf8Bytes(bytes: Uint8Array): string {
+  let out = ""
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i]!
+    if (
+      (b >= 0x30 && b <= 0x39) ||
+      (b >= 0x41 && b <= 0x5a) ||
+      (b >= 0x61 && b <= 0x7a) ||
+      b === 0x2a ||
+      b === 0x2d ||
+      b === 0x2e ||
+      b === 0x5f
+    ) {
+      out += String.fromCharCode(b)
+    } else if (b === 0x20) {
+      out += "+"
+    } else {
+      out += "%" + b.toString(16).toUpperCase().padStart(2, "0")
+    }
+  }
+  return out
+}
+
+/** Encodes `text` into application/x-www-form-urlencoded ASCII, stopping on whole Unicode code points
+ *  before exceeding `maxBytes` UTF-8 bytes (so percent-escapes and multi-byte chars are never split). */
+function formEncodeCapped(text: string, maxBytes: number): { encoded: string; bytesUsed: number; truncated: boolean } {
+  if (maxBytes <= 0) return { encoded: "", bytesUsed: 0, truncated: text.length > 0 }
+  let out = ""
+  let used = 0
+  let truncated = false
+  for (const ch of text) {
+    const enc = formEncodeUtf8Bytes(UTF8_ENCODER.encode(ch))
+    if (used + enc.length > maxBytes) {
+      truncated = true
+      break
+    }
+    out += enc
+    used += enc.length
+  }
+  return { encoded: out, bytesUsed: used, truncated }
+}
+
+/** Trims any incomplete trailing multi-byte UTF-8 sequence so decoding never expands a truncated tail into U+FFFD. */
+function trimIncompleteUtf8Tail(bytes: Uint8Array): Uint8Array {
+  const len = bytes.length
+  if (len === 0) return bytes
+  let cont = 0
+  while (cont < 3 && cont < len && (bytes[len - 1 - cont]! & 0xc0) === 0x80) {
+    cont++
+  }
+  if (cont === len) return bytes.subarray(0, 0)
+  const leadIdx = len - 1 - cont
+  const lead = bytes[leadIdx]!
+  let expected = 1
+  if ((lead & 0x80) === 0) expected = 1
+  else if ((lead & 0xe0) === 0xc0) expected = 2
+  else if ((lead & 0xf0) === 0xe0) expected = 3
+  else if ((lead & 0xf8) === 0xf0) expected = 4
+  else return bytes
+  const actual = cont + 1
+  return actual < expected ? bytes.subarray(0, leadIdx) : bytes
+}
+
+/** Caps request body UTF-8 bytes BEFORE decoding or serialization.
+ *  Serializes `formData` as true `application/x-www-form-urlencoded` so downstream redactors parse field names
+ *  and scrub credentials accurately while strictly budgeting keys, separators, and values in UTF-8 bytes. */
 export function decodeBodyCapped(rb: BrowserRequestBody | undefined, maxBytes: number): string | null {
   if (!rb || maxBytes <= 0) return null
   if (rb.formData) {
     try {
-      const capped: Record<string, string[]> = {}
-      let budget = maxBytes
+      const parts: string[] = []
+      let remaining = maxBytes
+      let stopped = false
       for (const [key, values] of Object.entries(rb.formData)) {
-        if (budget <= 0) break
-        const nextValues: string[] = []
-        for (const v of Array.isArray(values) ? values : []) {
-          const text = String(v)
-          if (text.length > budget) {
-            nextValues.push(text.slice(0, budget))
-            budget = 0
+        if (stopped || remaining <= 0) break
+        const encodedKey = formEncodeUtf8Bytes(UTF8_ENCODER.encode(key))
+        const list = Array.isArray(values) ? values : []
+        for (const v of list) {
+          const sepBytes = parts.length > 0 ? 1 : 0
+          const prefixBytes = sepBytes + encodedKey.length + 1 // [&]key=
+          if (prefixBytes > remaining) {
+            stopped = true
             break
           }
-          nextValues.push(text)
-          budget -= text.length
+          const valueBudget = remaining - prefixBytes
+          const encVal = formEncodeCapped(String(v), valueBudget)
+          parts.push(`${encodedKey}=${encVal.encoded}`)
+          remaining -= prefixBytes + encVal.bytesUsed
+          if (encVal.truncated || remaining <= 0) {
+            stopped = true
+            break
+          }
         }
-        capped[key] = nextValues
       }
-      const serialized = JSON.stringify(capped)
-      return serialized.length > maxBytes ? serialized.slice(0, maxBytes) : serialized
+      return parts.length > 0 ? parts.join("&") : ""
     } catch {
       return null
     }
@@ -125,8 +198,9 @@ export function decodeBodyCapped(rb: BrowserRequestBody | undefined, maxBytes: n
       combined.set(c, offset)
       offset += c.byteLength
     }
+    const clean = trimIncompleteUtf8Tail(combined)
     try {
-      return new TextDecoder("utf-8", { fatal: false }).decode(combined)
+      return new TextDecoder("utf-8", { fatal: false }).decode(clean)
     } catch {
       return null
     }
@@ -137,6 +211,7 @@ export function decodeBodyCapped(rb: BrowserRequestBody | undefined, maxBytes: n
 export function createNetworkManager(onBadgeChange?: () => void) {
   const authorizedTabs = new Map<number, TabGrant>()
   const attachLeases = new Map<number, Set<string>>()
+  const pendingAttachLeases = new Map<number, Map<string, symbol>>()
   const captureLeases = new Map<number, Map<string, CaptureLease>>()
   const captureListeners = new Map<number, CaptureListenerSet>()
   const netQuietListeners = new Map<number, NetQuietListenerSet>()
@@ -147,16 +222,64 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     return authorizedTabs.has(tabId)
   }
 
+  function getTabGrant(tabId: number): TabGrant | undefined {
+    return authorizedTabs.get(tabId)
+  }
+
+  function hasExactGrant(tabId: number, grant: TabGrant): boolean {
+    const cur = authorizedTabs.get(tabId)
+    return cur !== undefined && cur.id === grant.id
+  }
+
   function isTracked(tabId: number): boolean {
     const leases = attachLeases.get(tabId)
     return authorizedTabs.has(tabId) && leases !== undefined && leases.size > 0
   }
 
-  function grantTab(tabId: number, source: TabGrantSource) {
-    if (!authorizedTabs.has(tabId)) {
-      authorizedTabs.set(tabId, { source, grantedAt: Date.now() })
-      onBadgeChange?.()
+  function grantTab(tabId: number, source: TabGrantSource): TabGrant {
+    const existing = authorizedTabs.get(tabId)
+    if (existing) return existing
+    const grant: TabGrant = { id: Symbol("tab-grant"), source, grantedAt: Date.now() }
+    authorizedTabs.set(tabId, grant)
+    onBadgeChange?.()
+    return grant
+  }
+
+  /** Reserves an attach lease BEFORE awaiting browser APIs so a concurrent detach invalidates it. */
+  function reserveAttachLease(tabId: number, leaseId: string): symbol {
+    let pending = pendingAttachLeases.get(tabId)
+    if (!pending) {
+      pending = new Map()
+      pendingAttachLeases.set(tabId, pending)
     }
+    const token = Symbol("attach-reservation")
+    pending.set(leaseId, token)
+    return token
+  }
+
+  function cancelAttachReservation(tabId: number, leaseId: string, token: symbol) {
+    const pending = pendingAttachLeases.get(tabId)
+    if (pending?.get(leaseId) === token) {
+      pending.delete(leaseId)
+      if (pending.size === 0) pendingAttachLeases.delete(tabId)
+    }
+  }
+
+  /** Activates a reserved attach lease ONLY if its exact reservation and tab grant are still live. */
+  function activateAttachLease(tabId: number, leaseId: string, token: symbol, grant: TabGrant): boolean {
+    const pending = pendingAttachLeases.get(tabId)
+    if (pending?.get(leaseId) !== token) return false
+    pending.delete(leaseId)
+    if (pending.size === 0) pendingAttachLeases.delete(tabId)
+    if (!hasExactGrant(tabId, grant)) return false
+    let set = attachLeases.get(tabId)
+    if (!set) {
+      set = new Set()
+      attachLeases.set(tabId, set)
+    }
+    set.add(leaseId)
+    onBadgeChange?.()
+    return true
   }
 
   function addAttachLease(tabId: number, leaseId: string) {
@@ -171,24 +294,34 @@ export function createNetworkManager(onBadgeChange?: () => void) {
 
   function removeAttachLease(tabId: number, leaseId?: string): boolean {
     const set = attachLeases.get(tabId)
-    if (!set) return false
+    const pending = pendingAttachLeases.get(tabId)
     if (leaseId) {
-      const removed = set.delete(leaseId)
-      if (set.size === 0) {
+      const removedActive = set ? set.delete(leaseId) : false
+      const removedPending = pending ? pending.delete(leaseId) : false
+      if (set && set.size === 0) {
         attachLeases.delete(tabId)
         disarmNetQuiet(tabId)
       }
-      onBadgeChange?.()
-      return removed
+      if (pending && pending.size === 0) {
+        pendingAttachLeases.delete(tabId)
+      }
+      if (removedActive || removedPending) onBadgeChange?.()
+      return removedActive || removedPending
     }
+    const hadAny = Boolean(set?.size || pending?.size)
     attachLeases.delete(tabId)
+    pendingAttachLeases.delete(tabId)
     disarmNetQuiet(tabId)
-    onBadgeChange?.()
-    return true
+    if (hadAny) onBadgeChange?.()
+    return hadAny
   }
 
   function hasAttachLease(tabId: number, leaseId: string): boolean {
-    return attachLeases.get(tabId)?.has(leaseId) === true
+    return attachLeases.get(tabId)?.has(leaseId) === true || pendingAttachLeases.get(tabId)?.has(leaseId) === true
+  }
+
+  function hasAnyAttachOrReservation(tabId: number): boolean {
+    return (attachLeases.get(tabId)?.size ?? 0) > 0 || (pendingAttachLeases.get(tabId)?.size ?? 0) > 0
   }
 
   function currentHopId(rawId: string): string {
@@ -422,13 +555,15 @@ export function createNetworkManager(onBadgeChange?: () => void) {
   }
 
   function revokeTab(tabId: number, notifyRelay = false) {
+    const wasAuthorized = authorizedTabs.has(tabId)
     const wasTracked = isTracked(tabId)
     authorizedTabs.delete(tabId)
     attachLeases.delete(tabId)
+    pendingAttachLeases.delete(tabId)
     disableCaptureLease(tabId)
     disarmNetQuiet(tabId)
     onBadgeChange?.()
-    if (notifyRelay && wasTracked) {
+    if (notifyRelay && (wasTracked || wasAuthorized)) {
       emitFn("tab.removed", { tabId })
     }
   }
@@ -438,6 +573,7 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     for (const tabId of [...netQuietListeners.keys()]) disarmNetQuiet(tabId)
     authorizedTabs.clear()
     attachLeases.clear()
+    pendingAttachLeases.clear()
     captureLeases.clear()
     requestHops.clear()
     onBadgeChange?.()
@@ -519,12 +655,18 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     attachLeases,
     captureLeases,
     isAuthorized,
+    getTabGrant,
+    hasExactGrant,
     isTracked,
     grantTab,
     revokeTab,
+    reserveAttachLease,
+    cancelAttachReservation,
+    activateAttachLease,
     addAttachLease,
     removeAttachLease,
     hasAttachLease,
+    hasAnyAttachOrReservation,
     enableCaptureLease,
     disableCaptureLease,
     hasCaptureLease,

@@ -639,7 +639,7 @@ async fn a_renewed_debugger_ends_the_tabs_network_capture() {
     let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let mut raw = browser.cdp(tab).await.unwrap().events();
     let driver = browser.tab_driver(tab).await.unwrap();
-    let mut capture = driver.capture().network(browse_core::NetworkOptions { bodies: false }).await.unwrap();
+    let mut capture = driver.capture().network(browse_core::NetworkOptions { bodies: Some(false) }).await.unwrap();
 
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
     let announced = tokio::time::timeout(Duration::from_secs(5), async {

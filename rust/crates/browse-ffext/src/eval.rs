@@ -45,7 +45,6 @@ impl FfExtTabDriver {
         self.shared.ensure_open()?;
         let raw_fid = self.shared.parse_frame_id(&realm.frame)?;
         let doc = self.shared.current_doc(&realm.frame).ok_or(DriverError::Stale)?;
-        let expected_token = self.shared.current_doc_token(&realm.frame);
 
         match realm.world {
             World::Isolated => {
@@ -60,6 +59,7 @@ impl FfExtTabDriver {
                     return Err(DriverError::Unsupported(ISOLATED_EVAL_UNSUPPORTED));
                 };
 
+                let expected_token = self.shared.current_doc_token(&realm.frame);
                 let mut payload_obj = payload;
                 if let Some(ref tok) = expected_token
                     && let Some(map) = payload_obj.as_object_mut()
@@ -98,6 +98,8 @@ impl FfExtTabDriver {
                 if opts.returns == Returns::Ref {
                     return Err(DriverError::Unsupported("MAIN world object handle"));
                 }
+                // MAIN-world evaluation requires verified document identity before execution.
+                let expected_token = self.ensure_frame_doc_token(&realm.frame, doc).await?;
                 let res = self
                     .shared
                     .transport
@@ -119,7 +121,7 @@ impl FfExtTabDriver {
                         let value = self.shared.verify_frame_reply(
                             &realm.frame,
                             doc,
-                            expected_token.as_deref(),
+                            Some(expected_token.as_str()),
                             raw,
                         )?;
                         Ok(Ok(self.decode_eval(&realm.frame, World::Main, doc, value)))
@@ -147,13 +149,13 @@ impl FfExtTabDriver {
             }
         };
         let raw_fid = self.shared.parse_frame_id(&frame)?;
-        let expected_token = self.shared.current_doc_token(&frame);
 
         match world {
             World::Isolated => {
                 let Some(recv_token) = receiver_token else {
                     return Err(DriverError::Unsupported(ISOLATED_EVAL_UNSUPPORTED));
                 };
+                let expected_token = self.shared.current_doc_token(&frame).ok_or(DriverError::Stale)?;
 
                 let (action, mut payload) = if args.is_empty()
                     && let Some(frame_seq) = browse_page::parse_install_injected_frame_seq(function)
@@ -204,10 +206,8 @@ impl FfExtTabDriver {
                     return Err(DriverError::Unsupported(ISOLATED_EVAL_UNSUPPORTED));
                 };
 
-                if let Some(ref tok) = expected_token
-                    && let Some(map) = payload.as_object_mut()
-                {
-                    map.insert("expectedDocToken".into(), json!(tok));
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("expectedDocToken".into(), json!(expected_token));
                 }
 
                 let res = self
@@ -228,7 +228,7 @@ impl FfExtTabDriver {
                         let value = self.shared.verify_frame_reply(
                             &frame,
                             expected_doc,
-                            expected_token.as_deref(),
+                            Some(expected_token.as_str()),
                             raw,
                         )?;
                         Ok(Ok(self.decode_eval(&frame, World::Isolated, expected_doc, value)))
@@ -241,6 +241,7 @@ impl FfExtTabDriver {
                 if opts.returns == Returns::Ref || receiver_token.is_some() {
                     return Err(DriverError::Unsupported("MAIN world object handle"));
                 }
+                let expected_token = self.ensure_frame_doc_token(&frame, expected_doc).await?;
                 let mut tagged_args = Vec::with_capacity(args.len());
                 for arg in args {
                     match arg {
@@ -270,7 +271,7 @@ impl FfExtTabDriver {
                         let value = self.shared.verify_frame_reply(
                             &frame,
                             expected_doc,
-                            expected_token.as_deref(),
+                            Some(expected_token.as_str()),
                             raw,
                         )?;
                         Ok(Ok(self.decode_eval(&frame, World::Main, expected_doc, value)))
@@ -323,11 +324,13 @@ impl FfExtTabDriver {
         };
         let parent_raw = self.shared.parse_frame_id(&parent)?;
         let parent_doc = self.shared.current_doc(&parent).ok_or(DriverError::Stale)?;
-        let expected_token = self.shared.current_doc_token(&parent);
-        let mut payload = json!({ "frameId": target_raw, "url": url, "name": name });
-        if let Some(ref tok) = expected_token {
-            payload["expectedDocToken"] = json!(tok);
-        }
+        let expected_token = self.ensure_frame_doc_token(&parent, parent_doc).await?;
+        let payload = json!({
+            "frameId": target_raw,
+            "url": url,
+            "name": name,
+            "expectedDocToken": expected_token,
+        });
         let raw = self
             .shared
             .transport
@@ -342,7 +345,7 @@ impl FfExtTabDriver {
             )
             .await
             .map_err(RpcError::into_driver_error)?;
-        let res = self.shared.verify_frame_reply(&parent, parent_doc, expected_token.as_deref(), raw)?;
+        let res = self.shared.verify_frame_reply(&parent, parent_doc, Some(expected_token.as_str()), raw)?;
         match self.decode_eval(&parent, World::Isolated, parent_doc, res) {
             Evaluated::Node(r) | Evaluated::Object(r) => Ok(r),
             Evaluated::Json(_) => Err(DriverError::Stale),
@@ -355,11 +358,8 @@ impl FfExtTabDriver {
             return Err(DriverError::Stale);
         }
         let raw_fid = self.shared.parse_frame_id(&node.frame)?;
-        let expected_token = self.shared.current_doc_token(&node.frame);
-        let mut payload = json!({ "token": node.token() });
-        if let Some(ref tok) = expected_token {
-            payload["expectedDocToken"] = json!(tok);
-        }
+        let expected_token = self.shared.current_doc_token(&node.frame).ok_or(DriverError::Stale)?;
+        let payload = json!({ "token": node.token(), "expectedDocToken": expected_token });
         let raw = self
             .shared
             .transport
@@ -374,7 +374,7 @@ impl FfExtTabDriver {
             )
             .await
             .map_err(RpcError::into_driver_error)?;
-        let info = self.shared.verify_frame_reply(&node.frame, node.document, expected_token.as_deref(), raw)?;
+        let info = self.shared.verify_frame_reply(&node.frame, node.document, Some(expected_token.as_str()), raw)?;
         if !info.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
             return Ok(None);
         }

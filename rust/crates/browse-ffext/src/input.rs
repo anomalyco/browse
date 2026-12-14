@@ -26,11 +26,9 @@ impl FfExtTabDriver {
     ) -> DriverResult<Value> {
         let fid = self.shared.frame_id(raw_fid);
         let doc = self.shared.current_doc(&fid).ok_or(DriverError::Stale)?;
-        let expected_token = self.shared.current_doc_token(&fid);
-        if let Some(ref tok) = expected_token
-            && let Some(map) = payload.as_object_mut()
-        {
-            map.insert("expectedDocToken".into(), json!(tok));
+        let expected_token = self.ensure_frame_doc_token(&fid, doc).await?;
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("expectedDocToken".into(), json!(expected_token));
         }
         let raw = self
             .shared
@@ -46,7 +44,7 @@ impl FfExtTabDriver {
             )
             .await
             .map_err(RpcError::into_driver_error)?;
-        self.shared.verify_frame_reply(&fid, doc, expected_token.as_deref(), raw)
+        self.shared.verify_frame_reply(&fid, doc, Some(expected_token.as_str()), raw)
     }
 
     async fn active_input_frame(&self) -> DriverResult<i64> {

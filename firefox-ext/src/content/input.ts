@@ -43,18 +43,10 @@ let pressedTarget: Element | null = null
 let pressedButton: number | null = null
 let dragging = false
 
-const NON_TEXT_INPUT_TYPES = new Set([
-  "button",
-  "checkbox",
-  "color",
-  "file",
-  "hidden",
-  "image",
-  "radio",
-  "range",
-  "reset",
-  "submit",
-])
+/** Per HTML Living Standard, only these `<input>` types support Selection API (`selectionStart`/`selectionEnd`/`setRangeText`)
+ *  and plain un-sanitized string editing. Controls like `email`, `number`, `date`, `time`, `month`, `week`,
+ *  `datetime-local`, `range`, `color`, `file`, etc. are explicitly rejected rather than silently sanitized. */
+const SELECTION_TEXT_INPUT_TYPES = new Set(["text", "search", "url", "tel", "password"])
 
 function modFlags(bits?: number) {
   const b = bits || 0
@@ -128,17 +120,94 @@ function hitElement(x: number, y: number): Element | null {
   return document.elementFromPoint(x, y) || document.body || document.documentElement
 }
 
-function isEditableElement(target: Element | null): target is HTMLElement {
+function isSelectionTextInput(target: Element | null): target is HTMLInputElement | HTMLTextAreaElement {
   if (!target) return false
   if (isInstance(target, globalThis.HTMLInputElement)) {
     if (target.disabled || target.readOnly) return false
     const t = (target.type || "text").toLowerCase()
-    return !NON_TEXT_INPUT_TYPES.has(t)
+    return SELECTION_TEXT_INPUT_TYPES.has(t)
   }
   if (isInstance(target, globalThis.HTMLTextAreaElement)) {
     return !target.disabled && !target.readOnly
   }
+  return false
+}
+
+function isEditableElement(target: Element | null): target is HTMLElement {
+  if (!target) return false
+  if (isSelectionTextInput(target)) return true
+  if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
+    return false
+  }
   return Boolean((target as HTMLElement).isContentEditable)
+}
+
+function applyTextControlEdit(
+  target: HTMLInputElement | HTMLTextAreaElement,
+  inputType: string,
+  data: string | null,
+  plan: (prev: string, start: number, end: number) => { rangeStart: number; rangeEnd: number; replacement: string },
+): InputOutcome {
+  if (!isSelectionTextInput(target)) {
+    return { ok: false, code: "unsupported", reason: "control does not support synthetic text editing" }
+  }
+  let start: number | null
+  let end: number | null
+  try {
+    start = target.selectionStart
+    end = target.selectionEnd
+  } catch {
+    return { ok: false, code: "unsupported", reason: "control does not expose text selection range" }
+  }
+  if (
+    typeof start !== "number" ||
+    typeof end !== "number" ||
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 0 ||
+    end < start ||
+    typeof target.setRangeText !== "function"
+  ) {
+    return { ok: false, code: "unsupported", reason: "control does not support text selection editing" }
+  }
+  const bi = new InputEvent("beforeinput", {
+    ...(data !== null ? { data } : {}),
+    inputType,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  })
+  if (!target.dispatchEvent(bi)) {
+    return { ok: false, code: "refused", reason: `${inputType} cancelled by beforeinput` }
+  }
+  const prev = target.value ?? ""
+  const clampedStart = Math.min(start, prev.length)
+  const clampedEnd = Math.min(end, prev.length)
+  const { rangeStart, rangeEnd, replacement } = plan(prev, clampedStart, clampedEnd)
+  const expected = prev.slice(0, rangeStart) + replacement + prev.slice(rangeEnd)
+  if (rangeStart !== rangeEnd || replacement.length > 0) {
+    try {
+      target.setRangeText(replacement, rangeStart, rangeEnd, "end")
+    } catch {
+      return { ok: false, code: "unsupported", reason: `control rejected ${inputType}` }
+    }
+    if (target.value !== expected) {
+      // Browser sanitized, truncated, or rejected the mutation: revert and fail honestly.
+      try {
+        target.value = prev
+      } catch {}
+      return { ok: false, code: "unsupported", reason: `control value did not match intended ${inputType}` }
+    }
+  }
+  target.dispatchEvent(
+    new InputEvent("input", {
+      ...(data !== null ? { data } : {}),
+      inputType,
+      bubbles: true,
+      composed: true,
+    }),
+  )
+  return { ok: true }
 }
 
 function scrollNearest(el: Element | null, dx: number, dy: number) {
@@ -285,22 +354,11 @@ export function insertIntoEditable(target: Element | null, text: string): InputO
     return { ok: false, code: "unsupported", reason: "focused element is not editable" }
   }
   if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
-    const bi = new InputEvent("beforeinput", { data: text, inputType: "insertText", bubbles: true, cancelable: true, composed: true })
-    if (!target.dispatchEvent(bi)) {
-      return { ok: false, code: "refused", reason: "text insertion cancelled by beforeinput" }
-    }
-    let handled = false
-    try {
-      const start = target.selectionStart
-      const end = target.selectionEnd
-      if (typeof start === "number" && typeof end === "number" && typeof target.setRangeText === "function") {
-        target.setRangeText(text, start, end, "end")
-        handled = true
-      }
-    } catch {}
-    if (!handled) target.value = (target.value || "") + text
-    target.dispatchEvent(new InputEvent("input", { data: text, inputType: "insertText", bubbles: true, composed: true }))
-    return { ok: true }
+    return applyTextControlEdit(target, "insertText", text, (_prev, start, end) => ({
+      rangeStart: start,
+      rangeEnd: end,
+      replacement: text,
+    }))
   }
   const bi = new InputEvent("beforeinput", { data: text, inputType: "insertText", bubbles: true, cancelable: true, composed: true })
   if (!target.dispatchEvent(bi)) {
@@ -347,6 +405,9 @@ export function handleKey(k: KeyPayload): InputOutcome {
 
   if ((mods.metaKey || mods.ctrlKey) && (k.key === "a" || k.key === "A")) {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
+      if (!isSelectionTextInput(target)) {
+        return { ok: false, code: "unsupported", reason: "control does not support text selection" }
+      }
       target.select()
     } else if ((target as HTMLElement).isContentEditable) {
       const range = document.createRange()
@@ -363,21 +424,11 @@ export function handleKey(k: KeyPayload): InputOutcome {
   if (k.key === "Backspace") {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
       if (target.disabled || target.readOnly) return { ok: true }
-      const bi = new InputEvent("beforeinput", { inputType: "deleteContentBackward", bubbles: true, cancelable: true, composed: true })
-      if (target.dispatchEvent(bi)) {
-        let handled = false
-        try {
-          const start = target.selectionStart
-          const end = target.selectionEnd
-          if (typeof start === "number" && typeof end === "number" && typeof target.setRangeText === "function") {
-            if (end > start) target.setRangeText("", start, end, "end")
-            else if (start > 0) target.setRangeText("", start - 1, start, "end")
-            handled = true
-          }
-        } catch {}
-        if (!handled) target.value = (target.value || "").slice(0, -1)
-        target.dispatchEvent(new InputEvent("input", { inputType: "deleteContentBackward", bubbles: true, composed: true }))
-      }
+      return applyTextControlEdit(target, "deleteContentBackward", null, (_prev, start, end) => ({
+        rangeStart: end > start ? start : Math.max(0, start - 1),
+        rangeEnd: end,
+        replacement: "",
+      }))
     } else if ((target as HTMLElement).isContentEditable) {
       try {
         if (typeof document.execCommand !== "function" || !document.execCommand("delete", false)) {
@@ -393,21 +444,11 @@ export function handleKey(k: KeyPayload): InputOutcome {
   if (k.key === "Delete") {
     if (isInstance(target, globalThis.HTMLInputElement) || isInstance(target, globalThis.HTMLTextAreaElement)) {
       if (target.disabled || target.readOnly) return { ok: true }
-      const bi = new InputEvent("beforeinput", { inputType: "deleteContentForward", bubbles: true, cancelable: true, composed: true })
-      if (target.dispatchEvent(bi)) {
-        let handled = false
-        try {
-          const start = target.selectionStart
-          const end = target.selectionEnd
-          if (typeof start === "number" && typeof end === "number" && typeof target.setRangeText === "function") {
-            if (end > start) target.setRangeText("", start, end, "end")
-            else if (start < target.value.length) target.setRangeText("", start, start + 1, "end")
-            handled = true
-          }
-        } catch {}
-        if (!handled) target.value = ""
-        target.dispatchEvent(new InputEvent("input", { inputType: "deleteContentForward", bubbles: true, composed: true }))
-      }
+      return applyTextControlEdit(target, "deleteContentForward", null, (prev, start, end) => ({
+        rangeStart: start,
+        rangeEnd: end > start ? end : Math.min(prev.length, start + 1),
+        replacement: "",
+      }))
     } else if ((target as HTMLElement).isContentEditable) {
       try {
         if (typeof document.execCommand !== "function" || !document.execCommand("forwardDelete", false)) {

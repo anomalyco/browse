@@ -277,6 +277,7 @@ fn browser_event(event: &CdpEvent) -> Option<BrowserEvent> {
             target: TargetId::from(info["targetId"].as_str()?),
             opener: info.get("openerId").and_then(Value::as_str).map(TargetId::from),
             url: info.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+            lent: false,
         }),
         "Target.targetDestroyed" => {
             Some(BrowserEvent::TabClosed { target: TargetId::from(event.params["targetId"].as_str()?) })

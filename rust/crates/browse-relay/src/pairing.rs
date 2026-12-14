@@ -33,13 +33,63 @@ const MAX_PENDING_CODES: usize = 5;
 /// (and parallel tests in separate temp directories) from serializing behind each other's disk flushes.
 static PAIRING_WRITES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn pairing_write_lock(paths: &Paths) -> Arc<Mutex<()>> {
+fn pairing_write_lock_for(dir: &Path) -> Arc<Mutex<()>> {
     PAIRING_WRITES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(paths.data.clone())
+        .entry(dir.to_path_buf())
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
+}
+
+#[cfg(test)]
+fn pairing_write_lock(paths: &Paths) -> Arc<Mutex<()>> {
+    pairing_write_lock_for(&paths.data)
+}
+
+/// Exclusive cross-process OS advisory file lock guard (releases via `File::unlock` on drop).
+struct FileLockGuard(std::fs::File);
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_file_lock(lock_path: &Path) -> std::io::Result<FileLockGuard> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.exists()
+    {
+        paths::ensure_private_dir(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(lock_path)?;
+    file.lock()?;
+    Ok(FileLockGuard(file))
+}
+
+/// Runs a pairing-codes read-modify-write transaction under BOTH the per-directory in-process mutex
+/// and a shared cross-process OS filesystem lock (`pairing-codes.lock`).
+fn with_pending_codes_lock<T>(paths: &Paths, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    let lock = pairing_write_lock_for(&paths.state);
+    let _in_proc = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _file_lock = acquire_file_lock(&paths.state.join("pairing-codes.lock"))?;
+    Ok(f())
+}
+
+/// Runs a browser-tokens read-modify-write transaction under BOTH the per-directory in-process mutex
+/// and a shared cross-process OS filesystem lock (`browser-tokens.lock`).
+fn with_browser_tokens_lock<T>(paths: &Paths, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    let lock = pairing_write_lock_for(&paths.data);
+    let _in_proc = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _file_lock = acquire_file_lock(&paths.data.join("browser-tokens.lock"))?;
+    Ok(f())
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -120,14 +170,14 @@ pub fn mint_pairing_code(paths: &Paths, ttl_ms: u64, receipt: Option<&str>) -> s
     // Derive the slow PBKDF2 key outside the write lock so other pairing writes don't queue behind 100k hashes.
     let code: String = random_bytes::<CODE_LENGTH>().iter().map(|b| CROCKFORD[(b & 31) as usize] as char).collect();
     let key = pairing_code_key(&code);
-    let lock = pairing_write_lock(paths);
-    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = now_ms();
-    let mut pending = read_pending(paths, now);
-    pending.codes.push(PendingCode { key, expires_at: now + ttl_ms, receipt: receipt.map(str::to_string) });
-    let skip = pending.codes.len().saturating_sub(MAX_PENDING_CODES);
-    let codes = pending.codes.split_off(skip);
-    write_pending(paths, &PendingCodes { codes, failures: 0 })?;
+    with_pending_codes_lock(paths, || {
+        let now = now_ms();
+        let mut pending = read_pending(paths, now);
+        pending.codes.push(PendingCode { key, expires_at: now + ttl_ms, receipt: receipt.map(str::to_string) });
+        let skip = pending.codes.len().saturating_sub(MAX_PENDING_CODES);
+        let codes = pending.codes.split_off(skip);
+        write_pending(paths, &PendingCodes { codes, failures: 0 })
+    })??;
     Ok(code)
 }
 
@@ -147,29 +197,31 @@ pub enum ConsumeCodeError {
 /// durably persists the updated pending-codes file, and returns its optional receipt.
 /// Distinguishes `Ok(None)` (receipt-less code consumed) from `Err(Absent)` and `Err(Io(_))`.
 pub fn consume_pairing_code(paths: &Paths, key: &str) -> Result<Option<String>, ConsumeCodeError> {
-    let lock = pairing_write_lock(paths);
-    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let pending = read_pending(paths, now_ms());
-    let Some(pos) = pending.codes.iter().position(|entry| entry.key == key) else {
-        return Err(ConsumeCodeError::Absent);
-    };
-    let mut codes = pending.codes;
-    let removed = codes.remove(pos);
-    write_pending(paths, &PendingCodes { codes, failures: 0 }).map_err(ConsumeCodeError::Io)?;
-    Ok(removed.receipt)
+    with_pending_codes_lock(paths, || {
+        let pending = read_pending(paths, now_ms());
+        let Some(pos) = pending.codes.iter().position(|entry| entry.key == key) else {
+            return Err(ConsumeCodeError::Absent);
+        };
+        let mut codes = pending.codes;
+        let removed = codes.remove(pos);
+        write_pending(paths, &PendingCodes { codes, failures: 0 }).map_err(ConsumeCodeError::Io)?;
+        Ok(removed.receipt)
+    })
+    .map_err(ConsumeCodeError::Io)?
 }
 
 /// Counts a wrong code; at the limit every pending code is thrown away. Returns whether that happened.
 pub fn record_pairing_failure(paths: &Paths) -> bool {
-    let lock = pairing_write_lock(paths);
-    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let pending = read_pending(paths, now_ms());
-    let failures = pending.failures + 1;
-    let exhausted = failures >= MAX_PAIRING_FAILURES;
-    let had = !pending.codes.is_empty();
-    let next = if exhausted { PendingCodes::default() } else { PendingCodes { codes: pending.codes, failures } };
-    let _ = write_pending(paths, &next);
-    exhausted && had
+    with_pending_codes_lock(paths, || {
+        let pending = read_pending(paths, now_ms());
+        let failures = pending.failures + 1;
+        let exhausted = failures >= MAX_PAIRING_FAILURES;
+        let had = !pending.codes.is_empty();
+        let next = if exhausted { PendingCodes::default() } else { PendingCodes { codes: pending.codes, failures } };
+        let _ = write_pending(paths, &next);
+        exhausted && had
+    })
+    .unwrap_or(false)
 }
 
 /// Writes a fresh code into an unpacked extension (relay-pairing.json), which exchanges it once for its token.
@@ -237,24 +289,24 @@ pub fn issue_browser_token_for_driver(
     receipt: Option<String>,
     driver: Option<&str>,
 ) -> std::io::Result<String> {
-    let lock = pairing_write_lock(paths);
-    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let token = token.unwrap_or_else(new_browser_token);
-    let mut pairings = read_browser_pairings(paths);
-    pairings.insert(
-        key.to_string(),
-        BrowserPairing {
-            token: token.clone(),
-            paired_at: now_ms(),
-            receipt,
-            last_seen: None,
-            id: None,
-            name: None,
-            driver: driver.map(str::to_string),
-        },
-    );
-    write_browser_pairings(paths, &pairings)?;
-    Ok(token)
+    with_browser_tokens_lock(paths, || {
+        let token = token.unwrap_or_else(new_browser_token);
+        let mut pairings = read_browser_pairings(paths);
+        pairings.insert(
+            key.to_string(),
+            BrowserPairing {
+                token: token.clone(),
+                paired_at: now_ms(),
+                receipt,
+                last_seen: None,
+                id: None,
+                name: None,
+                driver: driver.map(str::to_string),
+            },
+        );
+        write_browser_pairings(paths, &pairings)?;
+        Ok(token)
+    })?
 }
 
 pub fn touch_browser_pairing(paths: &Paths, key: &str, id: &str, name: &str) {
@@ -262,30 +314,30 @@ pub fn touch_browser_pairing(paths: &Paths, key: &str, id: &str, name: &str) {
 }
 
 pub fn touch_browser_pairing_for_driver(paths: &Paths, key: &str, id: &str, name: &str, driver: Option<&str>) {
-    let lock = pairing_write_lock(paths);
-    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut pairings = read_browser_pairings(paths);
-    if let Some(entry) = pairings.get_mut(key) {
-        entry.last_seen = Some(now_ms());
-        entry.id = Some(id.to_string());
-        entry.name = Some(name.to_string());
-        if let Some(driver) = driver {
-            entry.driver = Some(driver.to_string());
+    let _ = with_browser_tokens_lock(paths, || {
+        let mut pairings = read_browser_pairings(paths);
+        if let Some(entry) = pairings.get_mut(key) {
+            entry.last_seen = Some(now_ms());
+            entry.id = Some(id.to_string());
+            entry.name = Some(name.to_string());
+            if let Some(driver) = driver {
+                entry.driver = Some(driver.to_string());
+            }
+            let _ = write_browser_pairings(paths, &pairings);
         }
-        let _ = write_browser_pairings(paths, &pairings);
-    }
+    });
 }
 
 /// Deletes a browser's token; true when it had one.
 pub fn revoke_browser_token(paths: &Paths, key: &str) -> std::io::Result<bool> {
-    let lock = pairing_write_lock(paths);
-    let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut pairings = read_browser_pairings(paths);
-    if pairings.remove(key).is_none() {
-        return Ok(false);
-    }
-    write_browser_pairings(paths, &pairings)?;
-    Ok(true)
+    with_browser_tokens_lock(paths, || {
+        let mut pairings = read_browser_pairings(paths);
+        if pairings.remove(key).is_none() {
+            return Ok(false);
+        }
+        write_browser_pairings(paths, &pairings)?;
+        Ok(true)
+    })?
 }
 
 // ---- the old shared code --------------------------------------------------------------------------------------
@@ -539,6 +591,40 @@ mod tests {
             // Because consumption failed durably, the pending code file is still untouched on disk
             assert_eq!(pending_code_keys(&paths), vec![key2]);
         }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn pairing_transactions_serialize_behind_cross_process_file_lock() {
+        let paths = temp_paths();
+        let code = mint_pairing_code(&paths, PAIRING_CODE_TTL_MS, Some("rcpt")).unwrap();
+        let key = pairing_code_key(&code);
+
+        // Hold an independent OS file lock on pairing-codes.lock (simulating another process).
+        let external = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(paths.state.join("pairing-codes.lock"))
+            .unwrap();
+        external.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = paths.clone();
+        let k = key.clone();
+        let worker = std::thread::spawn(move || {
+            let res = consume_pairing_code(&p, &k);
+            let _ = tx.send(res);
+        });
+
+        // While the external OS lock is held, consume_pairing_code MUST block rather than proceed unlocked.
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(80)).is_err());
+
+        external.unlock().unwrap();
+        drop(external);
+
+        let res = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(res.unwrap().as_deref(), Some("rcpt"));
+        worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&paths.data);
     }
 }

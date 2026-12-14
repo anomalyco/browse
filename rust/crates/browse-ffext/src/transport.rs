@@ -128,13 +128,17 @@ fn is_capture_event(event: &str) -> bool {
     matches!(event, "net.request" | "net.sendHeaders" | "net.response" | "net.finished" | "net.failed")
 }
 
+pub(crate) type ControlObserver = Arc<dyn Fn(&ExtEvent) + Send + Sync>;
+
 pub struct FfExtTransport {
     outgoing: Mutex<Option<mpsc::UnboundedSender<Message>>>,
     pending: Mutex<PendingState>,
+    control_observers: Mutex<HashMap<u64, ControlObserver>>,
     control_events: broadcast::Sender<ExtEvent>,
     capture_events: broadcast::Sender<ExtEvent>,
     next_id: AtomicU64,
     next_lease: AtomicU64,
+    next_observer: AtomicU64,
     control_seq: AtomicU64,
     capture_seq: AtomicU64,
     closed: AtomicBool,
@@ -178,10 +182,12 @@ impl FfExtTransport {
         let transport = Arc::new(Self {
             outgoing: Mutex::new(Some(outgoing)),
             pending: Mutex::new(PendingState { closed: false, map: HashMap::new() }),
+            control_observers: Mutex::new(HashMap::new()),
             control_events: control_tx,
             capture_events: capture_tx,
             next_id: AtomicU64::new(1),
             next_lease: AtomicU64::new(1),
+            next_observer: AtomicU64::new(1),
             control_seq: AtomicU64::new(0),
             capture_seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -228,15 +234,42 @@ impl FfExtTransport {
         transport
     }
 
+    /// Registers a synchronous lifecycle/control observer invoked in wire order BEFORE any subsequent
+    /// RPC reply on the WebSocket is resolved.
+    pub(crate) fn add_control_observer(&self, observer: ControlObserver) -> u64 {
+        let id = self.next_observer.fetch_add(1, Ordering::Relaxed);
+        self.control_observers.lock().unwrap_or_else(|p| p.into_inner()).insert(id, observer);
+        id
+    }
+
+    pub(crate) fn remove_control_observer(&self, id: u64) {
+        self.control_observers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+    }
+
+    fn notify_control_observers(&self, ev: &ExtEvent) {
+        let observers: Vec<ControlObserver> = self
+            .control_observers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for observer in observers {
+            observer(ev);
+        }
+    }
+
     fn dispatch_event(&self, event: &str, params: Value) {
         if is_capture_event(event) {
             let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let _ = self.capture_events.send(ExtEvent { seq, event: event.to_string(), params });
             return;
         }
-        // Lifecycle/control events travel on the dedicated control channel so capture bursts cannot starve them.
+        // Apply control/lifecycle transitions synchronously before the reader can resolve any later RPC reply.
         let seq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.control_events.send(ExtEvent { seq, event: event.to_string(), params: params.clone() });
+        let ext_event = ExtEvent { seq, event: event.to_string(), params: params.clone() };
+        self.notify_control_observers(&ext_event);
+        let _ = self.control_events.send(ext_event);
         if event == "tab.removed" {
             let cap_seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let _ = self.capture_events.send(ExtEvent { seq: cap_seq, event: event.to_string(), params });
@@ -349,11 +382,14 @@ impl FfExtTransport {
             self.closed.store(true, Ordering::Release);
             std::mem::take(&mut st.map)
         };
+        let cseq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let closed_event = ExtEvent { seq: cseq, event: "transport.closed".into(), params: Value::Null };
+        // Apply transport close synchronously to all tabs BEFORE failing pending RPC waiters.
+        self.notify_control_observers(&closed_event);
         for (_, tx) in pending {
             let _ = tx.send(Err(disconnected_error()));
         }
-        let cseq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.control_events.send(ExtEvent { seq: cseq, event: "transport.closed".into(), params: Value::Null });
+        let _ = self.control_events.send(closed_event);
         let nseq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.capture_events.send(ExtEvent { seq: nseq, event: "transport.closed".into(), params: Value::Null });
     }

@@ -79,13 +79,21 @@ button:disabled { opacity: 0.6; cursor: default; }
 .section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 6px; }
 .tabs { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .tabs li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--surface);
-  cursor: pointer;
 }
+.tabs .tab-info { min-width: 0; flex: 1; cursor: pointer; }
+.tabs .title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .tabs .title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tabs .tab-badge { font-size: 10px; padding: 1px 5px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); flex-shrink: 0; }
+.tabs .tab-badge.lent { color: var(--accent); border-color: var(--accent); }
 .tabs .url { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tabs .revoke-btn { padding: 3px 8px; font-size: 11px; flex-shrink: 0; }
 .hint { font-size: 12px; color: var(--muted); margin-top: 10px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }

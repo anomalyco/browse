@@ -10,7 +10,7 @@ import {
   type BrowserFrameInfo,
   type BrowserNavDetails,
 } from "./browser"
-import { createNetworkManager, type NetworkManager } from "./network"
+import { createNetworkManager, type NetworkManager, type TabGrant } from "./network"
 import { createFirefoxRelayClient } from "./relay-client"
 
 const CONTENT_SCRIPTS = ["helpers-bundle.js", "content-bundle.js"] as const
@@ -42,12 +42,25 @@ function requireTabIdNumber(raw: unknown): number {
 }
 
 export function createBackgroundController(net: NetworkManager, onBadgeUpdate: () => void) {
-  function requireAuthorizedTab(raw: unknown): number {
+  function requireGrant(raw: unknown, isCurrent: () => boolean): { tabId: number; grant: TabGrant } {
+    if (!isCurrent()) {
+      throw { code: "disconnected", message: "connection closed" }
+    }
     const tabId = requireTabIdNumber(raw)
-    if (!net.isAuthorized(tabId)) {
+    const grant = net.getTabGrant(tabId)
+    if (!grant) {
       throw { code: "refused", message: `tab ${tabId} is not authorized for this connection` }
     }
-    return tabId
+    return { tabId, grant }
+  }
+
+  function assertGrantStillValid(tabId: number, grant: TabGrant, isCurrent: () => boolean, action: string) {
+    if (!isCurrent()) {
+      throw { code: "disconnected", message: `connection closed before ${action}` }
+    }
+    if (!net.hasExactGrant(tabId, grant)) {
+      throw { code: "refused", message: `tab ${tabId} authorization revoked before ${action}` }
+    }
   }
 
   async function ensureContentAndSend(
@@ -55,7 +68,9 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
     frameId: number,
     action: string,
     payload: Record<string, unknown>,
+    revalidate?: () => void,
   ): Promise<ContentResponse> {
+    revalidate?.()
     const msg = { __bfx: true, action, payload }
     try {
       return (await ffBrowser().tabs.sendMessage(tabId, msg, { frameId })) as ContentResponse
@@ -69,6 +84,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
       ) {
         try {
           for (const file of CONTENT_SCRIPTS) {
+            revalidate?.()
             await ffBrowser().tabs.executeScript(tabId, {
               file,
               frameId,
@@ -77,9 +93,11 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
             })
           }
         } catch (injErr) {
+          if (injErr && typeof injErr === "object" && "code" in injErr) throw injErr
           if (isClosedTabError(injErr)) throw { code: "closed", message: errorMessage(injErr) }
           throw { code: "stale", message: "content script unavailable in frame: " + errorMessage(injErr) }
         }
+        revalidate?.()
         return (await ffBrowser().tabs.sendMessage(tabId, msg, { frameId })) as ContentResponse
       }
       throw { code: "stale", message: m }
@@ -103,10 +121,16 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
     }
   }
 
-  async function traverseStep(tabId: number, direction: number): Promise<{ ok: boolean; before: string } | null> {
+  async function traverseStep(
+    tabId: number,
+    direction: number,
+    revalidate: () => void,
+  ): Promise<{ ok: boolean; before: string } | null> {
     const fn = direction < 0 ? ffBrowser().tabs.goBack : ffBrowser().tabs.goForward
     if (typeof fn !== "function") return null
+    revalidate()
     const before = (await ffBrowser().tabs.get(tabId)).url || ""
+    revalidate()
     let navigated = false
     let resolveNav!: (value: boolean) => void
     const navSeen = new Promise<boolean>((resolve) => {
@@ -126,16 +150,19 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
     ].filter((s): s is BrowserEventTarget<(details: BrowserNavDetails) => void> => Boolean(s))
     for (const s of sources) s.addListener(onNav)
     try {
+      revalidate()
       await fn.call(ffBrowser().tabs, tabId)
       if (!navigated) {
         await Promise.race([navSeen, new Promise((r) => setTimeout(r, 150))])
       }
       if (!navigated) {
+        revalidate()
         const after = (await ffBrowser().tabs.get(tabId)).url || ""
         navigated = after !== before
       }
       return { ok: navigated, before }
-    } catch {
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err) throw err
       return { ok: false, before }
     } finally {
       for (const s of sources) s.removeListener(onNav)
@@ -151,6 +178,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
       // `tabs.list` is intentionally removed: the extension never enumerates unlent personal tabs.
 
       case "tabs.create": {
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed before tabs.create" }
         // Preserve explicit `about:blank` so Firefox does not substitute a customized new-tab page.
         const url = typeof params.url === "string" && params.url.length > 0 ? params.url : "about:blank"
         const active = Boolean(params.active)
@@ -160,32 +188,42 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
           if (!tab || typeof tab.id !== "number") {
             throw { code: "protocol", message: "windows.create returned no tab" }
           }
-          if (!isCurrent()) throw { code: "disconnected", message: "connection closed during tabs.create" }
+          if (!isCurrent()) {
+            void ffBrowser().tabs.remove(tab.id).catch(() => {})
+            throw { code: "disconnected", message: "connection closed during tabs.create" }
+          }
           net.grantTab(tab.id, "created")
           return { tabId: tab.id, windowId: win.id }
         }
         let windowId: number | undefined
         if (params.besideTabId !== undefined) {
-          const besideId = requireAuthorizedTab(params.besideTabId)
+          const { tabId: besideId, grant: besideGrant } = requireGrant(params.besideTabId, isCurrent)
           try {
             const refTab = await ffBrowser().tabs.get(besideId)
             windowId = refTab.windowId
           } catch (err) {
             throw { code: "stale", message: "reference tab gone: " + errorMessage(err) }
           }
+          assertGrantStillValid(besideId, besideGrant, isCurrent, "tabs.create")
         }
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed before tabs.create" }
         const createOpts: { url: string; active: boolean; windowId?: number } = { url, active }
         if (typeof windowId === "number") createOpts.windowId = windowId
         const tab = await ffBrowser().tabs.create(createOpts)
         if (typeof tab.id !== "number") throw { code: "protocol", message: "tabs.create returned no tabId" }
-        if (!isCurrent()) throw { code: "disconnected", message: "connection closed during tabs.create" }
-        net.grantTab(tab.id, "created")
+        if (!isCurrent()) {
+          void ffBrowser().tabs.remove(tab.id).catch(() => {})
+          throw { code: "disconnected", message: "connection closed during tabs.create" }
+        }
+        const createdGrant = net.grantTab(tab.id, "created")
         if (active) {
           if (typeof tab.windowId === "number") {
+            assertGrantStillValid(tab.id, createdGrant, isCurrent, "tabs.create focus window")
             try {
               await ffBrowser().windows.update(tab.windowId, { focused: true })
             } catch {}
           }
+          assertGrantStillValid(tab.id, createdGrant, isCurrent, "tabs.create activate tab")
           try {
             await ffBrowser().tabs.update(tab.id, { active: true })
           } catch {}
@@ -194,11 +232,15 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
       }
 
       case "tabs.close": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
+        if (grant.source === "lent") {
+          throw { code: "refused", message: "cannot close a user-lent tab; use tabs.release" }
+        }
         const allTabs = await ffBrowser().tabs.query({})
+        assertGrantStillValid(tabId, grant, isCurrent, "tabs.close")
         if (allTabs.length <= 1) {
           await ffBrowser().tabs.update(tabId, { url: "about:blank" })
-          net.revokeTab(tabId, false)
+          if (net.hasExactGrant(tabId, grant)) net.revokeTab(tabId, false)
           return { ok: true, navigatedBlank: true }
         }
         net.revokeTab(tabId, false)
@@ -206,7 +248,16 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
         return { ok: true }
       }
 
+      case "tabs.release": {
+        const tabId = requireTabIdNumber(params.tabId)
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed before tabs.release" }
+        net.revokeTab(tabId, false)
+        onBadgeUpdate()
+        return { ok: true }
+      }
+
       case "tabs.windows": {
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed" }
         // Only inspect explicitly authorized tabs; never enumerate unrelated personal tabs.
         const requested =
           Array.isArray(params.tabIds) && params.tabIds.length > 0
@@ -214,25 +265,37 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
             : Array.from(net.authorizedTabs.keys())
         const out: Record<string, string> = {}
         for (const tabId of requested) {
-          if (!net.isAuthorized(tabId)) continue
+          const grant = net.getTabGrant(tabId)
+          if (!grant || !isCurrent()) continue
           try {
             const tab = await ffBrowser().tabs.get(tabId)
-            if (typeof tab.windowId === "number") out[String(tabId)] = String(tab.windowId)
+            if (isCurrent() && net.hasExactGrant(tabId, grant) && typeof tab.windowId === "number") {
+              out[String(tabId)] = String(tab.windowId)
+            }
           } catch {}
         }
         return out
       }
 
       case "tabs.attach": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
         const leaseId = typeof params.leaseId === "string" && params.leaseId.trim() ? params.leaseId.trim() : "default"
-        const tab = await ffBrowser().tabs.get(tabId).catch((err) => {
-          if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
-          throw { code: "protocol", message: errorMessage(err) }
-        })
-        if (!isCurrent()) throw { code: "disconnected", message: "connection closed during attach" }
-        if (!net.isAuthorized(tabId)) throw { code: "refused", message: `tab ${tabId} authorization revoked` }
-        net.addAttachLease(tabId, leaseId)
+        // Reserve BEFORE awaiting `tabs.get` so a concurrent `tabs.detach` invalidates this pending lease.
+        const reservation = net.reserveAttachLease(tabId, leaseId)
+        let tab
+        try {
+          tab = await ffBrowser().tabs.get(tabId).catch((err) => {
+            if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
+            throw { code: "protocol", message: errorMessage(err) }
+          })
+          assertGrantStillValid(tabId, grant, isCurrent, "tabs.attach")
+          if (!net.activateAttachLease(tabId, leaseId, reservation, grant)) {
+            throw { code: "stale", message: "attach lease cancelled before activation" }
+          }
+        } catch (err) {
+          net.cancelAttachReservation(tabId, leaseId, reservation)
+          throw err
+        }
         onBadgeUpdate()
         return {
           tabId: tab.id,
@@ -246,18 +309,26 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
       case "tabs.detach": {
         const tabId = requireTabIdNumber(params.tabId)
         const leaseId = typeof params.leaseId === "string" && params.leaseId.trim() ? params.leaseId.trim() : undefined
+        const grant = net.getTabGrant(tabId)
         if (leaseId && net.hasAttachLease(tabId, leaseId)) {
           net.removeAttachLease(tabId, leaseId)
+          if (!net.isTracked(tabId)) net.disableCaptureLease(tabId)
+          if (grant?.source === "lent" && !net.hasAnyAttachOrReservation(tabId)) {
+            net.revokeTab(tabId, false)
+          }
           onBadgeUpdate()
           return { ok: true }
         }
-        if (!net.isAuthorized(tabId)) {
+        if (!grant) {
           // Idempotent success if lease was already torn down; refuse unauthorized tab detach without known lease.
           if (leaseId) return { ok: true }
           throw { code: "refused", message: `tab ${tabId} is not authorized for this connection` }
         }
         net.removeAttachLease(tabId, leaseId)
         if (!net.isTracked(tabId)) net.disableCaptureLease(tabId)
+        if (grant.source === "lent" && !net.hasAnyAttachOrReservation(tabId)) {
+          net.revokeTab(tabId, false)
+        }
         onBadgeUpdate()
         return { ok: true }
       }
@@ -267,7 +338,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
         if (!parsed) throw { code: "protocol", message: "invalid captureNetwork params" }
         if (!isCurrent()) throw { code: "disconnected", message: "connection closed during captureNetwork" }
         if (parsed.enabled) {
-          requireAuthorizedTab(parsed.tabId)
+          requireGrant(parsed.tabId, isCurrent)
           net.enableCaptureLease(parsed.tabId, {
             leaseId: parsed.leaseId,
             bodies: parsed.bodies,
@@ -285,7 +356,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
       }
 
       case "tabs.armNetQuiet": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId } = requireGrant(params.tabId, isCurrent)
         const durationMs = typeof params.durationMs === "number" && params.durationMs > 0 ? params.durationMs : undefined
         net.armNetQuiet(tabId, durationMs)
         return { ok: true }
@@ -299,17 +370,20 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
       }
 
       case "tabs.frames": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
+        const revalidate = () => assertGrantStillValid(tabId, grant, isCurrent, "tabs.frames")
         const tab = await ffBrowser().tabs.get(tabId).catch((err) => {
           if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
           throw { code: "protocol", message: errorMessage(err) }
         })
+        revalidate()
         let frames: BrowserFrameInfo[] | null = null
         try {
           frames = await ffBrowser().webNavigation.getAllFrames({ tabId })
         } catch {
           frames = null
         }
+        revalidate()
         const list: Array<{
           frameId: number
           parentFrameId: number
@@ -331,6 +405,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
         await Promise.all(
           list.map(async (f) => {
             try {
+              revalidate()
               const ping = (await ffBrowser().tabs.sendMessage(
                 tabId,
                 { __bfx: true, action: "ping", payload: {} },
@@ -346,41 +421,44 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
             } catch {}
           }),
         )
+        revalidate()
         return list
       }
 
       case "tabs.navigate": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId } = requireGrant(params.tabId, isCurrent)
         if (typeof params.url !== "string") throw { code: "protocol", message: "missing url" }
         await ffBrowser().tabs.update(tabId, { url: params.url })
         return { ok: true }
       }
 
       case "tabs.reload": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId } = requireGrant(params.tabId, isCurrent)
         await ffBrowser().tabs.reload(tabId, { bypassCache: Boolean(params.bypassCache) })
         return { ok: true }
       }
 
       case "tabs.traverseHistory": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
+        const revalidate = () => assertGrantStillValid(tabId, grant, isCurrent, "tabs.traverseHistory")
         const delta = Number(params.delta || 0)
         if (delta === 0) return { ok: true }
         if (delta === -1 || delta === 1) {
-          const step = await traverseStep(tabId, delta)
+          const step = await traverseStep(tabId, delta, revalidate)
           if (step !== null) return step
         }
-        const res = await ensureContentAndSend(tabId, 0, "historyGo", { delta })
+        const res = await ensureContentAndSend(tabId, 0, "historyGo", { delta }, revalidate)
         const ok = Boolean(res?.ok && res.result && typeof res.result === "object" && (res.result as { ok?: unknown }).ok)
         return { ok }
       }
 
       case "tabs.screenshot": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
         await ffBrowser().tabs.get(tabId).catch((err) => {
           if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
           throw { code: "protocol", message: errorMessage(err) }
         })
+        assertGrantStillValid(tabId, grant, isCurrent, "tabs.screenshot")
         const format = params.format === "jpeg" ? "jpeg" : "png"
         const opts: Record<string, unknown> = { format }
         if (format === "jpeg" && typeof params.quality === "number") {
@@ -405,43 +483,61 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
           opts.scale = params.scale
         }
         const dataUrl = await captureTabScreenshot(tabId, opts)
+        assertGrantStillValid(tabId, grant, isCurrent, "tabs.screenshot return")
         const comma = dataUrl.indexOf(",")
         return { base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl, format }
       }
 
       case "frame.rpc": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
+        const revalidate = () => assertGrantStillValid(tabId, grant, isCurrent, "frame.rpc")
         const frameId = typeof params.frameId === "number" ? params.frameId : 0
         const action = typeof params.action === "string" ? params.action : ""
         const payload =
           params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
             ? (params.payload as Record<string, unknown>)
             : {}
-        const res = await ensureContentAndSend(tabId, frameId, action, payload)
+        const res = await ensureContentAndSend(tabId, frameId, action, payload, revalidate)
+        revalidate()
         if (!res) throw { code: "stale", message: "empty response from content script" }
         if (!res.ok) throw res.error || { code: "protocol", message: "content script error" }
-        return { result: res.result, docToken: typeof res.docToken === "string" ? res.docToken : null }
+        const docToken = typeof res.docToken === "string" && res.docToken.length > 0 ? res.docToken : null
+        if (!docToken) throw { code: "stale", message: "missing document identity token from frame" }
+        return { result: res.result, docToken }
       }
 
       case "frame.evalMain": {
-        const tabId = requireAuthorizedTab(params.tabId)
+        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
+        const revalidate = () => assertGrantStillValid(tabId, grant, isCurrent, "frame.evalMain")
         const frameId = typeof params.frameId === "number" ? params.frameId : 0
         const scripting = ffBrowser().scripting
         if (!scripting || typeof scripting.executeScript !== "function") {
           throw { code: "unsupported", message: "MAIN world execution (browser.scripting unavailable)" }
         }
-        const expectedDocToken = typeof params.expectedDocToken === "string" ? params.expectedDocToken : null
-        let docToken: string | null = null
-        if (expectedDocToken) {
-          const ping = await ensureContentAndSend(tabId, frameId, "ping", {})
-          docToken = typeof ping?.docToken === "string" ? ping.docToken : null
-          if (!docToken || docToken !== expectedDocToken) {
-            throw { code: "stale", message: "document changed before MAIN world eval" }
-          }
+        const expectedDocToken =
+          typeof params.expectedDocToken === "string" && params.expectedDocToken.length > 0 ? params.expectedDocToken : null
+        if (!expectedDocToken) {
+          throw { code: "stale", message: "missing verified expectedDocToken for MAIN world eval" }
         }
+        const ping = await ensureContentAndSend(tabId, frameId, "ping", {}, revalidate)
+        const docToken = typeof ping?.docToken === "string" && ping.docToken.length > 0 ? ping.docToken : null
+        if (!docToken || docToken !== expectedDocToken) {
+          throw { code: "stale", message: "document changed before MAIN world eval" }
+        }
+        // Bind MAIN-world execution to the exact documentId when Firefox's webNavigation.getFrame provides it.
+        let target: { tabId: number; frameIds?: number[]; documentIds?: string[] } = { tabId, frameIds: [frameId] }
+        if (typeof ffBrowser().webNavigation?.getFrame === "function") {
+          try {
+            const frameInfo = await ffBrowser().webNavigation.getFrame!({ tabId, frameId })
+            if (frameInfo && typeof frameInfo.documentId === "string" && frameInfo.documentId.length > 0) {
+              target = { tabId, documentIds: [frameInfo.documentId] }
+            }
+          } catch {}
+        }
+        revalidate()
         const rawArgs = Array.isArray(params.args) ? params.args : []
         const results = await scripting.executeScript({
-          target: { tabId, frameIds: [frameId] },
+          target,
           world: "MAIN",
           func: async (isCall: boolean, code: string, taggedArgs: unknown[], awaitPromise: boolean) => {
             try {
@@ -484,17 +580,18 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
           },
           args: [Boolean(params.isCall), String(params.code || ""), rawArgs, Boolean(params.awaitPromise)],
         })
+        revalidate()
         const first = Array.isArray(results) && results[0] ? (results[0].result as Record<string, unknown> | undefined) : null
         if (!first) throw { code: "stale", message: "MAIN world script returned no result" }
         if (!first.ok) throw first.error || { code: "js_error", message: "MAIN world error" }
-        if (expectedDocToken) {
-          const postPing = await ensureContentAndSend(tabId, frameId, "ping", {}).catch(() => null)
-          const afterToken = typeof postPing?.docToken === "string" ? postPing.docToken : null
-          if (afterToken && afterToken !== expectedDocToken) {
-            throw { code: "stale", message: "document changed during MAIN world eval" }
-          }
+        // Fail closed on post-execution identity verification: if ping fails or token is missing/changed, refuse result.
+        const postPing = await ensureContentAndSend(tabId, frameId, "ping", {}, revalidate).catch(() => null)
+        revalidate()
+        const afterToken = typeof postPing?.docToken === "string" && postPing.docToken.length > 0 ? postPing.docToken : null
+        if (!afterToken || afterToken !== expectedDocToken) {
+          throw { code: "stale", message: "document identity could not be verified after MAIN world eval" }
         }
-        return { result: { kind: "json", value: first.value }, docToken }
+        return { result: { kind: "json", value: first.value }, docToken: afterToken }
       }
 
       default:
@@ -568,11 +665,14 @@ if (hasFfBrowser() && ffBrowser().tabs) {
       case "unpair":
         return relay.unpair()
       case "lendCurrentTab":
+        if (!relay.isConnected()) return Promise.resolve({ ok: false, error: "Relay is not connected" })
         return ffBrowser().tabs
           .query({ active: true, currentWindow: true })
           .then((activeTabs) => {
+            if (!relay.isConnected()) return { ok: false, error: "Relay disconnected" }
             const tab = activeTabs[0]
             if (!tab || typeof tab.id !== "number") return { ok: false, error: "No active tab to lend" }
+            if (net.isAuthorized(tab.id)) return { ok: true, tabId: tab.id }
             net.grantTab(tab.id, "lent")
             relay.emit("tab.created", {
               tabId: tab.id,

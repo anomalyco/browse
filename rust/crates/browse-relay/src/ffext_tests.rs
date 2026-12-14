@@ -299,3 +299,76 @@ async fn firefox_extension_concurrent_code_redemption_only_issues_one_token() {
     assert_eq!(tokens, 1, "exactly one concurrent redeemer may receive a token: r1={r1}, r2={r2}");
     assert_eq!(refused, 1, "the second concurrent redeemer must be refused with 4006: r1={r1}, r2={r2}");
 }
+
+#[tokio::test]
+async fn lent_tab_adopts_as_user_owned_and_releases_without_closing_and_stale_disconnect_keeps_replacement() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let code = pairing::mint_pairing_code(&h.paths, pairing::PAIRING_CODE_TTL_MS, None).unwrap();
+    let (mut ws1, token, _) = pair_ff_with_code(port, "ff-lent-and-replace", &code).await;
+    let entry1 = h.handle.relay.st().drivers.first().cloned().expect("first driver registered");
+
+    // 1. Extension emits an openerless lent tab -> relay adopts with Owner::User and releases via tabs.release (never tabs.close)
+    send(
+        &mut ws1,
+        json!({
+            "type": "event",
+            "event": "tab.created",
+            "params": { "tabId": 77, "openerTabId": null, "windowId": 1, "url": "https://user.personal", "lent": true }
+        }),
+    )
+    .await;
+
+    let attach = next(&mut ws1).await;
+    assert_eq!(attach["method"], "tabs.attach");
+    assert_eq!(attach["params"]["tabId"], 77);
+    send(&mut ws1, json!({ "id": attach["id"], "result": { "tabId": 77, "windowId": 1, "url": "https://user.personal", "helpersVersion": "ffext-helpers-v1" } })).await;
+    let frames1 = next(&mut ws1).await;
+    assert_eq!(frames1["method"], "tabs.frames");
+    send(&mut ws1, json!({ "id": frames1["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://user.personal", "docToken": "dt-77" }] })).await;
+    let frames2 = next(&mut ws1).await;
+    assert_eq!(frames2["method"], "tabs.frames");
+    send(&mut ws1, json!({ "id": frames2["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://user.personal", "docToken": "dt-77" }] })).await;
+
+    let lent_tab_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(id) = h.handle.relay.st().tabs.values().find(|t| t.target_id == "77").map(|t| t.id) {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lent tab adopted");
+    assert_eq!(h.handle.relay.st().tabs[&lent_tab_id].owner, crate::relay::Owner::User);
+
+    let relay_rel = h.handle.relay.clone();
+    let rel_task = tokio::spawn(async move { relay_rel.close_or_release(lent_tab_id).await });
+    let rel_cmd = next(&mut ws1).await;
+    assert_eq!(rel_cmd["method"], "tabs.release", "lent tab MUST release without closing: {rel_cmd}");
+    assert_eq!(rel_cmd["params"]["tabId"], 77);
+    send(&mut ws1, json!({ "id": rel_cmd["id"], "result": { "ok": true } })).await;
+    assert_eq!(rel_task.await.unwrap().unwrap(), "released");
+
+    // 2. Reconnect with ws2 (replaces entry1 with 4001), then run stale disconnect_driver(&entry1, false):
+    // ws2 MUST NOT be closed!
+    let (mut ws2, _) = pair_ff_with_token(port, "ff-lent-and-replace", &token).await;
+    // Drain any fire-and-forget `tabs.detach` emitted when the released tab driver dropped before the 4001 Close frame.
+    let mut closed_code = Value::Null;
+    for _ in 0..4 {
+        let msg = next(&mut ws1).await;
+        if !msg["close"].is_null() {
+            closed_code = msg["close"].clone();
+            break;
+        }
+    }
+    assert_eq!(closed_code, 4001);
+    assert_eq!(h.handle.relay.st().drivers.len(), 1);
+
+    h.handle.relay.disconnect_driver(&entry1, false).await;
+    assert_eq!(h.handle.relay.st().drivers.len(), 1, "stale disconnect must not remove replacement driver");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), next(&mut ws2)).await.is_err(),
+        "stale disconnect must NEVER close the replacement WebSocket"
+    );
+}

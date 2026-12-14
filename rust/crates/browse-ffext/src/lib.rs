@@ -82,10 +82,12 @@ impl FfExtBrowserDriver {
                                         .and_then(Value::as_str)
                                         .unwrap_or("about:blank")
                                         .to_string();
+                                    let lent = ev.params.get("lent").and_then(Value::as_bool).unwrap_or(false);
                                     let _ = sender.send(BrowserEvent::TabOpened {
                                         target: TargetId::from(tab_id.to_string()),
                                         opener,
                                         url,
+                                        lent,
                                     });
                                 }
                             }
@@ -200,6 +202,15 @@ impl BrowserDriver for FfExtBrowserDriver {
         let tab_id = target.as_str().parse::<i64>().map_err(|_| DriverError::Stale)?;
         self.transport
             .send("tabs.close", json!({ "tabId": tab_id }))
+            .await
+            .map_err(RpcError::into_driver_error)?;
+        Ok(())
+    }
+
+    async fn release(&self, target: &TargetId) -> DriverResult<()> {
+        let tab_id = target.as_str().parse::<i64>().map_err(|_| DriverError::Stale)?;
+        self.transport
+            .send("tabs.release", json!({ "tabId": tab_id }))
             .await
             .map_err(RpcError::into_driver_error)?;
         Ok(())

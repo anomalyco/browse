@@ -61,8 +61,20 @@ fn mime_from_headers(headers: &[(String, String)]) -> Option<String> {
         .map(|(_, v)| v.split(';').next().unwrap_or(v).trim().to_string())
 }
 
-/// Idempotently disables a capture lease on the extension with bounded retries; removes the lease entry only
-/// after the extension acknowledges or the transport closes.
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Idempotently disables a capture lease on the extension with bounded retries.
+/// If the extension does not acknowledge within `DISABLE_MAX_ATTEMPTS` while the transport is still open,
+/// terminates the WebSocket connection so the extension's `onConnectionReset` revokes all browser-side leases.
 async fn reconcile_disable_lease(shared: Arc<SharedTab>, lease_id: String) {
     {
         let mut cap = shared.net_capture.lock().await;
@@ -101,8 +113,21 @@ async fn reconcile_disable_lease(shared: Arc<SharedTab>, lease_id: String) {
         }
     }
 
-    if acknowledged || shared.transport.is_closed() {
-        shared.net_capture.lock().await.leases.remove(&lease_id);
+    if !acknowledged && !shared.transport.is_closed() {
+        // Never silently abandon a live browser-side capture lease: closing the transport triggers
+        // `onConnectionReset -> net.clearAll()` on the extension, revoking every active webRequest listener.
+        shared.transport.close(1011, "failed to revoke network capture lease");
+    }
+    shared.net_capture.lock().await.leases.remove(&lease_id);
+}
+
+/// Runs `reconcile_disable_lease` on an independent Tokio task when a runtime is active so caller
+/// future cancellation cannot abort lease teardown.
+async fn run_reconcile_detached(shared: Arc<SharedTab>, lease_id: String) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let _ = rt.spawn(reconcile_disable_lease(shared, lease_id)).await;
+    } else {
+        reconcile_disable_lease(shared, lease_id).await;
     }
 }
 
@@ -149,26 +174,32 @@ fn push_bounded(tx: &mpsc::Sender<NetworkEvent>, pending_lag: &mut u64, event: N
 
 #[async_trait]
 impl CaptureDriver for FfExtTabDriver {
+    fn default_network_bodies(&self) -> bool {
+        false
+    }
+
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
         Err(DriverError::Unsupported("console capture"))
     }
 
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
         self.shared.ensure_open()?;
+        // Firefox WebExtension is strictly metadata-only unless the caller explicitly passes `bodies: true`.
+        let allow_bodies = opts.bodies.unwrap_or(false);
         // Subscribe BEFORE enabling capture so no initial events are missed between the RPC reply and pump start.
         let mut raw = self.shared.transport.capture_events();
         let lease_id = self.shared.transport.next_lease_id("netcap");
 
         {
             let mut cap = self.shared.net_capture.lock().await;
-            if cap.leases.values().any(|l| l.status != CaptureLeaseStatus::Disabling && l.bodies != opts.bodies) {
+            if cap.leases.values().any(|l| l.status != CaptureLeaseStatus::Disabling && l.bodies != allow_bodies) {
                 return Err(DriverError::Refused(
                     "conflicting network capture bodies mode already active on tab".into(),
                 ));
             }
             cap.leases.insert(
                 lease_id.clone(),
-                CaptureLeaseEntry { bodies: opts.bodies, status: CaptureLeaseStatus::Enabling },
+                CaptureLeaseEntry { bodies: allow_bodies, status: CaptureLeaseStatus::Enabling },
             );
         }
 
@@ -188,18 +219,29 @@ impl CaptureDriver for FfExtTabDriver {
                     "tabId": self.shared.tab_id,
                     "enabled": true,
                     "leaseId": lease_id,
-                    "bodies": opts.bodies,
+                    "bodies": allow_bodies,
                     "maxBodyBytes": MAX_REQUEST_BODY_BYTES,
                 }),
             )
             .await
         {
-            enable_guard.armed = false;
-            // Reconcile on timeout/uncertain error so browser never stays enabled without a subscriber.
-            if err.code == "timeout" {
-                reconcile_disable_lease(self.shared.clone(), lease_id).await;
-            } else {
+            // Definite remote rejections never installed a lease; any uncertain failure (timeout/transport)
+            // reconciles in a detached task before disarming the guard so cancellation cannot abandon it.
+            if matches!(err.code.as_str(), "refused" | "protocol" | "closed" | "disconnected") {
+                enable_guard.armed = false;
                 self.shared.net_capture.lock().await.leases.remove(&lease_id);
+            } else {
+                let shared = self.shared.clone();
+                let handle = tokio::runtime::Handle::try_current()
+                    .ok()
+                    .map(|rt| rt.spawn(reconcile_disable_lease(shared.clone(), lease_id.clone())));
+                enable_guard.armed = false;
+                match handle {
+                    Some(h) => {
+                        let _ = h.await;
+                    }
+                    None => reconcile_disable_lease(shared, lease_id).await,
+                }
             }
             return Err(err.into_driver_error());
         }
@@ -214,7 +256,6 @@ impl CaptureDriver for FfExtTabDriver {
 
         let (tx, rx) = mpsc::channel(CAPTURE_QUEUE_CAPACITY);
         let tab_id = self.shared.tab_id;
-        let allow_bodies = opts.bodies;
 
         let pump = tokio::spawn(async move {
             let mut req_headers: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -250,7 +291,7 @@ impl CaptureDriver for FfExtTabDriver {
                                     ev.params
                                         .get("postData")
                                         .and_then(Value::as_str)
-                                        .map(|s| s.chars().take(MAX_REQUEST_BODY_BYTES).collect::<String>())
+                                        .map(|s| truncate_utf8_bytes(s, MAX_REQUEST_BODY_BYTES))
                                 } else {
                                     None
                                 };
@@ -337,7 +378,7 @@ impl CaptureDriver for FfExtTabDriver {
         let shared = self.shared.clone();
         let cleanup_lease = lease_id;
         let cleanup = Box::new(move || {
-            Box::pin(reconcile_disable_lease(shared, cleanup_lease))
+            Box::pin(run_reconcile_detached(shared, cleanup_lease))
                 as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         });
 

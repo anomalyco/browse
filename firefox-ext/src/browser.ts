@@ -32,6 +32,7 @@ export interface BrowserFrameInfo {
   frameId: number
   parentFrameId: number
   url?: string
+  documentId?: string
 }
 
 export interface BrowserNavDetails {
@@ -118,6 +119,7 @@ export interface FirefoxBrowserApi {
   }
   webNavigation: {
     getAllFrames(details: { tabId: number }): Promise<BrowserFrameInfo[] | null>
+    getFrame?(details: { tabId: number; frameId: number }): Promise<BrowserFrameInfo | null>
     onBeforeNavigate: BrowserEventTarget<(details: BrowserNavDetails) => void>
     onCommitted: BrowserEventTarget<(details: BrowserNavDetails) => void>
     onDOMContentLoaded: BrowserEventTarget<(details: BrowserNavDetails) => void>
@@ -136,7 +138,7 @@ export interface FirefoxBrowserApi {
   }
   scripting?: {
     executeScript<Args extends unknown[], Result>(injection: {
-      target: { tabId: number; frameIds?: number[] }
+      target: { tabId: number; frameIds?: number[]; documentIds?: string[] }
       world?: "MAIN" | "ISOLATED"
       func: (...args: Args) => Result | Promise<Result>
       args?: Args

@@ -117,8 +117,8 @@ impl SharedTab {
         Ok(())
     }
 
-    /// Unwraps `{ result, docToken }` from `frame.rpc` / `frame.evalMain` and validates document identity
-    /// against both `expected_doc` and any recorded `docToken` (catching reply-before-pump navigation races).
+    /// Unwraps `{ result, docToken }` from `frame.rpc` / `frame.evalMain` and strictly validates document
+    /// identity against `expected_doc` and `docToken`. Fails closed if `docToken` is missing or mismatched.
     pub(crate) fn verify_frame_reply(
         &self,
         frame: &FrameId,
@@ -126,16 +126,14 @@ impl SharedTab {
         expected_token: Option<&str>,
         raw: Value,
     ) -> DriverResult<Value> {
-        let (result, reported_token) = if let Some(obj) = raw.as_object()
-            && obj.contains_key("result")
-            && obj.contains_key("docToken")
-        {
-            (
-                obj.get("result").cloned().unwrap_or(Value::Null),
-                obj.get("docToken").and_then(Value::as_str).map(str::to_string),
-            )
-        } else {
-            (raw, None)
+        let Some(obj) = raw.as_object() else {
+            return Err(DriverError::Stale);
+        };
+        let Some(result) = obj.get("result").cloned() else {
+            return Err(DriverError::Stale);
+        };
+        let Some(rep) = obj.get("docToken").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Err(DriverError::Stale);
         };
 
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -145,19 +143,17 @@ impl SharedTab {
         if st.frames.get(frame).map(|f| f.document) != Some(expected_doc) {
             return Err(DriverError::Stale);
         }
-        if let Some(rep) = reported_token {
-            if let Some(exp) = expected_token
-                && exp != rep
-            {
+        if let Some(exp) = expected_token
+            && exp != rep
+        {
+            return Err(DriverError::Stale);
+        }
+        if let Some(known) = st.doc_tokens.get(frame) {
+            if known != rep {
                 return Err(DriverError::Stale);
             }
-            if let Some(known) = st.doc_tokens.get(frame) {
-                if known != &rep {
-                    return Err(DriverError::Stale);
-                }
-            } else {
-                st.doc_tokens.insert(frame.clone(), rep);
-            }
+        } else {
+            st.doc_tokens.insert(frame.clone(), rep.to_string());
         }
         Ok(result)
     }
@@ -174,7 +170,7 @@ impl SharedTab {
         }
     }
 
-    fn handle_event(&self, ev: ExtEvent) {
+    pub(crate) fn handle_event(&self, ev: &ExtEvent) {
         if ev.event == "transport.closed" {
             self.fail_closed(CloseReason::BrowserDisconnected);
             return;
@@ -315,46 +311,56 @@ impl SharedTab {
     }
 }
 
-/// Ensures an in-flight `attach()` cleans up its browser-side lease if cancelled or dropped before returning.
+/// Ensures an in-flight `attach()` cleans up its browser-side lease and synchronous control observer
+/// if cancelled or dropped before returning.
 struct AttachLeaseGuard {
     transport: Arc<FfExtTransport>,
     tab_id: i64,
     lease_id: String,
-    pump: Option<tokio::task::AbortHandle>,
+    observer_id: Option<u64>,
     armed: bool,
 }
 
 impl AttachLeaseGuard {
-    fn disarm(&mut self) -> tokio::task::AbortHandle {
+    fn disarm(&mut self) -> u64 {
         self.armed = false;
-        self.pump.take().expect("pump handle already taken")
+        self.observer_id.take().expect("observer_id already taken")
     }
 
     async fn cleanup_now(&mut self) {
+        if let Some(id) = self.observer_id.take() {
+            self.transport.remove_control_observer(id);
+        }
         if !self.armed {
             return;
         }
         self.armed = false;
-        if let Some(handle) = self.pump.take() {
-            handle.abort();
-        }
         if !self.transport.is_closed() {
-            let _ = self
-                .transport
-                .send_with_timeout(
-                    "tabs.detach",
-                    json!({ "tabId": self.tab_id, "leaseId": self.lease_id }),
-                    DETACH_CLEANUP_TIMEOUT,
-                )
-                .await;
+            let transport = self.transport.clone();
+            let tab_id = self.tab_id;
+            let lease_id = self.lease_id.clone();
+            let work = async move {
+                let _ = transport
+                    .send_with_timeout(
+                        "tabs.detach",
+                        json!({ "tabId": tab_id, "leaseId": lease_id }),
+                        DETACH_CLEANUP_TIMEOUT,
+                    )
+                    .await;
+            };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let _ = rt.spawn(work).await;
+            } else {
+                work.await;
+            }
         }
     }
 }
 
 impl Drop for AttachLeaseGuard {
     fn drop(&mut self) {
-        if let Some(handle) = self.pump.take() {
-            handle.abort();
+        if let Some(id) = self.observer_id.take() {
+            self.transport.remove_control_observer(id);
         }
         if self.armed && !self.transport.is_closed() {
             let transport = self.transport.clone();
@@ -379,18 +385,14 @@ impl Drop for AttachLeaseGuard {
 
 pub struct FfExtTabDriver {
     pub(crate) shared: Arc<SharedTab>,
-    pump: tokio::task::AbortHandle,
+    observer_id: u64,
 }
 
 impl FfExtTabDriver {
     pub async fn attach(transport: Arc<FfExtTransport>, tab_id: i64) -> DriverResult<Arc<Self>> {
-        if transport.is_closed() {
-            return Err(DriverError::Closed(CloseReason::BrowserDisconnected));
-        }
-
-        // Establish lease identity and subscribe BEFORE `tabs.attach` so cancellation or concurrent close is clean.
+        // Establish lease identity and register synchronous control observer BEFORE `tabs.attach`
+        // so lifecycle events always apply before dependent RPC replies are resolved.
         let lease_id = transport.next_lease_id("attach");
-        let mut raw = transport.control_events();
         let top = FrameId::from(format!("{tab_id}:0"));
         let mut frames = HashMap::new();
         frames.insert(
@@ -418,39 +420,20 @@ impl FfExtTabDriver {
             net_capture: tokio::sync::Mutex::new(NetCaptureState::default()),
         });
 
-        let pump_shared = shared.clone();
-        let pump = tokio::spawn(async move {
-            let mut last_seq: Option<u64> = None;
-            loop {
-                match raw.recv().await {
-                    Ok(ev) => {
-                        if let Some(prev) = last_seq
-                            && ev.seq != prev.saturating_add(1)
-                        {
-                            // Fail closed on control sequence gap.
-                            pump_shared.fail_closed(CloseReason::BrowserDisconnected);
-                            break;
-                        }
-                        last_seq = Some(ev.seq);
-                        pump_shared.handle_event(ev);
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Fail closed on upstream control lag so stale handles/URLs/frames cannot survive.
-                        pump_shared.fail_closed(CloseReason::BrowserDisconnected);
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        pump_shared.fail_closed(CloseReason::BrowserDisconnected);
-                        break;
-                    }
-                }
-            }
-        });
+        let obs_shared = shared.clone();
+        let observer_id = transport.add_control_observer(Arc::new(move |ev| {
+            obs_shared.handle_event(ev);
+        }));
+        if transport.is_closed() {
+            transport.remove_control_observer(observer_id);
+            return Err(DriverError::Closed(CloseReason::BrowserDisconnected));
+        }
+
         let mut guard = AttachLeaseGuard {
             transport: transport.clone(),
             tab_id,
             lease_id: lease_id.clone(),
-            pump: Some(pump.abort_handle()),
+            observer_id: Some(observer_id),
             armed: true,
         };
 
@@ -488,7 +471,7 @@ impl FfExtTabDriver {
             return Err(DriverError::Closed(reason));
         }
 
-        let driver = Arc::new(Self { shared, pump: guard.disarm() });
+        let driver = Arc::new(Self { shared, observer_id: guard.disarm() });
         if let Err(err) = driver.refresh_frames().await {
             let _ = driver
                 .shared
@@ -565,32 +548,37 @@ impl FfExtTabDriver {
                         let fid = self.shared.frame_id(raw_fid);
                         let parent = (raw_parent >= 0).then(|| self.shared.frame_id(raw_parent));
 
+                        let prev_frame = st.frames.get(&fid);
                         let prev_token = st.doc_tokens.get(&fid).map(String::as_str);
-                        let token_changed = match (prev_token, reported_token) {
+                        // Fail closed: if a previously verified token disappears or changes, or if the URL
+                        // changed without a verified token, treat document identity as replaced and never
+                        // carry the old docToken forward.
+                        let identity_changed = match (prev_token, reported_token) {
                             (Some(old), Some(new)) => old != new,
-                            _ => false,
+                            (Some(_), None) => true,
+                            (None, _) => prev_frame.is_some_and(|prev| {
+                                prev.url != url && !is_fragment_change(&prev.url, &url)
+                            }),
                         };
 
-                        let doc = if token_changed {
+                        let doc = if identity_changed {
                             let new_doc = DocumentId::next();
                             replaced_docs.push((fid.clone(), new_doc, url.clone(), reported_name.to_string()));
                             new_doc
                         } else {
-                            st.frames.get(&fid).map(|f| f.document).unwrap_or_else(DocumentId::next)
+                            prev_frame.map(|f| f.document).unwrap_or_else(DocumentId::next)
                         };
 
                         if let Some(tok) = reported_token {
                             next_tokens.insert(fid.clone(), tok.to_string());
-                        } else if let Some(old) = prev_token {
-                            next_tokens.insert(fid.clone(), old.to_string());
                         }
 
                         let name = if !reported_name.is_empty() {
                             reported_name.to_string()
-                        } else if token_changed {
+                        } else if identity_changed {
                             String::new()
                         } else {
-                            st.frames.get(&fid).map(|f| f.name.clone()).unwrap_or_default()
+                            prev_frame.map(|f| f.name.clone()).unwrap_or_default()
                         };
                         next_map.insert(fid.clone(), Frame { id: fid, parent, url, name, document: doc });
                     }
@@ -607,23 +595,24 @@ impl FfExtTabDriver {
                     }
 
                     if !next_map.contains_key(&self.shared.top) {
-                        if let Some(existing) = st.frames.get(&self.shared.top) {
-                            next_map.insert(self.shared.top.clone(), existing.clone());
-                            if let Some(tok) = st.doc_tokens.get(&self.shared.top) {
-                                next_tokens.insert(self.shared.top.clone(), tok.clone());
-                            }
-                        } else {
-                            next_map.insert(
-                                self.shared.top.clone(),
-                                Frame {
-                                    id: self.shared.top.clone(),
-                                    parent: None,
-                                    url: "about:blank".into(),
-                                    name: String::new(),
-                                    document: DocumentId::next(),
-                                },
-                            );
-                        }
+                        // Never preserve an unverified old docToken when top frame could not be established.
+                        let url = st
+                            .frames
+                            .get(&self.shared.top)
+                            .map(|f| f.url.clone())
+                            .unwrap_or_else(|| "about:blank".into());
+                        let new_doc = DocumentId::next();
+                        replaced_docs.push((self.shared.top.clone(), new_doc, url.clone(), String::new()));
+                        next_map.insert(
+                            self.shared.top.clone(),
+                            Frame {
+                                id: self.shared.top.clone(),
+                                parent: None,
+                                url,
+                                name: String::new(),
+                                document: new_doc,
+                            },
+                        );
                     }
                     let mut detached: Vec<FrameId> = st
                         .frames
@@ -698,6 +687,33 @@ impl FfExtTabDriver {
         None
     }
 
+    /// Returns a verified `docToken` for `frame` bound to `expected_doc`, refreshing once if not yet
+    /// cached. Fails closed with `DriverError::Stale` if the document changed or identity cannot be verified.
+    pub(crate) async fn ensure_frame_doc_token(&self, frame: &FrameId, expected_doc: DocumentId) -> DriverResult<String> {
+        self.shared.ensure_open()?;
+        {
+            let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(reason) = st.closed.clone() {
+                return Err(DriverError::Closed(reason));
+            }
+            if st.frames.get(frame).map(|f| f.document) != Some(expected_doc) {
+                return Err(DriverError::Stale);
+            }
+            if let Some(tok) = st.doc_tokens.get(frame) {
+                return Ok(tok.clone());
+            }
+        }
+        self.refresh_frames().await?;
+        let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(reason) = st.closed.clone() {
+            return Err(DriverError::Closed(reason));
+        }
+        if st.frames.get(frame).map(|f| f.document) != Some(expected_doc) {
+            return Err(DriverError::Stale);
+        }
+        st.doc_tokens.get(frame).cloned().ok_or(DriverError::Stale)
+    }
+
     pub(crate) fn has_child_frames(&self) -> bool {
         self.shared.state.lock().unwrap_or_else(|p| p.into_inner()).frames.len() > 1
     }
@@ -705,7 +721,7 @@ impl FfExtTabDriver {
 
 impl Drop for FfExtTabDriver {
     fn drop(&mut self) {
-        self.pump.abort();
+        self.shared.transport.remove_control_observer(self.observer_id);
         self.shared.transport.fire_and_forget(
             "tabs.detach",
             json!({ "tabId": self.shared.tab_id, "leaseId": self.shared.lease_id }),

@@ -506,3 +506,265 @@ describe("P1-5: Honest synthetic input (no stray click on drag, real drop accept
     }
   })
 })
+describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant revalidation, MAIN identity, lent tabs, and strict synthetic edits", () => {
+  test("decodeBodyCapped serializes formData as x-www-form-urlencoded and enforces UTF-8 byte limits including keys", () => {
+    // 1. Standard login formData is encoded as true x-www-form-urlencoded (NOT JSON) so redactors scrub `password`
+    const login = decodeBodyCapped({ formData: { username: ["alice"], password: ["hunter2!"] } }, 1024)
+    expect(login).toBe("username=alice&password=hunter2%21")
+
+    // 2. Multi-byte UTF-8 keys and values are strictly budgeted in UTF-8 bytes (not UTF-16 code units)
+    const enc = new TextEncoder()
+    const emojiForm = decodeBodyCapped({ formData: { "🔑": ["🔒secret", "extra"], other: ["val"] } }, 24)
+    expect(emojiForm).not.toBeNull()
+    expect(enc.encode(emojiForm!).byteLength).toBeLessThanOrEqual(24)
+    expect(emojiForm!.startsWith("%F0%9F%94%91=")).toBe(true)
+
+    // 3. Key exceeding budget is omitted cleanly rather than producing a broken fragment
+    const keyTooBig = decodeBodyCapped({ formData: { very_long_key_name: ["v"] } }, 8)
+    expect(keyTooBig).toBe("")
+
+    // 4. Raw body truncated mid-UTF-8-sequence trims trailing incomplete byte so UTF-8 length stays <= maxBytes
+    const rawBytes = new TextEncoder().encode("ab😀cd") // 2 + 4 + 2 = 8 bytes
+    const rawOut = decodeBodyCapped({ raw: [{ bytes: rawBytes.buffer }] }, 4) // cuts in middle of 4-byte emoji
+    expect(rawOut).toBe("ab")
+    expect(enc.encode(rawOut!).byteLength).toBeLessThanOrEqual(4)
+  })
+
+  test("cancelled tabs.attach reservation cannot resurrect tracking, and revoked grants/disconnects block close, screenshot, and MAIN eval", async () => {
+    const g = globalThis as Record<string, unknown>
+    const prevBrowser = g.browser
+
+    let resolveTabsGet!: (tab: { id: number; windowId: number; url: string }) => void
+    let resolveTabsQuery!: (tabs: Array<{ id: number }>) => void
+    let removedTabs: number[] = []
+    let capturedTabs: number[] = []
+    let executedTargets: unknown[] = []
+    let postPingShouldFail = false
+    let pingCount = 0
+
+    g.browser = {
+      runtime: { id: "browse@opencode.ai", getManifest: () => ({ version: "0.4.0" }) },
+      tabs: {
+        get: (id: number) =>
+          id === 20
+            ? new Promise((r) => {
+                resolveTabsGet = r
+              })
+            : Promise.resolve({ id, windowId: 1, url: "https://agent.test" }),
+        query: () =>
+          new Promise((r) => {
+            resolveTabsQuery = r
+          }),
+        remove: async (id: number) => {
+          removedTabs.push(id)
+        },
+        update: async (id: number) => ({ id, windowId: 1 }),
+        captureTab: async (id: number) => {
+          capturedTabs.push(id)
+          return "data:image/png;base64,AAAA"
+        },
+        sendMessage: async (_tabId: number, msg: { action?: string }) => {
+          if (msg.action === "ping") {
+            pingCount++
+            if (postPingShouldFail && pingCount % 2 === 0) throw new Error("frame navigated")
+            return { ok: true, docToken: "tok-verified", result: { docToken: "tok-verified" } }
+          }
+          return { ok: true, docToken: "tok-verified", result: { kind: "json", value: 1 } }
+        },
+        executeScript: async () => [],
+        onCreated: { addListener: () => {}, removeListener: () => {} },
+        onRemoved: { addListener: () => {}, removeListener: () => {} },
+      },
+      windows: { create: async () => ({ id: 1, tabs: [] }), update: async () => ({}) },
+      webNavigation: {
+        getAllFrames: async () => [{ frameId: 0, parentFrameId: -1, url: "https://agent.test", documentId: "doc-uuid-1" }],
+        getFrame: async () => ({ frameId: 0, parentFrameId: -1, url: "https://agent.test", documentId: "doc-uuid-1" }),
+        onBeforeNavigate: { addListener: () => {}, removeListener: () => {} },
+        onCommitted: { addListener: () => {}, removeListener: () => {} },
+        onDOMContentLoaded: { addListener: () => {}, removeListener: () => {} },
+        onCompleted: { addListener: () => {}, removeListener: () => {} },
+        onReferenceFragmentUpdated: { addListener: () => {}, removeListener: () => {} },
+        onHistoryStateUpdated: { addListener: () => {}, removeListener: () => {} },
+        onErrorOccurred: { addListener: () => {}, removeListener: () => {} },
+      },
+      webRequest: {
+        onBeforeRequest: { addListener: () => {}, removeListener: () => {} },
+        onSendHeaders: { addListener: () => {}, removeListener: () => {} },
+        onBeforeRedirect: { addListener: () => {}, removeListener: () => {} },
+        onResponseStarted: { addListener: () => {}, removeListener: () => {} },
+        onCompleted: { addListener: () => {}, removeListener: () => {} },
+        onErrorOccurred: { addListener: () => {}, removeListener: () => {} },
+      },
+      scripting: {
+        executeScript: async (opts: { target: unknown }) => {
+          executedTargets.push(opts.target)
+          return [{ result: { ok: true, value: 42 } }]
+        },
+      },
+    }
+
+    try {
+      const net = createNetworkManager()
+      const ctrl = createBackgroundController(net, () => {})
+
+      // 1. Concurrent detach during pending tabs.attach invalidates the reservation
+      net.grantTab(20, "created")
+      const attachPromise = ctrl.handleRpc("tabs.attach", { tabId: 20, leaseId: "attach-1" })
+      const detachRes = await ctrl.handleRpc("tabs.detach", { tabId: 20, leaseId: "attach-1" })
+      expect(detachRes).toEqual({ ok: true })
+      resolveTabsGet({ id: 20, windowId: 1, url: "https://agent.test" })
+      await expect(attachPromise).rejects.toMatchObject({ code: "stale" })
+      expect(net.isTracked(20)).toBe(false)
+
+      // 2. Revoking a grant during tabs.close prevents tabs.remove
+      net.grantTab(21, "created")
+      const closePromise = ctrl.handleRpc("tabs.close", { tabId: 21 })
+      net.revokeTab(21, false)
+      resolveTabsQuery([{ id: 1 }, { id: 21 }])
+      await expect(closePromise).rejects.toMatchObject({ code: "refused" })
+      expect(removedTabs).toEqual([])
+
+      // 3. Disconnecting during tabs.screenshot prevents captureTab
+      let connected = true
+      net.grantTab(20, "created")
+      const shotPromise = ctrl.handleRpc("tabs.screenshot", { tabId: 20 }, () => connected)
+      connected = false
+      resolveTabsGet({ id: 20, windowId: 1, url: "https://agent.test" })
+      await expect(shotPromise).rejects.toMatchObject({ code: "disconnected" })
+      expect(capturedTabs).toEqual([])
+
+      // 4. MAIN eval requires expectedDocToken, binds documentIds, and fails closed if post-ping fails
+      net.grantTab(22, "created")
+      await expect(ctrl.handleRpc("frame.evalMain", { tabId: 22, frameId: 0, code: "1+1" })).rejects.toMatchObject({ code: "stale" })
+      const okMain = await ctrl.handleRpc("frame.evalMain", { tabId: 22, frameId: 0, code: "1+1", expectedDocToken: "tok-verified" })
+      expect(okMain).toMatchObject({ docToken: "tok-verified", result: { kind: "json", value: 42 } })
+      expect(executedTargets[0]).toEqual({ tabId: 22, documentIds: ["doc-uuid-1"] })
+
+      postPingShouldFail = true
+      await expect(
+        ctrl.handleRpc("frame.evalMain", { tabId: 22, frameId: 0, code: "1+1", expectedDocToken: "tok-verified" }),
+      ).rejects.toMatchObject({ code: "stale" })
+
+      // 5. Lent tab refuses tabs.close, releases without closing via tabs.release, and revokes on final tabs.detach
+      net.grantTab(30, "lent")
+      await expect(ctrl.handleRpc("tabs.close", { tabId: 30 })).rejects.toMatchObject({ code: "refused" })
+      expect(removedTabs).toEqual([])
+      await ctrl.handleRpc("tabs.release", { tabId: 30 })
+      expect(net.isAuthorized(30)).toBe(false)
+      expect(removedTabs).toEqual([])
+
+      net.grantTab(31, "lent")
+      await ctrl.handleRpc("tabs.attach", { tabId: 31, leaseId: "l-31" })
+      expect(net.isAuthorized(31)).toBe(true)
+      await ctrl.handleRpc("tabs.detach", { tabId: 31, leaseId: "l-31" })
+      expect(net.isAuthorized(31)).toBe(false)
+    } finally {
+      g.browser = prevBrowser
+    }
+  })
+
+  test("synthetic editing rejects unsupported input types, missing selection semantics, and browser-sanitized assignments", () => {
+    const g = globalThis as Record<string, unknown>
+    const prevDoc = g.document
+    const prevInputCtor = g.HTMLInputElement
+    const prevTextareaCtor = g.HTMLTextAreaElement
+    const prevKey = g.KeyboardEvent
+    const prevInputEv = g.InputEvent
+
+    class FakeEvent {
+      type: string
+      defaultPrevented = false
+      constructor(type: string) {
+        this.type = type
+      }
+      preventDefault() {
+        this.defaultPrevented = true
+      }
+    }
+
+    class FakeInput {
+      type: string
+      disabled = false
+      readOnly = false
+      selectionStart: number | null
+      selectionEnd: number | null
+      #value: string
+      sanitize: ((v: string) => string) | null = null
+      setRangeText?: (replacement: string, start: number, end: number, mode?: string) => void
+
+      constructor(type: string, value: string, withSelection = true) {
+        this.type = type
+        this.#value = value
+        this.selectionStart = withSelection ? value.length : null
+        this.selectionEnd = withSelection ? value.length : null
+        if (withSelection) {
+          this.setRangeText = (rep, s, e) => {
+            this.value = this.#value.slice(0, s) + rep + this.#value.slice(e)
+            this.selectionStart = s + rep.length
+            this.selectionEnd = s + rep.length
+          }
+        }
+      }
+      get value() {
+        return this.#value
+      }
+      set value(v: string) {
+        this.#value = this.sanitize ? this.sanitize(v) : v
+      }
+      select() {}
+      dispatchEvent() {
+        return true
+      }
+    }
+
+    g.HTMLInputElement = FakeInput
+    g.HTMLTextAreaElement = class FakeTextarea {}
+    g.KeyboardEvent = FakeEvent
+    g.InputEvent = FakeEvent
+
+    try {
+      // 1. email / number / date are rejected without mutating value
+      for (const type of ["email", "number", "date"]) {
+        const el = new FakeInput(type, "42", false)
+        g.document = { activeElement: el, body: null, documentElement: null }
+        expect(insertIntoEditable(el as unknown as Element, "abc").ok).toBe(false)
+        expect(handleKey({ down: true, key: "Delete" }).ok).toBe(false)
+        expect(handleKey({ down: true, key: "Backspace" }).ok).toBe(false)
+        expect(handleKey({ down: true, key: "a", modifiers: 2 }).ok).toBe(false)
+        expect(el.value).toBe("42")
+      }
+
+      // 2. Text input without selection semantics NEVER clears value on Delete
+      const noSel = new FakeInput("text", "keep-me", false)
+      g.document = { activeElement: noSel, body: null, documentElement: null }
+      expect(handleKey({ down: true, key: "Delete" })).toMatchObject({ ok: false, code: "unsupported" })
+      expect(noSel.value).toBe("keep-me")
+
+      // 3. Browser-sanitized / truncated assignment reverts and reports failure instead of false success
+      const capped = new FakeInput("text", "hi", true)
+      capped.sanitize = (v) => v.slice(0, 3) // simulates maxLength=3 truncation
+      g.document = { activeElement: capped, body: null, documentElement: null }
+      const outcome = insertIntoEditable(capped as unknown as Element, "world")
+      expect(outcome).toMatchObject({ ok: false, code: "unsupported" })
+      expect(capped.value).toBe("hi")
+
+      // 4. Valid text edit succeeds and verifies exact mutation
+      const okInput = new FakeInput("text", "hello", true)
+      okInput.selectionStart = 2
+      okInput.selectionEnd = 2
+      g.document = { activeElement: okInput, body: null, documentElement: null }
+      expect(insertIntoEditable(okInput as unknown as Element, "X")).toEqual({ ok: true })
+      expect(okInput.value).toBe("heXllo")
+      expect(handleKey({ down: true, key: "Delete" })).toEqual({ ok: true })
+      expect(okInput.value).toBe("heXlo")
+      expect(handleKey({ down: true, key: "Backspace" })).toEqual({ ok: true })
+      expect(okInput.value).toBe("helo")
+    } finally {
+      g.document = prevDoc
+      g.HTMLInputElement = prevInputCtor
+      g.HTMLTextAreaElement = prevTextareaCtor
+      g.KeyboardEvent = prevKey
+      g.InputEvent = prevInputEv
+    }
+  })
+})

@@ -147,6 +147,7 @@ export function createFirefoxRelayClient(options: {
     emit: (event: string, params: Record<string, unknown>) => connection.emit(event, params),
     updateBadge: () => updateBadge(connection.getStatus()),
     getStatus: () => connection.getStatus(),
+    isConnected: () => connection.isConnected(),
     connectTo: (address: unknown, code: unknown) => connection.connectTo(address, code),
     reconnect: () => connection.reconnect(),
     unpair: () => connection.unpair(),
