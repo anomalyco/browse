@@ -673,8 +673,8 @@ jobs:
           name: attestation
           path: ${{ runner.temp }}/attestation
 
-  # OPTIONAL, off by default: signs/submits browse-firefox-<version>.zip on Mozilla Add-ons (AMO) once the build job
-  # packages browse-firefox-<version>.zip and the repository variable AMO_SIGNING is true (stable and check only; dev
+  # OPTIONAL, off by default: signs/submits browse-firefox-<version>.zip (with browse-firefox-source-<version>.zip)
+  # on Mozilla Add-ons (AMO) once the build job packages both zips and the repository variable AMO_SIGNING is true (stable and check only; dev
   # pushes never burn AMO version numbers). Unlisted builds download the signed .xpi and upload firefox-signed so
   # publish-release-service publishes extension/firefox alongside extension/chromium.
   publish-amo:

@@ -4,9 +4,11 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import zlib from "node:zlib"
 
-// publish-amo.sh against its own loopback fake (AMO_API_BASE): JWT verification, unlisted signing + .xpi download +
-// SHA256SUMS, listed submission with optional source archive, idempotency, validation failures, dry-run, and guardrails.
+// publish-amo.sh against its own loopback fake (AMO_API_BASE): JWT verification, required attested source archive,
+// unlisted signing + .xpi payload verification + SHA256SUMS, listed submission, idempotency, validation failures,
+// dry-run, and guardrails.
 
 const repoRoot = path.resolve(import.meta.dir, "..")
 const script = path.join(repoRoot, ".github", "release", "publish-amo.sh")
@@ -53,19 +55,85 @@ function verifyJwt(authHeader: string | null) {
   return { token, jti: payload.jti as string }
 }
 
-function makeZip(dir: string, zipName: string, manifest: Record<string, unknown>) {
-  const stage = fs.mkdtempSync(path.join(dir, "stage-"))
-  fs.writeFileSync(path.join(stage, "manifest.json"), JSON.stringify(manifest))
-  const zipped = spawnSync("zip", ["-q", path.join(dir, zipName), "manifest.json"], { cwd: stage, encoding: "utf8" })
-  if (zipped.status !== 0) throw new Error(`zip failed: ${zipped.stderr}`)
-  fs.rmSync(stage, { recursive: true, force: true })
-  return path.join(dir, zipName)
+type ZipEntrySpec = {
+  name: string
+  data: string | Buffer
+  mode?: number
+}
+
+// Minimal uncompressed ZIP writer supporting regular files, directories, symlinks, and arbitrary entry names.
+function writeZip(zipPath: string, entries: ZipEntrySpec[]) {
+  const localParts: Buffer[] = []
+  const centralParts: Buffer[] = []
+  let offset = 0
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8")
+    const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, "utf8")
+    const crc = zlib.crc32(dataBuf) >>> 0
+    const isDir = entry.name.endsWith("/")
+    const unixMode = entry.mode ?? (isDir ? 0o040755 : 0o100644)
+
+    const local = Buffer.alloc(30 + nameBuf.length)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0, 6)
+    local.writeUInt16LE(0, 8)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(dataBuf.length, 18)
+    local.writeUInt32LE(dataBuf.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    nameBuf.copy(local, 30)
+    localParts.push(local, dataBuf)
+
+    const central = Buffer.alloc(46 + nameBuf.length)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE((3 << 8) | 20, 4) // Unix creator, version 2.0
+    central.writeUInt16LE(20, 6)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(dataBuf.length, 20)
+    central.writeUInt32LE(dataBuf.length, 24)
+    central.writeUInt16LE(nameBuf.length, 28)
+    central.writeUInt32LE((unixMode << 16) >>> 0, 38)
+    central.writeUInt32LE(offset, 42)
+    nameBuf.copy(central, 46)
+    centralParts.push(central)
+
+    offset += local.length + dataBuf.length
+  }
+  const centralSize = centralParts.reduce((sum, buf) => sum + buf.length, 0)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralSize, 12)
+  eocd.writeUInt32LE(offset, 16)
+  fs.writeFileSync(zipPath, Buffer.concat([...localParts, ...centralParts, eocd]))
+  return zipPath
+}
+
+const mozillaMetaInfEntries: ZipEntrySpec[] = [
+  { name: "META-INF/", data: "", mode: 0o040755 },
+  { name: "META-INF/manifest.mf", data: "Manifest-Version: 1.0\n" },
+  { name: "META-INF/mozilla.sf", data: "Signature-Version: 1.0\n" },
+  { name: "META-INF/mozilla.rsa", data: Buffer.from([0x30, 0x82, 0x01, 0x02]) },
+  { name: "META-INF/cose.manifest", data: "Manifest-Version: 1.0\n" },
+  { name: "META-INF/cose.sig", data: Buffer.from([0xd2, 0x84, 0x43, 0xa1]) },
+]
+
+function defaultPayloadEntries(manifest: Record<string, unknown>): ZipEntrySpec[] {
+  return [
+    { name: "manifest.json", data: JSON.stringify(manifest) },
+    { name: "background.js", data: "console.log('browse firefox background');\n" },
+    { name: "sub/helper.js", data: "export const ok = true;\n" },
+  ]
 }
 
 function workspace(options: {
   manifestVersion?: string
   geckoId?: string | null
-  withSource?: boolean
+  sourceArchive?: "valid" | "missing" | "empty" | "corrupt"
+  failAttestationFor?: string
+  signedXpiEntries?: (payload: ZipEntrySpec[]) => ZipEntrySpec[]
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-publish-amo-"))
   tempDirs.push(dir)
@@ -81,37 +149,46 @@ function workspace(options: {
   if (options.geckoId !== null) {
     manifest.browser_specific_settings = { gecko: { id: options.geckoId ?? addonId } }
   }
-  makeZip(build, "browse-firefox-0.1.1.zip", manifest)
+  const payload = defaultPayloadEntries(manifest)
+  writeZip(path.join(build, "browse-firefox-0.1.1.zip"), payload)
 
-  if (options.withSource) {
-    const srcStage = fs.mkdtempSync(path.join(dir, "src-"))
-    fs.writeFileSync(path.join(srcStage, "README.md"), "source archive\n")
-    const zipped = spawnSync("zip", ["-q", path.join(build, "browse-firefox-source-0.1.1.zip"), "README.md"], {
-      cwd: srcStage,
-      encoding: "utf8",
-    })
-    if (zipped.status !== 0) throw new Error(`source zip failed: ${zipped.stderr}`)
-    fs.rmSync(srcStage, { recursive: true, force: true })
+  const sourceMode = options.sourceArchive ?? "valid"
+  const sourcePath = path.join(build, "browse-firefox-source-0.1.1.zip")
+  if (sourceMode === "valid") {
+    writeZip(sourcePath, [{ name: "README.md", data: "source archive\n" }])
+  } else if (sourceMode === "empty") {
+    fs.writeFileSync(sourcePath, "")
+  } else if (sourceMode === "corrupt") {
+    fs.writeFileSync(sourcePath, "not-a-zip")
   }
 
-  const signedXpiPath = makeZip(dir, "signed.xpi", {
-    manifest_version: 3,
-    name: "OpenCode Browse",
-    version: "0.1.1",
-    browser_specific_settings: { gecko: { id: addonId } },
-  })
+  const xpiEntries = options.signedXpiEntries
+    ? options.signedXpiEntries(payload)
+    : [...payload, ...mozillaMetaInfEntries]
+  const signedXpiPath = writeZip(path.join(dir, "signed.xpi"), xpiEntries)
   const signedXpiBytes = fs.readFileSync(signedXpiPath)
 
+  const attestationLog = path.join(dir, "attestations.log")
   const bin = path.join(dir, "bin")
   fs.mkdirSync(bin)
+  const failTarget = options.failAttestationFor ?? ""
   fs.writeFileSync(
     path.join(bin, "gh"),
-    ["#!/usr/bin/env bash", 'case "$1 $2" in', '  "attestation verify") exit 0 ;;', "  *) exit 1 ;;", "esac", ""].join(
-      "\n",
-    ),
+    [
+      "#!/usr/bin/env bash",
+      'case "$1 $2" in',
+      '  "attestation verify")',
+      `    printf '%s\\n' "$(basename "$3")" >> "${attestationLog}"`,
+      failTarget ? `    [ "$(basename "$3")" = "${failTarget}" ] && exit 1` : "    true",
+      "    exit 0",
+      "    ;;",
+      "  *) exit 1 ;;",
+      "esac",
+      "",
+    ].join("\n"),
     { mode: 0o755 },
   )
-  return { dir, build, out, bin, signedXpiBytes }
+  return { dir, build, out, bin, signedXpiBytes, attestationLog }
 }
 
 type Scenario = {
@@ -122,6 +199,7 @@ type Scenario = {
   env?: Record<string, string>
   workspace?: Parameters<typeof workspace>[0]
   omitOutDir?: boolean
+  existingSignedDownload?: boolean
 }
 
 async function run(scenario: Scenario = {}) {
@@ -149,6 +227,14 @@ async function run(scenario: Scenario = {}) {
       jtis.push(jti)
 
       if (request.method === "GET" && url.pathname === `/api/v5/addons/addon/${encodedAddon}/versions/0.1.1/`) {
+        if (scenario.existingSignedDownload) {
+          return Response.json({
+            id: 42,
+            version: "0.1.1",
+            channel: "unlisted",
+            file: { status: "public", url: `${url.origin}/downloads/browse-firefox-0.1.1.xpi` },
+          })
+        }
         if (scenario.existing) {
           return Response.json(scenario.existing.body, { status: scenario.existing.status })
         }
@@ -238,6 +324,9 @@ async function run(scenario: Scenario = {}) {
       new Response(proc.stderr).text(),
       proc.exited,
     ])
+    const attested = fs.existsSync(ws.attestationLog)
+      ? fs.readFileSync(ws.attestationLog, "utf8").trim().split("\n").filter(Boolean)
+      : []
     return {
       code,
       stdout,
@@ -245,6 +334,7 @@ async function run(scenario: Scenario = {}) {
       requests,
       jtis,
       tokens,
+      attested,
       out: ws.out,
       signedXpiBytes: ws.signedXpiBytes,
       uploadChannel: state.uploadChannel,
@@ -259,12 +349,14 @@ async function run(scenario: Scenario = {}) {
 }
 
 describe("publish-amo.sh", () => {
-  test("signs unlisted build end-to-end, validates HS256 JWTs, downloads .xpi, and writes SHA256SUMS", async () => {
+  test("signs unlisted build end-to-end with required source archive, validates JWTs, downloads .xpi, and writes SHA256SUMS", async () => {
     const result = await run({ env: { GITHUB_ACTIONS: "true" } })
     expect(result.code, result.stderr).toBe(0)
     expect(result.uploadChannel).toBe("unlisted")
+    expect(result.versionCreateContentType).toContain("multipart/form-data")
     expect(result.versionCreateUploadUuid).toBe("up-123")
-    expect(result.versionCreateHasSource).toBe(false)
+    expect(result.versionCreateHasSource).toBe(true)
+    expect(result.attested).toEqual(["browse-firefox-0.1.1.zip", "browse-firefox-source-0.1.1.zip"])
     expect(result.requests).toEqual([
       `GET /api/v5/addons/addon/${encodedAddon}/versions/0.1.1/`,
       "POST /api/v5/addons/upload/",
@@ -292,10 +384,9 @@ describe("publish-amo.sh", () => {
     expect(sums).toBe(`${expectedHash}  browse-firefox-0.1.1.xpi`)
   })
 
-  test("submits listed build with optional source archive without waiting for approval", async () => {
+  test("submits listed build with required source archive without waiting for approval", async () => {
     const result = await run({
       env: { AMO_CHANNEL: "listed" },
-      workspace: { withSource: true },
       createVersion: {
         body: { id: 42, version: "0.1.1", channel: "listed", file: { status: "unreviewed", url: "" } },
       },
@@ -305,6 +396,7 @@ describe("publish-amo.sh", () => {
     expect(result.versionCreateContentType).toContain("multipart/form-data")
     expect(result.versionCreateHasSource).toBe(true)
     expect(result.versionCreateUploadUuid).toBe("up-123")
+    expect(result.attested).toEqual(["browse-firefox-0.1.1.zip", "browse-firefox-source-0.1.1.zip"])
     expect(result.stdout).toContain("Submitted 0.1.1")
     expect(result.stdout).toContain("channel: listed, status: unreviewed")
     expect(fs.existsSync(path.join(result.out, "browse-firefox-0.1.1.xpi"))).toBe(false)
@@ -317,68 +409,135 @@ describe("publish-amo.sh", () => {
     ])
   })
 
-  test("is idempotent when unlisted version is already signed: downloads .xpi without re-uploading", async () => {
-    const ws = workspace()
-    const requests: string[] = []
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(request): Response {
-        const url = new URL(request.url)
-        requests.push(`${request.method} ${url.pathname}`)
-        verifyJwt(request.headers.get("authorization"))
-        if (url.pathname === `/api/v5/addons/addon/${encodedAddon}/versions/0.1.1/`) {
-          return Response.json({
-            id: 42,
-            version: "0.1.1",
-            channel: "unlisted",
-            file: { status: "public", url: `${url.origin}/downloads/browse-firefox-0.1.1.xpi` },
-          })
-        }
-        if (url.pathname === "/downloads/browse-firefox-0.1.1.xpi") {
-          return new Response(ws.signedXpiBytes)
-        }
-        return new Response("not found", { status: 404 })
-      },
+  test("fails cleanly when source archive is missing, empty, corrupt, or unattested (normal and dry-run)", async () => {
+    const missingNormal = await run({ workspace: { sourceArchive: "missing" } })
+    expect(missingNormal.code).toBe(1)
+    expect(missingNormal.stderr).toContain("Missing")
+    expect(missingNormal.stderr).toContain("browse-firefox-source-0.1.1.zip")
+    expect(missingNormal.requests).toEqual([])
+
+    const missingDryRunNoCreds = await run({
+      workspace: { sourceArchive: "missing" },
+      env: { BROWSE_DRY_RUN: "true", AMO_JWT_ISSUER: "", AMO_JWT_SECRET: "" },
     })
-    try {
-      const proc = Bun.spawn(["bash", script, ws.build, ws.out], {
-        cwd: repoRoot,
-        env: {
-          ...process.env,
-          PATH: `${ws.bin}:${process.env.PATH ?? ""}`,
-          NO_PROXY: "127.0.0.1,localhost",
-          no_proxy: "127.0.0.1,localhost",
-          AMO_API_BASE: `http://127.0.0.1:${server.port}`,
-          AMO_JWT_ISSUER: issuer,
-          AMO_JWT_SECRET: secret,
-          AMO_ADDON_ID: addonId,
-          AMO_CHANNEL: "unlisted",
-          AMO_POLL_SECONDS: "0",
-          GITHUB_REPOSITORY: "anomalyco/browse",
-          GITHUB_ACTIONS: "",
-          GITHUB_STEP_SUMMARY: "",
-          BROWSE_VERSION: "0.1.1",
-          BROWSE_DRY_RUN: "false",
-        },
-        stdout: "pipe",
-        stderr: "pipe",
+    expect(missingDryRunNoCreds.code).toBe(1)
+    expect(missingDryRunNoCreds.stderr).toContain("Missing")
+    expect(missingDryRunNoCreds.stderr).toContain("browse-firefox-source-0.1.1.zip")
+    expect(missingDryRunNoCreds.requests).toEqual([])
+
+    const missingDryRunWithCreds = await run({
+      workspace: { sourceArchive: "missing" },
+      env: { BROWSE_DRY_RUN: "true" },
+    })
+    expect(missingDryRunWithCreds.code).toBe(1)
+    expect(missingDryRunWithCreds.stderr).toContain("browse-firefox-source-0.1.1.zip")
+    expect(missingDryRunWithCreds.requests).toEqual([])
+
+    const emptySource = await run({ workspace: { sourceArchive: "empty" }, env: { BROWSE_DRY_RUN: "true" } })
+    expect(emptySource.code).toBe(1)
+    expect(emptySource.stderr).toContain("Empty source archive")
+    expect(emptySource.requests).toEqual([])
+
+    const corruptSource = await run({ workspace: { sourceArchive: "corrupt" }, env: { BROWSE_DRY_RUN: "true" } })
+    expect(corruptSource.code).toBe(1)
+    expect(corruptSource.stderr).toContain("Invalid source archive")
+    expect(corruptSource.requests).toEqual([])
+
+    const unattestedSource = await run({ workspace: { failAttestationFor: "browse-firefox-source-0.1.1.zip" } })
+    expect(unattestedSource.code).toBe(1)
+    expect(unattestedSource.stderr).toContain("No attestation")
+    expect(unattestedSource.stderr).toContain("browse-firefox-source-0.1.1.zip")
+    expect(unattestedSource.requests).toEqual([])
+  })
+
+  test("is idempotent on rerun when already-signed XPI matches attested payload + META-INF signing files", async () => {
+    const result = await run({ existingSignedDownload: true })
+    expect(result.code, result.stderr).toBe(0)
+    expect(result.stdout).toContain("already on AMO")
+    expect(result.requests).toEqual([
+      `GET /api/v5/addons/addon/${encodedAddon}/versions/0.1.1/`,
+      "GET /downloads/browse-firefox-0.1.1.xpi",
+    ])
+    expect(fs.existsSync(path.join(result.out, "browse-firefox-0.1.1.xpi"))).toBe(true)
+    expect(fs.existsSync(path.join(result.out, "SHA256SUMS"))).toBe(true)
+  })
+
+  test("fails hard on rerun when already-signed XPI has modified, missing, extra, symlink, or traversal entries", async () => {
+    const cases: Array<{ label: string; expectedErr: string; builder: (payload: ZipEntrySpec[]) => ZipEntrySpec[] }> = [
+      {
+        label: "modified payload file",
+        expectedErr: "payload differs from attested build ZIP",
+        builder: (payload) => [
+          ...payload.map((e) => (e.name === "background.js" ? { ...e, data: "console.log('tampered');\n" } : e)),
+          ...mozillaMetaInfEntries,
+        ],
+      },
+      {
+        label: "missing payload file",
+        expectedErr: "missing payload file(s)",
+        builder: (payload) => [...payload.filter((e) => e.name !== "sub/helper.js"), ...mozillaMetaInfEntries],
+      },
+      {
+        label: "extra file outside META-INF",
+        expectedErr: "unexpected extra file",
+        builder: (payload) => [
+          ...payload,
+          ...mozillaMetaInfEntries,
+          { name: "injected.js", data: "alert(1)\n" },
+        ],
+      },
+      {
+        label: "undocumented extra file inside META-INF",
+        expectedErr: "unexpected extra file",
+        builder: (payload) => [
+          ...payload,
+          ...mozillaMetaInfEntries,
+          { name: "META-INF/evil.js", data: "alert(1)\n" },
+        ],
+      },
+      {
+        label: "symlink entry",
+        expectedErr: "disallowed entry type",
+        builder: (payload) => [
+          ...payload,
+          ...mozillaMetaInfEntries,
+          { name: "link.js", data: "manifest.json", mode: 0o120777 },
+        ],
+      },
+      {
+        label: "path traversal entry",
+        expectedErr: "unsafe entry path",
+        builder: (payload) => [
+          ...payload,
+          ...mozillaMetaInfEntries,
+          { name: "../escape.js", data: "nope\n" },
+        ],
+      },
+      {
+        label: "duplicate entry shadowing",
+        expectedErr: "duplicate entry",
+        builder: (payload) => [
+          ...payload,
+          { name: "background.js", data: "console.log('shadow');\n" },
+          ...mozillaMetaInfEntries,
+        ],
+      },
+      {
+        label: "unsigned archive missing META-INF signature",
+        expectedErr: "missing Mozilla signing metadata",
+        builder: (payload) => [...payload],
+      },
+    ]
+
+    for (const c of cases) {
+      const result = await run({
+        existingSignedDownload: true,
+        workspace: { signedXpiEntries: c.builder },
       })
-      const [stdout, stderr, code] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ])
-      expect(code, stderr).toBe(0)
-      expect(stdout).toContain("already on AMO")
-      expect(requests).toEqual([
-        `GET /api/v5/addons/addon/${encodedAddon}/versions/0.1.1/`,
-        "GET /downloads/browse-firefox-0.1.1.xpi",
-      ])
-      expect(fs.existsSync(path.join(ws.out, "browse-firefox-0.1.1.xpi"))).toBe(true)
-      expect(fs.existsSync(path.join(ws.out, "SHA256SUMS"))).toBe(true)
-    } finally {
-      server.stop(true)
+      expect(result.code, `${c.label}: expected failure, got stdout=${result.stdout}`).toBe(1)
+      expect(result.stderr, `${c.label}: stderr=${result.stderr}`).toContain(c.expectedErr)
+      expect(fs.existsSync(path.join(result.out, "browse-firefox-0.1.1.xpi")), `${c.label}: no xpi written`).toBe(false)
+      expect(fs.existsSync(path.join(result.out, "SHA256SUMS")), `${c.label}: no SHA256SUMS written`).toBe(false)
     }
   })
 
@@ -433,7 +592,7 @@ describe("publish-amo.sh", () => {
     expect(result.requests).not.toContain(`POST /api/v5/addons/addon/${encodedAddon}/versions/`)
   })
 
-  test("dry-run without credentials checks zip/manifest and makes zero requests", async () => {
+  test("dry-run without credentials checks zip/source/manifest and makes zero requests", async () => {
     const result = await run({
       env: {
         BROWSE_DRY_RUN: "true",
@@ -443,6 +602,7 @@ describe("publish-amo.sh", () => {
     })
     expect(result.code, result.stderr).toBe(0)
     expect(result.stdout).toContain("Mozilla Add-ons (dry run)")
+    expect(result.stdout).toContain("Would include source archive browse-firefox-source-0.1.1.zip.")
     expect(result.requests).toEqual([])
   })
 
@@ -450,6 +610,7 @@ describe("publish-amo.sh", () => {
     const result = await run({ env: { BROWSE_DRY_RUN: "true" } })
     expect(result.code, result.stderr).toBe(0)
     expect(result.stdout).toContain("Mozilla Add-ons (dry run)")
+    expect(result.stdout).toContain("Would include source archive browse-firefox-source-0.1.1.zip.")
     expect(result.requests).toEqual([`GET /api/v5/addons/addon/${encodedAddon}/versions/0.1.1/`])
   })
 

@@ -7,10 +7,11 @@
 # GITHUB_REPOSITORY (for Sigstore attestation verification).
 # Idempotent: checks GET /api/v5/addons/addon/<guid>/versions/<version>/ first. If this version is already signed,
 # published, or awaiting review on AMO, nothing is uploaded again; for unlisted builds with <out dir>, the signed
-# browse-firefox-<BROWSE_VERSION>.xpi is downloaded and checksummed via write-checksums.sh.
-# If browse-firefox-source-<BROWSE_VERSION>.zip is present in <build dir>, it is attested and attached as the version
+# browse-firefox-<BROWSE_VERSION>.xpi is downloaded, verified byte-for-byte against the attested build zip (allowing
+# only Mozilla's META-INF/ signing additions), and checksummed via write-checksums.sh.
+# Requires browse-firefox-source-<BROWSE_VERSION>.zip in <build dir>, attests it, and attaches it as the version
 # source archive when creating the version.
-# A dry run checks the zip and manifest (and with credentials also checks version status), but uploads nothing.
+# A dry run checks both zips and manifest (and with credentials also checks version status), but uploads nothing.
 # AMO_API_BASE points it at a local fake for testing; it only accepts loopback http URLs, so a changed variable can't
 # send credentials anywhere else.
 . "$(dirname "$0")/lib.sh"
@@ -134,10 +135,137 @@ wait_for_signed() {
   die "Timed out waiting for AMO to sign $BROWSE_VERSION (last file status: ${file_status:-unknown}); rerun this job once signing finishes."
 }
 
-# download_signed_xpi <json file>: downloads the signed .xpi into $out_dir, verifies its manifest, and writes
-# SHA256SUMS via write-checksums.sh.
+# unpack_safe <archive> <dest>: validates archive entries (no traversal, symlinks, special files, or duplicates)
+# and unpacks regular files into <dest>.
+unpack_safe() {
+  local archive=$1 dest=$2
+  local header declared_count entry_count listing_count
+  local dups mode entry line bad zip_files unpacked_files
+  local list_file="$work/unpack-listing.txt"
+  local entry_file="$work/unpack-entries.txt"
+
+  unzip -tq "$archive" > /dev/null 2>&1 || die "Invalid zip archive: $archive"
+
+  header=$(unzip -Z -h "$archive" 2> /dev/null) || die "Could not inspect zip archive: $archive"
+  declared_count=$(printf '%s\n' "$header" | sed -n 's/.*number of entries: \([0-9][0-9]*\).*/\1/p')
+  [[ "$declared_count" =~ ^[1-9][0-9]*$ ]] || die "Archive $archive has no entries"
+
+  unzip -Z -1 "$archive" > "$entry_file" 2> /dev/null || die "Could not list entries in $archive"
+  entry_count=$(wc -l < "$entry_file" | tr -d '[:space:]')
+  [ "$entry_count" = "$declared_count" ] || die "Archive $archive contains malformed entry listing"
+
+  unzip -Z -s "$archive" 2> /dev/null | sed '1,2d;$d' > "$list_file" || die "Could not read entry metadata in $archive"
+  listing_count=$(wc -l < "$list_file" | tr -d '[:space:]')
+  [ "$listing_count" = "$declared_count" ] || die "Archive $archive metadata count mismatch ($listing_count vs $declared_count)"
+
+  zip_files=0
+  while IFS= read -r entry; do
+    case "$entry" in
+      ""|/*|*\\*|*//*|.|..|./*|../*|*/.|*/..|*/./*|*/../*)
+        die "Archive $archive contains unsafe entry path: $entry"
+        ;;
+    esac
+    case "$entry" in
+      */) ;;
+      *) zip_files=$((zip_files + 1)) ;;
+    esac
+  done < "$entry_file"
+
+  dups=$(sed 's|/$||' "$entry_file" | LC_ALL=C sort | uniq -d)
+  [ -z "$dups" ] || die "Archive $archive contains duplicate entry: $(printf '%s\n' "$dups" | sed -n '1p')"
+
+  while IFS= read -r line <&3 && IFS= read -r entry <&4; do
+    mode=${line%% *}
+    case "$mode" in
+      d*)
+        case "$entry" in
+          */) ;;
+          *) die "Archive $archive has directory entry without trailing slash: $entry" ;;
+        esac
+        ;;
+      -*)
+        case "$entry" in
+          */) die "Archive $archive has regular entry with trailing slash: $entry" ;;
+        esac
+        ;;
+      \?*)
+        ;;
+      *)
+        die "Archive $archive contains disallowed entry type ($mode): $entry"
+        ;;
+    esac
+  done 3< "$list_file" 4< "$entry_file"
+  rm -f "$list_file" "$entry_file"
+
+  mkdir -p "$dest"
+  unzip -q -n "$archive" -d "$dest" < /dev/null || die "Failed to unpack $archive"
+
+  bad=$(find "$dest" ! -type f ! -type d)
+  [ -z "$bad" ] || die "Archive $archive unpacked disallowed non-regular entry: ${bad#"$dest"/}"
+  unpacked_files=$(find "$dest" -type f | wc -l | tr -d '[:space:]')
+  [ "$unpacked_files" = "$zip_files" ] ||
+    die "Archive $archive unpacked $unpacked_files files, expected $zip_files"
+}
+
+# verify_signed_xpi_payload <attested zip> <signed xpi>: unpacks both archives safely and verifies that every file
+# in the attested build ZIP is present byte-for-byte (SHA-256) in the signed XPI and that any added files are
+# strictly the documented Mozilla signing files under META-INF/.
+verify_signed_xpi_payload() {
+  local attested_zip=$1 signed_xpi=$2
+  local build_unpacked="$work/build-unpacked"
+  local signed_unpacked="$work/signed-unpacked"
+  local missing extra rel changed
+
+  rm -rf "$build_unpacked" "$signed_unpacked"
+  unpack_safe "$attested_zip" "$build_unpacked"
+  unpack_safe "$signed_xpi" "$signed_unpacked"
+
+  (cd "$build_unpacked" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$work/build-files.txt"
+  (cd "$signed_unpacked" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$work/signed-files.txt"
+  test -s "$work/build-files.txt" || die "Attested build archive $attested_zip contains no files"
+
+  missing=$(LC_ALL=C comm -23 "$work/build-files.txt" "$work/signed-files.txt")
+  if [ -n "$missing" ]; then
+    die "Signed XPI is missing payload file(s) from attested build: $(printf '%s\n' "$missing" | awk 'NR <= 5 {printf "%s%s", (NR > 1 ? ", " : ""), $0}')"
+  fi
+
+  extra=$(LC_ALL=C comm -13 "$work/build-files.txt" "$work/signed-files.txt")
+  if [ -n "$extra" ]; then
+    while IFS= read -r rel; do
+      case "$rel" in
+        META-INF/mozilla.rsa|META-INF/mozilla.sf|META-INF/manifest.mf|META-INF/cose.manifest|META-INF/cose.sig) ;;
+        *) die "Signed XPI contains unexpected extra file not in attested build: $rel" ;;
+      esac
+    done <<< "$extra"
+  fi
+
+  (
+    cd "$build_unpacked" || exit 1
+    while IFS= read -r rel; do
+      sha256 -- "$rel"
+    done < "$work/build-files.txt"
+  ) > "$work/build-sums.txt"
+  (
+    cd "$signed_unpacked" || exit 1
+    while IFS= read -r rel; do
+      sha256 -- "$rel"
+    done < "$work/build-files.txt"
+  ) > "$work/signed-sums.txt"
+
+  if ! diff -u "$work/build-sums.txt" "$work/signed-sums.txt" > "$work/payload.diff"; then
+    changed=$(awk '/^\+/ && !/^\+\+\+/ {if (++n <= 5) printf "%s%s", (n > 1 ? ", " : ""), substr($0, 68)}' "$work/payload.diff")
+    die "Signed XPI payload differs from attested build ZIP (modified: ${changed:-unknown})"
+  fi
+
+  if [ ! -f "$signed_unpacked/META-INF/mozilla.rsa" ] && [ ! -f "$signed_unpacked/META-INF/cose.sig" ]; then
+    die "Signed XPI is missing Mozilla signing metadata under META-INF/"
+  fi
+}
+
+# download_signed_xpi <json file>: downloads the signed .xpi, verifies its payload byte-for-byte against the
+# attested build ZIP and its manifest, installs it into $out_dir, and writes SHA256SUMS via write-checksums.sh.
 download_signed_xpi() {
-  local json_file=$1 download_url xpi signed_manifest signed_version signed_id
+  local json_file=$1 download_url staged_xpi xpi signed_version signed_id
   download_url=$(jq -r '.file.url // empty' "$json_file")
   [ -n "$download_url" ] || die "Signed version $BROWSE_VERSION has no file.url"
 
@@ -146,24 +274,28 @@ download_signed_xpi() {
     die "Refusing unexpected AMO download URL: $download_url"
   fi
 
-  mkdir -p "$out_dir"
-  xpi="$out_dir/browse-firefox-$BROWSE_VERSION.xpi"
+  staged_xpi="$work/browse-firefox-$BROWSE_VERSION.xpi"
+  rm -f "$staged_xpi"
   if [[ "$download_url" == "$api/"* ]]; then
     write_auth_header
-    curl -fsSL --retry 5 --retry-all-errors -H "@$work/auth" -o "$xpi" "$download_url" ||
+    curl -fsSL --retry 5 --retry-all-errors -H "@$work/auth" -o "$staged_xpi" "$download_url" ||
       die "Failed to download signed XPI from $download_url"
   else
-    curl -fsSL --retry 5 --retry-all-errors -o "$xpi" "$download_url" ||
+    curl -fsSL --retry 5 --retry-all-errors -o "$staged_xpi" "$download_url" ||
       die "Failed to download signed XPI from $download_url"
   fi
 
-  test -s "$xpi" || die "Downloaded signed XPI is empty: $xpi"
-  signed_manifest=$(unzip -p "$xpi" manifest.json) || die "Downloaded $xpi is not a valid extension archive"
-  signed_version=$(jq -r '.version // empty' <<< "$signed_manifest")
-  [ "$signed_version" = "$BROWSE_VERSION" ] || die "Signed $xpi has version ${signed_version:-<missing>}, expected $BROWSE_VERSION"
-  signed_id=$(jq -r '.browser_specific_settings.gecko.id // empty' <<< "$signed_manifest")
-  [ "$signed_id" = "$AMO_ADDON_ID" ] || die "Signed $xpi has addon ID ${signed_id:-<missing>}, expected $AMO_ADDON_ID"
+  test -s "$staged_xpi" || die "Downloaded signed XPI is empty: $staged_xpi"
+  verify_signed_xpi_payload "$zip" "$staged_xpi"
 
+  signed_version=$(jq -r '.version // empty' "$work/signed-unpacked/manifest.json")
+  [ "$signed_version" = "$BROWSE_VERSION" ] || die "Signed XPI has version ${signed_version:-<missing>}, expected $BROWSE_VERSION"
+  signed_id=$(jq -r '.browser_specific_settings.gecko.id // empty' "$work/signed-unpacked/manifest.json")
+  [ "$signed_id" = "$AMO_ADDON_ID" ] || die "Signed XPI has addon ID ${signed_id:-<missing>}, expected $AMO_ADDON_ID"
+
+  mkdir -p "$out_dir"
+  xpi="$out_dir/browse-firefox-$BROWSE_VERSION.xpi"
+  mv "$staged_xpi" "$xpi"
   bash "$(dirname "$0")/write-checksums.sh" "$out_dir" > /dev/null
 }
 
@@ -186,12 +318,10 @@ test -s "$zip" || die "Missing $zip (enable AMO_SIGNING only once the build job 
 verify_attestation "$zip"
 
 source_zip="$build_dir/browse-firefox-source-$BROWSE_VERSION.zip"
-if [ -e "$source_zip" ]; then
-  test -s "$source_zip" || die "Empty source archive: $source_zip"
-  verify_attestation "$source_zip"
-else
-  source_zip=""
-fi
+[ -e "$source_zip" ] || die "Missing $source_zip (enable AMO_SIGNING only once the build job packages browse-firefox-source-$BROWSE_VERSION.zip)"
+test -s "$source_zip" || die "Empty source archive: $source_zip"
+unzip -tq "$source_zip" > /dev/null 2>&1 || die "Invalid source archive: $source_zip"
+verify_attestation "$source_zip"
 
 manifest=$(unzip -p "$zip" manifest.json) || die "Could not read manifest.json from $zip"
 packaged=$(jq -r '.version // empty' <<< "$manifest")
@@ -207,8 +337,8 @@ trap 'rm -rf "$work"' EXIT
 
 if dry_run && { [ -z "${AMO_JWT_ISSUER:-}" ] || [ -z "${AMO_JWT_SECRET:-}" ] || [ -z "${AMO_ADDON_ID:-}" ]; }; then
   summary "### Mozilla Add-ons (dry run)" \
-    "Would upload $(basename "$zip") ($BROWSE_VERSION) to ${AMO_ADDON_ID:-$addon_id} (channel: $channel)."
-  [ -z "$source_zip" ] || summary "Would include source archive $(basename "$source_zip")."
+    "Would upload $(basename "$zip") ($BROWSE_VERSION) to ${AMO_ADDON_ID:-$addon_id} (channel: $channel)." \
+    "Would include source archive $(basename "$source_zip")."
   exit 0
 fi
 
@@ -264,8 +394,8 @@ fi
 
 if dry_run; then
   summary "### Mozilla Add-ons (dry run)" \
-    "Would upload $(basename "$zip") ($BROWSE_VERSION) to $AMO_ADDON_ID (channel: $channel)."
-  [ -z "$source_zip" ] || summary "Would include source archive $(basename "$source_zip")."
+    "Would upload $(basename "$zip") ($BROWSE_VERSION) to $AMO_ADDON_ID (channel: $channel)." \
+    "Would include source archive $(basename "$source_zip")."
   exit 0
 fi
 
@@ -295,13 +425,8 @@ upload_version=$(jq -r '.version // empty' "$work/upload.json")
   die "AMO read version $upload_version from the upload, expected $BROWSE_VERSION."
 echo "Validated upload $upload_uuid for $BROWSE_VERSION"
 
-# 3. Create the version (multipart when attaching a source archive, JSON otherwise).
-if [ -n "$source_zip" ]; then
-  call POST "$addon_url/versions/" -F "upload=$upload_uuid" -F "source=@$source_zip"
-else
-  jq -cjn --arg upload "$upload_uuid" '{upload: $upload}' > "$work/version-body.json"
-  call POST "$addon_url/versions/" -H "Content-Type: application/json" --data-binary "@$work/version-body.json"
-fi
+# 3. Create the version, always attaching the attested source archive.
+call POST "$addon_url/versions/" -F "upload=$upload_uuid" -F "source=@$source_zip"
 cp "$work/response" "$work/version.json"
 created_version=$(jq -r '.version // empty' "$work/version.json")
 [ -z "$created_version" ] || [ "$created_version" = "$BROWSE_VERSION" ] ||
