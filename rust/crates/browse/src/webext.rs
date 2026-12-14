@@ -1,6 +1,7 @@
 //! `browse firefox --webext`: pairs a Firefox WebExtension (loaded via `about:debugging` or installed XPI)
-//! with the local relay using the same single-use pairing code flow as `browse pair`, and opens a loopback
-//! `/pair#code=XXXX-XXXX` URL in Firefox so the extension pairs with zero copy-paste.
+//! with the local relay using the same single-use pairing code flow as `browse pair`, and opens the non-secret
+//! loopback `/pair` launch URL in Firefox so the user confirms pairing with the printed code (or private `--ext-dir`
+//! `relay-pairing.json`) without ever exposing credentials in process arguments or browser history.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,9 +15,10 @@ use crate::{relay, relay_api, session};
 
 const WAIT_SECONDS: u64 = 180;
 
-/// Builds the loopback auto-pair URL. The code lives exclusively in the `#code=` fragment so it is never sent over HTTP.
-pub fn pairing_url(port: u16, code: &str) -> String {
-    format!("http://127.0.0.1:{port}/pair#code={}", pairing::format_pairing_code(code))
+/// Builds the non-secret loopback pairing launch URL. Never carries the pairing code so no live credential
+/// is exposed via launcher/browser process arguments (argv) or retained in browser history.
+pub fn pairing_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/pair")
 }
 
 fn should_auto_open_with(no_open: bool, ext_dir_present: bool, env_no_open: Option<&str>, is_test: bool) -> bool {
@@ -36,9 +38,10 @@ fn pick_firefox_app(apps: &[App]) -> Option<&App> {
     apps.iter().find(|a| a.kind == AppKind::Firefox).or_else(|| apps.first())
 }
 
-/// Best-effort launch of `url` in Firefox. Never fails the CLI command if Firefox isn't installed or can't be opened.
+/// Best-effort launch of a non-secret `url` in Firefox. Refuses URLs carrying query strings or fragments
+/// so credentials are never passed through launcher/browser argv.
 fn open_in_firefox(url: &str) -> bool {
-    if cfg!(test) {
+    if cfg!(test) || url.contains('#') || url.contains('?') {
         return false;
     }
     let apps = Discovery::system().apps();
@@ -84,7 +87,7 @@ pub fn connect(ext_dir: Option<&Path>, no_open: bool) -> anyhow::Result<i32> {
     }
 
     let formatted = pairing::format_pairing_code(&code);
-    let pair_url = pairing_url(port, &code);
+    let pair_url = pairing_url(port);
     println!("Pairing code: {formatted}");
     println!("Pairing URL:  {pair_url}");
 
@@ -92,12 +95,12 @@ pub fn connect(ext_dir: Option<&Path>, no_open: bool) -> anyhow::Result<i32> {
     if ext_dir.is_some() {
         println!("Wrote relay-pairing.json into the extension folder; reload the add-on or click Reconnect.");
     } else if opened {
-        println!("Opened the pairing link in Firefox. If the OpenCode Browse extension isn't loaded yet:");
+        println!("Opened the pairing page in Firefox. Enter the pairing code above in OpenCode Browse to confirm.");
+        println!("If the OpenCode Browse extension isn't loaded yet:");
         println!("  about:debugging#/runtime/this-firefox → Load Temporary Add-on → dist-firefox/manifest.json");
-        println!("Or click the OpenCode Browse toolbar icon and enter the code above.");
     } else {
-        println!("Open the URL above in Firefox (with OpenCode Browse loaded) to pair automatically,");
-        println!("or click the OpenCode Browse toolbar icon and enter the code above (relay: 127.0.0.1:{port}).");
+        println!("Open {pair_url} in Firefox (with OpenCode Browse loaded) or click the OpenCode Browse toolbar icon,");
+        println!("then enter the pairing code above (relay: 127.0.0.1:{port}) to confirm pairing.");
     }
     println!("Waiting up to {WAIT_SECONDS}s for Firefox WebExtension to connect…");
 
@@ -123,10 +126,11 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn pairing_url_puts_formatted_code_in_fragment_only() {
-        let url = pairing_url(19988, "ABCD1234");
-        assert_eq!(url, "http://127.0.0.1:19988/pair#code=ABCD-1234");
-        assert!(!url.contains('?'), "code must never be placed in the HTTP query string");
+    fn pairing_url_is_non_secret_loopback_without_code() {
+        let url = pairing_url(19988);
+        assert_eq!(url, "http://127.0.0.1:19988/pair");
+        assert!(!url.contains('#'), "launch URL must never carry credentials in a fragment");
+        assert!(!url.contains('?'), "launch URL must never carry credentials in a query string");
     }
 
     #[test]
@@ -139,6 +143,7 @@ mod tests {
         assert!(!should_auto_open_with(false, false, None, true));
         // Always false inside `cargo test` so unit tests never launch a GUI browser window.
         assert!(!should_auto_open(false, None));
+        assert!(!open_in_firefox("http://127.0.0.1:19988/pair"));
         assert!(!open_in_firefox("http://127.0.0.1:19988/pair#code=ABCD-1234"));
     }
 

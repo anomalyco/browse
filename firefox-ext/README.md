@@ -2,7 +2,7 @@
 
 Drives your real Firefox browser over `browse`'s authenticated local relay **without** `--remote-debugging-port` (`navigator.webdriver === false`).
 
-## Quick Start (1-Step Auto-Pairing)
+## Quick Start (Pairing)
 
 1. Build the staged Firefox extension, install zip, and reproducible source archive:
    ```bash
@@ -19,10 +19,10 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
    ```bash
    browse firefox --webext
    ```
-   The CLI mints a one-time pairing code and opens `http://127.0.0.1:<port>/pair#code=XXXX-XXXX` in Firefox.
-   The extension intercepts the loopback pairing URL (the code lives strictly in `#code=` and is never sent over HTTP), exchanges it over ephemeral ECDH for a local token, and redirects immediately to the extension's Settings confirmation page.
+   The CLI mints a one-time pairing code, prints it in your terminal (never passing it in process arguments or URLs), and opens the non-secret `http://127.0.0.1:<port>/pair` page in Firefox.
+   When unpaired, the extension replaces that tab with its Settings pairing page so you can paste the `XXXX-XXXX` code and explicitly confirm pairing over ephemeral ECDH.
 
-   **Manual fallback:** pass `--no-open` (or set `OPENCODE_BROWSER_NO_OPEN=1`) to print the code and URL without launching Firefox, then click the **OpenCode Browse** toolbar icon and paste the `XXXX-XXXX` code.
+   **Options:** pass `--no-open` (or set `OPENCODE_BROWSER_NO_OPEN=1`) to print the code without launching Firefox, or pass `--ext-dir dist-firefox` for unpacked dev builds to write a private `relay-pairing.json` directly into the extension directory.
 
 4. Verify the connection:
    ```bash

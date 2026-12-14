@@ -270,6 +270,17 @@ body.options .card {
   background: var(--ok);
 }
 
+.banner.warn {
+  background: var(--warn-soft);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  color: var(--text);
+}
+
+.banner.warn .dot {
+  margin-top: 5px;
+  background: var(--warn);
+}
+
 /* Options status card */
 .status-card {
   display: flex;

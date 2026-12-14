@@ -19,6 +19,13 @@ export type UiActiveTab = {
   readonly shareable?: boolean
 }
 
+export type UiPendingPair = {
+  readonly address: string
+  readonly scrubbedSecret?: boolean
+}
+
+export type PairBannerMode = "none" | "prompt" | "scrubbed" | "blocked"
+
 export type UiStatusResponse = {
   readonly version?: string
   readonly status?: string
@@ -29,6 +36,7 @@ export type UiStatusResponse = {
   readonly pairing?: string
   readonly tabs?: UiTab[]
   readonly activeTab?: UiActiveTab | null
+  readonly pendingPair?: UiPendingPair | null
 }
 
 const LABELS: Record<string, string> = {
@@ -66,6 +74,28 @@ export function hostnameLabel(rawUrl: string | undefined): string {
   }
 }
 
+export function parsePairBannerMode(search: string): PairBannerMode {
+  const params = new URLSearchParams(search || "")
+  const mode = params.get("pair")
+  if (mode === "prompt" || mode === "scrubbed" || mode === "blocked") return mode
+  if (params.get("paired") === "1") return "prompt"
+  return "none"
+}
+
+/** Builds an explicit idempotent authorization message from the currently displayed tab state. */
+export function buildTabAuthorizationMessage(
+  activeTab: { readonly id: number; readonly authorized?: boolean } | null | undefined,
+): { readonly bfxUi: "setTabAuthorization"; readonly tabId: number; readonly authorized: boolean } | null {
+  if (!activeTab || typeof activeTab.id !== "number" || !Number.isInteger(activeTab.id) || activeTab.id < 0) {
+    return null
+  }
+  return {
+    bfxUi: "setTabAuthorization",
+    tabId: activeTab.id,
+    authorized: !Boolean(activeTab.authorized),
+  }
+}
+
 export type UiViewModel = {
   readonly status: string
   readonly connected: boolean
@@ -88,13 +118,14 @@ export type UiViewModel = {
   }
   readonly pairedBanner: {
     readonly visible: boolean
+    readonly tone: "success" | "warn"
     readonly text: string
   }
 }
 
 export function computeUiViewModel(
   data: UiStatusResponse,
-  options: { readonly isPopup: boolean; readonly fromAutoPair: boolean },
+  options: { readonly isPopup: boolean; readonly pairMode: PairBannerMode },
 ): UiViewModel {
   const status = data.status || "offline"
   const connected = status === "connected"
@@ -112,13 +143,28 @@ export function computeUiViewModel(
   const canToggle = Boolean(active) && (authorized || shareable)
   const buttonLabel = authorized ? "Stop sharing tab" : "Let agents use this tab"
 
-  let bannerText = "Pairing Firefox with OpenCode Browse…"
-  if (connected) {
+  const pendingAddr = data.pendingPair?.address || data.address
+  let bannerTone: "success" | "warn" = "warn"
+  let bannerText = pendingAddr
+    ? `Enter the pairing code from browse firefox --webext to confirm pairing with ${pendingAddr}.`
+    : "Enter the pairing code from browse firefox --webext below to confirm pairing."
+
+  if (options.pairMode === "blocked") {
+    bannerTone = "warn"
+    bannerText =
+      "Pairing request ignored because Firefox is already paired. To switch relays, enter a new code below or Unpair first."
+  } else if (connected) {
+    bannerTone = "success"
     bannerText = data.address
       ? `Firefox is paired with OpenCode Browse (${data.address}). You can close this tab.`
       : "Firefox is paired with OpenCode Browse. You can close this tab."
+  } else if (options.pairMode === "scrubbed") {
+    bannerTone = "warn"
+    bannerText =
+      "Pairing codes in URLs are scrubbed for security. Enter the code from browse firefox --webext below to confirm pairing."
   } else if (status === "refused" || status === "incompatible") {
-    bannerText = "Automatic pairing could not complete. Enter a fresh code below."
+    bannerTone = "warn"
+    bannerText = "Pairing could not complete. Enter a fresh code below."
   }
 
   return {
@@ -142,7 +188,8 @@ export function computeUiViewModel(
       showHint: Boolean(active) && !authorized && !shareable,
     },
     pairedBanner: {
-      visible: !options.isPopup && options.fromAutoPair,
+      visible: !options.isPopup && options.pairMode !== "none",
+      tone: bannerTone,
       text: bannerText,
     },
   }
@@ -203,7 +250,7 @@ function renderTabsList(
 
 function bootstrapUi() {
   const isPopup = document.body.classList.contains("popup")
-  const fromAutoPair = new URLSearchParams(globalThis.location?.search || "").get("paired") === "1"
+  const pairMode = parsePairBannerMode(globalThis.location?.search || "")
 
   const dot = document.getElementById("dot")!
   const statusPill = document.getElementById("status-pill")
@@ -214,6 +261,7 @@ function bootstrapUi() {
   const settingsBtn = document.getElementById("settings-btn") as HTMLButtonElement | null
 
   const pairedBanner = document.getElementById("paired-banner")
+  const pairedBannerDot = document.getElementById("paired-banner-dot")
   const pairedBannerText = document.getElementById("paired-banner-text")
 
   const pairCard = document.getElementById("pair-card")
@@ -249,13 +297,18 @@ function bootstrapUi() {
 
   let addressInitialized = false
   let autoFocusedCode = false
+  let displayedActiveTab: { id: number; authorized: boolean } | null = null
 
   wireCodeFormatting(codeInput)
   wireCodeFormatting(repairCodeInput)
 
   function render(data: UiStatusResponse | undefined) {
     if (!data) return
-    const vm = computeUiViewModel(data, { isPopup, fromAutoPair })
+    const vm = computeUiViewModel(data, { isPopup, pairMode })
+    displayedActiveTab =
+      data.activeTab && typeof data.activeTab.id === "number"
+        ? { id: data.activeTab.id, authorized: Boolean(data.activeTab.authorized) }
+        : null
 
     if (versionEl) versionEl.textContent = data.version ? `v${data.version}` : ""
     dot.className = `dot ${vm.status}`
@@ -265,6 +318,8 @@ function bootstrapUi() {
 
     if (pairedBanner && pairedBannerText) {
       pairedBanner.hidden = !vm.pairedBanner.visible
+      pairedBanner.className = `banner ${vm.pairedBanner.tone}`
+      if (pairedBannerDot) pairedBannerDot.className = vm.pairedBanner.tone === "success" ? "dot connected" : "dot"
       pairedBannerText.textContent = vm.pairedBanner.text
     }
 
@@ -275,10 +330,13 @@ function bootstrapUi() {
       statusError.hidden = true
     }
 
-    if (!addressInitialized && data.address) {
-      addressInput.value = data.address
-      if (repairAddressInput) repairAddressInput.value = data.address
-      addressInitialized = true
+    if (!addressInitialized) {
+      const initialAddress = !isPopup && !vm.showUnpair && data.pendingPair?.address ? data.pendingPair.address : data.address
+      if (initialAddress) {
+        addressInput.value = initialAddress
+        if (repairAddressInput) repairAddressInput.value = data.address || initialAddress
+        addressInitialized = true
+      }
     }
 
     if (pairCard) pairCard.hidden = !vm.showPairCard
@@ -290,7 +348,9 @@ function bootstrapUi() {
     if (pairUnpairBtn) pairUnpairBtn.hidden = !vm.showUnpair
     if (!isPopup && unpairBtn) unpairBtn.hidden = !vm.showUnpair
 
-    if (isPopup && vm.showPairCard && !autoFocusedCode) {
+    const shouldFocusCode =
+      (isPopup && vm.showPairCard) || (!isPopup && pairMode !== "none" && pairMode !== "blocked" && !vm.connected)
+    if (shouldFocusCode && !autoFocusedCode) {
       autoFocusedCode = true
       codeInput.focus()
     }
@@ -374,10 +434,12 @@ function bootstrapUi() {
   pairUnpairBtn?.addEventListener("click", () => void doUnpair())
 
   lendBtn?.addEventListener("click", async () => {
+    const req = buildTabAuthorizationMessage(displayedActiveTab)
+    if (!req) return
     lendBtn.disabled = true
     statusError.hidden = true
     try {
-      const res = (await ffBrowser().runtime.sendMessage({ bfxUi: "toggleCurrentTab" })) as
+      const res = (await ffBrowser().runtime.sendMessage(req)) as
         | { ok?: boolean; error?: string }
         | undefined
       if (res && !res.ok && res.error) {

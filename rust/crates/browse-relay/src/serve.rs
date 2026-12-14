@@ -307,8 +307,8 @@ const PAIR_PAGE_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <main>
-    <h1>Pairing Firefox with OpenCode Browse…</h1>
-    <p>If Firefox didn't pair automatically, make sure the OpenCode Browse extension is loaded, then click its toolbar icon.</p>
+    <h1>Pairing Firefox with OpenCode Browse</h1>
+    <p>If OpenCode Browse settings didn't open automatically, make sure the extension is loaded, then click its toolbar icon and enter the pairing code printed by <code>browse firefox --webext</code>.</p>
   </main>
 </body>
 </html>

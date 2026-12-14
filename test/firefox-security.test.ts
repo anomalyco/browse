@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { createAutoPairInterceptor, parseAutoPairUrl, shouldAcceptAutoPair } from "../firefox-ext/src/autopair"
-import { createBackgroundController } from "../firefox-ext/src/background"
+import { createAutoPairInterceptor, hasPersistedCredentials, parsePairUrl } from "../firefox-ext/src/autopair"
+import { createBackgroundController, setTabAuthorization } from "../firefox-ext/src/background"
 import { createContentDispatcher } from "../firefox-ext/src/content/main"
 import { handleDrag, handleKey, handlePointer, insertIntoEditable, resetInputState } from "../firefox-ext/src/content/input"
 import { createNetworkManager, decodeBodyCapped } from "../firefox-ext/src/network"
@@ -770,90 +770,206 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
   })
 })
 
-describe("Loopback auto-pairing security: strict origin/path/code validation and hijack protection", () => {
-  test("parseAutoPairUrl accepts only strict loopback http://127.0.0.1|<[::1]>:<port>/pair#code=XXXX-XXXX", () => {
-    expect(parseAutoPairUrl("http://127.0.0.1:19988/pair#code=ABCD-EFGH")).toEqual({
+describe("Loopback pairing security: explicit confirmation, persisted-credential guard, history scrubbing, and idempotent tab authorization", () => {
+  test("parsePairUrl accepts strict loopback /pair (non-secret and secret fragments) and rejects invalid URLs", () => {
+    expect(parsePairUrl("http://127.0.0.1:19988/pair")).toEqual({
       host: "127.0.0.1",
       port: 19988,
       address: "127.0.0.1:19988",
-      code: "ABCDEFGH",
+      hasCodeFragment: false,
     })
-    expect(parseAutoPairUrl("http://[::1]:19990/pair#code=0123abcd")).toEqual({
+    expect(parsePairUrl("http://[::1]:19990/pair#code=0123abcd")).toEqual({
       host: "::1",
       port: 19990,
       address: "[::1]:19990",
-      code: "0123ABCD",
+      hasCodeFragment: true,
+    })
+    expect(parsePairUrl("http://127.0.0.1:19988/pair?code=SHORT")).toEqual({
+      host: "127.0.0.1",
+      port: 19988,
+      address: "127.0.0.1:19988",
+      hasCodeFragment: true,
     })
 
-    // Non-loopback, HTTPS, wrong path, missing port, query-string code, invalid/legacy codes MUST be rejected.
     for (const bad of [
-      "https://evil.test/pair#code=ABCD-EFGH",
+      "https://evil.test/pair",
       "http://evil.test:19988/pair#code=ABCD-EFGH",
-      "http://localhost:19988/pair#code=ABCD-EFGH",
-      "http://127.0.0.2:19988/pair#code=ABCD-EFGH",
-      "https://127.0.0.1:19988/pair#code=ABCD-EFGH",
-      "http://user@127.0.0.1:19988/pair#code=ABCD-EFGH",
-      "http://127.0.0.1:19988/pair/#code=ABCD-EFGH",
+      "http://localhost:19988/pair",
+      "http://127.0.0.2:19988/pair",
+      "https://127.0.0.1:19988/pair",
+      "http://user@127.0.0.1:19988/pair",
+      "http://127.0.0.1:19988/pair/",
       "http://127.0.0.1:19988/other#code=ABCD-EFGH",
-      "http://127.0.0.1/pair#code=ABCD-EFGH",
-      "http://127.0.0.1:19988/pair?code=ABCD-EFGH",
-      "http://127.0.0.1:19988/pair#code=SHORT",
-      "http://127.0.0.1:19988/pair#code=" + "A".repeat(32),
+      "http://127.0.0.1/pair",
+      "http://127.0.0.1:19988/pair?unrelated=1",
     ]) {
-      expect(parseAutoPairUrl(bad), `should reject ${bad}`).toBeNull()
+      expect(parsePairUrl(bad), `should reject ${bad}`).toBeNull()
     }
   })
 
-  test("interceptor auto-pairs valid loopback URL, strips #code= via redirect, ignores evil origins, and blocks cross-port hijacking", () => {
-    let status = { status: "unpaired", address: "127.0.0.1:19988" }
-    const connects: Array<{ address: string; code: string }> = []
+  test("hasPersistedCredentials blocks replacement whenever tokens or pending codes exist (including startup/offline/refused/disconnected)", async () => {
+    const mkStorage = (data: Record<string, unknown>) => ({
+      async get(keys: string | string[]) {
+        const list = Array.isArray(keys) ? keys : [keys]
+        return Object.fromEntries(list.filter((k) => k in data).map((k) => [k, data[k]]))
+      },
+    })
+
+    // Startup/offline/refused/disconnected with persisted token MUST return true!
+    for (const status of ["offline", "refused", "disconnected", "unpaired"]) {
+      expect(
+        await hasPersistedCredentials(
+          mkStorage({ [FIREFOX_STORAGE_KEYS.tokens]: { "127.0.0.1:19988": "tok-abc" } }),
+          FIREFOX_STORAGE_KEYS,
+          { status, pairing: "none" },
+        ),
+      ).toBe(true)
+    }
+    // Pending code in storage returns true even when tokens empty
+    expect(
+      await hasPersistedCredentials(
+        mkStorage({ [FIREFOX_STORAGE_KEYS.pairing]: "ABCD1234" }),
+        FIREFOX_STORAGE_KEYS,
+        { status: "offline", pairing: "none" },
+      ),
+    ).toBe(true)
+    // Storage read failure fails closed (true)
+    expect(
+      await hasPersistedCredentials(
+        { async get() { throw new Error("storage locked") } },
+        FIREFOX_STORAGE_KEYS,
+        { status: "unpaired", pairing: "none" },
+      ),
+    ).toBe(true)
+    // Truly unpaired with empty storage returns false
+    expect(
+      await hasPersistedCredentials(mkStorage({ [FIREFOX_STORAGE_KEYS.tokens]: {} }), FIREFOX_STORAGE_KEYS, {
+        status: "unpaired",
+        pairing: "none",
+      }),
+    ).toBe(false)
+  })
+
+  test("interceptor never auto-connects, blocks existing-credential replacement, scrubs #code= unconditionally, and handles redirect failures", async () => {
+    let persisted = false
+    let failRedirect = false
     const redirects: Array<{ tabId: number; url: string }> = []
+    const closedTabs: number[] = []
+    const launches: Array<{ address: string; scrubbedSecret: boolean }> = []
     let clock = 1000
 
     const interceptor = createAutoPairInterceptor({
-      getStatus: () => status,
-      connectTo: async (address, code) => {
-        connects.push({ address, code })
-      },
+      hasPersistedCredentials: async () => persisted,
       redirectTab: async (tabId, url) => {
+        if (failRedirect) throw new Error("tab update failed")
         redirects.push({ tabId, url })
       },
-      getOptionsUrl: () => "moz-extension://ext-uuid/options.html?paired=1",
+      closeTabOnScrubFailure: async (tabId) => {
+        closedTabs.push(tabId)
+      },
+      getOptionsUrl: (mode) => `moz-extension://ext-uuid/options.html?pair=${mode}`,
+      onPendingLaunch: (launch) => launches.push(launch),
       now: () => clock,
     })
 
-    // 1. Evil origin is completely ignored.
-    expect(interceptor.handleNavigation(1, "https://evil.test/pair#code=ABCD-EFGH", 0)).toBe(false)
-    expect(connects).toHaveLength(0)
-    expect(redirects).toHaveLength(0)
+    // 1. Redirected non-secret /pair (e.g. website redirect) is ignored; subframes and evil origins are ignored.
+    expect(await interceptor.handleNavigation(1, "http://127.0.0.1:19988/pair", 0, { isRedirect: true })).toEqual({
+      action: "ignored",
+      scrubbed: false,
+    })
+    expect(await interceptor.handleNavigation(1, "https://evil.test/pair#code=ABCD-EFGH", 0)).toEqual({
+      action: "ignored",
+      scrubbed: false,
+    })
+    expect(await interceptor.handleNavigation(1, "http://127.0.0.1:19988/pair#code=ABCD-EFGH", 2)).toEqual({
+      action: "ignored",
+      scrubbed: false,
+    })
 
-    // 2. Sub-frame navigation is ignored even on loopback.
-    expect(interceptor.handleNavigation(1, "http://127.0.0.1:19988/pair#code=ABCD-EFGH", 2)).toBe(false)
-    expect(connects).toHaveLength(0)
+    // 2. Unpaired non-secret /pair opens explicit confirmation UI without connecting.
+    expect(await interceptor.handleNavigation(7, "http://127.0.0.1:19990/pair", 0)).toEqual({
+      action: "prompted",
+      scrubbed: true,
+    })
+    expect(redirects).toEqual([{ tabId: 7, url: "moz-extension://ext-uuid/options.html?pair=prompt" }])
+    expect(launches).toEqual([{ address: "127.0.0.1:19990", scrubbedSecret: false }])
 
-    // 3. Valid loopback URL while unpaired triggers connectTo + immediate redirect stripping #code=.
-    expect(interceptor.handleNavigation(7, "http://127.0.0.1:19990/pair#code=ABCD-EFGH", 0)).toBe(true)
-    expect(connects).toEqual([{ address: "127.0.0.1:19990", code: "ABCDEFGH" }])
-    expect(redirects).toEqual([{ tabId: 7, url: "moz-extension://ext-uuid/options.html?paired=1" }])
-    expect(redirects[0]!.url).not.toContain("ABCD")
-
-    // 4. Rapid duplicate event (tabs.onUpdated + webNavigation.onCommitted) is deduplicated.
-    clock += 50
-    expect(interceptor.handleNavigation(7, "http://127.0.0.1:19990/pair#code=ABCD-EFGH", 0)).toBe(false)
-    expect(connects).toHaveLength(1)
-
-    // 5. Already-connected extension IGNORES cross-port hijack attempts from another local port!
-    status = { status: "connected", address: "127.0.0.1:19990" }
-    expect(shouldAcceptAutoPair(status, "127.0.0.1:44444")).toBe(false)
-    expect(interceptor.handleNavigation(8, "http://127.0.0.1:44444/pair#code=WXYZ-1234", 0)).toBe(false)
-    expect(connects).toHaveLength(1)
-    expect(redirects).toHaveLength(1)
-
-    // 6. Re-pairing on the SAME configured relay address is allowed.
+    // 3. When persisted credentials exist (same OR different port), non-secret /pair is rejected and #code= is STILL scrubbed!
+    persisted = true
     clock += 6000
-    expect(shouldAcceptAutoPair(status, "127.0.0.1:19990")).toBe(true)
-    expect(interceptor.handleNavigation(9, "http://127.0.0.1:19990/pair#code=WXYZ-1234", 0)).toBe(true)
-    expect(connects).toHaveLength(2)
-    expect(connects[1]).toEqual({ address: "127.0.0.1:19990", code: "WXYZ1234" })
+    expect(await interceptor.handleNavigation(8, "http://127.0.0.1:19990/pair", 0)).toEqual({
+      action: "rejected_existing_credentials",
+      scrubbed: false,
+    })
+    expect(await interceptor.handleNavigation(9, "http://127.0.0.1:44444/pair#code=EVIL-1234", 0)).toEqual({
+      action: "scrubbed_rejected",
+      scrubbed: true,
+    })
+    expect(redirects[1]).toEqual({ tabId: 9, url: "moz-extension://ext-uuid/options.html?pair=blocked" })
+    expect(redirects[1]!.url).not.toContain("EVIL")
+    expect(launches).toHaveLength(1)
+
+    // 4. Redirect failure on secret fragment closes tab as fallback; non-secret failure clears dedup and stages nothing.
+    failRedirect = true
+    clock += 6000
+    expect(await interceptor.handleNavigation(10, "http://127.0.0.1:19988/pair#code=LEAK-9999", 0)).toEqual({
+      action: "closed_on_failure",
+      scrubbed: true,
+    })
+    expect(closedTabs).toEqual([10])
+
+    persisted = false
+    clock += 6000
+    expect(await interceptor.handleNavigation(11, "http://127.0.0.1:19988/pair", 0)).toEqual({
+      action: "redirect_failed",
+      scrubbed: false,
+    })
+    expect(launches).toHaveLength(1)
+    // Because dedup was cleared on failure, a retry immediately succeeds once redirect works.
+    failRedirect = false
+    expect(await interceptor.handleNavigation(11, "http://127.0.0.1:19988/pair", 0)).toEqual({
+      action: "prompted",
+      scrubbed: true,
+    })
+    expect(launches).toHaveLength(2)
+  })
+
+  test("setTabAuthorization applies explicit displayed intent idempotently so Stop sharing never re-grants a released tab", async () => {
+    const net = createNetworkManager()
+    const emitted: Array<{ event: string; params: Record<string, unknown> }> = []
+    const tabs = new Map<number, { id: number; windowId: number; url: string }>([
+      [42, { id: 42, windowId: 1, url: "https://example.com" }],
+      [99, { id: 99, windowId: 1, url: "about:debugging" }],
+    ])
+    const deps = {
+      net,
+      isConnected: () => true,
+      emit: (event: string, params: Record<string, unknown>) => emitted.push({ event, params }),
+      getTab: async (id: number) => {
+        const t = tabs.get(id)
+        if (!t) throw new Error("No tab with id")
+        return t
+      },
+    }
+
+    // 1. Granting tab 42 succeeds once and is idempotent on repeat.
+    expect(await setTabAuthorization(deps, { tabId: 42, authorized: true })).toEqual({ ok: true, tabId: 42, authorized: true })
+    expect(net.isAuthorized(42)).toBe(true)
+    expect(emitted).toHaveLength(1)
+    expect(await setTabAuthorization(deps, { tabId: 42, authorized: true })).toEqual({ ok: true, tabId: 42, authorized: true })
+    expect(emitted).toHaveLength(1)
+
+    // 2. Agent releases tab 42 BEFORE user clicks "Stop sharing" (authorized: false) -> MUST stay revoked, NEVER re-grant!
+    net.revokeTab(42, false)
+    expect(net.isAuthorized(42)).toBe(false)
+    expect(await setTabAuthorization(deps, { tabId: 42, authorized: false })).toEqual({ ok: true, tabId: 42, authorized: false })
+    expect(net.isAuthorized(42)).toBe(false)
+    expect(emitted).toHaveLength(1)
+
+    // 3. Restricted page and closed/invalid tab IDs are refused on grant.
+    expect(await setTabAuthorization(deps, { tabId: 99, authorized: true })).toMatchObject({ ok: false })
+    expect(net.isAuthorized(99)).toBe(false)
+    expect(await setTabAuthorization(deps, { tabId: 777, authorized: true })).toMatchObject({ ok: false })
+    expect(await setTabAuthorization(deps, { tabId: "bad", authorized: true })).toMatchObject({ ok: false })
   })
 })

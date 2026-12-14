@@ -21,7 +21,13 @@ import {
   pairingProof,
 } from "../src/shared/pairing"
 import { computeBadge } from "../firefox-ext/src/relay-client"
-import { computeUiViewModel, formatCodeInput, hostnameLabel } from "../firefox-ext/src/ui"
+import {
+  buildTabAuthorizationMessage,
+  computeUiViewModel,
+  formatCodeInput,
+  hostnameLabel,
+  parsePairBannerMode,
+} from "../firefox-ext/src/ui"
 import {
   extensionRoute,
   firefoxExtensionRoute,
@@ -84,6 +90,7 @@ describe("Firefox WebExtension packaging, source archive, and reproducibility", 
     const bgBundle = fs.readFileSync(path.join(first.distDir, "background-bundle.js"), "utf8")
     expect(bgBundle.split("\n").length).toBeGreaterThan(200)
     expect(bgBundle).toContain("assertGrantStillValid")
+    expect(bgBundle).toContain("loadReplace: true")
 
     const manifest = JSON.parse(fs.readFileSync(path.join(first.distDir, "manifest.json"), "utf8"))
     const expected = manifestVersionFields(first.version)
@@ -406,7 +413,7 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
     // 1. Unpaired popup: shows pairing card directly, hides empty agent tabs / connected view
     const unpaired = computeUiViewModel(
       { status: "unpaired", pairing: "none", address: "127.0.0.1:19988", tabs: [] },
-      { isPopup: true, fromAutoPair: false },
+      { isPopup: true, pairMode: "none" },
     )
     expect(unpaired.showPairCard).toBe(true)
     expect(unpaired.showConnectedView).toBe(false)
@@ -424,7 +431,7 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
         tabs: [],
         activeTab: { id: 42, title: "Example Docs", url: "https://www.example.com/docs", authorized: false, shareable: true },
       },
-      { isPopup: true, fromAutoPair: false },
+      { isPopup: true, pairMode: "none" },
     )
     expect(connectedIdle.showPairCard).toBe(false)
     expect(connectedIdle.showConnectedView).toBe(true)
@@ -437,8 +444,13 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
       buttonDisabled: false,
       showHint: false,
     })
+    expect(buildTabAuthorizationMessage({ id: 42, authorized: false })).toEqual({
+      bfxUi: "setTabAuthorization",
+      tabId: 42,
+      authorized: true,
+    })
 
-    // 3. Connected popup after lending active tab: toggles to "Stop sharing tab" and shows tabs heading
+    // 3. Connected popup after lending active tab: toggles to "Stop sharing tab" with explicit authorized:false intent
     const connectedShared = computeUiViewModel(
       {
         status: "connected",
@@ -447,12 +459,17 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
         tabs: [{ id: 42, title: "Example Docs", url: "https://www.example.com/docs", source: "lent" }],
         activeTab: { id: 42, title: "Example Docs", url: "https://www.example.com/docs", authorized: true, source: "lent", shareable: true },
       },
-      { isPopup: true, fromAutoPair: false },
+      { isPopup: true, pairMode: "none" },
     )
     expect(connectedShared.showTabsHeading).toBe(true)
     expect(connectedShared.currentTab.authorized).toBe(true)
     expect(connectedShared.currentTab.buttonLabel).toBe("Stop sharing tab")
     expect(connectedShared.currentTab.buttonDisabled).toBe(false)
+    expect(buildTabAuthorizationMessage({ id: 42, authorized: true })).toEqual({
+      bfxUi: "setTabAuthorization",
+      tabId: 42,
+      authorized: false,
+    })
 
     // 4. Restricted about:/moz-extension: page disables lend button with muted hint
     const restricted = computeUiViewModel(
@@ -463,22 +480,43 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
         tabs: [],
         activeTab: { id: 9, title: "Debugging", url: "about:debugging#/runtime/this-firefox", authorized: false, shareable: false },
       },
-      { isPopup: true, fromAutoPair: false },
+      { isPopup: true, pairMode: "none" },
     )
     expect(restricted.currentTab.buttonDisabled).toBe(true)
     expect(restricted.currentTab.showHint).toBe(true)
 
-    // 5. Options page with ?paired=1 shows live auto-pair confirmation banner
-    const optsPairing = computeUiViewModel(
-      { status: "connecting", address: "127.0.0.1:19988", tabs: [] },
-      { isPopup: false, fromAutoPair: true },
+    // 5. Options page pairing banners for prompt, scrubbed, blocked, and connected states
+    expect(parsePairBannerMode("?pair=prompt")).toBe("prompt")
+    expect(parsePairBannerMode("?pair=scrubbed")).toBe("scrubbed")
+    expect(parsePairBannerMode("?pair=blocked")).toBe("blocked")
+    expect(parsePairBannerMode("")).toBe("none")
+
+    const optsPrompt = computeUiViewModel(
+      { status: "unpaired", address: "127.0.0.1:19988", pendingPair: { address: "127.0.0.1:19990" }, tabs: [] },
+      { isPopup: false, pairMode: "prompt" },
     )
-    expect(optsPairing.pairedBanner).toEqual({ visible: true, text: "Pairing Firefox with OpenCode Browse…" })
+    expect(optsPrompt.pairedBanner).toMatchObject({ visible: true, tone: "warn" })
+    expect(optsPrompt.pairedBanner.text).toContain("127.0.0.1:19990")
+
+    const optsScrubbed = computeUiViewModel(
+      { status: "unpaired", address: "127.0.0.1:19988", tabs: [] },
+      { isPopup: false, pairMode: "scrubbed" },
+    )
+    expect(optsScrubbed.pairedBanner).toMatchObject({ visible: true, tone: "warn" })
+    expect(optsScrubbed.pairedBanner.text).toContain("scrubbed")
+
+    const optsBlocked = computeUiViewModel(
+      { status: "connected", address: "127.0.0.1:19988", tabs: [] },
+      { isPopup: false, pairMode: "blocked" },
+    )
+    expect(optsBlocked.pairedBanner).toMatchObject({ visible: true, tone: "warn" })
+    expect(optsBlocked.pairedBanner.text).toContain("already paired")
+
     const optsPaired = computeUiViewModel(
       { status: "connected", address: "127.0.0.1:19988", tabs: [] },
-      { isPopup: false, fromAutoPair: true },
+      { isPopup: false, pairMode: "prompt" },
     )
-    expect(optsPaired.pairedBanner.visible).toBe(true)
+    expect(optsPaired.pairedBanner).toMatchObject({ visible: true, tone: "success" })
     expect(optsPaired.pairedBanner.text).toContain("paired with OpenCode Browse")
   })
 

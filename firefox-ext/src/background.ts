@@ -10,9 +10,14 @@ import {
   type BrowserFrameInfo,
   type BrowserNavDetails,
 } from "./browser"
-import { createAutoPairInterceptor, isShareableTabUrl } from "./autopair"
+import {
+  createAutoPairInterceptor,
+  hasPersistedCredentials,
+  isShareableTabUrl,
+  type PendingPairLaunch,
+} from "./autopair"
 import { createNetworkManager, type NetworkManager, type TabGrant } from "./network"
-import { createFirefoxRelayClient } from "./relay-client"
+import { createFirefoxRelayClient, FIREFOX_STORAGE_KEYS } from "./relay-client"
 
 const CONTENT_SCRIPTS = ["helpers-bundle.js", "content-bundle.js"] as const
 
@@ -644,9 +649,61 @@ async function getActiveTabSummary(net: NetworkManager) {
   }
 }
 
+const PENDING_PAIR_TTL_MS = 120_000
+
+/** Applies an explicit, idempotent grant/revoke authorization decision for a specific tab ID. */
+export async function setTabAuthorization(
+  deps: {
+    readonly net: Pick<NetworkManager, "isAuthorized" | "grantTab" | "revokeTab">
+    readonly isConnected: () => boolean
+    readonly emit: (event: string, params: Record<string, unknown>) => void
+    readonly getTab: (tabId: number) => Promise<{ id?: number; windowId?: number; url?: string }>
+  },
+  request: { readonly tabId: unknown; readonly authorized: unknown },
+): Promise<{ ok: boolean; tabId?: number; authorized?: boolean; error?: string }> {
+  if (typeof request.tabId !== "number" || !Number.isInteger(request.tabId) || request.tabId < 0) {
+    return { ok: false, error: "Invalid tab ID" }
+  }
+  if (typeof request.authorized !== "boolean") {
+    return { ok: false, error: "Explicit desired authorization is required" }
+  }
+  const tabId = request.tabId
+
+  // Revoke is always idempotent: if an agent already released the tab, NEVER re-grant it.
+  if (!request.authorized) {
+    if (deps.net.isAuthorized(tabId)) {
+      deps.net.revokeTab(tabId, true)
+    }
+    return { ok: true, tabId, authorized: false }
+  }
+
+  if (!deps.isConnected()) return { ok: false, error: "Relay is not connected" }
+  try {
+    const tab = await deps.getTab(tabId)
+    if (!deps.isConnected()) return { ok: false, error: "Relay disconnected" }
+    if (!tab || tab.id !== tabId) return { ok: false, error: "Tab is no longer open" }
+    if (deps.net.isAuthorized(tabId)) return { ok: true, tabId, authorized: true }
+    if (!isShareableTabUrl(tab.url)) {
+      return { ok: false, error: "Browser internal pages cannot be shared with agents" }
+    }
+    deps.net.grantTab(tabId, "lent")
+    deps.emit("tab.created", {
+      tabId,
+      openerTabId: null,
+      windowId: tab.windowId ?? null,
+      url: tab.url || "about:blank",
+      lent: true,
+    })
+    return { ok: true, tabId, authorized: true }
+  } catch (err) {
+    return { ok: false, error: errorMessage(err) }
+  }
+}
+
 // Bootstrap only when running in a real WebExtension background environment (not during direct unit imports).
 if (hasFfBrowser() && ffBrowser().tabs) {
   let relayRef: ReturnType<typeof createFirefoxRelayClient> | undefined
+  let pendingPair: (PendingPairLaunch & { readonly expiresAt: number }) | null = null
   const net = createNetworkManager(() => relayRef?.updateBadge())
   const relay = createFirefoxRelayClient({
     getAuthorizedTabCount: () => net.authorizedTabs.size,
@@ -660,11 +717,24 @@ if (hasFfBrowser() && ffBrowser().tabs) {
   relayRef = relay
   const controller = createBackgroundController(net, () => relay.updateBadge())
   const autoPair = createAutoPairInterceptor({
-    getStatus: () => relay.getStatus(),
-    connectTo: (address, code) => relay.connectTo(address, code),
-    redirectTab: (tabId, url) => ffBrowser().tabs.update(tabId, { url }),
-    getOptionsUrl: () => ffBrowser().runtime.getURL("options.html?paired=1"),
+    hasPersistedCredentials: () =>
+      hasPersistedCredentials(ffBrowser().storage.local, FIREFOX_STORAGE_KEYS, relay.getStatus()),
+    redirectTab: (tabId, url) => ffBrowser().tabs.update(tabId, { url, loadReplace: true }),
+    closeTabOnScrubFailure: (tabId) => ffBrowser().tabs.remove(tabId),
+    getOptionsUrl: (mode) => ffBrowser().runtime.getURL(`options.html?pair=${mode}`),
+    onPendingLaunch: (launch) => {
+      pendingPair = { ...launch, expiresAt: Date.now() + PENDING_PAIR_TTL_MS }
+    },
   })
+
+  const activePendingPair = (): PendingPairLaunch | null => {
+    if (!pendingPair) return null
+    if (relay.isConnected() || Date.now() > pendingPair.expiresAt) {
+      pendingPair = null
+      return null
+    }
+    return { address: pendingPair.address, scrubbedSecret: pendingPair.scrubbedSecret }
+  }
 
   const extOrigin = typeof ffBrowser().runtime.getURL === "function" ? ffBrowser().runtime.getURL("") : ""
 
@@ -689,63 +759,34 @@ if (hasFfBrowser() && ffBrowser().tabs) {
           version: ffBrowser().runtime.getManifest().version,
           tabs,
           activeTab,
+          pendingPair: activePendingPair(),
         }))
       case "connect":
-        return relay.connectTo(payload.address, payload.code)
+        return relay.connectTo(payload.address, payload.code).then((res) => {
+          if (res?.ok) pendingPair = null
+          return res
+        })
       case "reconnect":
         relay.reconnect()
         return Promise.resolve({ ok: true })
       case "unpair":
+        pendingPair = null
         return relay.unpair()
       case "lendCurrentTab":
-        if (!relay.isConnected()) return Promise.resolve({ ok: false, error: "Relay is not connected" })
         return ffBrowser().tabs
           .query({ active: true, currentWindow: true })
-          .then((activeTabs) => {
-            if (!relay.isConnected()) return { ok: false, error: "Relay disconnected" }
-            const tab = activeTabs[0]
-            if (!tab || typeof tab.id !== "number") return { ok: false, error: "No active tab to share" }
-            if (net.isAuthorized(tab.id)) return { ok: true, tabId: tab.id, authorized: true }
-            if (!isShareableTabUrl(tab.url)) {
-              return { ok: false, error: "Browser internal pages cannot be shared with agents" }
-            }
-            net.grantTab(tab.id, "lent")
-            relay.emit("tab.created", {
-              tabId: tab.id,
-              openerTabId: null,
-              windowId: tab.windowId ?? null,
-              url: tab.url || "about:blank",
-              lent: true,
-            })
-            return { ok: true, tabId: tab.id, authorized: true }
-          })
+          .then((activeTabs) =>
+            setTabAuthorization(
+              { net, isConnected: () => relay.isConnected(), emit: relay.emit, getTab: (id) => ffBrowser().tabs.get(id) },
+              { tabId: activeTabs[0]?.id, authorized: true },
+            ),
+          )
           .catch((err) => ({ ok: false, error: errorMessage(err) }))
-      case "toggleCurrentTab":
-        if (!relay.isConnected()) return Promise.resolve({ ok: false, error: "Relay is not connected" })
-        return ffBrowser().tabs
-          .query({ active: true, currentWindow: true })
-          .then((activeTabs) => {
-            if (!relay.isConnected()) return { ok: false, error: "Relay disconnected" }
-            const tab = activeTabs[0]
-            if (!tab || typeof tab.id !== "number") return { ok: false, error: "No active tab" }
-            if (net.isAuthorized(tab.id)) {
-              net.revokeTab(tab.id, true)
-              return { ok: true, tabId: tab.id, authorized: false }
-            }
-            if (!isShareableTabUrl(tab.url)) {
-              return { ok: false, error: "Browser internal pages cannot be shared with agents" }
-            }
-            net.grantTab(tab.id, "lent")
-            relay.emit("tab.created", {
-              tabId: tab.id,
-              openerTabId: null,
-              windowId: tab.windowId ?? null,
-              url: tab.url || "about:blank",
-              lent: true,
-            })
-            return { ok: true, tabId: tab.id, authorized: true }
-          })
-          .catch((err) => ({ ok: false, error: errorMessage(err) }))
+      case "setTabAuthorization":
+        return setTabAuthorization(
+          { net, isConnected: () => relay.isConnected(), emit: relay.emit, getTab: (id) => ffBrowser().tabs.get(id) },
+          { tabId: payload.tabId, authorized: payload.authorized },
+        )
       case "revokeTab":
         if (typeof payload.tabId !== "number") return Promise.resolve({ ok: false })
         net.revokeTab(payload.tabId, true)

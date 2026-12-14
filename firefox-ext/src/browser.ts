@@ -41,6 +41,8 @@ export interface BrowserNavDetails {
   parentFrameId?: number
   url?: string
   error?: string
+  transitionType?: string
+  transitionQualifiers?: string[]
 }
 
 export interface BrowserHttpHeader {
@@ -101,7 +103,7 @@ export interface FirefoxBrowserApi {
     get(tabId: number): Promise<BrowserTab>
     query(queryInfo: { windowId?: number; active?: boolean; currentWindow?: boolean }): Promise<BrowserTab[]>
     create(createProperties: { url?: string; active?: boolean; windowId?: number }): Promise<BrowserTab>
-    update(tabId: number, updateProperties: { url?: string; active?: boolean }): Promise<BrowserTab>
+    update(tabId: number, updateProperties: { url?: string; active?: boolean; loadReplace?: boolean }): Promise<BrowserTab>
     reload(tabId: number, reloadProperties?: { bypassCache?: boolean }): Promise<void>
     remove(tabId: number): Promise<void>
     goBack?(tabId: number): Promise<void>
