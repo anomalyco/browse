@@ -529,5 +529,16 @@ describe("publish-amo.sh", () => {
     expect(withFirefox.status, withFirefox.stderr).toBe(0)
     expect(withFirefox.stdout).toContain("- extension stable chromium browse-extension-0.1.1.zip")
     expect(withFirefox.stdout).toContain("- extension stable firefox browse-firefox-0.1.1.xpi")
+
+    const emptyFirefoxDir = path.join(dir, "firefox-missing")
+    fs.mkdirSync(emptyFirefoxDir)
+    const missingFirefox = spawnSync("bash", [releaseServiceScript, build, binaries, "", "", emptyFirefoxDir], {
+      cwd: repoRoot,
+      env: baseEnv,
+      encoding: "utf8",
+    })
+    expect(missingFirefox.status).toBe(1)
+    expect(missingFirefox.stderr).toContain("Missing")
+    expect(missingFirefox.stderr).toContain("browse-firefox-0.1.1.xpi")
   })
 })

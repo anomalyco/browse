@@ -217,6 +217,8 @@ older installers: relative `url`s, flat target objects, and `release.version` be
     `check` as a dry run), so dev pushes never burn AMO version numbers. Zero infrastructure changes are needed in
     `anomalyco/secrets` (the existing `role/github/browse-release` IAM role already reads `browse/release/*`) or
     `anomalyco/release` (the `extension` artifact already admits arbitrary target names such as `firefox`). To enable:
+    - Prerequisite: `scripts/release-check.ts` (the `build` job) must package `release/browse-firefox-<version>.zip`
+      (included in `release/SHA256SUMS` and attested by `attest`) before flipping `AMO_SIGNING=true`.
     - Register the add-on once in the [AMO Developer Hub](https://addons.mozilla.org/developers/) (matching the
       extension's `browser_specific_settings.gecko.id`) and generate an API key pair under
       **Tools → Manage API Keys**.

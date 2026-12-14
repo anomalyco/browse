@@ -673,10 +673,10 @@ jobs:
           name: attestation
           path: ${{ runner.temp }}/attestation
 
-  # OPTIONAL, off by default: signs/submits browse-firefox-<version>.zip on Mozilla Add-ons (AMO) once the repository
-  # variable AMO_SIGNING is true (stable and check only; dev pushes never burn AMO version numbers). Unlisted builds
-  # download the signed .xpi and upload firefox-signed so publish-release-service publishes extension/firefox alongside
-  # extension/chromium.
+  # OPTIONAL, off by default: signs/submits browse-firefox-<version>.zip on Mozilla Add-ons (AMO) once the build job
+  # packages browse-firefox-<version>.zip and the repository variable AMO_SIGNING is true (stable and check only; dev
+  # pushes never burn AMO version numbers). Unlisted builds download the signed .xpi and upload firefox-signed so
+  # publish-release-service publishes extension/firefox alongside extension/chromium.
   publish-amo:
     name: Sign and submit to Mozilla Add-ons (optional)
     needs: [plan, build, attest]
@@ -692,6 +692,7 @@ jobs:
       attestations: read
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
+      has_xpi: ${{ steps.amo.outputs.has_xpi }}
     steps:
       - name: Check out release scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -785,7 +786,7 @@ jobs:
           macos= windows= firefox=
           if [ "$SIGN_MACOS" = success ]; then macos="$RUNNER_TEMP/in/binaries-signed"; fi
           if [ "$SIGN_WINDOWS" = success ]; then windows="$RUNNER_TEMP/in/binaries-windows-signed"; fi
-          if [ "$PUBLISH_AMO" = success ] && [ -s "$RUNNER_TEMP/in/firefox-signed/browse-firefox-$BROWSE_VERSION.xpi" ]; then
+          if [ "$PUBLISH_AMO" = success ] && [ "$PUBLISH_AMO_HAS_XPI" = true ]; then
             firefox="$RUNNER_TEMP/in/firefox-signed"
           fi
           bash .github/release/publish-release-service.sh "$RUNNER_TEMP/in/build" "$RUNNER_TEMP/in/binaries" "$macos" "$windows" "$firefox"
@@ -793,6 +794,7 @@ jobs:
           SIGN_MACOS: ${{ needs.sign-macos.result }}
           SIGN_WINDOWS: ${{ needs.sign-windows.result }}
           PUBLISH_AMO: ${{ needs.publish-amo.result }}
+          PUBLISH_AMO_HAS_XPI: ${{ needs.publish-amo.outputs.has_xpi }}
           GH_TOKEN: ${{ github.token }}
           BROWSE_VERSION: ${{ needs.plan.outputs.version }}
           BROWSE_CHANNEL: ${{ needs.plan.outputs.channel }}

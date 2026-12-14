@@ -182,7 +182,7 @@ max_polls=${AMO_MAX_POLLS:-120}
 
 stable_version "${BROWSE_VERSION:-}" || die "Not a stable version: ${BROWSE_VERSION:-<empty>}"
 zip="$build_dir/browse-firefox-$BROWSE_VERSION.zip"
-test -s "$zip" || die "Missing $zip"
+test -s "$zip" || die "Missing $zip (enable AMO_SIGNING only once the build job packages browse-firefox-$BROWSE_VERSION.zip)"
 verify_attestation "$zip"
 
 source_zip="$build_dir/browse-firefox-source-$BROWSE_VERSION.zip"
