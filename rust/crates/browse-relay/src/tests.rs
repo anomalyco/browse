@@ -27,6 +27,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "drivers_tests.rs"]
 mod drivers_tests;
+#[path = "ffext_tests.rs"]
+mod ffext_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[path = "preferred_tests.rs"]

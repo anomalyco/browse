@@ -255,19 +255,24 @@ pub fn remove_legacy_pairing_code(paths: &Paths) -> bool {
 }
 
 pub fn legacy_pairing_proof(code: &str, role: &str, port: u16, own_nonce: &str, peer_nonce: &str) -> String {
-    let message = format!("{LEGACY_CONTEXT}|{role}|{}|{peer_nonce}|{own_nonce}", endpoint(port));
+    let message = format!("{LEGACY_CONTEXT}|{role}|{}|{peer_nonce}|{own_nonce}", endpoint(port, crate::protocol::EXTENSION_ROUTE));
     b64url(&hmac(code.as_bytes(), &[message.as_bytes()]))
 }
 
 // ---- the handshake --------------------------------------------------------------------------------------------
 
-fn endpoint(port: u16) -> String {
-    format!("127.0.0.1:{port}/extension")
+fn endpoint(port: u16, route: &str) -> String {
+    format!("127.0.0.1:{port}{route}")
 }
 
-/// HMAC(token, context | role | endpoint | peer nonce | own nonce)
+/// HMAC(token, context | role | endpoint | peer nonce | own nonce) bound to `/extension`.
 pub fn pairing_proof(token: &str, role: &str, port: u16, own_nonce: &str, peer_nonce: &str) -> String {
-    let message = format!("{CONTEXT}|{role}|{}|{peer_nonce}|{own_nonce}", endpoint(port));
+    pairing_proof_for(token, role, port, crate::protocol::EXTENSION_ROUTE, own_nonce, peer_nonce)
+}
+
+/// HMAC(token, context | role | endpoint | peer nonce | own nonce) bound to an explicit relay route.
+pub fn pairing_proof_for(token: &str, role: &str, port: u16, route: &str, own_nonce: &str, peer_nonce: &str) -> String {
+    let message = format!("{CONTEXT}|{role}|{}|{peer_nonce}|{own_nonce}", endpoint(port, route));
     b64url(&hmac(token.as_bytes(), &[message.as_bytes()]))
 }
 
@@ -302,11 +307,16 @@ pub struct Transcript {
     pub relay_key: String,
 }
 
-/// HMAC keyed by the code's key material over the ECDH secret and everything both sides sent.
+/// HMAC keyed by the code's key material over the ECDH secret and everything both sides sent (`/extension`).
 pub fn pairing_session_key(material: &str, secret: &[u8], transcript: &Transcript) -> [u8; 32] {
+    pairing_session_key_for(material, secret, transcript, crate::protocol::EXTENSION_ROUTE)
+}
+
+/// HMAC keyed by the code's key material over the ECDH secret and transcript, bound to `route`.
+pub fn pairing_session_key_for(material: &str, secret: &[u8], transcript: &Transcript, route: &str) -> [u8; 32] {
     let text = format!(
         "{CONTEXT}|session|{}|{}|{}|{}|{}|",
-        endpoint(transcript.port),
+        endpoint(transcript.port, route),
         transcript.extension_nonce,
         transcript.relay_nonce,
         transcript.extension_key,
@@ -416,5 +426,24 @@ mod tests {
         assert!(!Arc::ptr_eq(&lock_a, &lock_b));
         let _held = lock_a.lock().unwrap();
         assert!(lock_b.try_lock().is_ok(), "a lock on one data dir must not block another");
+    }
+
+    #[test]
+    fn route_bound_proofs_and_session_keys_differ() {
+        let token = new_browser_token();
+        let chrome = pairing_proof(&token, "extension", 19988, "ext-nonce-12345678901234", "rel-nonce-12345678901234");
+        let ff = pairing_proof_for(&token, "extension", 19988, crate::protocol::FIREFOX_EXTENSION_ROUTE, "ext-nonce-12345678901234", "rel-nonce-12345678901234");
+        assert_ne!(chrome, ff, "proofs must be bound to their route to stop cross-route replay");
+
+        let transcript = Transcript {
+            port: 19988,
+            extension_nonce: "ext-nonce-12345678901234".into(),
+            relay_nonce: "rel-nonce-12345678901234".into(),
+            extension_key: "ek".into(),
+            relay_key: "rk".into(),
+        };
+        let s_chrome = pairing_session_key("mat", &[3u8; 32], &transcript);
+        let s_ff = pairing_session_key_for("mat", &[3u8; 32], &transcript, crate::protocol::FIREFOX_EXTENSION_ROUTE);
+        assert_ne!(s_chrome, s_ff);
     }
 }

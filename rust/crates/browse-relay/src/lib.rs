@@ -24,6 +24,7 @@ mod cdp;
 mod demonstrate;
 mod drivers;
 mod extension;
+mod ffext;
 mod handoff_card;
 mod handshake;
 mod host;

@@ -1,0 +1,189 @@
+//! Integration tests for `/firefox-extension`: origin checks, pre-auth quarantine, ECDH code pairing,
+//! token reconnect, cross-route replay rejection, duplicate replacement, and revocation.
+
+use super::*;
+use crate::protocol::{EXTENSION_ROUTE, FIREFOX_EXTENSION_ROUTE};
+
+const FF_ORIGIN: &str = "moz-extension://123e4567-e89b-12d3-a456-426614174000";
+
+async fn connect_ff(port: u16, origin: Option<&str>) -> Result<Socket, u16> {
+    let mut request = format!("ws://127.0.0.1:{port}{FIREFOX_EXTENSION_ROUTE}")
+        .into_client_request()
+        .unwrap();
+    if let Some(origin) = origin {
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
+        Err(other) => panic!("unexpected ws connect error: {other}"),
+    }
+}
+
+fn ff_hello(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>) -> Value {
+    let mut pairing = json!({ "nonce": nonce, "mode": mode });
+    if let Some(key) = ecdh {
+        pairing["ecdh"] = key.into();
+    }
+    json!({
+        "method": "hello",
+        "params": {
+            "version": "0.4.0",
+            "protocolVersion": 3,
+            "capabilities": ["tab-release", "tab-windows", "keep-open", "net-quiet"],
+            "profileId": profile,
+            "profileName": "browse",
+            "browser": "Firefox",
+            "browserVersion": "136.0",
+            "pairing": pairing,
+        }
+    })
+}
+
+async fn pair_ff_with_code(port: u16, profile: &str, code: &str) -> (Socket, String, Value) {
+    let mut socket = connect_ff(port, Some(FF_ORIGIN)).await.expect("moz-extension origin accepted");
+    let nonce = b64url(&random_bytes::<32>());
+    let secret = loop {
+        if let Ok(key) = p256::SecretKey::from_slice(&random_bytes::<32>()) {
+            break key;
+        }
+    };
+    let pub_key = b64url(secret.public_key().to_encoded_point(false).as_bytes());
+    send(&mut socket, ff_hello(profile, "code", &nonce, Some(&pub_key))).await;
+
+    let challenge = next(&mut socket).await;
+    assert_eq!(challenge["method"], "auth.challenge");
+    let relay_nonce = challenge["params"]["nonce"].as_str().unwrap().to_string();
+    let relay_ecdh = challenge["params"]["ecdh"].as_str().unwrap().to_string();
+    let peer_bytes = from_b64url(&relay_ecdh).unwrap();
+    let peer_pub = p256::PublicKey::from_sec1_bytes(&peer_bytes).unwrap();
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer_pub.as_affine());
+
+    let transcript = pairing::Transcript {
+        port,
+        extension_nonce: nonce.clone(),
+        relay_nonce: relay_nonce.clone(),
+        extension_key: pub_key,
+        relay_key: relay_ecdh,
+    };
+    let material = pairing::pairing_code_key(code);
+    let secret_bytes: [u8; 32] = (*shared.raw_secret_bytes()).into();
+    let session = pairing::pairing_session_key_for(&material, &secret_bytes, &transcript, FIREFOX_EXTENSION_ROUTE);
+    send(&mut socket, json!({ "method": "auth.code", "params": { "proof": pairing::session_proof(&session, "extension") } })).await;
+
+    let issued = next(&mut socket).await;
+    assert_eq!(issued["method"], "auth.token");
+    assert_eq!(issued["params"]["proof"].as_str(), Some(pairing::session_proof(&session, "relay").as_str()));
+    let token = pairing::unwrap_token(&session, issued["params"]["wrapped"].as_str().unwrap()).unwrap();
+
+    let proof = pairing::pairing_proof_for(&token, "extension", port, FIREFOX_EXTENSION_ROUTE, &nonce, &relay_nonce);
+    send(&mut socket, json!({ "method": "auth.response", "params": { "proof": proof } })).await;
+
+    let ready = next(&mut socket).await;
+    assert_eq!(ready["type"], "event");
+    assert_eq!(ready["event"], "relay.ready");
+    (socket, token, ready)
+}
+
+async fn pair_ff_with_token(port: u16, profile: &str, token: &str) -> (Socket, Value) {
+    let mut socket = connect_ff(port, Some(FF_ORIGIN)).await.expect("moz-extension origin accepted");
+    let nonce = b64url(&random_bytes::<32>());
+    send(&mut socket, ff_hello(profile, "token", &nonce, None)).await;
+
+    let challenge = next(&mut socket).await;
+    assert_eq!(challenge["method"], "auth.challenge");
+    let relay_nonce = challenge["params"]["nonce"].as_str().unwrap().to_string();
+    let expected_relay = pairing::pairing_proof_for(token, "relay", port, FIREFOX_EXTENSION_ROUTE, &relay_nonce, &nonce);
+    assert_eq!(challenge["params"]["proof"].as_str(), Some(expected_relay.as_str()));
+
+    let ext_proof = pairing::pairing_proof_for(token, "extension", port, FIREFOX_EXTENSION_ROUTE, &nonce, &relay_nonce);
+    send(&mut socket, json!({ "method": "auth.response", "params": { "proof": ext_proof } })).await;
+
+    let ready = next(&mut socket).await;
+    assert_eq!(ready["type"], "event");
+    assert_eq!(ready["event"], "relay.ready");
+    (socket, ready)
+}
+
+#[tokio::test]
+async fn firefox_extension_rejects_bad_origins_and_pre_auth_frames() {
+    let h = harness().await;
+    let port = h.handle.port();
+
+    // Origin enforcement
+    assert_eq!(connect_ff(port, None).await.unwrap_err(), 403);
+    assert_eq!(connect_ff(port, Some("https://evil.example")).await.unwrap_err(), 403);
+    assert_eq!(connect_ff(port, Some(&crate::protocol::stable_unpacked_origin())).await.unwrap_err(), 403);
+    assert_eq!(connect_ff(port, Some("moz-extension://not-a-uuid")).await.unwrap_err(), 403);
+
+    // Pre-auth raw prototype plaintext-token hello is rejected (4002), nothing registers
+    let mut raw = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
+    send(&mut raw, json!({ "type": "hello", "token": "plaintext", "browser": "Firefox" })).await;
+    assert_eq!(next(&mut raw).await["close"], 4002);
+    assert!(h.handle.relay.st().drivers.is_empty());
+
+    // Pre-auth RPC command is rejected (4002), nothing registers
+    let mut rpc = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
+    send(&mut rpc, json!({ "id": 1, "method": "tabs.create", "params": {} })).await;
+    assert_eq!(next(&mut rpc).await["close"], 4002);
+    assert!(h.handle.relay.st().drivers.is_empty());
+
+    // Legacy mode is refused on /firefox-extension
+    let mut legacy = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
+    let nonce = b64url(&random_bytes::<32>());
+    send(&mut legacy, ff_hello("ff-legacy", "legacy", &nonce, None)).await;
+    assert_eq!(next(&mut legacy).await["close"], 4002);
+
+    // Cross-route replay: a proof computed for /extension is rejected on /firefox-extension
+    let token = pairing::issue_browser_token(&h.paths, "ff-replay", None, None).unwrap();
+    let mut replay = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
+    let nonce = b64url(&random_bytes::<32>());
+    send(&mut replay, ff_hello("ff-replay", "token", &nonce, None)).await;
+    let challenge = next(&mut replay).await;
+    let relay_nonce = challenge["params"]["nonce"].as_str().unwrap().to_string();
+    let wrong_route_proof = pairing::pairing_proof_for(&token, "extension", port, EXTENSION_ROUTE, &nonce, &relay_nonce);
+    send(&mut replay, json!({ "method": "auth.response", "params": { "proof": wrong_route_proof } })).await;
+    assert_eq!(next(&mut replay).await["close"], 4006);
+    assert!(h.handle.relay.st().drivers.is_empty());
+}
+
+#[tokio::test]
+async fn firefox_extension_pairs_reconnects_replaces_and_revokes() {
+    let h = harness().await;
+    let port = h.handle.port();
+
+    // POST /drivers/connect rejects removed prototype protocol "firefox-webext"
+    let (status, _) = crate::drivers::connect(&h.handle.relay, &json!({ "protocol": "firefox-webext", "url": "ws://127.0.0.1:9999" })).await;
+    assert_eq!(status, hyper::StatusCode::BAD_REQUEST);
+
+    // 1. Pair via single-use code
+    let code = pairing::mint_pairing_code(&h.paths, pairing::PAIRING_CODE_TTL_MS, Some("rcpt-1")).unwrap();
+    let (mut first_ws, token, ready) = pair_ff_with_code(port, "ff-profile-1", &code).await;
+    let browser_id = ready["params"]["browserId"].as_str().unwrap().to_string();
+    assert!(!browser_id.is_empty());
+
+    // Appears in /extension/status as firefox-webext and recorded in browser-tokens.json
+    let status = h.handle.relay.extension_status();
+    assert_eq!(status["browserConnected"], true);
+    let browsers = status["browsers"].as_array().unwrap();
+    let ff = browsers.iter().find(|b| b["protocol"] == "firefox-webext").expect("firefox-webext listed");
+    assert_eq!(ff["connected"], true);
+    assert_eq!(ff["version"], "136.0");
+
+    let stored = pairing::read_browser_pairings(&h.paths);
+    let entry = stored.get("ff-profile-1").expect("paired profile stored");
+    assert_eq!(entry.receipt.as_deref(), Some("rcpt-1"));
+    assert!(entry.last_seen.is_some());
+
+    // 2. Reconnect with token replaces the first socket (4001) cleanly
+    let (mut second_ws, ready2) = pair_ff_with_token(port, "ff-profile-1", &token).await;
+    assert_eq!(ready2["params"]["browserId"].as_str(), Some(browser_id.as_str()));
+    assert_eq!(next(&mut first_ws).await["close"], 4001);
+    assert_eq!(h.handle.relay.st().drivers.len(), 1);
+
+    // 3. Revoking drops the driver immediately with WebSocket close 4006
+    assert!(pairing::revoke_browser_token(&h.paths, "ff-profile-1").unwrap());
+    assert!(crate::ffext::revoke(&h.handle.relay, "ff-profile-1").await);
+    assert_eq!(next(&mut second_ws).await["close"], 4006);
+    assert!(h.handle.relay.st().drivers.is_empty());
+}

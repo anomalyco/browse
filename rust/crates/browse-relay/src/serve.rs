@@ -402,8 +402,11 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
         && let Err(error) = crate::origins::validate_host_header(header(request, "host"), &relay.host, relay.port) {
             return untouched(json_response(StatusCode::FORBIDDEN, &json!({ "error": error })));
         }
-    if path == "/extension" {
+    if path == crate::protocol::EXTENSION_ROUTE {
         return untouched(upgrade_extension(relay, peer, request));
+    }
+    if path == crate::protocol::FIREFOX_EXTENSION_ROUTE {
+        return untouched(upgrade_firefox_extension(relay, peer, request));
     }
     let probing = header(request, "x-browse-install") == Some("probe") && relay.st().install_waiting_until.is_some_and(|until| Instant::now() < until);
     let compatibility = json!({ "extensionProtocol": { "min": MIN_EXTENSION_PROTOCOL_VERSION, "version": EXTENSION_PROTOCOL_VERSION }, "pairing": PAIRING_SCHEME });
@@ -529,7 +532,8 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             for link in &links {
                 link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
             }
-            json_response(StatusCode::OK, &json!({ "dropped": !links.is_empty() }))
+            let dropped_ffext = crate::ffext::revoke(&relay, key).await;
+            json_response(StatusCode::OK, &json!({ "dropped": !links.is_empty() || dropped_ffext }))
         }
         ("POST", "/extension/reload") => {
             let links: Vec<_> = relay.st().links.iter().filter(|l| l.connected()).cloned().collect();
@@ -632,6 +636,28 @@ fn upgrade_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<
         rlog!("extension.rejected", reason = error, origin = origin);
         return json_response(StatusCode::FORBIDDEN, &json!({ "error": error }));
     }
+    finish_ws_upgrade(relay, peer, request, origin, crate::handshake::Route::Chromium)
+}
+
+fn upgrade_firefox_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incoming>) -> Response<Full<Bytes>> {
+    if !crate::origins::is_local_peer(&peer) {
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": "Firefox extension connections must be local" }));
+    }
+    let origin = header(request, "origin").map(str::to_string);
+    if let Err(error) = crate::origins::validate_firefox_extension_origin(origin.as_deref()) {
+        rlog!("extension.rejected", reason = error, origin = origin);
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": error }));
+    }
+    finish_ws_upgrade(relay, peer, request, origin, crate::handshake::Route::FirefoxWebExt)
+}
+
+fn finish_ws_upgrade(
+    relay: Arc<Relay>,
+    peer: SocketAddr,
+    request: &mut Request<Incoming>,
+    origin: Option<String>,
+    route: crate::handshake::Route,
+) -> Response<Full<Bytes>> {
     let websocket = header(request, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     let Some(key) = header(request, "sec-websocket-key").filter(|_| websocket).map(|k| derive_accept_key(k.as_bytes())) else {
         return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "Expected a WebSocket upgrade" }));
@@ -641,7 +667,7 @@ fn upgrade_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<
         let Ok(upgraded) = upgrade.await else { return };
         let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-        crate::handshake::run(relay, ws, peer, origin).await;
+        crate::handshake::run(relay, ws, peer, origin, route).await;
     });
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -954,6 +980,7 @@ async fn housekeeping(relay: Arc<Relay>) {
                 rlog!("extension.revoked", browser = link.id.clone());
                 link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
             }
+            crate::ffext::drop_revoked(&relay, &pairings).await;
             let links: Vec<_> = relay.st().links.iter().filter(|l| (l.connected() || l.unresponsive()) && !l.ping_pending()).cloned().collect();
             for link in links {
                 let relay = relay.clone();

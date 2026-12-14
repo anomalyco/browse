@@ -26,6 +26,8 @@ pub struct Options {
     pub headless: bool,
     pub relaunch: bool,
     pub url: Option<String>,
+    pub webext: bool,
+    pub ext_dir: Option<PathBuf>,
 }
 
 pub fn parse(args: &[String]) -> anyhow::Result<Options> {
@@ -59,6 +61,8 @@ pub fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--dedicated" => options.dedicated = switch("--dedicated")?,
             "--headless" => options.headless = switch("--headless")?,
             "--relaunch" => options.relaunch = switch("--relaunch")?,
+            "--webext" => options.webext = switch("--webext")?,
+            "--ext-dir" => options.ext_dir = Some(PathBuf::from(value("--ext-dir")?)),
             other => bail!("Unknown option {other} for firefox. Run `browse --help`."),
         }
     }
@@ -70,6 +74,9 @@ pub fn parse(args: &[String]) -> anyhow::Result<Options> {
     }
     if options.relaunch && options.dedicated {
         bail!("--relaunch restarts your own profile; it can't be combined with --dedicated or --headless");
+    }
+    if options.webext && (options.url.is_some() || options.dedicated || options.headless || options.relaunch || options.profile.is_some()) {
+        bail!("--webext pairs the Firefox WebExtension directly; omit --url, --dedicated, --headless, --relaunch and --profile");
     }
     Ok(options)
 }
@@ -120,6 +127,9 @@ impl Target {
 }
 
 pub fn connect(options: &Options) -> anyhow::Result<i32> {
+    if options.webext {
+        return crate::webext::connect(options.ext_dir.as_deref());
+    }
     relay::ensure()?;
     if let Some(url) = &options.url {
         return connect_url(url);

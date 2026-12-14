@@ -25,6 +25,7 @@ mod upload;
 mod webmcp;
 
 pub use page::{Element, TabPage};
+pub use scripts::helpers as helpers_source;
 pub use tools::tools;
 
 use std::sync::Arc;

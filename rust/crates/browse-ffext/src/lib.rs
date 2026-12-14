@@ -1,0 +1,196 @@
+//! Firefox WebExtension-only implementation of `browse_core::{BrowserDriver, TabDriver, CaptureDriver}`.
+//!
+//! Uses zero `--remote-debugging-port` and zero `debugger` API. Speaks JSON RPC over an already-authenticated
+//! WebSocket established by `browse-relay`'s pairing handshake (`/firefox-extension`).
+
+mod capture;
+mod eval;
+mod input;
+mod quiet;
+mod tab;
+mod transport;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use browse_core::{
+    BrowserDriver, BrowserEvent, DriverError, DriverInfo, DriverResult, TabDriver, TabOptions, TargetId,
+    WindowPlacement,
+};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+pub use tab::FfExtTabDriver;
+pub use transport::{ExtEvent, FfExtTransport, HelloInfo, RpcError};
+
+pub struct FfExtBrowserDriver {
+    info: DriverInfo,
+    version: Option<String>,
+    transport: Arc<FfExtTransport>,
+    events: broadcast::Sender<BrowserEvent>,
+    pump: tokio::task::AbortHandle,
+}
+
+impl FfExtBrowserDriver {
+    /// Builds a `BrowserDriver` over an authenticated Firefox WebExtension transport.
+    pub fn from_transport(transport: Arc<FfExtTransport>, hello: HelloInfo) -> Arc<Self> {
+        let browser = format!("{} {}", hello.browser, hello.version).trim().to_string();
+        let version = (!hello.version.is_empty()).then_some(hello.version);
+        let info = DriverInfo {
+            id: "ffext+ws".into(),
+            name: "Firefox WebExtension".into(),
+            protocol: "firefox-webext".into(),
+            transport: "ws".into(),
+            browser,
+        };
+        let (events, _) = broadcast::channel(256);
+        let sender = events.clone();
+        let mut raw = transport.events();
+        let pump = tokio::spawn(async move {
+            loop {
+                match raw.recv().await {
+                    Ok(ev) => match ev.event.as_str() {
+                        "tab.created" => {
+                            if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
+                                let opener = ev
+                                    .params
+                                    .get("openerTabId")
+                                    .and_then(Value::as_i64)
+                                    .map(|id| TargetId::from(id.to_string()));
+                                let url = ev
+                                    .params
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("about:blank")
+                                    .to_string();
+                                let _ = sender.send(BrowserEvent::TabOpened {
+                                    target: TargetId::from(tab_id.to_string()),
+                                    opener,
+                                    url,
+                                });
+                            }
+                        }
+                        "tab.removed" => {
+                            if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
+                                let _ = sender.send(BrowserEvent::TabClosed {
+                                    target: TargetId::from(tab_id.to_string()),
+                                });
+                            }
+                        }
+                        "transport.closed" => {
+                            let _ = sender.send(BrowserEvent::Disconnected);
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = sender.send(BrowserEvent::Disconnected);
+                        break;
+                    }
+                }
+            }
+        });
+
+        Arc::new(Self { info, version, transport, events, pump: pump.abort_handle() })
+    }
+
+    pub fn transport(&self) -> &Arc<FfExtTransport> {
+        &self.transport
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+}
+
+impl Drop for FfExtBrowserDriver {
+    fn drop(&mut self) {
+        self.pump.abort();
+        self.transport.shutdown();
+    }
+}
+
+#[async_trait]
+impl BrowserDriver for FfExtBrowserDriver {
+    fn info(&self) -> &DriverInfo {
+        &self.info
+    }
+
+    fn events(&self) -> broadcast::Receiver<BrowserEvent> {
+        self.events.subscribe()
+    }
+
+    async fn open(&self, url: Option<&str>, opts: &TabOptions) -> DriverResult<TargetId> {
+        self.open_placed(url, opts, &WindowPlacement::Default).await
+    }
+
+    async fn open_placed(
+        &self,
+        url: Option<&str>,
+        opts: &TabOptions,
+        placement: &WindowPlacement,
+    ) -> DriverResult<TargetId> {
+        let mut params = json!({
+            "url": url.unwrap_or("about:blank"),
+            "active": opts.keep_visible,
+        });
+        match placement {
+            WindowPlacement::Default => {}
+            WindowPlacement::NewWindow => {
+                params["newWindow"] = json!(true);
+            }
+            WindowPlacement::Beside(ref_target) => {
+                let beside_id = ref_target.as_str().parse::<i64>().map_err(|_| DriverError::Stale)?;
+                params["besideTabId"] = json!(beside_id);
+            }
+        }
+        let res = self.transport.send("tabs.create", params).await.map_err(RpcError::into_driver_error)?;
+        let tab_id = res
+            .get("tabId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| DriverError::Protocol("tabs.create returned no tabId".into()))?;
+        Ok(TargetId::from(tab_id.to_string()))
+    }
+
+    async fn target_windows(&self, targets: &[TargetId]) -> DriverResult<HashMap<TargetId, String>> {
+        let tab_ids: Vec<i64> = targets.iter().filter_map(|t| t.as_str().parse::<i64>().ok()).collect();
+        let res = self
+            .transport
+            .send("tabs.windows", json!({ "tabIds": tab_ids }))
+            .await
+            .map_err(RpcError::into_driver_error)?;
+        let mut map = HashMap::new();
+        if let Some(obj) = res.as_object() {
+            for (k, v) in obj {
+                if let Some(w) = v.as_str() {
+                    map.insert(TargetId::from(k.as_str()), w.to_string());
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    async fn close(&self, target: &TargetId) -> DriverResult<()> {
+        let tab_id = target.as_str().parse::<i64>().map_err(|_| DriverError::Stale)?;
+        self.transport
+            .send("tabs.close", json!({ "tabId": tab_id }))
+            .await
+            .map_err(RpcError::into_driver_error)?;
+        Ok(())
+    }
+
+    async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>> {
+        let tab_id = target.as_str().parse::<i64>().map_err(|_| DriverError::Stale)?;
+        let tab = FfExtTabDriver::attach(self.transport.clone(), tab_id).await?;
+        Ok(tab)
+    }
+
+    async fn shutdown(&self) {
+        self.transport.shutdown();
+    }
+}

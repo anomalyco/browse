@@ -35,6 +35,21 @@ pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UNPAIRED_PRESENCE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Chromium,
+    FirefoxWebExt,
+}
+
+impl Route {
+    pub fn path(self) -> &'static str {
+        match self {
+            Route::Chromium => protocol::EXTENSION_ROUTE,
+            Route::FirefoxWebExt => protocol::FIREFOX_EXTENSION_ROUTE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Token,
     Code,
@@ -73,6 +88,7 @@ struct Handshake {
     relay: Arc<Relay>,
     peer: SocketAddr,
     origin: Option<String>,
+    route: Route,
     challenge: Option<Challenge>,
     out: mpsc::UnboundedSender<Message>,
 }
@@ -167,6 +183,9 @@ impl Handshake {
             Some("legacy") => Mode::Legacy,
             _ => Mode::Old,
         };
+        if self.route == Route::FirefoxWebExt && matches!(mode, Mode::Legacy | Mode::Old) {
+            return close(4002, "Unsupported pairing mode");
+        }
         let key = str_field(params, "profileId").map(str::to_string);
         let valid_key = key.as_deref().is_some_and(|k| (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         if mode != Mode::Old && !valid_key {
@@ -190,9 +209,10 @@ impl Handshake {
                 let Some(token) = pairing::browser_token(paths, &challenge.key) else {
                     return self.refuse("not paired", mode, "Not paired: run `pair` on the relay's computer and enter the code");
                 };
-                let proof = pairing::pairing_proof(&token, "relay", port, &relay_nonce, &extension_nonce);
+                let route = self.route.path();
+                let proof = pairing::pairing_proof_for(&token, "relay", port, route, &relay_nonce, &extension_nonce);
                 self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "proof": proof, "protocol": protocol } }));
-                challenge.expected = Some(pairing::pairing_proof(&token, "extension", port, &extension_nonce, &relay_nonce));
+                challenge.expected = Some(pairing::pairing_proof_for(&token, "extension", port, route, &extension_nonce, &relay_nonce));
             }
             Mode::Old => {
                 let Some(code) = pairing::legacy_pairing_code(paths) else {
@@ -233,11 +253,12 @@ impl Handshake {
         let challenge = self.challenge.as_mut().expect("a code challenge is pending");
         let (secret, transcript) = challenge.code.take().expect("checked by the caller");
         let proof = (message["method"] == "auth.code").then(|| str_field(&message["params"], "proof")).flatten();
+        let route = self.route.path();
         let found = proof.and_then(|proof| {
             pairing::pending_code_keys(&paths)
                 .into_iter()
                 .map(|key| {
-                    let session = pairing::pairing_session_key(&key, &secret, &transcript);
+                    let session = pairing::pairing_session_key_for(&key, &secret, &transcript, route);
                     (key, session)
                 })
                 .find(|(_, session)| secrets_equal(&pairing::session_proof(session, "extension"), Some(proof)))
@@ -254,7 +275,7 @@ impl Handshake {
         rlog!("extension.paired", profile = str_field(&challenge.hello["params"], "profileName"));
         let wrapped = pairing::wrap_token(&session, &token);
         let proof = pairing::session_proof(&session, "relay");
-        challenge.expected = Some(pairing::pairing_proof(&token, "extension", transcript.port, &challenge.extension_nonce, &challenge.relay_nonce));
+        challenge.expected = Some(pairing::pairing_proof_for(&token, "extension", transcript.port, route, &challenge.extension_nonce, &challenge.relay_nonce));
         self.send(json!({ "method": "auth.token", "params": { "proof": proof, "wrapped": wrapped } }));
         Ok(())
     }
@@ -321,8 +342,8 @@ impl Handshake {
     }
 }
 
-/// Serves one extension WebSocket until it closes.
-pub async fn run<S>(relay: Arc<Relay>, ws: WebSocketStream<S>, peer: SocketAddr, origin: Option<String>)
+/// Serves one extension WebSocket on `route` until it closes (or hands off to `FfExtTransport`).
+pub async fn run<S>(relay: Arc<Relay>, ws: WebSocketStream<S>, peer: SocketAddr, origin: Option<String>, route: Route)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -338,7 +359,7 @@ where
         let _ = sink.close().await;
     });
     let mut lookup = Some(tokio::spawn(computer_name(peer)));
-    let mut handshake = Handshake { relay: relay.clone(), peer, origin, challenge: None, out: out.clone() };
+    let mut handshake = Handshake { relay: relay.clone(), peer, origin, route, challenge: None, out: out.clone() };
     let mut link: Option<Arc<Link>> = None;
     let deadline = tokio::time::sleep(PRE_AUTH_TIMEOUT);
     tokio::pin!(deadline);
@@ -386,6 +407,20 @@ where
                             Some(lookup) => lookup.await.unwrap_or_else(|_| (peer.ip().to_string(), true)),
                             None => (peer.ip().to_string(), true),
                         };
+                        if route == Route::FirefoxWebExt {
+                            let params = &hello["params"];
+                            let named: String = str_field(params, "name").map(str::trim).unwrap_or("").chars().take(60).collect();
+                            let said = str_field(params, "browser").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("Firefox");
+                            let name = if named.is_empty() { format!("{said} on {}", computer.0) } else { named };
+                            let local = crate::origins::is_local_peer(&peer);
+                            drop(handshake);
+                            let transport = browse_ffext::FfExtTransport::from_split(out, stream, writer);
+                            if let Err(err) = crate::ffext::register(&relay, transport.clone(), &hello, key, name, local).await {
+                                rlog!("extension.rejected", reason = err.to_string());
+                                transport.close(1011, &err.to_string());
+                            }
+                            return;
+                        }
                         let brand = local_brand(&relay, &peer, &hello).await;
                         let profile = local_profile(&relay, &peer, &hello).await;
                         let accepted = handshake.accept(&hello, key.clone(), computer, brand, profile);

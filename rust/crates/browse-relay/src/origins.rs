@@ -80,6 +80,41 @@ pub fn validate_extension_origin(origin: Option<&str>, allowed: &HashSet<String>
     }
 }
 
+/// Firefox assigns every installed extension a per-profile random UUID origin (`moz-extension://<uuid>`), which
+/// cannot be derived from the gecko add-on id. Requiring that exact shape stops any webpage from upgrading the
+/// socket; the pairing handshake provides the real authentication against local processes.
+pub fn validate_firefox_extension_origin(origin: Option<&str>) -> Result<(), &'static str> {
+    let Some(origin) = origin else {
+        return Err("Extension WebSocket origin is required");
+    };
+    let Some(uuid) = origin.strip_prefix("moz-extension://") else {
+        return Err("Extension WebSocket origin is not allowed");
+    };
+    if is_uuid(uuid) {
+        Ok(())
+    } else {
+        Err("Extension WebSocket origin is not allowed")
+    }
+}
+
+fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        let hyphen = matches!(i, 8 | 13 | 18 | 23);
+        if hyphen {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn is_local_peer(address: &std::net::SocketAddr) -> bool {
     match address.ip() {
         std::net::IpAddr::V4(ip) => ip.is_loopback(),
@@ -107,5 +142,16 @@ mod tests {
         assert!(validate_extension_origin(Some(&crate::protocol::stable_unpacked_origin()), &allowed).is_ok());
         assert!(validate_extension_origin(Some("https://example.com"), &allowed).is_err());
         assert!(validate_extension_origin(None, &allowed).is_err());
+    }
+
+    #[test]
+    fn firefox_extension_origins() {
+        assert!(validate_firefox_extension_origin(Some("moz-extension://123e4567-e89b-12d3-a456-426614174000")).is_ok());
+        assert!(validate_firefox_extension_origin(Some("moz-extension://123E4567-E89B-12D3-A456-426614174000")).is_ok());
+        assert!(validate_firefox_extension_origin(None).is_err());
+        assert!(validate_firefox_extension_origin(Some("https://evil.example")).is_err());
+        assert!(validate_firefox_extension_origin(Some(&crate::protocol::stable_unpacked_origin())).is_err());
+        assert!(validate_firefox_extension_origin(Some("moz-extension://not-a-uuid")).is_err());
+        assert!(validate_firefox_extension_origin(Some("moz-extension://123e4567-e89b-12d3-a456-426614174000/")).is_err());
     }
 }
