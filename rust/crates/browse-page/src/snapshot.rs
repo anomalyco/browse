@@ -17,6 +17,8 @@ use crate::target;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const RETRY_DELAY: Duration = Duration::from_millis(25);
+/// Time reserved inside the snapshot deadline for re-capturing after a `needs_settle` wait.
+const RECAPTURE_RESERVE: Duration = Duration::from_millis(250);
 /// Retries a capture makes after its frame is gone from the page's frames, before giving up.
 const MAX_GONE_RETRIES: u32 = 8;
 /// Iframe documents captured per snapshot: room for a checkout with a payment and a 3-D Secure frame.
@@ -645,6 +647,7 @@ async fn capture_main(
 ) -> Result<Capture> {
     let mut attempts = 0;
     let mut gone = 0;
+    let mut fallback: Option<(String, Option<u64>, String, Capture)> = None;
     loop {
         let main = page.main_frame();
         let frame = if scope.follows_main { main.clone() } else { scope.frame.clone() };
@@ -684,17 +687,41 @@ async fn capture_main(
                     }
                     bail!("Page navigated while snapshot was capturing; call snapshot again");
                 }
-                if capture.needs_settle && settle && !diff && attempts == 0 && Instant::now() + Duration::from_millis(120) < deadline {
-                    attempts += 1;
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    let _ = tokio::time::timeout(left, settle::wait_dom_quiet(page, &frame, Duration::from_millis(120), left.min(Duration::from_millis(550)))).await;
-                    continue;
+                if capture.needs_settle && settle && !diff && attempts == 0 {
+                    let wait_budget = deadline.saturating_duration_since(Instant::now()).saturating_sub(RECAPTURE_RESERVE);
+                    if wait_budget >= Duration::from_millis(120) {
+                        attempts += 1;
+                        let max_wait = wait_budget.min(Duration::from_millis(2_500));
+                        let recapture = tokio::time::timeout(wait_budget, settle::wait_needs_settle(page, &frame, capture.epoch, max_wait))
+                            .await
+                            .unwrap_or(false);
+                        if page.frame(&main).map(|f| f.generation) != start_generation || page.main_frame() != main {
+                            if !diff && attempts < 3 && Instant::now() + RETRY_DELAY < deadline {
+                                tokio::time::sleep(RETRY_DELAY).await;
+                                continue;
+                            }
+                            bail!("Page navigated while snapshot was capturing; call snapshot again");
+                        }
+                        if recapture {
+                            fallback = Some((main, start_generation, frame, capture));
+                            continue;
+                        }
+                    }
                 }
                 *captured_frame.lock().unwrap() = frame;
                 return Ok(capture);
             }
             Err(error) => {
                 let message = error.to_string();
+                if !navigated
+                    && (message == "timed out" || Instant::now() >= deadline)
+                    && let Some((saved_main, saved_gen, saved_frame, saved_capture)) = fallback.take()
+                    && page.main_frame() == saved_main
+                    && page.frame(&saved_main).map(|f| f.generation) == saved_gen
+                {
+                    *captured_frame.lock().unwrap() = saved_frame;
+                    return Ok(saved_capture);
+                }
                 if settings.root_selector.is_some() && scope.report_fallback && (message.contains("not a valid selector") || message.contains("querySelectorAll")) {
                     // A Playwright selector rather than CSS: resolve it with the injected script and capture from it.
                     let selector = target::normalize_selector(settings.root_selector.as_deref().unwrap());
@@ -1416,5 +1443,153 @@ mod tests {
         assert_eq!(frame_timeout(8_000, 4), 2_000);
         assert_eq!(frame_timeout(2_000, 8), 1_000);
         assert_eq!(frame_timeout(500, 8), 500);
+    }
+
+    struct FakeSnapshotTab {
+        events: tokio::sync::broadcast::Sender<browse_core::PageEvent>,
+        captures: std::sync::atomic::AtomicU32,
+        dom_calls: std::sync::atomic::AtomicU32,
+        current_doc: std::sync::atomic::AtomicU64,
+        hang_second_capture: bool,
+        wake_on_second_dom_quiet: bool,
+        navigate_on_first_dom_quiet: bool,
+        navigate_before_second_capture: bool,
+        unsupported_network_quiet: bool,
+    }
+
+    impl FakeSnapshotTab {
+        fn base() -> Self {
+            Self {
+                events: tokio::sync::broadcast::channel(16).0, captures: 0.into(), dom_calls: 0.into(), current_doc: 2.into(),
+                hang_second_capture: false, wake_on_second_dom_quiet: false, navigate_on_first_dom_quiet: false,
+                navigate_before_second_capture: false, unsupported_network_quiet: false,
+            }
+        }
+        fn commit_doc(&self, doc: u64) {
+            self.current_doc.store(doc, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.events.send(browse_core::PageEvent::Committed {
+                frame: browse_core::FrameId::from("top"), url: format!("https://example.test/doc-{doc}"),
+                name: String::new(), document: browse_core::DocumentId(doc), navigation: None,
+            });
+        }
+
+        async fn attach_doc2(self) -> (Arc<Self>, Arc<TabPage>) {
+            let tab = Arc::new(self);
+            let page = TabPage::attach(1, tab.clone()).await.unwrap();
+            tab.commit_doc(2);
+            assert!(page.wait_until(Duration::from_millis(200), Duration::from_millis(5), |p| p.frame("top").map(|f| f.generation) == Some(2)).await);
+            (tab, page)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl browse_core::CaptureDriver for FakeSnapshotTab {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> { Err(browse_core::DriverError::Unsupported("console")) }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> { Err(browse_core::DriverError::Unsupported("network")) }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> { Ok(None) }
+    }
+
+    #[async_trait::async_trait]
+    impl browse_core::TabDriver for FakeSnapshotTab {
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.events.subscribe() }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            Ok(vec![browse_core::Frame { id: "top".into(), parent: None, url: "https://example.test/".into(), name: String::new(), document: browse_core::DocumentId(1) }])
+        }
+        async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { Err(browse_core::DriverError::Unsupported("navigate")) }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> { Err(browse_core::DriverError::Unsupported("reload")) }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> { Ok(false) }
+        async fn evaluate(&self, realm: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            let doc = self.current_doc.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(Ok(browse_core::Evaluated::Node(browse_core::RemoteRef::new(realm.frame.clone(), realm.world, browse_core::DocumentId(doc), format!("helpers-{doc}")))))
+        }
+        async fn call(&self, _: &browse_core::Receiver, function: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+            if function.contains("domQuiet") {
+                let n = self.dom_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.navigate_on_first_dom_quiet && n == 0 {
+                    self.commit_doc(3);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    return Err(browse_core::DriverError::Protocol("execution context destroyed".into()));
+                }
+                let epoch = if self.wake_on_second_dom_quiet && n >= 1 { 2 } else { 1 };
+                return Ok(Ok(browse_core::Evaluated::Json(json!({ "epoch": epoch, "hidden": true, "scripts": true }))));
+            }
+            if function.contains("capture") {
+                let n = self.captures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n >= 1 && self.navigate_before_second_capture { self.commit_doc(3); tokio::time::sleep(Duration::from_millis(15)).await; }
+                if n >= 1 && self.hang_second_capture { std::future::pending::<()>().await; }
+                let doc = self.current_doc.load(std::sync::atomic::Ordering::SeqCst);
+                return Ok(Ok(browse_core::Evaluated::Json(json!({
+                    "entries": [{ "depth": 0, "role": "main", "name": if doc >= 3 { "NewDoc" } else { "Skeleton" }, "priority": 1 }],
+                    "needsSettle": doc < 3, "epoch": 1, "truncated": false
+                }))));
+            }
+            Ok(Ok(browse_core::Evaluated::Json(Value::Null)))
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> { Err(browse_core::DriverError::Unsupported("adopt")) }
+        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> { Err(browse_core::DriverError::Unsupported("frame_element")) }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> { Ok(None) }
+        async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> { Err(browse_core::DriverError::Unsupported("set_files")) }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> { Ok(browse_core::DragOutcome::NotDraggable) }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> { Err(browse_core::DriverError::NoDialog) }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { Err(browse_core::DriverError::Unsupported("viewport")) }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { Err(browse_core::DriverError::Unsupported("screenshot")) }
+        async fn network_quiet(&self, _: Duration, _: Duration, _: browse_core::NetQuietDisarm) -> browse_core::DriverResult<browse_core::NetQuiet> {
+            if self.unsupported_network_quiet { return Err(browse_core::DriverError::Unsupported("network_quiet")); }
+            Ok(browse_core::NetQuiet { quiet: true, inflight: 0, since_last: Duration::ZERO })
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+    }
+
+    async fn run_test_capture(page: &Arc<TabPage>, deadline: Instant, settle: bool) -> Result<Capture> {
+        let scope = Scope { frame: "top".into(), follows_main: true, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false };
+        let captured_frame = std::sync::Mutex::new("top".to_string());
+        capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
+    }
+
+    #[tokio::test]
+    async fn capture_main_fallback_and_generation_revalidation_on_needs_settle() {
+        // Short deadline without wake retains initial capture with no redundant recapture.
+        let (tab, page) = FakeSnapshotTab::base().attach_doc2().await;
+        let cap = run_test_capture(&page, Instant::now() + Duration::from_millis(400), true).await.unwrap();
+        assert_eq!((cap.entries[0].name.as_str(), tab.captures.load(std::sync::atomic::Ordering::SeqCst)), ("Skeleton", 1));
+
+        // Recapture hitting deadline falls back to the valid initial capture for the same generation.
+        let (tab, page) = FakeSnapshotTab { hang_second_capture: true, wake_on_second_dom_quiet: true, ..FakeSnapshotTab::base() }.attach_doc2().await;
+        let cap = run_test_capture(&page, Instant::now() + Duration::from_millis(450), true).await.unwrap();
+        assert_eq!((cap.entries[0].name.as_str(), tab.captures.load(std::sync::atomic::Ordering::SeqCst)), ("Skeleton", 2));
+
+        // Navigation during wait_needs_settle revalidates generation and captures the new document.
+        let (tab, page) = FakeSnapshotTab { navigate_on_first_dom_quiet: true, ..FakeSnapshotTab::base() }.attach_doc2().await;
+        let cap = run_test_capture(&page, Instant::now() + Duration::from_millis(1_500), true).await.unwrap();
+        assert_eq!((cap.entries[0].name.as_str(), tab.captures.load(std::sync::atomic::Ordering::SeqCst)), ("NewDoc", 2));
+
+        // Navigation before a timed-out recapture must NOT return the previous document's fallback.
+        let (_, page) = FakeSnapshotTab { hang_second_capture: true, wake_on_second_dom_quiet: true, navigate_before_second_capture: true, ..FakeSnapshotTab::base() }.attach_doc2().await;
+        let err = run_test_capture(&page, Instant::now() + Duration::from_millis(600), true).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unsupported_driver_and_legacy_mode_do_not_repeat_extended_hidden_wake() {
+        for (label, unsupported, legacy) in [("unsupported", true, false), ("legacy", false, true)] {
+            let (tab, page) = FakeSnapshotTab { unsupported_network_quiet: unsupported, ..FakeSnapshotTab::base() }.attach_doc2().await;
+            for (idx, expect_long) in [(1, true), (2, false)] {
+                let t = Instant::now();
+                let deadline = t + Duration::from_secs(3);
+                let probe = settle::PageProbe { page: &page, frame: None };
+                let cap = settle::settled(&probe, legacy, deadline, |first| run_test_capture(&page, deadline, first)).await.unwrap();
+                assert_eq!(cap.entries[0].name, "Skeleton");
+                if expect_long { assert!(t.elapsed() >= Duration::from_millis(1_100), "{label} #{idx}: {:?}", t.elapsed()); }
+                else { assert!(t.elapsed() < Duration::from_millis(700), "{label} #{idx}: {:?}", t.elapsed()); }
+            }
+            tab.commit_doc(4);
+            assert!(page.wait_until(Duration::from_millis(200), Duration::from_millis(5), |p| p.frame("top").map(|f| f.generation) == Some(4)).await);
+            assert_eq!(*page.hidden_wake_attempted.lock().unwrap(), Some(2));
+        }
     }
 }

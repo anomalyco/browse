@@ -200,7 +200,25 @@ pub struct Input<'a> {
     pressed: bool,
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<Result<()>>>);
+impl AbortOnDrop {
+    fn spawn(driver: Arc<dyn TabDriver>, event: PointerEvent) -> Self {
+        Self(Some(tokio::spawn(async move { driver.pointer(event).await.map_err(crate::page::driver_error) })))
+    }
+    async fn join(&mut self) -> Result<()> {
+        let res = self.0.as_mut().expect("polled after completion").await;
+        self.0 = None;
+        res.map_err(|error| anyhow!("input task failed: {error}"))?
+    }
+}
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) { if let Some(handle) = self.0.take() { handle.abort(); } }
+}
+
 const BOUNDED_REPLY: std::time::Duration = std::time::Duration::from_millis(800);
+/// Hidden Chromium tabs pause BeginMainFrame so `mouseMoved` stalls 5 s until `mousePressed` flushes it;
+/// active tabs ack in ~1–3 ms so `mouseenter` dialogs still pause before `down`.
+const MOVE_ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(15);
 /// How long input waits for a dialog browse answers itself to close before treating it as paused.
 const AUTO_DIALOG_CLOSE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -362,6 +380,91 @@ impl<'a> Input<'a> {
         Ok(target)
     }
 
+    /// Moves to `at` and presses `button` for non-human clicks on drivers whose hidden-tab `Move` ack is
+    /// flushed by a following `Down`. Both tasks are resolved or aborted before returning.
+    async fn move_and_down(&mut self, at: Point, button: &str, click_count: i64) -> Result<()> {
+        if self.page.blocking_dialog().is_some() { return Err(Interrupted.into()); }
+        let modifiers = self.modifiers;
+        let mut move_task = AbortOnDrop::spawn(self.page.driver().clone(), PointerEvent::Move { x: at.x, y: at.y, modifiers });
+        let move_pending = tokio::select! {
+            biased;
+            _ = self.dialog_pauses() => return Err(Interrupted.into()),
+            result = move_task.join() => { result?; false }
+            _ = tokio::time::sleep(MOVE_ACK_WAIT) => true,
+        };
+        self.state.pointer = Some(at);
+        if !move_pending { return self.down(button, click_count).await; }
+        if self.page.blocking_dialog().is_some() { return Err(Interrupted.into()); }
+        let mut down_task = AbortOnDrop::spawn(self.page.driver().clone(), PointerEvent::Down {
+            x: at.x, y: at.y, button: MouseButton::from_name(button).unwrap_or(MouseButton::Left),
+            click_count: click_count.max(1) as u32, modifiers,
+        });
+        let (mut move_done, mut down_done) = (false, false);
+        let (mut move_err, mut down_err, mut post_down_deadline) = (None, None, None);
+
+        while !move_done || !down_done {
+            let wait_timeout = async {
+                match post_down_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = self.dialog_pauses() => {
+                    // Only mark pressed if Move finished cleanly before the dialog; otherwise pointer arrival
+                    // (e.g. mouseenter) opened the dialog before the press.
+                    if move_done && move_err.is_none() {
+                        self.state.buttons |= Self::button_bit(button);
+                        self.pressed = true;
+                    }
+                    return Err(Interrupted.into());
+                }
+                result = move_task.join(), if !move_done => {
+                    move_done = true;
+                    match result {
+                        Ok(()) => {
+                            tokio::task::yield_now().await;
+                            if self.page.blocking_dialog().is_some() {
+                                return Err(Interrupted.into());
+                            }
+                        }
+                        Err(error) => {
+                            move_err = Some(error);
+                            if !down_done {
+                                // Wait briefly for in-flight Down so reset() knows whether to release the button.
+                                post_down_deadline = Some(tokio::time::Instant::now() + BOUNDED_REPLY);
+                            }
+                        }
+                    }
+                }
+                result = down_task.join(), if !down_done => {
+                    down_done = true;
+                    match result {
+                        Ok(()) if !move_done => post_down_deadline = Some(tokio::time::Instant::now() + BOUNDED_REPLY),
+                        Ok(()) => {}
+                        Err(error) => {
+                            down_err = Some(error);
+                            if move_err.is_none() { break; }
+                        }
+                    }
+                }
+                _ = wait_timeout => {
+                    self.state.buttons |= Self::button_bit(button);
+                    return Err(move_err.unwrap_or_else(|| anyhow!("pointer move did not complete after press")));
+                }
+            }
+        }
+        if let Some(error) = move_err {
+            if down_done && down_err.is_none() { self.state.buttons |= Self::button_bit(button); }
+            return Err(error);
+        }
+        if let Some(error) = down_err { return Err(error); }
+        self.state.buttons |= Self::button_bit(button);
+        self.pressed = true;
+        Ok(())
+    }
+
     pub async fn down(&mut self, button: &str, click_count: i64) -> Result<()> {
         let at = self.state.pointer.unwrap_or(Point { x: 0.0, y: 0.0 });
         if self.human {
@@ -406,17 +509,30 @@ impl<'a> Input<'a> {
         }
     }
 
+    fn is_new_tab_click(button: &str, m: Modifiers) -> bool {
+        button == "middle" || m.contains(Modifiers::CONTROL) || m.contains(Modifiers::META) || m.contains(Modifiers::SHIFT)
+    }
+
     pub async fn click(&mut self, at: Point, button: &str, count: i64) -> Result<()> {
+        if !self.human && self.page.driver().flushes_move_on_down() {
+            let new_tab = Self::is_new_tab_click(button, self.modifiers);
+            self.move_and_down(at, button, 1).await?;
+            self.bounded |= new_tab;
+            self.up(button, 1).await?;
+            for n in 2..=count.max(1) {
+                self.down(button, n).await?;
+                self.bounded |= new_tab;
+                self.up(button, n).await?;
+            }
+            return Ok(());
+        }
         self.move_to(at, 1).await?;
         self.click_after_move(button, count).await
     }
 
     /// Presses and releases at the pointer's current position, after a caller has moved it there.
     pub async fn click_after_move(&mut self, button: &str, count: i64) -> Result<()> {
-        let new_tab = button == "middle"
-            || self.modifiers.contains(Modifiers::CONTROL)
-            || self.modifiers.contains(Modifiers::META)
-            || self.modifiers.contains(Modifiers::SHIFT);
+        let new_tab = Self::is_new_tab_click(button, self.modifiers);
         for n in 1..=count.max(1) {
             self.down(button, n).await?;
             self.bounded |= new_tab;
@@ -692,12 +808,19 @@ mod tests {
         assert_eq!(key_definition("Enter").unwrap().text, "\r");
     }
 
-    /// A tab that records the key events and inserted text it is sent, so typing can be inspected.
+    #[derive(Clone, Copy)]
+    enum MoveBehavior { Immediate, FlushOnDown, DelayOk(std::time::Duration), DelayError(std::time::Duration) }
+
+    /// A tab that records keys, text, and pointer ordering for input tests.
     struct RecordingTab {
         events: broadcast::Sender<browse_core::PageEvent>,
         keys: Mutex<Vec<KeyEvent>>,
         key_times: Mutex<Vec<std::time::Instant>>,
         inserts: Mutex<Vec<String>>,
+        order: Mutex<Vec<&'static str>>,
+        flush: tokio::sync::Notify,
+        flushes_on_down: bool,
+        move_behavior: MoveBehavior,
     }
 
     #[async_trait::async_trait]
@@ -755,7 +878,23 @@ mod tests {
         async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
             Err(DriverError::Unsupported("set_files"))
         }
-        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+        fn flushes_move_on_down(&self) -> bool { self.flushes_on_down }
+        async fn pointer(&self, event: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            match event {
+                browse_core::PointerEvent::Move { .. } => {
+                    self.order.lock().unwrap().push("move-sent");
+                    match self.move_behavior {
+                        MoveBehavior::Immediate => {}
+                        MoveBehavior::FlushOnDown => self.flush.notified().await,
+                        MoveBehavior::DelayOk(d) => tokio::time::sleep(d).await,
+                        MoveBehavior::DelayError(d) => { tokio::time::sleep(d).await; return Err(DriverError::Protocol("hover boom".into())); }
+                    }
+                    self.order.lock().unwrap().push("move-ack");
+                }
+                browse_core::PointerEvent::Down { .. } => { self.order.lock().unwrap().push("down"); self.flush.notify_waiters(); }
+                browse_core::PointerEvent::Up { .. } => self.order.lock().unwrap().push("up"),
+                _ => {}
+            }
             Ok(())
         }
         async fn key(&self, event: KeyEvent) -> browse_core::DriverResult<()> {
@@ -784,16 +923,15 @@ mod tests {
         }
     }
 
-    async fn recording_page() -> (Arc<TabPage>, Arc<RecordingTab>) {
+    async fn recording_page_with(flushes_on_down: bool, move_behavior: MoveBehavior) -> (Arc<TabPage>, Arc<RecordingTab>) {
         let tab = Arc::new(RecordingTab {
-            events: broadcast::channel(16).0,
-            keys: Mutex::new(Vec::new()),
-            key_times: Mutex::new(Vec::new()),
-            inserts: Mutex::new(Vec::new()),
+            events: broadcast::channel(16).0, keys: Mutex::new(Vec::new()), key_times: Mutex::new(Vec::new()),
+            inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()), flush: tokio::sync::Notify::new(),
+            flushes_on_down, move_behavior,
         });
-        let page = TabPage::attach(1, tab.clone()).await.unwrap();
-        (page, tab)
+        (TabPage::attach(1, tab.clone()).await.unwrap(), tab)
     }
+    async fn recording_page() -> (Arc<TabPage>, Arc<RecordingTab>) { recording_page_with(false, MoveBehavior::Immediate).await }
 
     #[tokio::test]
     async fn shift_is_held_across_a_run_of_shifted_keys() {
@@ -845,6 +983,131 @@ mod tests {
         for pair in 0..3 {
             let dwell = fast_times[pair * 2 + 1].duration_since(fast_times[pair * 2]).as_millis();
             assert!(dwell < 15, "non-human key dwell {dwell} ms should be instant");
+        }
+    }
+
+    #[tokio::test]
+    async fn held_move_ack_is_flushed_by_down_while_hover_and_non_flushing_await_move() {
+        let (page, tab) = recording_page_with(true, MoveBehavior::FlushOnDown).await;
+        let mut input = Input::new(&page, false).await;
+        tokio::time::timeout(std::time::Duration::from_millis(250), input.click(Point { x: 10.0, y: 20.0 }, "left", 1)).await.expect("click stalled").unwrap();
+        assert!(input.pressed() && input.state.buttons == 0);
+        assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "down", "move-ack", "up"]);
+
+        let delay = std::time::Duration::from_millis(45);
+        let (page, tab) = recording_page_with(true, MoveBehavior::DelayOk(delay)).await;
+        let mut input = Input::new(&page, false).await;
+        let started = std::time::Instant::now();
+        input.move_to(Point { x: 12.0, y: 34.0 }, 1).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(35) && *tab.order.lock().unwrap() == vec!["move-sent", "move-ack"]);
+
+        let (page, _) = recording_page_with(true, MoveBehavior::DelayError(delay)).await;
+        assert!(Input::new(&page, false).await.move_to(Point { x: 12.0, y: 34.0 }, 1).await.unwrap_err().to_string().contains("hover boom"));
+
+        let (page, bidi) = recording_page_with(false, MoveBehavior::DelayOk(delay)).await;
+        Input::new(&page, false).await.click(Point { x: 10.0, y: 20.0 }, "left", 1).await.unwrap();
+        assert_eq!(*bidi.order.lock().unwrap(), vec!["move-sent", "move-ack", "down", "up"]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum RealCdpCase { DialogBlocksDown, DialogAfterFastDown, MoveErrorAfterDown, DownError }
+
+    struct RealPointerCdp {
+        events: broadcast::Sender<browse_cdp::CdpEvent>,
+        mouse_events: Mutex<Vec<serde_json::Value>>,
+        flush: tokio::sync::Notify,
+        first_move_held: std::sync::atomic::AtomicBool,
+        case: RealCdpCase,
+    }
+
+    impl RealPointerCdp {
+        async fn attach(case: RealCdpCase) -> (Arc<Self>, Arc<TabPage>) {
+            let cdp = Arc::new(Self { events: broadcast::channel(32).0, mouse_events: Mutex::new(Vec::new()), flush: tokio::sync::Notify::new(), first_move_held: false.into(), case });
+            let driver: Arc<dyn browse_core::TabDriver> = browse_cdp::CdpTabDriver::new(cdp.clone());
+            (cdp, TabPage::attach(1, driver).await.unwrap())
+        }
+        fn emit_dialog(&self, open: bool) {
+            let (method, params) = if open {
+                ("Page.javascriptDialogOpening", serde_json::json!({ "type": "alert", "message": "Hovered", "url": "about:blank" }))
+            } else { ("Page.javascriptDialogClosed", serde_json::json!({ "result": true })) };
+            let _ = self.events.send(browse_cdp::CdpEvent { session_id: None, method: method.into(), params });
+        }
+
+        async fn assert_next_move_clean(&self, page: &Arc<TabPage>) {
+            let mut input = Input::new(page, false).await;
+            input.move_to(Point { x: 50.0, y: 60.0 }, 1).await.unwrap();
+            let events = self.mouse_events.lock().unwrap();
+            let last = events.last().unwrap();
+            assert_eq!((&last["type"], &last["buttons"], &last["button"], &last["force"]),
+                (&serde_json::json!("mouseMoved"), &serde_json::json!(0), &serde_json::json!("none"), &serde_json::json!(0.0)), "CDP leaked buttons: {last}");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl browse_cdp::Cdp for RealPointerCdp {
+        async fn send(&self, method: &str, params: serde_json::Value, _: Option<&str>) -> Result<serde_json::Value, browse_cdp::CdpError> {
+            if method == "Page.getFrameTree" {
+                return Ok(serde_json::json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } }));
+            }
+            if method == "Input.dispatchMouseEvent" {
+                self.mouse_events.lock().unwrap().push(params.clone());
+                match params["type"].as_str() {
+                    Some("mouseMoved") if !self.first_move_held.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+                        self.flush.notified().await;
+                        match self.case {
+                            RealCdpCase::DialogBlocksDown => std::future::pending().await,
+                            RealCdpCase::DialogAfterFastDown => { self.emit_dialog(true); tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+                            RealCdpCase::MoveErrorAfterDown => return Err(browse_cdp::CdpError::Protocol("move failed".into())),
+                            RealCdpCase::DownError => {}
+                        }
+                    }
+                    Some("mousePressed") => {
+                        self.flush.notify_waiters();
+                        match self.case {
+                            RealCdpCase::DialogBlocksDown => { self.emit_dialog(true); std::future::pending().await }
+                            RealCdpCase::MoveErrorAfterDown => tokio::time::sleep(std::time::Duration::from_millis(15)).await,
+                            RealCdpCase::DownError => return Err(browse_cdp::CdpError::Protocol("down failed".into())),
+                            RealCdpCase::DialogAfterFastDown => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(serde_json::json!({}))
+        }
+        fn events(&self) -> broadcast::Receiver<browse_cdp::CdpEvent> { self.events.subscribe() }
+    }
+
+    #[tokio::test]
+    async fn cdp_delayed_dialogs_and_errors_reconcile_button_state() {
+        async fn click_err(page: &Arc<TabPage>) -> (anyhow::Error, (bool, i64), i64) {
+            let mut input = Input::new(page, false).await;
+            let err = tokio::time::timeout(std::time::Duration::from_millis(500), input.click(Point { x: 10.0, y: 20.0 }, "left", 1))
+                .await.expect("click timed out").unwrap_err();
+            let state = (input.pressed(), input.state.buttons);
+            input.reset().await;
+            (err, state, input.state.buttons)
+        }
+
+        for case in [RealCdpCase::DialogBlocksDown, RealCdpCase::DialogAfterFastDown] {
+            let (cdp, page) = RealPointerCdp::attach(case).await;
+            let (err, (pressed, btns), _) = click_err(&page).await;
+            assert!(err.downcast_ref::<Interrupted>().is_some() && !pressed && btns == 0, "{err:?}");
+            assert!(!cdp.mouse_events.lock().unwrap().iter().any(|e| e["type"] == "mouseReleased"));
+            cdp.emit_dialog(false);
+            assert!(page.wait_until(std::time::Duration::from_millis(300), std::time::Duration::from_millis(5), |p| p.dialog().is_none()).await);
+            cdp.assert_next_move_clean(&page).await;
+        }
+
+        for (case, msg, expected_btns, released) in [
+            (RealCdpCase::MoveErrorAfterDown, "move failed", 1, true),
+            (RealCdpCase::DownError, "down failed", 0, false),
+        ] {
+            let (cdp, page) = RealPointerCdp::attach(case).await;
+            let (err, (pressed, btns), after_reset) = click_err(&page).await;
+            assert!(err.to_string().contains(msg) && !pressed && btns == expected_btns && after_reset == 0, "{err}");
+            assert_eq!(cdp.mouse_events.lock().unwrap().iter().any(|e| e["type"] == "mouseReleased"), released);
+            cdp.assert_next_move_clean(&page).await;
         }
     }
 }

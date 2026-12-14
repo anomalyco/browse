@@ -216,3 +216,70 @@ fn every_capture_reports_its_dom_epoch() {
     assert!(source.contains("domQuiet(quietMs, maxMs)"));
     assert_eq!(source.matches("withEpoch(domEpoch(), capture(").count(), 4);
 }
+#[derive(Clone, Copy)]
+enum NetReply { Inflight(u32), Unsupported, Err }
+
+struct FakeNeedsSettle {
+    eligible: bool,
+    dom: Mutex<VecDeque<Option<DomQuietReply>>>,
+    net: Mutex<VecDeque<NetReply>>,
+    polls: AtomicU32,
+    waits: AtomicU32,
+}
+
+impl FakeNeedsSettle {
+    fn new(eligible: bool, epochs: &[u64], net: Vec<NetReply>) -> Self {
+        let dom = epochs.iter().map(|&epoch| Some(DomQuietReply { epoch, hidden: true, scripts: true })).collect();
+        Self { eligible, dom: Mutex::new(dom), net: Mutex::new(net.into()), polls: 0.into(), waits: 0.into() }
+    }
+    fn counts(&self) -> (u32, u32) { (self.polls.load(Ordering::SeqCst), self.waits.load(Ordering::SeqCst)) }
+}
+
+impl NeedsSettleProbe for FakeNeedsSettle {
+    fn try_claim_hidden_wake(&self) -> bool { self.eligible }
+    fn has_dialog(&self) -> bool { false }
+    fn dom_quiet_raw(&self, _: Duration, _: Duration) -> impl Future<Output = Option<DomQuietReply>> + Send {
+        let reply = next(&self.dom, None);
+        async move { reply }
+    }
+    fn network_quiet(&self, quiet: Duration, max: Duration, _: NetQuietDisarm) -> impl Future<Output = DriverResult<NetQuiet>> + Send {
+        let reply = if quiet.is_zero() && max.is_zero() {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            match next(&self.net, NetReply::Inflight(0)) {
+                NetReply::Inflight(inflight) => Ok(NetQuiet { quiet: inflight == 0, inflight, since_last: Duration::ZERO }),
+                NetReply::Unsupported => Err(DriverError::Unsupported("network_quiet")),
+                NetReply::Err => Err(DriverError::Protocol("transport failed".into())),
+            }
+        } else {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            Ok(NetQuiet { quiet: true, inflight: 0, since_last: QUIET })
+        };
+        async move { reply }
+    }
+}
+
+#[tokio::test]
+async fn hidden_scripted_shell_wake_settle_and_bailout_paths() {
+    // Late fetch wakes shell and settles via network_quiet.
+    let fake = FakeNeedsSettle::new(true, &[1], vec![NetReply::Inflight(0), NetReply::Inflight(1)]);
+    assert!(wait_needs_settle_with(&fake, Some(1), Duration::from_millis(800)).await && fake.counts() == (2, 1));
+    // No activity before budget keeps initial capture within budget.
+    let fake = FakeNeedsSettle::new(true, &[1], vec![NetReply::Inflight(0)]);
+    let t = Instant::now();
+    assert!(!wait_needs_settle_with(&fake, Some(1), Duration::from_millis(160)).await && t.elapsed() < Duration::from_millis(400) && fake.counts().1 == 0);
+    // Unsupported network_quiet stops polling network and still wakes on DOM change.
+    let fake = FakeNeedsSettle::new(true, &[1, 1, 2, 2], vec![NetReply::Unsupported]);
+    assert!(wait_needs_settle_with(&fake, Some(1), Duration::from_millis(800)).await && fake.counts() == (1, 0));
+    // Real probe error stops early and keeps initial capture.
+    let fake = FakeNeedsSettle::new(true, &[1], vec![NetReply::Err]);
+    let t = Instant::now();
+    assert!(!wait_needs_settle_with(&fake, Some(1), Duration::from_millis(800)).await && fake.counts().0 == 1 && t.elapsed() < Duration::from_millis(100));
+    // Already-settled document skips extended wake.
+    let fake = FakeNeedsSettle::new(false, &[1], vec![NetReply::Inflight(1)]);
+    let t = Instant::now();
+    assert!(!wait_needs_settle_with(&fake, Some(1), Duration::from_millis(2_000)).await && fake.counts().0 == 0 && t.elapsed() < Duration::from_millis(350));
+    // Gap mutation between capture() and domQuiet() wakes immediately without network polling.
+    let fake = FakeNeedsSettle::new(true, &[2, 2], vec![NetReply::Inflight(0)]);
+    let t = Instant::now();
+    assert!(wait_needs_settle_with(&fake, Some(1), Duration::from_millis(1_500)).await && fake.counts().0 == 0 && t.elapsed() < Duration::from_millis(400));
+}

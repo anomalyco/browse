@@ -127,6 +127,8 @@ pub struct TabPage {
     pub file_chooser: Arc<tokio::sync::Mutex<()>>,
     /// The main document a snapshot last settled on (settle.rs): later snapshots of it don't wait again.
     pub(crate) settled: Mutex<Option<u64>>,
+    /// The main document generation that already attempted the one-shot extended hidden-shell wake.
+    pub(crate) hidden_wake_attempted: Mutex<Option<u64>>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -172,6 +174,7 @@ impl TabPage {
             input: tokio::sync::Mutex::new(crate::human::InputState::default()),
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
             settled: Mutex::new(None),
+            hidden_wake_attempted: Mutex::new(None),
             pump,
         });
         let frames = driver.frames().await.map_err(driver_error)?;

@@ -228,6 +228,7 @@ impl crate::CdpTabDriver {
     }
 
     pub(crate) async fn dispatch_pointer(&self, event: PointerEvent) -> DriverResult<()> {
+        let mut commit_down: Option<i64> = None;
         let params = match event {
             PointerEvent::Move { x, y, modifiers } => {
                 let buttons = self.shared.state.lock().unwrap().buttons;
@@ -243,11 +244,9 @@ impl crate::CdpTabDriver {
                 })
             }
             PointerEvent::Down { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons |= button_bit(button);
-                    st.buttons
-                };
+                let bit = button_bit(button);
+                let buttons = self.shared.state.lock().unwrap().buttons | bit;
+                commit_down = Some(bit);
                 json!({
                     "type": "mousePressed",
                     "x": x,
@@ -287,7 +286,14 @@ impl crate::CdpTabDriver {
                 "modifiers": modifiers.bits() as i64,
             }),
         };
-        self.send_mouse(params).await
+        self.send_mouse(params).await?;
+        if let Some(bit) = commit_down {
+            let mut st = self.shared.state.lock().unwrap();
+            if st.dialog_scope.is_none() {
+                st.buttons |= bit;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn dispatch_drag(
@@ -410,5 +416,72 @@ mod tests {
         assert_eq!(ctrl_a["type"], "rawKeyDown");
         assert_eq!(ctrl_a["text"], "");
         assert_eq!(ctrl_a["unmodifiedText"], "");
+    }
+
+    #[derive(Clone, Copy)]
+    enum DownMode { Fail, Pend, Ok }
+
+    struct PointerCdp {
+        events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
+        sent: std::sync::Mutex<Vec<Value>>,
+        down_mode: DownMode,
+        down_sent: tokio::sync::Notify,
+    }
+
+    impl PointerCdp {
+        fn driver(down_mode: DownMode) -> (std::sync::Arc<Self>, std::sync::Arc<crate::CdpTabDriver>) {
+            let cdp = std::sync::Arc::new(Self { events: tokio::sync::broadcast::channel(16).0, sent: std::sync::Mutex::new(Vec::new()), down_mode, down_sent: tokio::sync::Notify::new() });
+            (cdp.clone(), crate::CdpTabDriver::new(cdp))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Cdp for PointerCdp {
+        async fn send(&self, method: &str, params: Value, _: Option<&str>) -> Result<Value, crate::CdpError> {
+            if method == "Input.dispatchMouseEvent" {
+                self.sent.lock().unwrap().push(params.clone());
+                if params["type"] == "mousePressed" {
+                    self.down_sent.notify_waiters();
+                    match self.down_mode {
+                        DownMode::Fail => return Err(crate::CdpError::Protocol("press failed".into())),
+                        DownMode::Pend => std::future::pending::<()>().await,
+                        DownMode::Ok => {}
+                    }
+                }
+            }
+            Ok(json!({}))
+        }
+        fn events(&self) -> tokio::sync::broadcast::Receiver<crate::CdpEvent> { self.events.subscribe() }
+    }
+
+    async fn assert_move_unpressed(cdp: &PointerCdp, driver: &crate::CdpTabDriver) {
+        driver.pointer(PointerEvent::Move { x: 30.0, y: 40.0, modifiers: Modifiers::NONE }).await.unwrap();
+        let sent = cdp.sent.lock().unwrap();
+        let mv = sent.last().unwrap();
+        assert_eq!((&mv["type"], &mv["buttons"], &mv["button"], &mv["force"]), (&json!("mouseMoved"), &json!(0), &json!("none"), &json!(0.0)));
+    }
+
+    #[tokio::test]
+    async fn down_error_abort_and_dialog_never_leak_button_state() {
+        let down = PointerEvent::Down { x: 10.0, y: 20.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+        let (cdp, driver) = PointerCdp::driver(DownMode::Fail);
+        assert!(format!("{:?}", driver.pointer(down).await.unwrap_err()).contains("press failed"));
+        assert_move_unpressed(&cdp, &driver).await;
+
+        let (cdp, driver) = PointerCdp::driver(DownMode::Pend);
+        let notified = cdp.down_sent.notified();
+        let d = driver.clone();
+        let task = tokio::spawn(async move { d.pointer(down).await });
+        notified.await;
+        task.abort();
+        let _ = task.await;
+        assert_move_unpressed(&cdp, &driver).await;
+
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        let mut events = driver.events();
+        driver.pointer(down).await.unwrap();
+        let _ = cdp.events.send(crate::CdpEvent { session_id: None, method: "Page.javascriptDialogOpening".into(), params: json!({ "type": "alert", "message": "hi", "url": "about:blank" }) });
+        let _ = tokio::time::timeout(Duration::from_millis(200), events.recv()).await.unwrap().unwrap();
+        assert_move_unpressed(&cdp, &driver).await;
     }
 }

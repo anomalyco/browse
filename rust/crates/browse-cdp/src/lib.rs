@@ -562,7 +562,12 @@ impl Shared {
                     default_prompt: str_of(params, "defaultPrompt"),
                     url: str_of(params, "url"),
                 };
-                self.state.lock().unwrap().dialog_scope = session;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.dialog_scope = session;
+                    // A modal JS dialog interrupts pointer press state in Chromium.
+                    st.buttons = 0;
+                }
                 self.emit(PageEvent::DialogOpened(dialog));
             }
             "Page.javascriptDialogClosed" => {
@@ -975,6 +980,8 @@ impl TabDriver for CdpTabDriver {
     async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>> {
         self.take_file_chooser_inner(timeout).await
     }
+
+    fn flushes_move_on_down(&self) -> bool { true }
 
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
         self.dispatch_pointer(event).await

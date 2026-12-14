@@ -952,6 +952,8 @@ pub trait TabDriver: Send + Sync {
 
     // --- Input & dialogs ---
 
+    /// Whether a hidden-tab pointer `Move` ack is flushed by a following `Down` (Chromium CDP).
+    fn flushes_move_on_down(&self) -> bool { false }
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()>;
     async fn key(&self, event: KeyEvent) -> DriverResult<()>;
     async fn insert_text(&self, text: &str) -> DriverResult<()>;
@@ -1065,6 +1067,7 @@ macro_rules! guarded_tab_driver {
         impl TabDriver for GuardedTabDriver {
             fn events(&self) -> broadcast::Receiver<PageEvent> { self.inner.events() }
             fn prepare_file_chooser_interception(&self) -> FileChooserArm { self.inner.prepare_file_chooser_interception() }
+            fn flushes_move_on_down(&self) -> bool { self.inner.flushes_move_on_down() }
             fn capture(&self) -> &dyn CaptureDriver { self.inner.capture() }
             $(
                 async fn $rname(&self $(, $rarg: $rty)*) $(-> $rret)? {
