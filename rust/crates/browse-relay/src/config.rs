@@ -3,6 +3,9 @@
 //! - `preferredBrowser`: browser id or name that receives unnamed new tabs whenever it is connected,
 //!   falling back to another connected browser while offline and returning automatically on reconnect.
 
+use std::io::ErrorKind;
+
+use anyhow::bail;
 use serde_json::{Value, json};
 
 use crate::paths::{Paths, read_json, write_private_json};
@@ -33,15 +36,46 @@ pub fn is_clear_preferred(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "" | "none" | "clear" | "default" | "unset")
 }
 
-/// Normalizes a preferred browser value: trims whitespace and turns blank/clear values into `None`.
+/// Normalizes a preferred browser value: trims whitespace and turns blank values into `None`.
 pub fn normalize_preferred_browser(browser: Option<&str>) -> Option<String> {
     browser.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Loads `config.json` as a JSON object for read-modify-write updates: missing or blank files start empty, while
+/// unreadable or malformed existing files fail instead of silently wiping other settings like `hostname`.
+fn load_config_object(paths: &Paths) -> anyhow::Result<Value> {
+    let file = paths.relay_config();
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(json!({})),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(json!({}));
+    }
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!("{} is not valid JSON: {error}", file.display()))?;
+    if !parsed.is_object() {
+        bail!("{} must contain a JSON object", file.display());
+    }
+    Ok(parsed)
+}
+
+/// Persists `hostname` in `config.json`, preserving all other keys.
+pub fn write_hostname(paths: &Paths, hostname: &str) -> anyhow::Result<()> {
+    let file = paths.relay_config();
+    let mut config = load_config_object(paths)?;
+    if let Some(map) = config.as_object_mut() {
+        map.insert("hostname".into(), json!(hostname));
+    }
+    write_private_json(&file, &config)?;
+    Ok(())
 }
 
 /// Persists `preferredBrowser` in `config.json` (removing the key when `None`), preserving all other keys.
 pub fn write_preferred_browser(paths: &Paths, browser: Option<&str>) -> anyhow::Result<Option<String>> {
     let file = paths.relay_config();
-    let mut config = read_json::<Value>(&file).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let mut config = load_config_object(paths)?;
     let normalized = normalize_preferred_browser(browser);
     if let Some(map) = config.as_object_mut() {
         match &normalized {
@@ -73,7 +107,7 @@ mod tests {
         assert_eq!(read_preferred_browser(&paths), None);
         assert_eq!(read_hostname(&paths), "127.0.0.1");
 
-        write_private_json(&paths.relay_config(), &json!({ "hostname": "0.0.0.0" })).unwrap();
+        write_hostname(&paths, "0.0.0.0").unwrap();
         assert_eq!(read_hostname(&paths), "0.0.0.0");
 
         let saved = write_preferred_browser(&paths, Some("  brave-laptop  ")).unwrap();
@@ -89,6 +123,22 @@ mod tests {
         let blank = write_preferred_browser(&paths, Some("   ")).unwrap();
         assert_eq!(blank, None);
         assert_eq!(read_preferred_browser(&paths), None);
+
+        let _ = std::fs::remove_dir_all(&paths.config);
+    }
+
+    #[test]
+    fn refuses_to_clobber_corrupt_or_non_object_config_json() {
+        let paths = temp_paths("corrupt");
+        let file = paths.relay_config();
+        std::fs::write(&file, "{ \"hostname\": \"0.0.0.0\", invalid").unwrap();
+        assert!(write_preferred_browser(&paths, Some("brave")).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ \"hostname\": \"0.0.0.0\", invalid");
+
+        std::fs::write(&file, "[]").unwrap();
+        assert!(write_preferred_browser(&paths, Some("brave")).is_err());
+        assert!(write_hostname(&paths, "127.0.0.1").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
 
         let _ = std::fs::remove_dir_all(&paths.config);
     }

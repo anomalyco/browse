@@ -6,14 +6,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::Context;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{browsers, relay, relay_api};
 use browse_relay::pairing;
-
-fn config_file() -> PathBuf {
-    relay_api::paths().relay_config()
-}
 
 pub fn hostname() -> String {
     browse_relay::config::read_hostname(&relay_api::paths())
@@ -22,10 +18,7 @@ pub fn hostname() -> String {
 /// Saves where the relay listens and restarts a running relay so it takes effect. Returns false when a running relay
 /// couldn't be restarted.
 fn set(hostname: &str) -> anyhow::Result<bool> {
-    let file = config_file();
-    let mut config = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
-    config["hostname"] = json!(hostname);
-    browse_core::files::write_private_json(&file, &config)?;
+    browse_relay::config::write_hostname(&relay_api::paths(), hostname)?;
     relay::restart()
 }
 
@@ -147,26 +140,36 @@ pub fn install(agent: bool) -> anyhow::Result<i32> {
 
 /// Resolves a browser id or display name to its stable browser id when a connected or previously paired browser
 /// matches it, otherwise keeps the trimmed input as given (e.g. setting the preference before the browser connects).
+/// Exact `id` matches always take precedence over display `name` matches.
 fn resolve_browser_id(paths: &browse_relay::paths::Paths, status: Option<&Value>, wanted: &str) -> String {
     let trimmed = wanted.trim();
     let lower = trimmed.to_lowercase();
-    if let Some(browsers) = status.and_then(|s| s.get("browsers")).and_then(Value::as_array)
-        && let Some(id) = browsers.iter().find_map(|b| {
-            let id = b.get("id").and_then(Value::as_str)?;
-            let name = b.get("name").and_then(Value::as_str).unwrap_or_default();
-            (id.to_lowercase() == lower || name.to_lowercase() == lower).then(|| id.to_owned())
-        })
-    {
-        return id;
+    let find_in = |entries: &[&Value]| -> Option<String> {
+        entries
+            .iter()
+            .find_map(|entry| {
+                let id = entry.get("id").and_then(Value::as_str)?;
+                (id.to_lowercase() == lower).then(|| id.to_owned())
+            })
+            .or_else(|| {
+                entries.iter().find_map(|entry| {
+                    let id = entry.get("id").and_then(Value::as_str)?;
+                    let name = entry.get("name").and_then(Value::as_str).unwrap_or_default();
+                    (name.to_lowercase() == lower).then(|| id.to_owned())
+                })
+            })
+    };
+    if let Some(browsers) = status.and_then(|s| s.get("browsers")).and_then(Value::as_array) {
+        let refs: Vec<&Value> = browsers.iter().collect();
+        if let Some(id) = find_in(&refs) {
+            return id;
+        }
     }
-    if let Some(known) = browse_relay::paths::read_json::<std::collections::BTreeMap<String, Value>>(&paths.browsers())
-        && let Some(id) = known.values().find_map(|entry| {
-            let id = entry.get("id").and_then(Value::as_str)?;
-            let name = entry.get("name").and_then(Value::as_str).unwrap_or_default();
-            (id.to_lowercase() == lower || name.to_lowercase() == lower).then(|| id.to_owned())
-        })
-    {
-        return id;
+    if let Some(known) = browse_relay::paths::read_json::<std::collections::BTreeMap<String, Value>>(&paths.browsers()) {
+        let refs: Vec<&Value> = known.values().collect();
+        if let Some(id) = find_in(&refs) {
+            return id;
+        }
     }
     trimmed.to_owned()
 }
@@ -219,15 +222,23 @@ pub fn command(args: &[String]) -> anyhow::Result<i32> {
                 let status = relay::extension_status(false);
                 Some(resolve_browser_id(&paths, status.as_ref(), &raw))
             };
-            let saved = browse_relay::config::write_preferred_browser(&paths, target.as_deref()).context("couldn't save preferred browser")?;
-            if let Err(error) = relay::set_preferred_browser(saved.as_deref()) {
-                println!("! Saved to config.json, but couldn't notify the running relay ({error:#}); it will take effect after `browse restart`.");
-            }
+            let (saved, applied_live) = match relay::set_preferred_browser(target.as_deref()) {
+                Ok(Some(saved)) => (saved, true),
+                Ok(None) => (
+                    browse_relay::config::write_preferred_browser(&paths, target.as_deref()).context("couldn't save preferred browser")?,
+                    true,
+                ),
+                Err(error) => {
+                    let saved = browse_relay::config::write_preferred_browser(&paths, target.as_deref()).context("couldn't save preferred browser")?;
+                    println!("! Saved to config.json, but couldn't notify the running relay ({error:#}); it will take effect after `browse restart`.");
+                    (saved, false)
+                }
+            };
             match saved {
                 Some(browser) => println!("✓ preferred browser is {browser}"),
                 None => println!("✓ preferred browser cleared (using first connected)"),
             }
-            Ok(0)
+            Ok(i32::from(!applied_live))
         }
         _ => {
             print_set_usage();
@@ -239,6 +250,7 @@ pub fn command(args: &[String]) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn includes_tailnet_utun_on_macos_and_excludes_other_tunnels() {
@@ -250,6 +262,7 @@ mod tests {
         assert!(!include_interface("lo0", Ipv4Addr::new(127, 0, 0, 1)));
         assert!(!include_interface("docker0", Ipv4Addr::new(172, 17, 0, 1)));
     }
+
     #[test]
     fn resolves_browser_name_to_stable_id_from_status_or_known_browsers() {
         let dir = std::env::temp_dir().join(format!("browse-remote-resolve-{}", browse_core::rand::random_hex(6)));
@@ -258,11 +271,14 @@ mod tests {
         let status = json!({
             "browsers": [
                 { "id": "brave-laptop", "name": "Brave on Laptop" },
-                { "id": "chrome-desk", "name": "Chrome on Desk" },
+                { "id": "chrome-desk", "name": "Chrome" },
+                { "id": "chrome", "name": "Google Chrome" },
             ]
         });
         assert_eq!(resolve_browser_id(&paths, Some(&status), "Brave on Laptop"), "brave-laptop");
         assert_eq!(resolve_browser_id(&paths, Some(&status), "BRAVE-LAPTOP"), "brave-laptop");
+        // Exact id match wins over an earlier entry's display name.
+        assert_eq!(resolve_browser_id(&paths, Some(&status), "chrome"), "chrome");
 
         browse_core::files::write_private_json(
             &paths.browsers(),
@@ -273,4 +289,5 @@ mod tests {
         assert_eq!(resolve_browser_id(&paths, None, "  future-browser  "), "future-browser");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }}
+    }
+}

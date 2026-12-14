@@ -23,7 +23,9 @@ async fn preferred_browser_falls_back_on_disconnect_and_restores_on_reconnect() 
     events_b.send(json!({ "method": "ready" })).unwrap();
     eventually("both browsers ready", || relay.st().links.iter().filter(|l| l.connected()).count() == 2).await;
 
-    // Invalid POST /config payloads return 400.
+    // Unauthenticated POST /config is rejected with 401; invalid payloads return 400.
+    let (unauth_status, _) = http(port, "POST", "/config", None, Some(json!({ "preferredBrowser": "test-chrome" }))).await;
+    assert_eq!(unauth_status, 401);
     let (bad_status, _) = http(port, "POST", "/config", Some(&token), Some(json!({ "preferredBrowser": 123 }))).await;
     assert_eq!(bad_status, 400);
     let (missing_status, _) = http(port, "POST", "/config", Some(&token), Some(json!({}))).await;
@@ -135,7 +137,7 @@ async fn preferred_browser_persists_across_relay_restart_regardless_of_reconnect
     // Persist preference for A ("test-chrome") and restart the relay.
     relay1.set_preferred_browser(Some("test-chrome".into())).unwrap();
     first.handle.stop();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    eventually("relay 1 finished", || relay1.finished.load(std::sync::atomic::Ordering::SeqCst)).await;
     std::mem::forget(first);
 
     // Second relay loads preferredBrowser from config.json.
@@ -215,4 +217,41 @@ async fn preferred_direct_browser_takes_precedence_over_extension_and_restores_a
     assert_eq!(ff_restored["preferred"], json!(true));
     assert_eq!(ext_restored["default"], json!(false));
     assert!(matches!(relay.target_for(None).await.unwrap(), BrowserRef::Direct(ref d) if d.id == "firefox"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preferred_exact_id_beats_display_name_and_marks_single_preferred_browser() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let relay = h.handle.relay.clone();
+
+    // Extension link has id "test-chrome" and display name "Test Chrome".
+    let sock = pair_with_token(port, &h.paths, "profile-pref-id-precedence").await;
+    let (_seen, events) = fake_extension(sock, 500);
+    events.send(json!({ "method": "ready" })).unwrap();
+    eventually("extension ready", || relay.st().connected()).await;
+
+    // Direct driver has id "firefox" and display name "Test Chrome" (colliding with extension display name).
+    let driver = drivers_tests::FakeBrowser::new();
+    let _entry = relay.register_driver(driver, "driver:pref-collision".into(), "Test Chrome".into(), None, None, true).await.unwrap();
+    let driver_id = relay.st().drivers[0].id.clone();
+
+    // Selecting by exact direct-driver id marks ONLY the direct driver as preferred and default.
+    relay.set_preferred_browser(Some(driver_id.clone())).unwrap();
+    let status = relay.extension_status();
+    let browsers = status["browsers"].as_array().unwrap();
+    let preferred_entries: Vec<&Value> = browsers.iter().filter(|b| b["preferred"] == true).collect();
+    assert_eq!(preferred_entries.len(), 1, "at most one browser should be marked preferred: {browsers:?}");
+    assert_eq!(preferred_entries[0]["id"], json!(driver_id));
+    assert_eq!(preferred_entries[0]["default"], json!(true));
+    assert!(matches!(relay.target_for(None).await.unwrap(), BrowserRef::Direct(ref d) if d.id == driver_id));
+
+    // Selecting by shared display name "Test Chrome" also marks only a single preferred browser (extension first).
+    relay.set_preferred_browser(Some("Test Chrome".into())).unwrap();
+    let status_by_name = relay.extension_status();
+    let browsers_by_name = status_by_name["browsers"].as_array().unwrap();
+    let preferred_by_name: Vec<&Value> = browsers_by_name.iter().filter(|b| b["preferred"] == true).collect();
+    assert_eq!(preferred_by_name.len(), 1, "display-name match must mark only one browser preferred: {browsers_by_name:?}");
+    assert_eq!(preferred_by_name[0]["id"], json!("test-chrome"));
+    assert_eq!(preferred_by_name[0]["default"], json!(true));
 }

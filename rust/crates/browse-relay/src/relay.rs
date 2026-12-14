@@ -538,18 +538,63 @@ impl State {
         self.links.iter().find(|l| l.key == key).cloned()
     }
 
-    /// The connected or connecting extension link matching `preferred_browser`, if configured.
+    /// The single browser (extension or direct) matching `preferred_browser`, if configured.
+    ///
+    /// Exact `id` matches take precedence over display `name` across both extension links and direct drivers, and
+    /// connected entries win over disconnected/connecting ones when multiple browsers share a display name.
+    pub fn preferred_browser_ref(&self) -> Option<crate::browser::BrowserRef> {
+        let wanted = self.preferred_browser.as_deref()?.trim();
+        if wanted.is_empty() {
+            return None;
+        }
+        let lower = wanted.to_lowercase();
+        let find_link = |pred: &dyn Fn(&Arc<Link>) -> bool| {
+            self.links
+                .iter()
+                .find(|l| l.connected() && pred(l))
+                .or_else(|| self.links.iter().find(|l| pred(l)))
+                .cloned()
+        };
+        let find_driver = |pred: &dyn Fn(&Arc<DriverEntry>) -> bool| {
+            self.drivers
+                .iter()
+                .find(|d| d.connected() && pred(d))
+                .or_else(|| self.drivers.iter().find(|d| pred(d)))
+                .cloned()
+        };
+        if let Some(link) = find_link(&|l| l.id == lower) {
+            return Some(crate::browser::BrowserRef::Extension(link));
+        }
+        if let Some(entry) = find_driver(&|d| d.id == lower) {
+            return Some(crate::browser::BrowserRef::Direct(entry));
+        }
+        if let Some(link) = find_link(&|l| l.name.to_lowercase() == lower) {
+            return Some(crate::browser::BrowserRef::Extension(link));
+        }
+        if let Some(entry) = find_driver(&|d| d.name.to_lowercase() == lower) {
+            return Some(crate::browser::BrowserRef::Direct(entry));
+        }
+        find_driver(&|d| d.endpoint.as_deref() == Some(wanted) || d.key == wanted).map(crate::browser::BrowserRef::Direct)
+    }
+
+    /// The preferred extension link when `preferred_browser` resolves to an extension link.
     pub fn preferred_link(&self) -> Option<Arc<Link>> {
-        self.preferred_browser.as_deref().and_then(|name| self.link_by_name(name))
+        match self.preferred_browser_ref() {
+            Some(crate::browser::BrowserRef::Extension(link)) => Some(link),
+            _ => None,
+        }
     }
 
-    /// The direct driver matching `preferred_browser`, if configured.
+    /// The preferred direct driver when `preferred_browser` resolves to a direct driver.
     pub fn preferred_driver(&self) -> Option<Arc<DriverEntry>> {
-        self.preferred_browser.as_deref().and_then(|name| self.driver_by_name(name))
+        match self.preferred_browser_ref() {
+            Some(crate::browser::BrowserRef::Direct(entry)) => Some(entry),
+            _ => None,
+        }
     }
 
-    /// The extension link agents use when they don't name one: the preferred browser when it is connected, else the
-    /// first connected link, else the preferred link if connecting, else the first link.
+    /// The extension link agents use when they don't name one: the preferred browser when it is a connected extension
+    /// link, else the first connected link, else the preferred link if connecting, else the first link.
     pub fn default_link(&self) -> Option<Arc<Link>> {
         self.preferred_link()
             .filter(|l| l.connected())
@@ -561,11 +606,14 @@ impl State {
     /// The connected browser (extension or direct) agents use when they don't name one: the preferred browser when it
     /// is connected, else fallback to the first connected extension link, else the first connected direct driver.
     pub fn default_browser(&self) -> Option<crate::browser::BrowserRef> {
-        if let Some(link) = self.preferred_link().filter(|l| l.connected()) {
-            return Some(crate::browser::BrowserRef::Extension(link));
-        }
-        if let Some(entry) = self.preferred_driver().filter(|d| d.connected()) {
-            return Some(crate::browser::BrowserRef::Direct(entry));
+        match self.preferred_browser_ref() {
+            Some(crate::browser::BrowserRef::Extension(link)) if link.connected() => {
+                return Some(crate::browser::BrowserRef::Extension(link));
+            }
+            Some(crate::browser::BrowserRef::Direct(entry)) if entry.connected() => {
+                return Some(crate::browser::BrowserRef::Direct(entry));
+            }
+            _ => {}
         }
         if let Some(link) = self.links.iter().find(|l| l.connected()).cloned() {
             return Some(crate::browser::BrowserRef::Extension(link));
@@ -863,6 +911,8 @@ pub struct Relay {
     pub persist: Notify,
     /// Serializes tab registry writes and records the shutdown's final write: a persist queued behind it does nothing.
     pub persist_lock: Mutex<bool>,
+    /// Serializes `config.json` writes and matching in-memory config updates so disk and memory never diverge.
+    pub config_lock: Mutex<()>,
     pub stopping: AtomicBool,
     pub stopped: Notify,
     pub tools: RwLock<Vec<Arc<dyn Tool>>>,
@@ -974,6 +1024,7 @@ impl Relay {
             changed: Notify::new(),
             persist: Notify::new(),
             persist_lock: Mutex::new(false),
+            config_lock: Mutex::new(()),
             stopping: AtomicBool::new(false),
             stopped: Notify::new(),
             tools: RwLock::new(Vec::new()),
@@ -1002,6 +1053,7 @@ impl Relay {
 
     /// Persists and applies the preferred browser live without interrupting existing tabs or connections.
     pub fn set_preferred_browser(&self, browser: Option<String>) -> anyhow::Result<Option<String>> {
+        let _guard = self.config_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let normalized = crate::config::write_preferred_browser(&self.paths, browser.as_deref())?;
         self.st().preferred_browser = normalized.clone();
         self.changed.notify_waiters();
