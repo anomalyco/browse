@@ -229,6 +229,7 @@ impl crate::CdpTabDriver {
 
     pub(crate) async fn dispatch_pointer(&self, event: PointerEvent) -> DriverResult<()> {
         let mut commit_down: Option<(i64, u64)> = None;
+        let mut commit_up: Option<i64> = None;
         let params = match event {
             PointerEvent::Move { x, y, modifiers } => {
                 let buttons = self.shared.state.lock().unwrap().buttons;
@@ -245,11 +246,11 @@ impl crate::CdpTabDriver {
             }
             PointerEvent::Down { x, y, button, click_count, modifiers } => {
                 let bit = button_bit(button);
-                let (buttons, dialog_gen) = {
+                let (buttons, button_gen) = {
                     let st = self.shared.state.lock().unwrap();
-                    (st.buttons | bit, st.dialog_generation)
+                    (st.buttons | bit, st.button_generation)
                 };
-                commit_down = Some((bit, dialog_gen));
+                commit_down = Some((bit, button_gen));
                 json!({
                     "type": "mousePressed",
                     "x": x,
@@ -263,11 +264,9 @@ impl crate::CdpTabDriver {
                 })
             }
             PointerEvent::Up { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons &= !button_bit(button);
-                    st.buttons
-                };
+                let bit = button_bit(button);
+                let buttons = self.shared.state.lock().unwrap().buttons & !bit;
+                commit_up = Some(bit);
                 json!({
                     "type": "mouseReleased",
                     "x": x,
@@ -290,11 +289,16 @@ impl crate::CdpTabDriver {
             }),
         };
         self.send_mouse(params).await?;
-        if let Some((bit, dialog_gen)) = commit_down {
+        if let Some((bit, button_gen)) = commit_down {
             let mut st = self.shared.state.lock().unwrap();
-            if !st.dialog_open && st.dialog_generation == dialog_gen {
+            if !st.dialog_open && st.button_generation == button_gen {
                 st.buttons |= bit;
             }
+        }
+        if let Some(bit) = commit_up {
+            let mut st = self.shared.state.lock().unwrap();
+            st.buttons &= !bit;
+            st.button_generation = st.button_generation.wrapping_add(1);
         }
         Ok(())
     }
@@ -428,6 +432,7 @@ mod tests {
         events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
         sent: std::sync::Mutex<Vec<Value>>,
         down_mode: DownMode,
+        fail_next_up: std::sync::atomic::AtomicBool,
         down_sent: tokio::sync::Notify,
         release_down: tokio::sync::Notify,
     }
@@ -438,6 +443,7 @@ mod tests {
                 events: tokio::sync::broadcast::channel(16).0,
                 sent: std::sync::Mutex::new(Vec::new()),
                 down_mode,
+                fail_next_up: false.into(),
                 down_sent: tokio::sync::Notify::new(),
                 release_down: tokio::sync::Notify::new(),
             });
@@ -458,6 +464,10 @@ mod tests {
                         DownMode::Gate => self.release_down.notified().await,
                         DownMode::Ok => {}
                     }
+                } else if params["type"] == "mouseReleased"
+                    && self.fail_next_up.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::CdpError::Protocol("release failed".into()));
                 }
             }
             Ok(json!({}))
@@ -513,5 +523,33 @@ mod tests {
             task.await.unwrap().unwrap();
             assert_move_unpressed(&cdp, &driver).await;
         }
+
+        // Reconciling Up after a cancelled or still-in-flight Down sends a clean mouseReleased and blocks late Down acks.
+        let up = PointerEvent::Up { x: 10.0, y: 20.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+        let (cdp, driver) = PointerCdp::driver(DownMode::Gate);
+        let sent = cdp.down_sent.notified();
+        tokio::pin!(sent);
+        sent.as_mut().enable();
+        let d = driver.clone();
+        let task = tokio::spawn(async move { d.pointer(down).await });
+        sent.await;
+        driver.pointer(up).await.unwrap();
+        cdp.release_down.notify_waiters();
+        task.await.unwrap().unwrap();
+        assert_move_unpressed(&cdp, &driver).await;
+        {
+            let sent_events = cdp.sent.lock().unwrap();
+            let released = sent_events.iter().find(|e| e["type"] == "mouseReleased").expect("missing mouseReleased");
+            assert_eq!((&released["button"], &released["buttons"], &released["force"]), (&json!("left"), &json!(0), &json!(0.0)));
+        }
+
+        // A failed Up retains pressed state until a subsequent Up succeeds.
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        driver.pointer(down).await.unwrap();
+        cdp.fail_next_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(driver.pointer(up).await.is_err());
+        assert_eq!(driver.shared.state.lock().unwrap().buttons, 1);
+        driver.pointer(up).await.unwrap();
+        assert_move_unpressed(&cdp, &driver).await;
     }
 }
