@@ -18,6 +18,7 @@ import { manifestVersionFields } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
 export const PACKAGE_NAME = "@opencode/browse"
+export const FIREFOX_EXTENSION_ID = "browse@opencode.ai"
 const DEFAULT_RELAY_PORT = "19988"
 
 /** Strings that only development or test builds contain. */
@@ -39,6 +40,10 @@ type Allowlist = Record<"permissions" | "optional_permissions" | "host_permissio
 }
 
 export async function readAllowlist(file = path.join(root, "store", "permissions.json")): Promise<Allowlist> {
+  return JSON.parse(await readFile(file, "utf8")) as Allowlist
+}
+
+export async function readFirefoxAllowlist(file = path.join(root, "store", "firefox-permissions.json")): Promise<Allowlist> {
   return JSON.parse(await readFile(file, "utf8")) as Allowlist
 }
 
@@ -148,6 +153,52 @@ export async function checkStoreZip(zip: string, version: string, allowlist?: Al
     if (manifest.manifest_version !== 3) problems.push(`${label}: manifest_version is not 3`)
     for (const name of names) if (!STORE_FILE_TYPES.test(name)) problems.push(`${label}: unexpected file type ${name}`)
     for (const required of ["background.js", "content.js", "welcome.html", "onboarding.html", "settings.html"]) if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
+    problems.push(...versionProblems(manifest, version, label), ...capabilityProblems(manifest, allowed, label))
+    return problems
+  })
+}
+
+const FIREFOX_REQUIRED_FILES = [
+  "manifest.json",
+  "pairing-crypto.js",
+  "network.js",
+  "relay-client.js",
+  "background.js",
+  "helpers-bundle.js",
+  "content-input.js",
+  "content.js",
+  "popup.html",
+  "options.html",
+  "ui.js",
+  "ui.css",
+]
+
+/** Checks the AMO-ready Firefox MV2 WebExtension zip (`release/browse-firefox-<version>.zip`). */
+export async function checkFirefoxZip(zip: string, version: string, allowlist?: Allowlist): Promise<string[]> {
+  const allowed = allowlist ?? (await readFirefoxAllowlist())
+  const label = path.basename(zip)
+  const listing = (await $`unzip -Z1 ${zip}`.quiet().text()).split("\n").filter(Boolean)
+  const unsafe = listing.filter((name) => name.startsWith("/") || name.split("/").includes(".."))
+  if (unsafe.length) return [`${label}: unsafe entry paths ${unsafe.join(", ")}`]
+  const links = (await $`unzip -Z ${zip}`.quiet().text()).split("\n").filter((line) => /^l[rwx-]{9}/.test(line)).map((line) => line.split(/\s+/).pop())
+  if (links.length) return links.map((name) => `${label}: ${name} is a symbolic link`)
+  return extracted("browse-ffzip-", async (directory) => void (await $`unzip -q ${zip} -d ${directory}`.quiet()), async (directory) => {
+    const structure = await structureProblems(directory, label)
+    if (structure.length) return structure
+    const { names, problems } = await extensionContentProblems(directory, label)
+    if (!names.includes("manifest.json")) return [...problems, `${label}: no manifest.json at the top level`]
+    const manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8")) as Record<string, unknown>
+    if ("update_url" in manifest) problems.push(`${label}: manifest has \`update_url\` (AMO rejects it)`)
+    if (manifest.manifest_version !== 2) problems.push(`${label}: manifest_version is not 2`)
+    const bss = manifest.browser_specific_settings as { gecko?: { id?: unknown; strict_min_version?: unknown; data_collection_permissions?: { required?: unknown } } } | undefined
+    if (bss?.gecko?.id !== FIREFOX_EXTENSION_ID)
+      problems.push(`${label}: browser_specific_settings.gecko.id is ${String(bss?.gecko?.id)}, expected ${FIREFOX_EXTENSION_ID}`)
+    if (typeof bss?.gecko?.strict_min_version !== "string" || !bss.gecko.strict_min_version)
+      problems.push(`${label}: missing browser_specific_settings.gecko.strict_min_version`)
+    if (JSON.stringify(bss?.gecko?.data_collection_permissions?.required) !== JSON.stringify(["none"]))
+      problems.push(`${label}: browser_specific_settings.gecko.data_collection_permissions.required must be ["none"]`)
+    for (const name of names) if (!STORE_FILE_TYPES.test(name)) problems.push(`${label}: unexpected file type ${name}`)
+    for (const required of FIREFOX_REQUIRED_FILES) if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
     problems.push(...versionProblems(manifest, version, label), ...capabilityProblems(manifest, allowed, label))
     return problems
   })
@@ -353,17 +404,18 @@ export async function checkBinaryTarball(tarball: string, version: string, targe
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { version: { type: "string" }, zip: { type: "string" }, tarball: { type: "string" }, "platform-tarball": { type: "string" } } })
-  if (!values.version || (!values.zip && !values.tarball)) {
-    console.error("usage: bun scripts/check-artifacts.ts --version <version> [--zip <file>] [--tarball <file> [--platform-tarball <file>]]")
+  const { values } = parseArgs({ options: { version: { type: "string" }, zip: { type: "string" }, "firefox-zip": { type: "string" }, tarball: { type: "string" }, "platform-tarball": { type: "string" } } })
+  if (!values.version || (!values.zip && !values["firefox-zip"] && !values.tarball)) {
+    console.error("usage: bun scripts/check-artifacts.ts --version <version> [--zip <file>] [--firefox-zip <file>] [--tarball <file> [--platform-tarball <file>]]")
     process.exit(2)
   }
   const problems = [
     ...(values.zip ? await checkStoreZip(values.zip, values.version, undefined, values.version.includes("-dev.")) : []),
+    ...(values["firefox-zip"] ? await checkFirefoxZip(values["firefox-zip"], values.version) : []),
     ...(values.tarball ? await checkPackageTarball(values.tarball, values.version) : []),
     ...(values.tarball && values["platform-tarball"] ? await checkPackageInstall(values.tarball, values.version, values["platform-tarball"]) : []),
   ]
   for (const problem of problems) console.error(`✗ ${problem}`)
   if (problems.length) process.exit(1)
-  console.log(`✓ ${[values.zip, values.tarball].filter(Boolean).map((file) => path.basename(file!)).join(" and ")} passed the release checks for ${values.version}`)
+  console.log(`✓ ${[values.zip, values["firefox-zip"], values.tarball].filter(Boolean).map((file) => path.basename(file!)).join(", ")} passed the release checks for ${values.version}`)
 }

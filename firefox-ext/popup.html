@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>OpenCode Browse</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="popup">
+  <header>
+    <h1>OpenCode Browse</h1>
+    <span id="version" class="version"></span>
+  </header>
+
+  <section class="status-card">
+    <div class="status-row">
+      <span id="dot" class="dot"></span>
+      <span id="status-label">Checking relay…</span>
+    </div>
+    <div id="status-sub" class="sub"></div>
+    <div id="status-error" class="error" hidden></div>
+  </section>
+
+  <form id="pair-form">
+    <label>
+      Relay address
+      <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+    </label>
+    <label>
+      Pairing code (from <code>browse pair</code>)
+      <input id="code" class="code" type="text" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
+    </label>
+    <div class="actions">
+      <button id="connect-btn" class="primary" type="submit">Pair / Connect</button>
+      <button id="reconnect-btn" type="button">Reconnect</button>
+      <button id="unpair-btn" type="button" hidden>Unpair</button>
+    </div>
+  </form>
+
+  <section class="section">
+    <h2>Active Agent Tabs (<span id="tab-count">0</span>)</h2>
+    <ul id="tabs" class="tabs"></ul>
+    <div id="tabs-empty" class="sub">No tabs currently driven by browse.</div>
+  </section>
+
+  <script src="ui.js"></script>
+</body>
+</html>

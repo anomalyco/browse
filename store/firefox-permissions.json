@@ -1,0 +1,31 @@
+{
+  "$comment": "Capabilities allowed in the Firefox MV2 WebExtension zip (release/browse-firefox-<version>.zip). scripts/check-artifacts.ts fails the release when the built manifest differs in either direction; update store/firefox-listing.md alongside any change here.",
+  "permissions": [
+    "<all_urls>",
+    "scripting",
+    "storage",
+    "tabs",
+    "webNavigation",
+    "webRequest"
+  ],
+  "optional_permissions": [],
+  "host_permissions": [],
+  "optional_host_permissions": [],
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "helpers-bundle.js",
+        "content-input.js",
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "web_accessible_resources": [],
+  "externally_connectable": null
+}

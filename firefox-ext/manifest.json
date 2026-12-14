@@ -1,0 +1,63 @@
+{
+  "manifest_version": 2,
+  "name": "OpenCode Browse",
+  "description": "Lets your coding agent use your real Firefox browser: open and drive tabs, take screenshots, and pair securely with the local browse relay.",
+  "version": "0.4.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browse@opencode.ai",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "browser_action": {
+    "default_title": "OpenCode Browse",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "permissions": [
+    "<all_urls>",
+    "tabs",
+    "scripting",
+    "storage",
+    "webNavigation",
+    "webRequest"
+  ],
+  "background": {
+    "scripts": [
+      "pairing-crypto.js",
+      "network.js",
+      "relay-client.js",
+      "background.js"
+    ],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": [
+        "helpers-bundle.js",
+        "content-input.js",
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ]
+}

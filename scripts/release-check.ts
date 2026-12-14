@@ -14,7 +14,7 @@ import { readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
 import * as extensionProtocol from "../src/agent-relay/protocol.ts"
-import { checkPackageInstall, checkPackageTarball, checkStoreZip } from "./check-artifacts.ts"
+import { checkFirefoxZip, checkPackageInstall, checkPackageTarball, checkStoreZip, FIREFOX_EXTENSION_ID } from "./check-artifacts.ts"
 import { packMain } from "./npm-package.ts"
 import { cargoLockMemberVersions, cargoWorkspaceVersion, manifestVersionFields, parseReleaseVersion } from "./version.ts"
 
@@ -37,6 +37,12 @@ export async function versionProblems(options: { tag?: string; requireChangelog?
   const expected = manifestVersionFields(cli)
   if (manifest.version !== expected.version || (manifest.version_name ?? undefined) !== expected.version_name)
     problems.push(`public/manifest.json version ${String(manifest.version)}${manifest.version_name ? ` (${String(manifest.version_name)})` : ""} should be ${expected.version}${expected.version_name ? ` (${expected.version_name})` : ""}`)
+  const ffManifest = await json("firefox-ext/manifest.json")
+  if (ffManifest.version !== expected.version || (ffManifest.version_name ?? undefined) !== expected.version_name)
+    problems.push(`firefox-ext/manifest.json version ${String(ffManifest.version)}${ffManifest.version_name ? ` (${String(ffManifest.version_name)})` : ""} should be ${expected.version}${expected.version_name ? ` (${expected.version_name})` : ""}`)
+  const geckoId = (ffManifest.browser_specific_settings as { gecko?: { id?: unknown } } | undefined)?.gecko?.id
+  if (geckoId !== FIREFOX_EXTENSION_ID)
+    problems.push(`firefox-ext/manifest.json gecko.id is ${String(geckoId)}, expected ${FIREFOX_EXTENSION_ID}`)
   const cargo = cargoWorkspaceVersion(await readFile(path.join(root, "rust", "Cargo.toml"), "utf8"))
   if (cargo !== cli) problems.push(`rust/Cargo.toml workspace version ${String(cargo)} differs from cli/package.json ${cli}`)
   for (const member of cargoLockMemberVersions(await readFile(path.join(root, "rust", "Cargo.lock"), "utf8")))
@@ -57,6 +63,7 @@ const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
   ["unpackedReloadAdvice", extensionProtocol.unpackedReloadAdvice, "UNPACKED_RELOAD_ADVICE"],
   ["defaultRelayPort", extensionProtocol.defaultRelayPort, "DEFAULT_PORT"],
   ["relayFallbackPorts", extensionProtocol.relayFallbackPorts, "FALLBACK_PORTS"],
+  ["firefoxExtensionId", FIREFOX_EXTENSION_ID, "FIREFOX_EXTENSION_ID"],
 ]
 
 /** Verifies the extension's TypeScript protocol matches the Rust relay and never imports legacy `cli/` sources. */
@@ -118,15 +125,20 @@ if (import.meta.main) {
   if (process.env.OPENCODE_BROWSER_TEST_HOOKS === "1") fail(["OPENCODE_BROWSER_TEST_HOOKS=1 is set; unset it, test hooks never ship"])
   await rm(release, { recursive: true, force: true })
   const zip = (await $`bun scripts/package.ts`.cwd(root).text()).trim().split("\n").pop()!
+  const firefoxZip = (await $`bun scripts/package-firefox.ts`.cwd(root).text()).trim().split("\n").pop()!
   const tarball = await packMain(version, release)
-  const artifactProblems = [...(await checkStoreZip(zip, version, undefined, dev)), ...(await checkPackageTarball(tarball, version))]
+  const artifactProblems = [
+    ...(await checkStoreZip(zip, version, undefined, dev)),
+    ...(await checkFirefoxZip(firefoxZip, version)),
+    ...(await checkPackageTarball(tarball, version)),
+  ]
   if (artifactProblems.length) fail(artifactProblems)
   if (values["platform-tarball"]) {
     const installProblems = await checkPackageInstall(tarball, version, values["platform-tarball"])
     if (installProblems.length) fail(installProblems)
   }
-  const sums = await Promise.all([zip, tarball].map(async (file) => `${await sha256(file)}  ${path.basename(file)}`))
+  const sums = await Promise.all([zip, firefoxZip, tarball].map(async (file) => `${await sha256(file)}  ${path.basename(file)}`))
   await writeFile(path.join(release, "SHA256SUMS"), sums.join("\n") + "\n")
-  console.log(`✓ ${path.basename(zip)} and ${path.basename(tarball)} passed the release checks`)
+  console.log(`✓ ${path.basename(zip)}, ${path.basename(firefoxZip)} and ${path.basename(tarball)} passed the release checks`)
   console.log(sums.join("\n"))
 }
