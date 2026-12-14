@@ -80,6 +80,7 @@ export interface FirefoxBrowserApi {
     getManifest(): { version: string }
     getBrowserInfo?(): Promise<{ name?: string; version?: string }>
     getFrameId?(target: unknown): number
+    openOptionsPage?(): Promise<void>
     sendMessage(message: unknown): Promise<unknown>
     onMessage: BrowserEventTarget<(msg: unknown, sender?: BrowserMessageSender) => Promise<unknown> | void>
   }
@@ -94,6 +95,7 @@ export interface FirefoxBrowserApi {
   browserAction?: {
     setBadgeText?(details: { text: string }): Promise<void>
     setBadgeBackgroundColor?(details: { color: string }): Promise<void>
+    setBadgeTextColor?(details: { color: string }): Promise<void>
   }
   tabs: {
     get(tabId: number): Promise<BrowserTab>
@@ -112,10 +114,15 @@ export interface FirefoxBrowserApi {
     ): Promise<unknown[]>
     onCreated: BrowserEventTarget<(tab: BrowserTab) => void>
     onRemoved: BrowserEventTarget<(tabId: number) => void>
+    onUpdated?: BrowserEventTarget<
+      (tabId: number, changeInfo: { url?: string; status?: string; title?: string }, tab: BrowserTab) => void
+    >
+    onActivated?: BrowserEventTarget<(activeInfo: { tabId: number; windowId: number }) => void>
   }
   windows: {
     create(createData: { focused?: boolean; url?: string }): Promise<BrowserWindow>
     update(windowId: number, updateInfo: { focused?: boolean }): Promise<BrowserWindow>
+    onFocusChanged?: BrowserEventTarget<(windowId: number) => void>
   }
   webNavigation: {
     getAllFrames(details: { tabId: number }): Promise<BrowserFrameInfo[] | null>

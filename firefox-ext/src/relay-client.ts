@@ -89,29 +89,63 @@ async function readBundledPairingFile(): Promise<BundledPairingFile | undefined>
   }
 }
 
+export type BadgeAppearance = {
+  readonly text: string
+  readonly color: string
+  readonly textColor: string
+}
+
+export function computeBadge(status: string, activeAuthorized: boolean, authorizedCount: number): BadgeAppearance {
+  if (status === "connected") {
+    if (activeAuthorized) return { text: "ON", color: "#16a34a", textColor: "#ffffff" }
+    if (authorizedCount > 0) return { text: String(authorizedCount), color: "#3b3b3b", textColor: "#fafafa" }
+    return { text: "", color: "#3b3b3b", textColor: "#fafafa" }
+  }
+  if (
+    status === "unpaired" ||
+    status === "refused" ||
+    status === "incompatible" ||
+    status === "replaced" ||
+    status === "disconnected"
+  ) {
+    return { text: "!", color: "#d97706", textColor: "#ffffff" }
+  }
+  return { text: "", color: "#3b3b3b", textColor: "#fafafa" }
+}
+
 export function createFirefoxRelayClient(options: {
   readonly getAuthorizedTabCount: () => number
+  readonly isActiveTabAuthorized?: () => Promise<boolean>
   readonly onConnectionReset: () => void
 }) {
-  const updateBadge = (state: RelayConnectionState) => {
+  let badgeSeq = 0
+  const applyBadge = (appearance: BadgeAppearance) => {
     const action = ffBrowser().browserAction
     if (!action?.setBadgeText) return
-    if (state.status === "connected") {
-      const count = options.getAuthorizedTabCount()
-      void action.setBadgeText({ text: count > 0 ? String(count) : "" }).catch(() => {})
-      void action.setBadgeBackgroundColor?.({ color: "#15803d" }).catch(() => {})
-    } else if (
-      state.status === "unpaired" ||
-      state.status === "refused" ||
-      state.status === "incompatible" ||
-      state.status === "replaced" ||
-      state.status === "disconnected"
-    ) {
-      void action.setBadgeText({ text: "!" }).catch(() => {})
-      void action.setBadgeBackgroundColor?.({ color: "#b45309" }).catch(() => {})
-    } else {
-      void action.setBadgeText({ text: "" }).catch(() => {})
+    void action.setBadgeText({ text: appearance.text }).catch(() => {})
+    if (appearance.text) {
+      void action.setBadgeBackgroundColor?.({ color: appearance.color }).catch(() => {})
+      void action.setBadgeTextColor?.({ color: appearance.textColor }).catch(() => {})
     }
+  }
+
+  const updateBadge = (state: RelayConnectionState) => {
+    const seq = ++badgeSeq
+    const count = options.getAuthorizedTabCount()
+    if (state.status !== "connected" || count === 0 || !options.isActiveTabAuthorized) {
+      applyBadge(computeBadge(state.status, false, count))
+      return
+    }
+    void options
+      .isActiveTabAuthorized()
+      .then((activeAuthorized) => {
+        if (seq !== badgeSeq) return
+        applyBadge(computeBadge(connection.getStatus().status, activeAuthorized, options.getAuthorizedTabCount()))
+      })
+      .catch(() => {
+        if (seq !== badgeSeq) return
+        applyBadge(computeBadge(connection.getStatus().status, false, options.getAuthorizedTabCount()))
+      })
   }
 
   const connection = createRelayConnection({

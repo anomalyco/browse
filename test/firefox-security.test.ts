@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { createAutoPairInterceptor, parseAutoPairUrl, shouldAcceptAutoPair } from "../firefox-ext/src/autopair"
 import { createBackgroundController } from "../firefox-ext/src/background"
 import { createContentDispatcher } from "../firefox-ext/src/content/main"
 import { handleDrag, handleKey, handlePointer, insertIntoEditable, resetInputState } from "../firefox-ext/src/content/input"
@@ -766,5 +767,93 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
       g.KeyboardEvent = prevKey
       g.InputEvent = prevInputEv
     }
+  })
+})
+
+describe("Loopback auto-pairing security: strict origin/path/code validation and hijack protection", () => {
+  test("parseAutoPairUrl accepts only strict loopback http://127.0.0.1|<[::1]>:<port>/pair#code=XXXX-XXXX", () => {
+    expect(parseAutoPairUrl("http://127.0.0.1:19988/pair#code=ABCD-EFGH")).toEqual({
+      host: "127.0.0.1",
+      port: 19988,
+      address: "127.0.0.1:19988",
+      code: "ABCDEFGH",
+    })
+    expect(parseAutoPairUrl("http://[::1]:19990/pair#code=0123abcd")).toEqual({
+      host: "::1",
+      port: 19990,
+      address: "[::1]:19990",
+      code: "0123ABCD",
+    })
+
+    // Non-loopback, HTTPS, wrong path, missing port, query-string code, invalid/legacy codes MUST be rejected.
+    for (const bad of [
+      "https://evil.test/pair#code=ABCD-EFGH",
+      "http://evil.test:19988/pair#code=ABCD-EFGH",
+      "http://localhost:19988/pair#code=ABCD-EFGH",
+      "http://127.0.0.2:19988/pair#code=ABCD-EFGH",
+      "https://127.0.0.1:19988/pair#code=ABCD-EFGH",
+      "http://user@127.0.0.1:19988/pair#code=ABCD-EFGH",
+      "http://127.0.0.1:19988/pair/#code=ABCD-EFGH",
+      "http://127.0.0.1:19988/other#code=ABCD-EFGH",
+      "http://127.0.0.1/pair#code=ABCD-EFGH",
+      "http://127.0.0.1:19988/pair?code=ABCD-EFGH",
+      "http://127.0.0.1:19988/pair#code=SHORT",
+      "http://127.0.0.1:19988/pair#code=" + "A".repeat(32),
+    ]) {
+      expect(parseAutoPairUrl(bad), `should reject ${bad}`).toBeNull()
+    }
+  })
+
+  test("interceptor auto-pairs valid loopback URL, strips #code= via redirect, ignores evil origins, and blocks cross-port hijacking", () => {
+    let status = { status: "unpaired", address: "127.0.0.1:19988" }
+    const connects: Array<{ address: string; code: string }> = []
+    const redirects: Array<{ tabId: number; url: string }> = []
+    let clock = 1000
+
+    const interceptor = createAutoPairInterceptor({
+      getStatus: () => status,
+      connectTo: async (address, code) => {
+        connects.push({ address, code })
+      },
+      redirectTab: async (tabId, url) => {
+        redirects.push({ tabId, url })
+      },
+      getOptionsUrl: () => "moz-extension://ext-uuid/options.html?paired=1",
+      now: () => clock,
+    })
+
+    // 1. Evil origin is completely ignored.
+    expect(interceptor.handleNavigation(1, "https://evil.test/pair#code=ABCD-EFGH", 0)).toBe(false)
+    expect(connects).toHaveLength(0)
+    expect(redirects).toHaveLength(0)
+
+    // 2. Sub-frame navigation is ignored even on loopback.
+    expect(interceptor.handleNavigation(1, "http://127.0.0.1:19988/pair#code=ABCD-EFGH", 2)).toBe(false)
+    expect(connects).toHaveLength(0)
+
+    // 3. Valid loopback URL while unpaired triggers connectTo + immediate redirect stripping #code=.
+    expect(interceptor.handleNavigation(7, "http://127.0.0.1:19990/pair#code=ABCD-EFGH", 0)).toBe(true)
+    expect(connects).toEqual([{ address: "127.0.0.1:19990", code: "ABCDEFGH" }])
+    expect(redirects).toEqual([{ tabId: 7, url: "moz-extension://ext-uuid/options.html?paired=1" }])
+    expect(redirects[0]!.url).not.toContain("ABCD")
+
+    // 4. Rapid duplicate event (tabs.onUpdated + webNavigation.onCommitted) is deduplicated.
+    clock += 50
+    expect(interceptor.handleNavigation(7, "http://127.0.0.1:19990/pair#code=ABCD-EFGH", 0)).toBe(false)
+    expect(connects).toHaveLength(1)
+
+    // 5. Already-connected extension IGNORES cross-port hijack attempts from another local port!
+    status = { status: "connected", address: "127.0.0.1:19990" }
+    expect(shouldAcceptAutoPair(status, "127.0.0.1:44444")).toBe(false)
+    expect(interceptor.handleNavigation(8, "http://127.0.0.1:44444/pair#code=WXYZ-1234", 0)).toBe(false)
+    expect(connects).toHaveLength(1)
+    expect(redirects).toHaveLength(1)
+
+    // 6. Re-pairing on the SAME configured relay address is allowed.
+    clock += 6000
+    expect(shouldAcceptAutoPair(status, "127.0.0.1:19990")).toBe(true)
+    expect(interceptor.handleNavigation(9, "http://127.0.0.1:19990/pair#code=WXYZ-1234", 0)).toBe(true)
+    expect(connects).toHaveLength(2)
+    expect(connects[1]).toEqual({ address: "127.0.0.1:19990", code: "WXYZ1234" })
   })
 })

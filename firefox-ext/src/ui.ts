@@ -1,15 +1,25 @@
 // Popup and options UI script for OpenCode Browse (Firefox MV2 WebExtension).
 
-import { ffBrowser } from "./browser"
+import { isShareableTabUrl } from "./autopair"
+import { ffBrowser, hasFfBrowser } from "./browser"
 
-type UiTab = {
+export type UiTab = {
   readonly id: number
   readonly title?: string
   readonly url?: string
   readonly source?: string
 }
 
-type UiStatusResponse = {
+export type UiActiveTab = {
+  readonly id: number
+  readonly title?: string
+  readonly url?: string
+  readonly authorized?: boolean
+  readonly source?: string | null
+  readonly shareable?: boolean
+}
+
+export type UiStatusResponse = {
   readonly version?: string
   readonly status?: string
   readonly browserName?: string | null
@@ -18,25 +28,8 @@ type UiStatusResponse = {
   readonly lastError?: string | null
   readonly pairing?: string
   readonly tabs?: UiTab[]
+  readonly activeTab?: UiActiveTab | null
 }
-
-const dot = document.getElementById("dot")!
-const statusLabel = document.getElementById("status-label")!
-const statusSub = document.getElementById("status-sub")!
-const statusError = document.getElementById("status-error")!
-const versionEl = document.getElementById("version")!
-const addressInput = document.getElementById("address") as HTMLInputElement
-const codeInput = document.getElementById("code") as HTMLInputElement
-const connectBtn = document.getElementById("connect-btn") as HTMLButtonElement
-const reconnectBtn = document.getElementById("reconnect-btn") as HTMLButtonElement
-const unpairBtn = document.getElementById("unpair-btn") as HTMLButtonElement
-const lendBtn = document.getElementById("lend-btn") as HTMLButtonElement | null
-const tabsList = document.getElementById("tabs")!
-const tabsEmpty = document.getElementById("tabs-empty")!
-const tabCount = document.getElementById("tab-count")!
-const form = document.getElementById("pair-form") as HTMLFormElement
-
-let initialized = false
 
 const LABELS: Record<string, string> = {
   connected: "Connected",
@@ -44,40 +37,132 @@ const LABELS: Record<string, string> = {
   unpaired: "Not paired",
   refused: "Pairing required",
   disconnected: "Disconnected",
-  replaced: "Replaced by another connection",
+  replaced: "Replaced",
   incompatible: "Update required",
-  offline: "Relay offline",
+  offline: "Offline",
 }
 
-function render(data: UiStatusResponse | undefined) {
-  if (!data) return
-  versionEl.textContent = data.version ? `v${data.version}` : ""
-  dot.className = `dot ${data.status || "offline"}`
-  statusLabel.textContent = (data.status && LABELS[data.status]) || data.status || "Offline"
+/** Auto-formats typed or pasted pairing codes into `XXXX-XXXX` (capped at 8 alphanumeric chars). */
+export function formatCodeInput(raw: string): string {
+  const clean = raw.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 8)
+  return clean.length > 4 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean
+}
 
+/** Returns a concise host or scheme label for display under a tab title. */
+export function hostnameLabel(rawUrl: string | undefined): string {
+  if (!rawUrl) return ""
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.host.replace(/^www\./, "")
+    }
+    if (parsed.protocol === "file:") {
+      const seg = parsed.pathname.split("/").filter(Boolean).pop()
+      return seg ? `file · ${decodeURIComponent(seg)}` : "Local file"
+    }
+    return rawUrl.length > 44 ? `${rawUrl.slice(0, 44)}…` : rawUrl
+  } catch {
+    return rawUrl
+  }
+}
+
+export type UiViewModel = {
+  readonly status: string
+  readonly connected: boolean
+  readonly statusLabel: string
+  readonly summarySub: string
+  readonly showPairCard: boolean
+  readonly showConnectedView: boolean
+  readonly showTabsSection: boolean
+  readonly showTabsHeading: boolean
+  readonly showUnpair: boolean
+  readonly showPairReconnect: boolean
+  readonly currentTab: {
+    readonly title: string
+    readonly host: string
+    readonly authorized: boolean
+    readonly shareable: boolean
+    readonly buttonLabel: string
+    readonly buttonDisabled: boolean
+    readonly showHint: boolean
+  }
+  readonly pairedBanner: {
+    readonly visible: boolean
+    readonly text: string
+  }
+}
+
+export function computeUiViewModel(
+  data: UiStatusResponse,
+  options: { readonly isPopup: boolean; readonly fromAutoPair: boolean },
+): UiViewModel {
+  const status = data.status || "offline"
+  const connected = status === "connected"
+  const statusLabel = LABELS[status] || status
+  const tabs = Array.isArray(data.tabs) ? data.tabs : []
   const parts: string[] = []
   if (data.browserName) parts.push(data.browserName)
   if (data.browserId) parts.push(`id: ${data.browserId}`)
   if (data.address) parts.push(data.address)
-  statusSub.textContent = parts.join(" · ")
 
-  if (data.lastError) {
-    statusError.textContent = data.lastError
-    statusError.hidden = false
-  } else {
-    statusError.hidden = true
+  const active = data.activeTab
+  const authorized = Boolean(active?.authorized)
+  const shareable =
+    typeof active?.shareable === "boolean" ? active.shareable : isShareableTabUrl(active?.url)
+  const canToggle = Boolean(active) && (authorized || shareable)
+  const buttonLabel = authorized ? "Stop sharing tab" : "Let agents use this tab"
+
+  let bannerText = "Pairing Firefox with OpenCode Browse…"
+  if (connected) {
+    bannerText = data.address
+      ? `Firefox is paired with OpenCode Browse (${data.address}). You can close this tab.`
+      : "Firefox is paired with OpenCode Browse. You can close this tab."
+  } else if (status === "refused" || status === "incompatible") {
+    bannerText = "Automatic pairing could not complete. Enter a fresh code below."
   }
 
-  if (!initialized && data.address) {
-    addressInput.value = data.address
-    initialized = true
+  return {
+    status,
+    connected,
+    statusLabel,
+    summarySub: parts.join(" · "),
+    showPairCard: options.isPopup ? !connected : true,
+    showConnectedView: options.isPopup ? connected : false,
+    showTabsSection: options.isPopup ? connected : true,
+    showTabsHeading: options.isPopup ? tabs.length > 0 : true,
+    showUnpair: data.pairing === "token" || connected,
+    showPairReconnect: !connected && data.pairing === "token",
+    currentTab: {
+      title: active?.title || "No active tab",
+      host: hostnameLabel(active?.url),
+      authorized,
+      shareable,
+      buttonLabel,
+      buttonDisabled: !canToggle,
+      showHint: Boolean(active) && !authorized && !shareable,
+    },
+    pairedBanner: {
+      visible: !options.isPopup && options.fromAutoPair,
+      text: bannerText,
+    },
   }
-  unpairBtn.hidden = data.pairing !== "token" && data.status !== "connected"
-  if (lendBtn) lendBtn.hidden = data.status !== "connected"
+}
 
-  const tabs = Array.isArray(data.tabs) ? data.tabs : []
-  tabCount.textContent = String(tabs.length)
-  tabsEmpty.hidden = tabs.length > 0
+function wireCodeFormatting(input: HTMLInputElement | null) {
+  if (!input) return
+  input.addEventListener("input", () => {
+    const formatted = formatCodeInput(input.value)
+    if (input.value !== formatted) {
+      input.value = formatted
+    }
+  })
+}
+
+function renderTabsList(
+  tabsList: HTMLElement,
+  tabs: readonly UiTab[],
+  onRefresh: () => Promise<void>,
+) {
   tabsList.textContent = ""
   for (const tab of tabs) {
     const li = document.createElement("li")
@@ -89,76 +174,236 @@ function render(data: UiStatusResponse | undefined) {
     title.className = "title"
     title.textContent = tab.title || "(untitled)"
     const badge = document.createElement("span")
-    badge.className = `tab-badge ${tab.source === "lent" ? "lent" : "agent"}`
-    badge.textContent = tab.source === "lent" ? "lent" : "agent"
+    badge.className = `pill ${tab.source === "lent" ? "shared" : ""}`.trim()
+    badge.textContent = tab.source === "lent" ? "Shared" : "Agent"
     titleRow.append(title, badge)
-    const url = document.createElement("div")
-    url.className = "url"
-    url.textContent = tab.url || ""
-    info.append(titleRow, url)
+
+    const host = document.createElement("div")
+    host.className = "host"
+    host.textContent = hostnameLabel(tab.url) || tab.url || ""
+    info.append(titleRow, host)
     info.addEventListener("click", () => {
       void ffBrowser().runtime.sendMessage({ bfxUi: "focusTab", tabId: tab.id }).catch(() => {})
     })
+
     const revokeBtn = document.createElement("button")
     revokeBtn.type = "button"
-    revokeBtn.className = "revoke-btn"
-    revokeBtn.textContent = tab.source === "lent" ? "Release" : "Revoke"
+    revokeBtn.className = "btn sm"
+    revokeBtn.textContent = tab.source === "lent" ? "Release" : "Stop"
     revokeBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation()
       revokeBtn.disabled = true
       await ffBrowser().runtime.sendMessage({ bfxUi: "revokeTab", tabId: tab.id }).catch(() => {})
-      await refresh()
+      await onRefresh()
     })
     li.append(info, revokeBtn)
     tabsList.appendChild(li)
   }
 }
 
-async function refresh() {
-  try {
-    const data = (await ffBrowser().runtime.sendMessage({ bfxUi: "getStatus" })) as UiStatusResponse | undefined
-    render(data)
-  } catch {}
-}
+function bootstrapUi() {
+  const isPopup = document.body.classList.contains("popup")
+  const fromAutoPair = new URLSearchParams(globalThis.location?.search || "").get("paired") === "1"
 
-form.addEventListener("submit", async (e) => {
-  e.preventDefault()
-  connectBtn.disabled = true
-  statusError.hidden = true
-  try {
-    const res = (await ffBrowser().runtime.sendMessage({
-      bfxUi: "connect",
-      address: addressInput.value,
-      code: codeInput.value,
-    })) as { ok?: boolean; error?: string } | undefined
-    if (res?.ok) {
-      codeInput.value = ""
-    } else if (res?.error) {
-      statusError.textContent = res.error
-      statusError.hidden = false
+  const dot = document.getElementById("dot")!
+  const statusPill = document.getElementById("status-pill")
+  const statusLabel = document.getElementById("status-label")!
+  const statusSub = document.getElementById("status-sub")
+  const statusError = document.getElementById("status-error")!
+  const versionEl = document.getElementById("version")
+  const settingsBtn = document.getElementById("settings-btn") as HTMLButtonElement | null
+
+  const pairedBanner = document.getElementById("paired-banner")
+  const pairedBannerText = document.getElementById("paired-banner-text")
+
+  const pairCard = document.getElementById("pair-card")
+  const pairTitle = document.getElementById("pair-title")
+  const form = document.getElementById("pair-form") as HTMLFormElement
+  const addressInput = document.getElementById("address") as HTMLInputElement
+  const codeInput = document.getElementById("code") as HTMLInputElement
+  const connectBtn = document.getElementById("connect-btn") as HTMLButtonElement
+  const pairReconnectBtn = document.getElementById("pair-reconnect-btn") as HTMLButtonElement | null
+  const pairUnpairBtn = document.getElementById("pair-unpair-btn") as HTMLButtonElement | null
+
+  const connectedView = document.getElementById("connected-view")
+  const currentTabTitle = document.getElementById("current-tab-title")
+  const currentTabHost = document.getElementById("current-tab-host")
+  const currentTabPill = document.getElementById("current-tab-pill")
+  const currentTabHint = document.getElementById("current-tab-hint")
+  const lendBtn = document.getElementById("lend-btn") as HTMLButtonElement | null
+
+  const tabsHeading = document.getElementById("tabs-heading")
+  const tabsList = document.getElementById("tabs")!
+  const tabsEmpty = document.getElementById("tabs-empty")!
+  const tabCount = document.getElementById("tab-count")
+
+  const connSummary = document.getElementById("conn-summary")
+  const connMeta = document.getElementById("conn-meta")
+  const reconnectBtn = document.getElementById("reconnect-btn") as HTMLButtonElement | null
+  const unpairBtn = document.getElementById("unpair-btn") as HTMLButtonElement | null
+
+  const repairForm = document.getElementById("repair-form") as HTMLFormElement | null
+  const repairAddressInput = document.getElementById("repair-address") as HTMLInputElement | null
+  const repairCodeInput = document.getElementById("repair-code") as HTMLInputElement | null
+  const repairBtn = document.getElementById("repair-btn") as HTMLButtonElement | null
+
+  let addressInitialized = false
+  let autoFocusedCode = false
+
+  wireCodeFormatting(codeInput)
+  wireCodeFormatting(repairCodeInput)
+
+  function render(data: UiStatusResponse | undefined) {
+    if (!data) return
+    const vm = computeUiViewModel(data, { isPopup, fromAutoPair })
+
+    if (versionEl) versionEl.textContent = data.version ? `v${data.version}` : ""
+    dot.className = `dot ${vm.status}`
+    if (statusPill) statusPill.dataset.status = vm.status
+    statusLabel.textContent = vm.statusLabel
+    if (statusSub) statusSub.textContent = vm.summarySub
+
+    if (pairedBanner && pairedBannerText) {
+      pairedBanner.hidden = !vm.pairedBanner.visible
+      pairedBannerText.textContent = vm.pairedBanner.text
     }
-    await refresh()
-  } finally {
-    connectBtn.disabled = false
+
+    if (data.lastError) {
+      statusError.textContent = data.lastError
+      statusError.hidden = false
+    } else {
+      statusError.hidden = true
+    }
+
+    if (!addressInitialized && data.address) {
+      addressInput.value = data.address
+      if (repairAddressInput) repairAddressInput.value = data.address
+      addressInitialized = true
+    }
+
+    if (pairCard) pairCard.hidden = !vm.showPairCard
+    if (connectedView) connectedView.hidden = !vm.showConnectedView
+    if (pairTitle) {
+      pairTitle.textContent = vm.status === "offline" && data.pairing === "token" ? "Relay offline" : "Pair with local relay"
+    }
+    if (pairReconnectBtn) pairReconnectBtn.hidden = !vm.showPairReconnect
+    if (pairUnpairBtn) pairUnpairBtn.hidden = !vm.showUnpair
+    if (!isPopup && unpairBtn) unpairBtn.hidden = !vm.showUnpair
+
+    if (isPopup && vm.showPairCard && !autoFocusedCode) {
+      autoFocusedCode = true
+      codeInput.focus()
+    }
+
+    if (connSummary) connSummary.textContent = data.address || "127.0.0.1:19988"
+    if (connMeta) connMeta.textContent = vm.summarySub
+
+    if (currentTabTitle) currentTabTitle.textContent = vm.currentTab.title
+    if (currentTabHost) currentTabHost.textContent = vm.currentTab.host
+    if (currentTabPill) currentTabPill.hidden = !vm.currentTab.authorized
+    if (currentTabHint) currentTabHint.hidden = !vm.currentTab.showHint
+    if (lendBtn) {
+      lendBtn.textContent = vm.currentTab.buttonLabel
+      lendBtn.disabled = vm.currentTab.buttonDisabled
+      lendBtn.className = vm.currentTab.authorized ? "btn active-share full" : "btn primary full"
+    }
+
+    const tabs = Array.isArray(data.tabs) ? data.tabs : []
+    if (tabCount) tabCount.textContent = String(tabs.length)
+    if (tabsHeading) tabsHeading.hidden = !vm.showTabsHeading
+    tabsEmpty.hidden = tabs.length > 0
+    renderTabsList(tabsList, tabs, refresh)
   }
-})
 
-reconnectBtn.addEventListener("click", async () => {
-  await ffBrowser().runtime.sendMessage({ bfxUi: "reconnect" }).catch(() => {})
-  setTimeout(refresh, 250)
-})
+  async function refresh() {
+    try {
+      const data = (await ffBrowser().runtime.sendMessage({ bfxUi: "getStatus" })) as UiStatusResponse | undefined
+      render(data)
+    } catch {}
+  }
 
-unpairBtn.addEventListener("click", async () => {
-  await ffBrowser().runtime.sendMessage({ bfxUi: "unpair" }).catch(() => {})
-  setTimeout(refresh, 250)
-})
+  async function submitConnect(
+    addrEl: HTMLInputElement,
+    codeEl: HTMLInputElement,
+    btn: HTMLButtonElement,
+  ) {
+    btn.disabled = true
+    statusError.hidden = true
+    try {
+      const res = (await ffBrowser().runtime.sendMessage({
+        bfxUi: "connect",
+        address: addrEl.value,
+        code: codeEl.value,
+      })) as { ok?: boolean; error?: string } | undefined
+      if (res?.ok) {
+        codeEl.value = ""
+      } else if (res?.error) {
+        statusError.textContent = res.error
+        statusError.hidden = false
+      }
+      await refresh()
+    } finally {
+      btn.disabled = false
+    }
+  }
 
-if (lendBtn) {
-  lendBtn.addEventListener("click", async () => {
-    await ffBrowser().runtime.sendMessage({ bfxUi: "lendCurrentTab" }).catch(() => {})
-    setTimeout(refresh, 150)
+  form.addEventListener("submit", (e) => {
+    e.preventDefault()
+    void submitConnect(addressInput, codeInput, connectBtn)
   })
+
+  if (repairForm && repairAddressInput && repairCodeInput && repairBtn) {
+    repairForm.addEventListener("submit", (e) => {
+      e.preventDefault()
+      void submitConnect(repairAddressInput, repairCodeInput, repairBtn)
+    })
+  }
+
+  const doReconnect = async () => {
+    await ffBrowser().runtime.sendMessage({ bfxUi: "reconnect" }).catch(() => {})
+    setTimeout(() => void refresh(), 250)
+  }
+  const doUnpair = async () => {
+    await ffBrowser().runtime.sendMessage({ bfxUi: "unpair" }).catch(() => {})
+    setTimeout(() => void refresh(), 200)
+  }
+
+  reconnectBtn?.addEventListener("click", () => void doReconnect())
+  pairReconnectBtn?.addEventListener("click", () => void doReconnect())
+  unpairBtn?.addEventListener("click", () => void doUnpair())
+  pairUnpairBtn?.addEventListener("click", () => void doUnpair())
+
+  lendBtn?.addEventListener("click", async () => {
+    lendBtn.disabled = true
+    statusError.hidden = true
+    try {
+      const res = (await ffBrowser().runtime.sendMessage({ bfxUi: "toggleCurrentTab" })) as
+        | { ok?: boolean; error?: string }
+        | undefined
+      if (res && !res.ok && res.error) {
+        statusError.textContent = res.error
+        statusError.hidden = false
+      }
+      await refresh()
+    } finally {
+      lendBtn.disabled = false
+    }
+  })
+
+  settingsBtn?.addEventListener("click", () => {
+    const rt = ffBrowser().runtime
+    if (typeof rt.openOptionsPage === "function") {
+      void rt.openOptionsPage().catch(() => {})
+    } else {
+      void ffBrowser().tabs.create({ url: rt.getURL("options.html"), active: true }).catch(() => {})
+    }
+    if (isPopup && typeof window !== "undefined") window.close()
+  })
+
+  void refresh()
+  setInterval(() => void refresh(), 1500)
 }
 
-void refresh()
-setInterval(refresh, 1500)
+if (typeof document !== "undefined" && hasFfBrowser()) {
+  bootstrapUi()
+}

@@ -28,6 +28,7 @@ pub struct Options {
     pub url: Option<String>,
     pub webext: bool,
     pub ext_dir: Option<PathBuf>,
+    pub no_open: bool,
 }
 
 pub fn parse(args: &[String]) -> anyhow::Result<Options> {
@@ -63,6 +64,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--relaunch" => options.relaunch = switch("--relaunch")?,
             "--webext" => options.webext = switch("--webext")?,
             "--ext-dir" => options.ext_dir = Some(PathBuf::from(value("--ext-dir")?)),
+            "--no-open" => options.no_open = switch("--no-open")?,
             other => bail!("Unknown option {other} for firefox. Run `browse --help`."),
         }
     }
@@ -77,6 +79,9 @@ pub fn parse(args: &[String]) -> anyhow::Result<Options> {
     }
     if options.ext_dir.is_some() && !options.webext {
         bail!("--ext-dir can only be used with --webext");
+    }
+    if options.no_open && !options.webext {
+        bail!("--no-open can only be used with --webext");
     }
     if options.webext && (options.app.is_some() || options.url.is_some() || options.dedicated || options.headless || options.relaunch || options.profile.is_some()) {
         bail!("--webext pairs the Firefox WebExtension directly; omit --app, --url, --dedicated, --headless, --relaunch and --profile");
@@ -131,7 +136,7 @@ impl Target {
 
 pub fn connect(options: &Options) -> anyhow::Result<i32> {
     if options.webext {
-        return crate::webext::connect(options.ext_dir.as_deref());
+        return crate::webext::connect(options.ext_dir.as_deref(), options.no_open);
     }
     relay::ensure()?;
     if let Some(url) = &options.url {
@@ -882,5 +887,13 @@ mod tests {
         assert_eq!(resolve_app(&discovery, None, std::slice::from_ref(&record)).unwrap().exe, custom, "a recorded Firefox outside the installed ones");
         assert_eq!(resolve_app(&Discovery::none(), None, &[record]).unwrap().exe, custom);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn webext_no_open_flag() {
+        let parsed = parse(&["--webext".into(), "--no-open".into()]).unwrap();
+        assert!(parsed.webext);
+        assert!(parsed.no_open);
+        assert!(parse(&["--no-open".into()]).is_err());
     }
 }

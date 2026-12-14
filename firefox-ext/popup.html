@@ -6,44 +6,126 @@
   <link rel="stylesheet" href="ui.css">
 </head>
 <body class="popup">
-  <header>
-    <h1>OpenCode Browse</h1>
-    <span id="version" class="version"></span>
-  </header>
+  <div class="stack">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+            <rect x="1.5" y="1.5" width="9" height="9" rx="2" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="6" cy="6" r="1.6" fill="currentColor"/>
+          </svg>
+        </span>
+        <h1 class="brand-title">OpenCode Browse</h1>
+      </div>
+      <div class="topbar-right">
+        <span id="status-pill" class="status-pill" data-status="offline">
+          <span id="dot" class="dot"></span>
+          <span id="status-label">Checking…</span>
+        </span>
+        <button id="settings-btn" class="icon-btn" type="button" title="Settings" aria-label="Open Settings">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="2.2"/>
+            <path d="M13.2 8a5.2 5.2 0 0 0-.08-.9l1.36-1.06-1.3-2.25-1.64.55a5.3 5.3 0 0 0-1.56-.9L9.68 1.8h-2.6l-.3 1.64a5.3 5.3 0 0 0-1.56.9l-1.64-.55-1.3 2.25L3.64 7.1a5.4 5.4 0 0 0 0 1.8L2.28 9.96l1.3 2.25 1.64-.55a5.3 5.3 0 0 0 1.56.9l.3 1.64h2.6l.3-1.64a5.3 5.3 0 0 0 1.56-.9l1.64.55 1.3-2.25-1.36-1.06c.05-.3.08-.6.08-.9Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
 
-  <section class="status-card">
-    <div class="status-row">
-      <span id="dot" class="dot"></span>
-      <span id="status-label">Checking relay…</span>
-    </div>
-    <div id="status-sub" class="sub"></div>
-    <div id="status-error" class="error" hidden></div>
-  </section>
+    <div id="status-error" class="banner error" hidden></div>
 
-  <form id="pair-form">
-    <label>
-      Relay address
-      <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
-    </label>
-    <label>
-      Pairing code (from <code>browse pair</code>)
-      <input id="code" class="code" type="text" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
-    </label>
-    <div class="actions">
-      <button id="connect-btn" class="primary" type="submit">Pair / Connect</button>
-      <button id="reconnect-btn" type="button">Reconnect</button>
-      <button id="unpair-btn" type="button" hidden>Unpair</button>
-    </div>
-  </form>
+    <!-- Unpaired / Offline / Refused setup card -->
+    <section id="pair-card" class="card" hidden>
+      <form id="pair-form" class="pair-form">
+        <div class="pair-intro">
+          <div id="pair-title" class="pair-intro-title">Pair with local relay</div>
+          <div class="pair-intro-sub">Run <code>browse firefox --webext</code> to pair automatically or paste the code below.</div>
+        </div>
+        <div class="field">
+          <div class="field-head">
+            <label for="code">Pairing code</label>
+            <span class="field-hint">from <code>browse firefox --webext</code></span>
+          </div>
+          <input id="code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <div class="field-head">
+            <label for="address">Relay address</label>
+            <span class="field-hint">loopback</span>
+          </div>
+          <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="actions">
+          <button id="connect-btn" class="btn primary" type="submit">Connect</button>
+          <button id="pair-reconnect-btn" class="btn" type="button" hidden>Reconnect</button>
+          <button id="pair-unpair-btn" class="btn danger" type="button" hidden>Unpair</button>
+        </div>
+      </form>
+    </section>
 
-  <section class="section">
-    <h2>Authorized Agent Tabs (<span id="tab-count">0</span>)</h2>
-    <div class="actions">
-      <button id="lend-btn" type="button" hidden>Lend current tab</button>
+    <!-- Connected daily-driver view -->
+    <div id="connected-view" class="stack" hidden>
+      <section id="current-tab-card" class="card hero-tab">
+        <div class="hero-tab-head">
+          <div class="hero-tab-meta">
+            <div id="current-tab-title" class="hero-tab-title">Current tab</div>
+            <div id="current-tab-host" class="hero-tab-host"></div>
+          </div>
+          <span id="current-tab-pill" class="pill shared" hidden><span class="dot connected"></span>Shared</span>
+        </div>
+        <button id="lend-btn" class="btn primary full" type="button">Let agents use this tab</button>
+        <p id="current-tab-hint" class="hero-hint" hidden>Browser internal pages cannot be shared with agents.</p>
+      </section>
+
+      <section id="tabs-section" class="tabs-wrap">
+        <div id="tabs-heading" class="section-heading" hidden>
+          <h2>Agent tabs</h2>
+          <span id="tab-count" class="section-count">0</span>
+        </div>
+        <ul id="tabs" class="tabs"></ul>
+        <div id="tabs-empty" class="tabs-empty">No active agent tabs</div>
+      </section>
+
+      <details id="connection-disclosure" class="disclosure">
+        <summary>
+          <span class="disclosure-label">
+            <span>Connection</span>
+            <span>·</span>
+            <span id="conn-summary">127.0.0.1:19988</span>
+          </span>
+          <svg class="disclosure-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 2.5 8 6 4.5 9.5"/>
+          </svg>
+        </summary>
+        <div class="disclosure-body">
+          <div id="conn-meta" class="disclosure-meta"></div>
+          <div class="actions">
+            <button id="reconnect-btn" class="btn sm" type="button">Reconnect</button>
+            <button id="unpair-btn" class="btn sm danger" type="button">Unpair</button>
+          </div>
+          <div class="divider"></div>
+          <form id="repair-form" class="pair-form">
+            <div class="field">
+              <div class="field-head">
+                <label for="repair-address">Relay address</label>
+                <span class="field-hint">optional re-pair</span>
+              </div>
+              <input id="repair-address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <label for="repair-code">New pairing code</label>
+                <span class="field-hint"><code>XXXX-XXXX</code></span>
+              </div>
+              <input id="repair-code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="actions">
+              <button id="repair-btn" class="btn sm primary" type="submit">Update connection</button>
+            </div>
+          </form>
+        </div>
+      </details>
     </div>
-    <ul id="tabs" class="tabs"></ul>
-    <div id="tabs-empty" class="sub">No tabs currently authorized for browse.</div>
-  </section>
+  </div>
 
   <script src="ui-bundle.js"></script>
 </body>

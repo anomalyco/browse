@@ -290,6 +290,51 @@ async fn persist_loop(relay: Arc<Relay>) {
     }
 }
 
+const PAIR_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>OpenCode Browse — Pairing</title>
+  <style>
+    :root { color-scheme: light dark; --bg: #fafafa; --surface: #ffffff; --hair: rgba(0,0,0,0.09); --text: #141416; --muted: #6e6e77; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #121214; --surface: #1a1a1d; --hair: rgba(255,255,255,0.10); --text: #f4f4f5; --muted: #a1a1aa; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--text); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; letter-spacing: -0.04px; }
+    main { width: 100%; max-width: 400px; padding: 20px; border-radius: 8px; background: var(--surface); border: 1px solid var(--hair); }
+    h1 { margin: 0 0 8px; font-size: 15px; font-weight: 600; line-height: 1.35; }
+    p { margin: 0; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Pairing Firefox with OpenCode Browse…</h1>
+    <p>If Firefox didn't pair automatically, make sure the OpenCode Browse extension is loaded, then click its toolbar icon.</p>
+  </main>
+</body>
+</html>
+"#;
+
+pub(crate) fn pair_page_response(peer: &SocketAddr, method: &hyper::Method) -> Response<Full<Bytes>> {
+    if !crate::origins::is_local_peer(peer) {
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": "Pairing page is only available on loopback" }));
+    }
+    if method != hyper::Method::GET {
+        return json_response(StatusCode::METHOD_NOT_ALLOWED, &json!({ "error": "Method not allowed" }));
+    }
+    let mut response = Response::new(Full::new(Bytes::from_static(PAIR_PAGE_HTML.as_bytes())));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert("content-type", HeaderValue::from_static("text/html; charset=utf-8"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),
+    );
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    response
+}
+
 fn json_response(status: StatusCode, value: &Value) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
     *response.status_mut() = status;
@@ -392,6 +437,9 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     let local = crate::origins::is_local_peer(&peer);
     let path = request.uri().path().trim_end_matches('/').to_string();
     let path = if path.is_empty() { "/".to_string() } else { path };
+    if path == "/pair" && !local {
+        return untouched(pair_page_response(&peer, request.method()));
+    }
     if !local && path != "/extension" {
         return untouched(json_response(StatusCode::NOT_FOUND, &json!({})));
     }
@@ -420,6 +468,9 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             }
         }
         return untouched(json_response(StatusCode::FORBIDDEN, &body));
+    }
+    if path == "/pair" {
+        return untouched(pair_page_response(&peer, request.method()));
     }
     if path == "/" || path == "/version" {
         let mut body = json!({

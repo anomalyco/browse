@@ -2,7 +2,7 @@
 
 Drives your real Firefox browser over `browse`'s authenticated local relay **without** `--remote-debugging-port` (`navigator.webdriver === false`).
 
-## Dogfooding via `about:debugging`
+## Quick Start (1-Step Auto-Pairing)
 
 1. Build the staged Firefox extension, install zip, and reproducible source archive:
    ```bash
@@ -10,26 +10,25 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
    ```
    This builds readable, unminified TypeScript bundles into `dist-firefox/` (for temporary loading) and writes deterministic `release/browse-firefox-<version>.zip` and `release/browse-firefox-source-<version>.zip`.
 
-2. Start pairing from the CLI (either command works):
-   ```bash
-   browse pair
-   # or
-   browse firefox --webext
-   ```
-   Copy the 8-character pairing code (`XXXX-XXXX`).
-
-3. Load the add-on in Firefox:
+2. Load the add-on in Firefox (while dogfooding before AMO signing):
    - Open `about:debugging#/runtime/this-firefox`
    - Click **Load Temporary Add-on…**
    - Select `dist-firefox/manifest.json`
 
-4. Click the **OpenCode Browse** toolbar icon, confirm the relay address (`127.0.0.1:19988`), paste the pairing code, and click **Pair / Connect**.
+3. Run:
+   ```bash
+   browse firefox --webext
+   ```
+   The CLI mints a one-time pairing code and opens `http://127.0.0.1:<port>/pair#code=XXXX-XXXX` in Firefox.
+   The extension intercepts the loopback pairing URL (the code lives strictly in `#code=` and is never sent over HTTP), exchanges it over ephemeral ECDH for a local token, and redirects immediately to the extension's Settings confirmation page.
 
-5. Verify the connection:
+   **Manual fallback:** pass `--no-open` (or set `OPENCODE_BROWSER_NO_OPEN=1`) to print the code and URL without launching Firefox, then click the **OpenCode Browse** toolbar icon and paste the `XXXX-XXXX` code.
+
+4. Verify the connection:
    ```bash
    browse status
    ```
-   Firefox appears as a connected `firefox-webext` driver. Temporary add-ons unload when Firefox restarts; reload `dist-firefox/manifest.json` after restarting (or rebuild with `bun run build:firefox` after editing `firefox-ext/src/*`, `src/shared/*`, or `rust/crates/browse-page/js/*`).
+   Firefox appears as a connected `firefox-webext` driver. Use the toolbar popup to share or stop sharing your active tab with agents at any time. Temporary add-ons unload when Firefox restarts; reload `dist-firefox/manifest.json` after restarting (or rebuild with `bun run build:firefox` after editing `firefox-ext/src/*`, `src/shared/*`, or `rust/crates/browse-page/js/*`).
 
 ## WebExtension vs WebDriver BiDi (`browse firefox`)
 

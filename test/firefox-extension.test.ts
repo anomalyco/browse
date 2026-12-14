@@ -20,6 +20,8 @@ import {
   pairingCodeMaterial,
   pairingProof,
 } from "../src/shared/pairing"
+import { computeBadge } from "../firefox-ext/src/relay-client"
+import { computeUiViewModel, formatCodeInput, hostnameLabel } from "../firefox-ext/src/ui"
 import {
   extensionRoute,
   firefoxExtensionRoute,
@@ -396,5 +398,113 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     }
     expect(infoB.result).toMatchObject({ isIframe: true, frameId: 22 })
     expect(storageAccessed).toBe(false)
+  })
+})
+
+describe("Firefox WebExtension UI state transitions, stone theme, and toolbar badge", () => {
+  test("popup hides pairing form in disclosure when connected, hides empty tabs when unpaired, and toggles current tab", () => {
+    // 1. Unpaired popup: shows pairing card directly, hides empty agent tabs / connected view
+    const unpaired = computeUiViewModel(
+      { status: "unpaired", pairing: "none", address: "127.0.0.1:19988", tabs: [] },
+      { isPopup: true, fromAutoPair: false },
+    )
+    expect(unpaired.showPairCard).toBe(true)
+    expect(unpaired.showConnectedView).toBe(false)
+    expect(unpaired.showTabsSection).toBe(false)
+    expect(unpaired.showUnpair).toBe(false)
+    expect(unpaired.statusLabel).toBe("Not paired")
+
+    // 2. Connected popup with 0 tabs and unshared active web tab: hides pair card, shows hero lend button, quiet empty state
+    const connectedIdle = computeUiViewModel(
+      {
+        status: "connected",
+        pairing: "token",
+        address: "127.0.0.1:19988",
+        browserName: "Firefox",
+        tabs: [],
+        activeTab: { id: 42, title: "Example Docs", url: "https://www.example.com/docs", authorized: false, shareable: true },
+      },
+      { isPopup: true, fromAutoPair: false },
+    )
+    expect(connectedIdle.showPairCard).toBe(false)
+    expect(connectedIdle.showConnectedView).toBe(true)
+    expect(connectedIdle.showTabsHeading).toBe(false)
+    expect(connectedIdle.currentTab).toMatchObject({
+      title: "Example Docs",
+      host: "example.com",
+      authorized: false,
+      buttonLabel: "Let agents use this tab",
+      buttonDisabled: false,
+      showHint: false,
+    })
+
+    // 3. Connected popup after lending active tab: toggles to "Stop sharing tab" and shows tabs heading
+    const connectedShared = computeUiViewModel(
+      {
+        status: "connected",
+        pairing: "token",
+        address: "127.0.0.1:19988",
+        tabs: [{ id: 42, title: "Example Docs", url: "https://www.example.com/docs", source: "lent" }],
+        activeTab: { id: 42, title: "Example Docs", url: "https://www.example.com/docs", authorized: true, source: "lent", shareable: true },
+      },
+      { isPopup: true, fromAutoPair: false },
+    )
+    expect(connectedShared.showTabsHeading).toBe(true)
+    expect(connectedShared.currentTab.authorized).toBe(true)
+    expect(connectedShared.currentTab.buttonLabel).toBe("Stop sharing tab")
+    expect(connectedShared.currentTab.buttonDisabled).toBe(false)
+
+    // 4. Restricted about:/moz-extension: page disables lend button with muted hint
+    const restricted = computeUiViewModel(
+      {
+        status: "connected",
+        pairing: "token",
+        address: "127.0.0.1:19988",
+        tabs: [],
+        activeTab: { id: 9, title: "Debugging", url: "about:debugging#/runtime/this-firefox", authorized: false, shareable: false },
+      },
+      { isPopup: true, fromAutoPair: false },
+    )
+    expect(restricted.currentTab.buttonDisabled).toBe(true)
+    expect(restricted.currentTab.showHint).toBe(true)
+
+    // 5. Options page with ?paired=1 shows live auto-pair confirmation banner
+    const optsPairing = computeUiViewModel(
+      { status: "connecting", address: "127.0.0.1:19988", tabs: [] },
+      { isPopup: false, fromAutoPair: true },
+    )
+    expect(optsPairing.pairedBanner).toEqual({ visible: true, text: "Pairing Firefox with OpenCode Browse…" })
+    const optsPaired = computeUiViewModel(
+      { status: "connected", address: "127.0.0.1:19988", tabs: [] },
+      { isPopup: false, fromAutoPair: true },
+    )
+    expect(optsPaired.pairedBanner.visible).toBe(true)
+    expect(optsPaired.pairedBanner.text).toContain("paired with OpenCode Browse")
+  })
+
+  test("code auto-formatter, hostname helper, badge states, and HTML/CSS design invariants hold", () => {
+    expect(formatCodeInput("abcd1234")).toBe("ABCD-1234")
+    expect(formatCodeInput("ab cd-ef gh 99")).toBe("ABCD-EFGH")
+    expect(formatCodeInput("abc")).toBe("ABC")
+    expect(hostnameLabel("https://www.github.com/anomalyco/browse")).toBe("github.com")
+    expect(hostnameLabel("about:debugging")).toBe("about:debugging")
+
+    expect(computeBadge("connected", true, 1)).toMatchObject({ text: "ON", color: "#16a34a" })
+    expect(computeBadge("connected", false, 2)).toMatchObject({ text: "2", color: "#3b3b3b" })
+    expect(computeBadge("connected", false, 0)).toMatchObject({ text: "" })
+    expect(computeBadge("unpaired", false, 0)).toMatchObject({ text: "!" })
+    expect(computeBadge("offline", false, 0)).toMatchObject({ text: "" })
+
+    const css = fs.readFileSync(path.join(root, "firefox-ext", "ui.css"), "utf8")
+    const popupHtml = fs.readFileSync(path.join(root, "firefox-ext", "popup.html"), "utf8")
+    const optionsHtml = fs.readFileSync(path.join(root, "firefox-ext", "options.html"), "utf8")
+
+    // Stone palette (no generic Bootstrap blue) and single-row field headers (never display:grid on <label>)
+    expect(css).not.toContain("#2563eb")
+    expect(css).not.toMatch(/label\s*\{\s*display:\s*grid/)
+    expect(css).toContain("--primary-bg: #18181b")
+    expect(popupHtml).toContain('<details id="connection-disclosure" class="disclosure">')
+    expect(popupHtml).toContain('<div class="field-head">')
+    expect(optionsHtml).toContain('<div class="field-head">')
   })
 })

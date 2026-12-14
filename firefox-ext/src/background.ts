@@ -10,6 +10,7 @@ import {
   type BrowserFrameInfo,
   type BrowserNavDetails,
 } from "./browser"
+import { createAutoPairInterceptor, isShareableTabUrl } from "./autopair"
 import { createNetworkManager, type NetworkManager, type TabGrant } from "./network"
 import { createFirefoxRelayClient } from "./relay-client"
 
@@ -623,16 +624,47 @@ async function listAuthorizedTabs(net: NetworkManager) {
   return tabs
 }
 
+async function getActiveTabSummary(net: NetworkManager) {
+  try {
+    const activeTabs = await ffBrowser().tabs.query({ active: true, currentWindow: true })
+    const tab = activeTabs[0]
+    if (!tab || typeof tab.id !== "number") return null
+    const grant = net.getTabGrant(tab.id)
+    const url = tab.url || ""
+    return {
+      id: tab.id,
+      title: tab.title || "(untitled)",
+      url,
+      authorized: Boolean(grant),
+      source: grant?.source ?? null,
+      shareable: isShareableTabUrl(url),
+    }
+  } catch {
+    return null
+  }
+}
+
 // Bootstrap only when running in a real WebExtension background environment (not during direct unit imports).
 if (hasFfBrowser() && ffBrowser().tabs) {
   let relayRef: ReturnType<typeof createFirefoxRelayClient> | undefined
   const net = createNetworkManager(() => relayRef?.updateBadge())
   const relay = createFirefoxRelayClient({
     getAuthorizedTabCount: () => net.authorizedTabs.size,
+    isActiveTabAuthorized: async () => {
+      const activeTabs = await ffBrowser().tabs.query({ active: true, currentWindow: true })
+      const tab = activeTabs[0]
+      return typeof tab?.id === "number" && net.isAuthorized(tab.id)
+    },
     onConnectionReset: () => net.clearAll(),
   })
   relayRef = relay
   const controller = createBackgroundController(net, () => relay.updateBadge())
+  const autoPair = createAutoPairInterceptor({
+    getStatus: () => relay.getStatus(),
+    connectTo: (address, code) => relay.connectTo(address, code),
+    redirectTab: (tabId, url) => ffBrowser().tabs.update(tabId, { url }),
+    getOptionsUrl: () => ffBrowser().runtime.getURL("options.html?paired=1"),
+  })
 
   const extOrigin = typeof ffBrowser().runtime.getURL === "function" ? ffBrowser().runtime.getURL("") : ""
 
@@ -652,10 +684,11 @@ if (hasFfBrowser() && ffBrowser().tabs) {
     const payload = msg as Record<string, unknown>
     switch (payload.bfxUi) {
       case "getStatus":
-        return listAuthorizedTabs(net).then((tabs) => ({
+        return Promise.all([listAuthorizedTabs(net), getActiveTabSummary(net)]).then(([tabs, activeTab]) => ({
           ...relay.getStatus(),
           version: ffBrowser().runtime.getManifest().version,
           tabs,
+          activeTab,
         }))
       case "connect":
         return relay.connectTo(payload.address, payload.code)
@@ -671,8 +704,11 @@ if (hasFfBrowser() && ffBrowser().tabs) {
           .then((activeTabs) => {
             if (!relay.isConnected()) return { ok: false, error: "Relay disconnected" }
             const tab = activeTabs[0]
-            if (!tab || typeof tab.id !== "number") return { ok: false, error: "No active tab to lend" }
-            if (net.isAuthorized(tab.id)) return { ok: true, tabId: tab.id }
+            if (!tab || typeof tab.id !== "number") return { ok: false, error: "No active tab to share" }
+            if (net.isAuthorized(tab.id)) return { ok: true, tabId: tab.id, authorized: true }
+            if (!isShareableTabUrl(tab.url)) {
+              return { ok: false, error: "Browser internal pages cannot be shared with agents" }
+            }
             net.grantTab(tab.id, "lent")
             relay.emit("tab.created", {
               tabId: tab.id,
@@ -681,7 +717,33 @@ if (hasFfBrowser() && ffBrowser().tabs) {
               url: tab.url || "about:blank",
               lent: true,
             })
-            return { ok: true, tabId: tab.id }
+            return { ok: true, tabId: tab.id, authorized: true }
+          })
+          .catch((err) => ({ ok: false, error: errorMessage(err) }))
+      case "toggleCurrentTab":
+        if (!relay.isConnected()) return Promise.resolve({ ok: false, error: "Relay is not connected" })
+        return ffBrowser().tabs
+          .query({ active: true, currentWindow: true })
+          .then((activeTabs) => {
+            if (!relay.isConnected()) return { ok: false, error: "Relay disconnected" }
+            const tab = activeTabs[0]
+            if (!tab || typeof tab.id !== "number") return { ok: false, error: "No active tab" }
+            if (net.isAuthorized(tab.id)) {
+              net.revokeTab(tab.id, true)
+              return { ok: true, tabId: tab.id, authorized: false }
+            }
+            if (!isShareableTabUrl(tab.url)) {
+              return { ok: false, error: "Browser internal pages cannot be shared with agents" }
+            }
+            net.grantTab(tab.id, "lent")
+            relay.emit("tab.created", {
+              tabId: tab.id,
+              openerTabId: null,
+              windowId: tab.windowId ?? null,
+              url: tab.url || "about:blank",
+              lent: true,
+            })
+            return { ok: true, tabId: tab.id, authorized: true }
           })
           .catch((err) => ({ ok: false, error: errorMessage(err) }))
       case "revokeTab":
@@ -702,6 +764,9 @@ if (hasFfBrowser() && ffBrowser().tabs) {
     }
   })
 
+  ffBrowser().tabs.onActivated?.addListener(() => relay.updateBadge())
+  ffBrowser().windows.onFocusChanged?.addListener(() => relay.updateBadge())
+  autoPair.attach()
   net.attachListeners(relay.emit)
   relay.start(controller.handleRpc)
 }

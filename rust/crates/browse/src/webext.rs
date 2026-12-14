@@ -1,17 +1,77 @@
 //! `browse firefox --webext`: pairs a Firefox WebExtension (loaded via `about:debugging` or installed XPI)
-//! with the local relay using the same single-use pairing code flow as `browse pair`.
+//! with the local relay using the same single-use pairing code flow as `browse pair`, and opens a loopback
+//! `/pair#code=XXXX-XXXX` URL in Firefox so the extension pairs with zero copy-paste.
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use browse_relay::firefox::{App, AppKind, Discovery};
 use browse_relay::pairing;
 
 use crate::{relay, relay_api, session};
 
 const WAIT_SECONDS: u64 = 180;
 
-pub fn connect(ext_dir: Option<&Path>) -> anyhow::Result<i32> {
+/// Builds the loopback auto-pair URL. The code lives exclusively in the `#code=` fragment so it is never sent over HTTP.
+pub fn pairing_url(port: u16, code: &str) -> String {
+    format!("http://127.0.0.1:{port}/pair#code={}", pairing::format_pairing_code(code))
+}
+
+fn should_auto_open_with(no_open: bool, ext_dir_present: bool, env_no_open: Option<&str>, is_test: bool) -> bool {
+    if no_open || ext_dir_present || is_test {
+        return false;
+    }
+    !matches!(env_no_open.map(str::trim), Some("1" | "true" | "yes" | "on"))
+}
+
+fn should_auto_open(no_open: bool, ext_dir: Option<&Path>) -> bool {
+    let env_val = std::env::var("OPENCODE_BROWSER_NO_OPEN").ok();
+    should_auto_open_with(no_open, ext_dir.is_some(), env_val.as_deref(), cfg!(test))
+}
+
+/// Picks the best installed Firefox-family browser to open the auto-pair tab (preferring standard Firefox).
+fn pick_firefox_app(apps: &[App]) -> Option<&App> {
+    apps.iter().find(|a| a.kind == AppKind::Firefox).or_else(|| apps.first())
+}
+
+/// Best-effort launch of `url` in Firefox. Never fails the CLI command if Firefox isn't installed or can't be opened.
+fn open_in_firefox(url: &str) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let apps = Discovery::system().apps();
+    let app = pick_firefox_app(&apps);
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if let Some(bundle) = app.and_then(|a| a.bundle.as_ref()) {
+            cmd.arg("-a").arg(bundle);
+        } else {
+            cmd.arg("-a").arg("Firefox");
+        }
+        cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.status().is_ok_and(|s| s.success())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(app) = app else {
+            return false;
+        };
+        Command::new(&app.exe)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+pub fn connect(ext_dir: Option<&Path>, no_open: bool) -> anyhow::Result<i32> {
     relay::ensure()?;
     let paths = relay_api::paths();
     let receipt = format!("{:016x}", session::random_u64());
@@ -23,12 +83,21 @@ pub fn connect(ext_dir: Option<&Path>) -> anyhow::Result<i32> {
             .with_context(|| format!("writing relay-pairing.json into {}", dir.display()))?;
     }
 
-    println!("Pairing code: {}", pairing::format_pairing_code(&code));
-    println!("1. Open Firefox → about:debugging#/runtime/this-firefox → Load Temporary Add-on → dist-firefox/manifest.json");
+    let formatted = pairing::format_pairing_code(&code);
+    let pair_url = pairing_url(port, &code);
+    println!("Pairing code: {formatted}");
+    println!("Pairing URL:  {pair_url}");
+
+    let opened = should_auto_open(no_open, ext_dir) && open_in_firefox(&pair_url);
     if ext_dir.is_some() {
-        println!("   (Wrote relay-pairing.json into the extension folder; reload the add-on or click Reconnect.)");
+        println!("Wrote relay-pairing.json into the extension folder; reload the add-on or click Reconnect.");
+    } else if opened {
+        println!("Opened the pairing link in Firefox. If the OpenCode Browse extension isn't loaded yet:");
+        println!("  about:debugging#/runtime/this-firefox → Load Temporary Add-on → dist-firefox/manifest.json");
+        println!("Or click the OpenCode Browse toolbar icon and enter the code above.");
     } else {
-        println!("2. Click the OpenCode Browse toolbar icon, enter the code above (relay: 127.0.0.1:{port}), and click Pair.");
+        println!("Open the URL above in Firefox (with OpenCode Browse loaded) to pair automatically,");
+        println!("or click the OpenCode Browse toolbar icon and enter the code above (relay: 127.0.0.1:{port}).");
     }
     println!("Waiting up to {WAIT_SECONDS}s for Firefox WebExtension to connect…");
 
@@ -46,4 +115,39 @@ pub fn connect(ext_dir: Option<&Path>) -> anyhow::Result<i32> {
     }
     println!("! Pairing not confirmed within {WAIT_SECONDS}s. Run `browse firefox --webext` or `browse pair` for a new code.");
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn pairing_url_puts_formatted_code_in_fragment_only() {
+        let url = pairing_url(19988, "ABCD1234");
+        assert_eq!(url, "http://127.0.0.1:19988/pair#code=ABCD-1234");
+        assert!(!url.contains('?'), "code must never be placed in the HTTP query string");
+    }
+
+    #[test]
+    fn auto_open_respects_no_open_ext_dir_env_and_test_mode() {
+        assert!(should_auto_open_with(false, false, None, false));
+        assert!(!should_auto_open_with(true, false, None, false));
+        assert!(!should_auto_open_with(false, true, None, false));
+        assert!(!should_auto_open_with(false, false, Some("1"), false));
+        assert!(!should_auto_open_with(false, false, Some("true"), false));
+        assert!(!should_auto_open_with(false, false, None, true));
+        // Always false inside `cargo test` so unit tests never launch a GUI browser window.
+        assert!(!should_auto_open(false, None));
+        assert!(!open_in_firefox("http://127.0.0.1:19988/pair#code=ABCD-1234"));
+    }
+
+    #[test]
+    fn pick_firefox_app_prefers_standard_firefox() {
+        let dev = App { kind: AppKind::Dev, name: "Dev".into(), exe: PathBuf::from("/dev"), bundle: None };
+        let ff = App { kind: AppKind::Firefox, name: "Firefox".into(), exe: PathBuf::from("/ff"), bundle: None };
+        assert_eq!(pick_firefox_app(&[dev.clone(), ff.clone()]).map(|a| a.kind), Some(AppKind::Firefox));
+        assert_eq!(pick_firefox_app(&[dev]).map(|a| a.kind), Some(AppKind::Dev));
+        assert_eq!(pick_firefox_app(&[]), None);
+    }
 }

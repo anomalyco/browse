@@ -372,3 +372,50 @@ async fn lent_tab_adopts_as_user_owned_and_releases_without_closing_and_stale_di
         "stale disconnect must NEVER close the replacement WebSocket"
     );
 }
+
+#[tokio::test]
+async fn pair_landing_page_serves_strict_csp_html_on_loopback_and_refuses_remote_peers() {
+    let h = harness().await;
+    let port = h.handle.port();
+
+    // 1. Loopback GET /pair returns 200 HTML with strict CSP, no-store, no-referrer, and no scripts.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!("GET /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let lower = text.to_ascii_lowercase();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected status: {text}");
+    assert!(lower.contains("content-type: text/html; charset=utf-8\r\n"), "{text}");
+    assert!(
+        lower.contains("content-security-policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\n"),
+        "missing strict CSP: {text}"
+    );
+    assert!(lower.contains("cache-control: no-store\r\n"), "{text}");
+    assert!(lower.contains("referrer-policy: no-referrer\r\n"), "{text}");
+    assert!(text.contains("Pairing Firefox with OpenCode Browse"), "{text}");
+    assert!(!lower.contains("<script"), "pair landing page must contain zero JavaScript: {text}");
+
+    // 2. Cross-site Sec-Fetch-Site is refused with 403.
+    let mut cross = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let cross_req = format!("GET /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n");
+    cross.write_all(cross_req.as_bytes()).await.unwrap();
+    let mut cross_raw = Vec::new();
+    cross.read_to_end(&mut cross_raw).await.unwrap();
+    assert!(String::from_utf8_lossy(&cross_raw).starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+    // 3. Non-GET method on /pair is refused with 405.
+    let mut post = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let post_req = format!("POST /pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    post.write_all(post_req.as_bytes()).await.unwrap();
+    let mut post_raw = Vec::new();
+    post.read_to_end(&mut post_raw).await.unwrap();
+    assert!(String::from_utf8_lossy(&post_raw).starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    // 4. Non-loopback peers are refused with 403 Forbidden (both IPv4 and IPv6).
+    let remote_v4: std::net::SocketAddr = "203.0.113.10:54321".parse().unwrap();
+    let remote_v6: std::net::SocketAddr = "[2001:db8::1]:54321".parse().unwrap();
+    assert_eq!(crate::serve::pair_page_response(&remote_v4, &hyper::Method::GET).status(), hyper::StatusCode::FORBIDDEN);
+    assert_eq!(crate::serve::pair_page_response(&remote_v6, &hyper::Method::GET).status(), hyper::StatusCode::FORBIDDEN);
+}
