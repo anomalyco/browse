@@ -228,6 +228,8 @@ impl crate::CdpTabDriver {
     }
 
     pub(crate) async fn dispatch_pointer(&self, event: PointerEvent) -> DriverResult<()> {
+        let mut commit_down: Option<(i64, u64)> = None;
+        let mut commit_up: Option<i64> = None;
         let params = match event {
             PointerEvent::Move { x, y, modifiers } => {
                 let buttons = self.shared.state.lock().unwrap().buttons;
@@ -243,11 +245,12 @@ impl crate::CdpTabDriver {
                 })
             }
             PointerEvent::Down { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons |= button_bit(button);
-                    st.buttons
+                let bit = button_bit(button);
+                let (buttons, button_gen) = {
+                    let st = self.shared.state.lock().unwrap();
+                    (st.buttons | bit, st.button_generation)
                 };
+                commit_down = Some((bit, button_gen));
                 json!({
                     "type": "mousePressed",
                     "x": x,
@@ -261,11 +264,9 @@ impl crate::CdpTabDriver {
                 })
             }
             PointerEvent::Up { x, y, button, click_count, modifiers } => {
-                let buttons = {
-                    let mut st = self.shared.state.lock().unwrap();
-                    st.buttons &= !button_bit(button);
-                    st.buttons
-                };
+                let bit = button_bit(button);
+                let buttons = self.shared.state.lock().unwrap().buttons & !bit;
+                commit_up = Some(bit);
                 json!({
                     "type": "mouseReleased",
                     "x": x,
@@ -287,7 +288,19 @@ impl crate::CdpTabDriver {
                 "modifiers": modifiers.bits() as i64,
             }),
         };
-        self.send_mouse(params).await
+        self.send_mouse(params).await?;
+        if let Some((bit, button_gen)) = commit_down {
+            let mut st = self.shared.state.lock().unwrap();
+            if !st.dialog_open && st.button_generation == button_gen {
+                st.buttons |= bit;
+            }
+        }
+        if let Some(bit) = commit_up {
+            let mut st = self.shared.state.lock().unwrap();
+            st.buttons &= !bit;
+            st.button_generation = st.button_generation.wrapping_add(1);
+        }
+        Ok(())
     }
 
     pub(crate) async fn dispatch_drag(
@@ -303,73 +316,97 @@ impl crate::CdpTabDriver {
             .cdp
             .send("Input.setInterceptDrags", json!({ "enabled": true }), None)
             .await;
-        self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await?;
-        self.pointer(PointerEvent::Down {
-            x: from.0,
-            y: from.1,
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers,
-        })
-        .await?;
+        if let Err(err) = self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await {
+            let _ = self.shared.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
+            return Err(err);
+        }
+        if let Err(err) = self
+            .pointer(PointerEvent::Down {
+                x: from.0,
+                y: from.1,
+                button: MouseButton::Left,
+                click_count: 1,
+                modifiers,
+            })
+            .await
+        {
+            let _ = self.shared.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
+            return Err(err);
+        }
+        let mut last = from;
         let nudge = (
             from.0 + (to.0 - from.0).signum() * 5.0,
             from.1 + (to.1 - from.1).signum() * 5.0,
         );
-        self.pointer(PointerEvent::Move { x: nudge.0, y: nudge.1, modifiers }).await?;
-
-        let mut rx = self.shared.drag_watch.subscribe();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(150),
-            rx.wait_for(|_| self.shared.state.lock().unwrap().drag_data.is_some()),
-        )
-        .await;
+        let nudge_res = self.pointer(PointerEvent::Move { x: nudge.0, y: nudge.1, modifiers }).await;
+        if nudge_res.is_ok() {
+            last = nudge;
+            let mut rx = self.shared.drag_watch.subscribe();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(150),
+                rx.wait_for(|_| self.shared.state.lock().unwrap().drag_data.is_some()),
+            )
+            .await;
+        }
         let _ = self
             .shared
             .cdp
             .send("Input.setInterceptDrags", json!({ "enabled": false }), None)
             .await;
 
-        let data = self.shared.state.lock().unwrap().drag_data.take();
-        for step in steps {
-            if step.delay_ms > 0.0 {
-                tokio::time::sleep(Duration::from_micros((step.delay_ms * 1000.0) as u64)).await;
+        let outcome: DriverResult<DragOutcome> = async {
+            nudge_res?;
+            let data = self.shared.state.lock().unwrap().drag_data.take();
+            for step in steps {
+                if step.delay_ms > 0.0 {
+                    tokio::time::sleep(Duration::from_micros((step.delay_ms * 1000.0) as u64)).await;
+                }
+                self.pointer(PointerEvent::Move { x: step.x, y: step.y, modifiers }).await?;
+                last = (step.x, step.y);
             }
-            self.pointer(PointerEvent::Move { x: step.x, y: step.y, modifiers }).await?;
-        }
-        self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
+            self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
+            last = to;
 
-        let outcome = if let Some(data) = data {
-            for kind in ["dragEnter", "dragOver", "drop"] {
-                self.shared
-                    .cdp
-                    .send(
-                        "Input.dispatchDragEvent",
-                        json!({
-                            "type": kind,
-                            "x": to.0,
-                            "y": to.1,
-                            "data": data,
-                            "modifiers": modifiers.bits() as i64,
-                        }),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
+            if let Some(data) = data {
+                for kind in ["dragEnter", "dragOver", "drop"] {
+                    self.shared
+                        .cdp
+                        .send(
+                            "Input.dispatchDragEvent",
+                            json!({
+                                "type": kind,
+                                "x": to.0,
+                                "y": to.1,
+                                "data": data,
+                                "modifiers": modifiers.bits() as i64,
+                            }),
+                            None,
+                        )
+                        .await
+                        .map_err(map_cdp_error)?;
+                }
+                Ok(DragOutcome::Dropped)
+            } else {
+                Ok(DragOutcome::NotDraggable)
             }
-            DragOutcome::Dropped
-        } else {
-            DragOutcome::NotDraggable
-        };
-        self.pointer(PointerEvent::Up {
-            x: to.0,
-            y: to.1,
-            button: MouseButton::Left,
-            click_count: 1,
-            modifiers,
-        })
-        .await?;
-        Ok(outcome)
+        }
+        .await;
+
+        let up_res = self
+            .pointer(PointerEvent::Up {
+                x: last.0,
+                y: last.1,
+                button: MouseButton::Left,
+                click_count: 1,
+                modifiers,
+            })
+            .await;
+
+        match (outcome, up_res) {
+            (Ok(drag_outcome), Ok(())) => Ok(drag_outcome),
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(err),
+        }
     }
 }
 
@@ -410,5 +447,154 @@ mod tests {
         assert_eq!(ctrl_a["type"], "rawKeyDown");
         assert_eq!(ctrl_a["text"], "");
         assert_eq!(ctrl_a["unmodifiedText"], "");
+    }
+
+    #[derive(Clone, Copy)]
+    enum DownMode { Fail, Pend, Gate, Ok }
+
+    struct PointerCdp {
+        events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
+        sent: std::sync::Mutex<Vec<Value>>,
+        intercept_drags: std::sync::Mutex<Vec<bool>>,
+        down_mode: DownMode,
+        fail_next_up: std::sync::atomic::AtomicBool,
+        fail_move_after_down: std::sync::atomic::AtomicBool,
+        down_sent: tokio::sync::Notify,
+        release_down: tokio::sync::Notify,
+    }
+
+    impl PointerCdp {
+        fn driver(down_mode: DownMode) -> (std::sync::Arc<Self>, std::sync::Arc<crate::CdpTabDriver>) {
+            let cdp = std::sync::Arc::new(Self {
+                events: tokio::sync::broadcast::channel(16).0,
+                sent: std::sync::Mutex::new(Vec::new()),
+                intercept_drags: std::sync::Mutex::new(Vec::new()),
+                down_mode,
+                fail_next_up: false.into(),
+                fail_move_after_down: false.into(),
+                down_sent: tokio::sync::Notify::new(),
+                release_down: tokio::sync::Notify::new(),
+            });
+            (cdp.clone(), crate::CdpTabDriver::new(cdp))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Cdp for PointerCdp {
+        async fn send(&self, method: &str, params: Value, _: Option<&str>) -> Result<Value, crate::CdpError> {
+            if method == "Input.setInterceptDrags" {
+                self.intercept_drags.lock().unwrap().push(params["enabled"].as_bool().unwrap_or(false));
+            }
+            if method == "Input.dispatchMouseEvent" {
+                self.sent.lock().unwrap().push(params.clone());
+                if params["type"] == "mouseMoved"
+                    && params["buttons"].as_i64().unwrap_or(0) != 0
+                    && self.fail_move_after_down.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::CdpError::Protocol("drag move failed".into()));
+                } else if params["type"] == "mousePressed" {
+                    self.down_sent.notify_waiters();
+                    match self.down_mode {
+                        DownMode::Fail => return Err(crate::CdpError::Protocol("press failed".into())),
+                        DownMode::Pend => std::future::pending::<()>().await,
+                        DownMode::Gate => self.release_down.notified().await,
+                        DownMode::Ok => {}
+                    }
+                } else if params["type"] == "mouseReleased"
+                    && self.fail_next_up.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::CdpError::Protocol("release failed".into()));
+                }
+            }
+            Ok(json!({}))
+        }
+        fn events(&self) -> tokio::sync::broadcast::Receiver<crate::CdpEvent> { self.events.subscribe() }
+    }
+
+    async fn assert_move_unpressed(cdp: &PointerCdp, driver: &crate::CdpTabDriver) {
+        driver.pointer(PointerEvent::Move { x: 30.0, y: 40.0, modifiers: Modifiers::NONE }).await.unwrap();
+        let sent = cdp.sent.lock().unwrap();
+        let mv = sent.last().unwrap();
+        assert_eq!((&mv["type"], &mv["buttons"], &mv["button"], &mv["force"]), (&json!("mouseMoved"), &json!(0), &json!("none"), &json!(0.0)));
+    }
+
+    #[tokio::test]
+    async fn down_error_abort_and_dialog_never_leak_button_state() {
+        let down = PointerEvent::Down { x: 10.0, y: 20.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+        let (cdp, driver) = PointerCdp::driver(DownMode::Fail);
+        assert!(format!("{:?}", driver.pointer(down).await.unwrap_err()).contains("press failed"));
+        assert_move_unpressed(&cdp, &driver).await;
+
+        let (cdp, driver) = PointerCdp::driver(DownMode::Pend);
+        let notified = cdp.down_sent.notified();
+        let d = driver.clone();
+        let task = tokio::spawn(async move { d.pointer(down).await });
+        notified.await;
+        task.abort();
+        let _ = task.await;
+        assert_move_unpressed(&cdp, &driver).await;
+
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        let mut events = driver.events();
+        driver.pointer(down).await.unwrap();
+        let _ = cdp.events.send(crate::CdpEvent { session_id: None, method: "Page.javascriptDialogOpening".into(), params: json!({ "type": "alert", "message": "hi", "url": "about:blank" }) });
+        let _ = tokio::time::timeout(Duration::from_millis(200), events.recv()).await.unwrap().unwrap();
+        assert_move_unpressed(&cdp, &driver).await;
+
+        // A late Down ack after a root-tab dialog (session_id: None) opens—even if it also closes—never restores buttons.
+        for close_before_ack in [false, true] {
+            let (cdp, driver) = PointerCdp::driver(DownMode::Gate);
+            let mut events = driver.events();
+            let sent = cdp.down_sent.notified();
+            let d = driver.clone();
+            let task = tokio::spawn(async move { d.pointer(down).await });
+            sent.await;
+            let _ = cdp.events.send(crate::CdpEvent { session_id: None, method: "Page.javascriptDialogOpening".into(), params: json!({ "type": "alert", "message": "hi", "url": "about:blank" }) });
+            let _ = tokio::time::timeout(Duration::from_millis(200), events.recv()).await.unwrap().unwrap();
+            if close_before_ack {
+                let _ = cdp.events.send(crate::CdpEvent { session_id: None, method: "Page.javascriptDialogClosed".into(), params: json!({ "result": true }) });
+                let _ = tokio::time::timeout(Duration::from_millis(200), events.recv()).await.unwrap().unwrap();
+            }
+            cdp.release_down.notify_waiters();
+            task.await.unwrap().unwrap();
+            assert_move_unpressed(&cdp, &driver).await;
+        }
+
+        // Reconciling Up after a cancelled or still-in-flight Down sends a clean mouseReleased and blocks late Down acks.
+        let up = PointerEvent::Up { x: 10.0, y: 20.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+        let (cdp, driver) = PointerCdp::driver(DownMode::Gate);
+        let sent = cdp.down_sent.notified();
+        tokio::pin!(sent);
+        sent.as_mut().enable();
+        let d = driver.clone();
+        let task = tokio::spawn(async move { d.pointer(down).await });
+        sent.await;
+        driver.pointer(up).await.unwrap();
+        cdp.release_down.notify_waiters();
+        task.await.unwrap().unwrap();
+        assert_move_unpressed(&cdp, &driver).await;
+        {
+            let sent_events = cdp.sent.lock().unwrap();
+            let released = sent_events.iter().find(|e| e["type"] == "mouseReleased").expect("missing mouseReleased");
+            assert_eq!((&released["button"], &released["buttons"], &released["force"]), (&json!("left"), &json!(0), &json!(0.0)));
+        }
+
+        // A failed Up retains pressed state until a subsequent Up succeeds.
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        driver.pointer(down).await.unwrap();
+        cdp.fail_next_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(driver.pointer(up).await.is_err());
+        assert_eq!(driver.shared.state.lock().unwrap().buttons, 1);
+        driver.pointer(up).await.unwrap();
+        assert_move_unpressed(&cdp, &driver).await;
+
+        // A mid-drag Move failure still disables drag interception and releases the pressed button.
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        cdp.fail_move_after_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await.unwrap_err();
+        assert!(format!("{err:?}").contains("drag move failed"));
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+        assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
+        assert_move_unpressed(&cdp, &driver).await;
     }
 }

@@ -36,16 +36,6 @@ export function findChrome(): string {
   throw new Error("no Chrome for Testing found: set BROWSE_PERF_CHROME")
 }
 
-async function until<T>(what: string, ms: number, probe: () => Promise<T | undefined>): Promise<T> {
-  const deadline = now() + ms
-  while (now() < deadline) {
-    const value = await probe().catch(() => undefined)
-    if (value !== undefined) return value
-    await sleep(50)
-  }
-  throw new Error(`timed out waiting for ${what}`)
-}
-
 export class Stack {
   readonly runDir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-perf-"))
   readonly home = path.join(this.runDir, "home")
@@ -58,9 +48,16 @@ export class Stack {
   private stopping?: Promise<void>
   private token = ""
   private children: ChildProcess[] = []
+  private failedChildren = new WeakSet<ChildProcess>()
+  private booting = true
+  private bootError?: Error
+  private rejectBoot!: (error: Error) => void
+  private bootFailure = new Promise<never>((_, reject) => { this.rejectBoot = reject })
   bin = ""
   ext = ""
   chrome = ""
+
+  constructor() { this.bootFailure.catch(() => {}) }
 
   static async start(bin: string, ext: string, chrome: string): Promise<Stack> {
     const stack = Object.assign(new Stack(), { bin, ext, chrome })
@@ -71,10 +68,34 @@ export class Stack {
 
   url(p: string) { return this.fixtures.url(p) }
 
+  private failBoot(error: Error) {
+    if (!this.bootError) { this.bootError = error; this.rejectBoot(error) }
+  }
+
+  private async until<T>(what: string, ms: number, probe: () => Promise<T | undefined>): Promise<T> {
+    const deadline = now() + ms
+    while (now() < deadline) {
+      if (this.bootError) throw this.bootError
+      const value = await Promise.race([probe().catch(() => undefined), this.bootFailure])
+      if (value !== undefined) return value
+      await Promise.race([sleep(50), this.bootFailure])
+    }
+    if (this.bootError) throw this.bootError
+    throw new Error(`timed out waiting for ${what}`)
+  }
+
   private spawnLogged(cmd: string, args: string[], log: string, env?: NodeJS.ProcessEnv) {
     if (this.stopping) throw new Error("stack stopped")
     const fd = fs.openSync(path.join(this.runDir, log), "a")
-    const child = spawn(cmd, args, { env, stdio: ["ignore", fd, fd], detached: true })
+    let child: ChildProcess
+    try { child = spawn(cmd, args, { env, stdio: ["ignore", fd, fd], detached: true }) } finally { fs.closeSync(fd) }
+    child.once("error", (error) => {
+      this.failedChildren.add(child)
+      this.failBoot(new Error(`failed to spawn ${cmd}: ${error.message}`, { cause: error }))
+    })
+    child.once("exit", (code, signal) => {
+      if (this.booting && !this.stopping) this.failBoot(new Error(`${path.basename(cmd)} exited during boot (code=${code}, signal=${signal})`))
+    })
     this.children.push(child)
     return child
   }
@@ -93,7 +114,7 @@ export class Stack {
     delete env.OPENCODE_BROWSER_HUMAN_INPUT
     delete env.OPENCODE_BROWSER_AGENT_WINDOW
     this.relayPid = this.spawnLogged(this.bin, ["serve"], "relay.log", env).pid ?? 0
-    await until("relay", 15_000, async () => ((await fetch(`http://127.0.0.1:${this.port}/version`)).ok ? true : undefined))
+    await this.until("relay", 15_000, async () => ((await fetch(`http://127.0.0.1:${this.port}/version`)).ok ? true : undefined))
     this.token = fs.readFileSync(path.join(this.home, "relay-token"), "utf8").trim()
     const pair = spawnSync(this.bin, ["pair", "--wait-seconds", "1"], { env, encoding: "utf8" })
     const code = `${pair.stdout}${pair.stderr}`.match(/([0-9A-Z]{4}-[0-9A-Z]{4})/)?.[1]
@@ -107,14 +128,15 @@ export class Stack {
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
       ...(process.env.BROWSE_PERF_NO_SANDBOX === "1" ? ["--no-sandbox"] : []), "about:blank",
     ], "chrome.log")
-    const cdp = await until("Chrome debugging port", 30_000, () => BrowserCdp.connect(2_000, debugPort))
+    const cdp = await this.until("Chrome debugging port", 30_000, () => BrowserCdp.connect(2_000, debugPort))
     try {
       this.chromeVersion = (await cdp.send("Browser.getVersion")).product
       const settings = JSON.stringify({ agentRelayAddress: `127.0.0.1:${this.port}`, agentRelayPairingCode: code, browserName: "perf" })
-      await until("extension service worker", 30_000, () => cdp.evalInExtension(`chrome.storage.local.set(${settings}).then(() => 1)`))
+      await this.until("extension service worker", 30_000, () => cdp.evalInExtension(`chrome.storage.local.set(${settings}).then(() => 1)`))
     } finally { cdp.close() }
     const status = () => fetch(`http://127.0.0.1:${this.port}/extension/status`, { headers: { authorization: `Bearer ${this.token}` } })
-    await until("extension connection", 30_000, async () => ((await (await status()).json()) as { connected?: boolean }).connected || undefined)
+    await this.until("extension connection", 30_000, async () => ((await (await status()).json()) as { connected?: boolean }).connected || undefined)
+    this.booting = false
   }
 
   /** One tool call; never throws, so the concurrency scenario can count errors and timeouts. */
@@ -151,11 +173,13 @@ export class Stack {
   }
 
   stop() { return (this.stopping ??= (async () => {
-    const alive = () => this.children.filter((c) => c.exitCode === null && c.signalCode === null)
+    this.booting = false
+    const killable = () => this.children.filter((c) => !this.failedChildren.has(c) && typeof c.pid === "number")
+    const alive = () => killable().filter((c) => c.exitCode === null && c.signalCode === null)
     for (const child of alive()) try { process.kill(-child.pid!, "SIGTERM") } catch {}
     const deadline = now() + 5_000
     while (now() < deadline && alive().length) await sleep(50)
-    for (const child of this.children) try { process.kill(-child.pid!, "SIGKILL") } catch {}
+    for (const child of killable()) try { process.kill(-child.pid!, "SIGKILL") } catch {}
     await this.fixtures?.close().catch(() => undefined)
     if (!process.env.BROWSE_PERF_KEEP_RUN) fs.rmSync(this.runDir, { recursive: true, force: true })
     Stack.active.delete(this)

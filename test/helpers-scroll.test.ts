@@ -57,11 +57,16 @@ function makeElement(
   return el
 }
 
-function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 1280, height: 800 }) {
+function loadHelpers(
+  visibilityState: "visible" | "hidden",
+  viewport = { width: 1280, height: 800 },
+  opts: { scripts?: unknown[]; captureResult?: Record<string, unknown> } = {},
+) {
+  const captureLiteral = JSON.stringify(opts.captureResult ?? {})
   const src = fs
     .readFileSync(path.resolve(import.meta.dir, "../rust/crates/browse-page/js/helpers.js"), "utf8")
     .replace("__NAMING__", "() => ({})")
-    .replace("__CAPTURE__", "() => ({})")
+    .replace("__CAPTURE__", `() => (${captureLiteral})`)
 
   const body = makeElement(makeRect(0, 0, viewport.width, 3000))
   const documentElement = makeElement(makeRect(0, 0, viewport.width, viewport.height))
@@ -77,6 +82,7 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     visibilityState,
     body,
     documentElement,
+    scripts: opts.scripts ?? [],
   }
 
   let ioCalled = 0
@@ -157,7 +163,8 @@ function loadHelpers(visibilityState: "visible" | "hidden", viewport = { width: 
     scrollIntoView: (el: FakeEl) => Promise<void>
     clickPoint: (el: FakeEl, position?: { x: number; y: number }) => { x: number; y: number; width?: number; height?: number; inViewport: boolean } | null
     checkStates: (el: FakeEl & { isConnected: boolean }, states: string[]) => Promise<string>
-    domQuiet: (quietMs: number, maxMs: number) => Promise<{ epoch: number; hidden?: boolean }>
+    capture: (settings: Record<string, unknown>) => { epoch: number; needsSettle?: boolean }
+    domQuiet: (quietMs: number, maxMs: number) => Promise<{ epoch: number; hidden?: boolean; scripts?: boolean }>
     isLoginField: (el: unknown) => boolean
     isTextEntry: (el: unknown) => boolean
   }
@@ -239,12 +246,34 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     const first = await helpers.domQuiet(120, 1000)
     expect(performance.now() - start).toBeLessThan(80)
     expect(first.hidden).toBe(true)
+    expect(first.scripts).toBe(false)
     expect(first.epoch).toBe(0)
 
     triggerMutation()
     const second = await helpers.domQuiet(120, 0)
     expect(second.hidden).toBe(true)
+    expect(second.scripts).toBe(false)
     expect(second.epoch).toBeGreaterThan(first.epoch)
+
+    const withScript = loadHelpers("hidden", undefined, { scripts: [{}] })
+    const scripted = await withScript.helpers.domQuiet(120, 1000)
+    expect(scripted.hidden).toBe(true)
+    expect(scripted.scripts).toBe(true)
+  })
+
+  test("needsSettle capture keeps the tail observer armed so mutations before domQuiet advance epoch", async () => {
+    const { helpers, triggerMutation } = loadHelpers("hidden", undefined, {
+      scripts: [{}],
+      captureResult: { entries: [], needsSettle: true },
+    })
+    const initial = helpers.capture({})
+    expect(initial.needsSettle).toBe(true)
+    // Content renders in the gap between capture() returning and wait_needs_settle calling domQuiet().
+    triggerMutation()
+    const reply = await helpers.domQuiet(120, 550)
+    expect(reply.hidden).toBe(true)
+    expect(reply.scripts).toBe(true)
+    expect(reply.epoch).toBeGreaterThan(initial.epoch)
   })
 
   test("isLoginField matches password, email, and login/OTP autocomplete while skipping ordinary text and non-text inputs", () => {

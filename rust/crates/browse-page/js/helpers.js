@@ -16,8 +16,26 @@
     }
     return dom.epoch
   }
+  const armDomTail = () => {
+    if (dom.tail) {
+      if (dom.tail.takeRecords().length) dom.epoch++
+      clearTimeout(dom.timer)
+      dom.timer = setTimeout(domEpoch, 5000)
+      return
+    }
+    if (typeof MutationObserver !== "function") return
+    const observer = new MutationObserver(() => { dom.epoch++ })
+    observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
+    dom.tail = observer
+    dom.timer = setTimeout(domEpoch, 5000)
+  }
   const withEpoch = (epoch, result) => {
-    if (result && typeof result === "object") result.epoch = epoch
+    if (result && typeof result === "object") {
+      result.epoch = epoch
+      // Keep observing mutations between a needsSettle capture and the follow-up domQuiet call so content rendered
+      // in that gap is never missed by the epoch check.
+      if (result.needsSettle) armDomTail()
+    }
     return result
   }
   const quoted = (value) => {
@@ -841,17 +859,8 @@
       if (document.visibilityState !== "visible") {
         // On a hidden tab without focus emulation, Chrome throttles setTimeout to ~1 Hz. Arm the tail observer and
         // let the Rust settle loop wait out quietMs using an unthrottled sleep instead.
-        if (dom.tail) {
-          if (dom.tail.takeRecords().length) dom.epoch++
-          clearTimeout(dom.timer)
-          dom.timer = setTimeout(domEpoch, 5000)
-        } else {
-          const observer = new MutationObserver(() => { dom.epoch++ })
-          observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
-          dom.tail = observer
-          dom.timer = setTimeout(domEpoch, 5000)
-        }
-        return Promise.resolve({ epoch: dom.epoch, hidden: true })
+        armDomTail()
+        return Promise.resolve({ epoch: dom.epoch, hidden: true, scripts: Boolean(document.scripts?.length) })
       }
       domEpoch()
       return new Promise((resolve) => {

@@ -67,6 +67,11 @@ pub(crate) struct DriverState {
     pub(crate) isolated_worlds: HashMap<(FrameId, DocumentId), i64>,
     /// Active CDP session scope that opened the current JS dialog.
     pub(crate) dialog_scope: Option<String>,
+    /// Whether a JS dialog is currently open (distinct from `dialog_scope`, which is `None` for root-tab dialogs).
+    pub(crate) dialog_open: bool,
+    /// Incremented whenever a JS dialog opens, debugger reattaches, or a button release commits so late `Down` acks
+    /// never restore cleared buttons.
+    pub(crate) button_generation: u64,
     /// Pressed mouse buttons bitmask for CDP `Input.dispatchMouseEvent`.
     pub(crate) buttons: i64,
     /// Captured HTML5 drag payload from `Input.dragIntercepted`.
@@ -562,11 +567,21 @@ impl Shared {
                     default_prompt: str_of(params, "defaultPrompt"),
                     url: str_of(params, "url"),
                 };
-                self.state.lock().unwrap().dialog_scope = session;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.dialog_scope = session;
+                    st.dialog_open = true;
+                    st.button_generation = st.button_generation.wrapping_add(1);
+                    // A modal JS dialog interrupts pointer press state in Chromium.
+                    st.buttons = 0;
+                }
                 self.emit(PageEvent::DialogOpened(dialog));
             }
             "Page.javascriptDialogClosed" => {
-                self.state.lock().unwrap().dialog_scope = None;
+                let mut st = self.state.lock().unwrap();
+                st.dialog_scope = None;
+                st.dialog_open = false;
+                drop(st);
                 let accepted = params["result"].as_bool().unwrap_or(false);
                 self.emit(PageEvent::DialogClosed { accepted });
             }
@@ -634,6 +649,9 @@ impl Shared {
                     st.sessions.clear();
                     st.ready_sessions.clear();
                     st.dialog_scope = None;
+                    st.dialog_open = false;
+                    st.button_generation = st.button_generation.wrapping_add(1);
+                    st.buttons = 0;
                     st.file_chooser = None;
                     st.drag_data = None;
                     let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
@@ -976,6 +994,8 @@ impl TabDriver for CdpTabDriver {
         self.take_file_chooser_inner(timeout).await
     }
 
+    fn flushes_move_on_down(&self) -> bool { true }
+
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
         self.dispatch_pointer(event).await
     }
@@ -1011,7 +1031,9 @@ impl TabDriver for CdpTabDriver {
         let answered = self.shared.cdp.send("Page.handleJavaScriptDialog", params, scope.as_deref()).await;
         let no_dialog = matches!(&answered, Err(CdpError::Protocol(message)) if message.contains("No dialog is showing"));
         if answered.is_ok() || no_dialog {
-            self.shared.state.lock().unwrap().dialog_scope = None;
+            let mut st = self.shared.state.lock().unwrap();
+            st.dialog_scope = None;
+            st.dialog_open = false;
         }
         if no_dialog {
             return Err(DriverError::NoDialog);
