@@ -46,7 +46,7 @@ pub(crate) struct TabState {
     pub(crate) frame_epoch: u64,
     pub(crate) net: NetActivity,
     pub(crate) closed: Option<CloseReason>,
-    pub(crate) pending_nav: Option<NavigationId>,
+    pub(crate) pending_nav: Option<(NavigationId, String)>,
 }
 
 pub(crate) struct SharedTab {
@@ -204,7 +204,17 @@ impl SharedTab {
                         st.frames.insert(fid.clone(), frame.clone());
                         attached = Some(frame);
                     }
-                    navigation = if raw_fid == 0 { st.pending_nav.clone() } else { None };
+                    navigation = if raw_fid == 0 {
+                        st.pending_nav.as_ref().and_then(|(id, target)| {
+                            if url.eq_ignore_ascii_case("about:blank") && !target.eq_ignore_ascii_case("about:blank") {
+                                None
+                            } else {
+                                Some(id.clone())
+                            }
+                        })
+                    } else {
+                        None
+                    };
                 }
                 if let Some(frame) = attached {
                     let _ = self.events.send(PageEvent::FrameAttached(frame));
@@ -243,7 +253,13 @@ impl SharedTab {
                     }
                     if raw_fid == 0 {
                         st.net.committed(Instant::now());
-                        navigation = st.pending_nav.take();
+                        navigation = if url.eq_ignore_ascii_case("about:blank")
+                            && st.pending_nav.as_ref().is_some_and(|(_, target)| !target.eq_ignore_ascii_case("about:blank"))
+                        {
+                            None
+                        } else {
+                            st.pending_nav.take().map(|(id, _)| id)
+                        };
                     } else {
                         navigation = None;
                     }
@@ -290,8 +306,14 @@ impl SharedTab {
             }
             "nav.aborted" => {
                 let raw_fid = ev.params.get("frameId").and_then(Value::as_i64).unwrap_or(0);
+                let url = ev.params.get("url").and_then(Value::as_str).unwrap_or("");
                 if raw_fid == 0 {
-                    self.state.lock().unwrap_or_else(|p| p.into_inner()).pending_nav = None;
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if !(url.eq_ignore_ascii_case("about:blank")
+                        && st.pending_nav.as_ref().is_some_and(|(_, target)| !target.eq_ignore_ascii_case("about:blank")))
+                    {
+                        st.pending_nav = None;
+                    }
                 }
                 let _ = self.events.send(PageEvent::NavigationAborted { frame: self.frame_id(raw_fid) });
             }
@@ -753,7 +775,7 @@ impl TabDriver for FfExtTabDriver {
         let fragment_only = is_fragment_change(&current, url);
         let nav_id = (!fragment_only).then(|| NavigationId::from(format!("nav-{}", DocumentId::next().0)));
         if let Some(ref id) = nav_id {
-            self.shared.state.lock().unwrap_or_else(|p| p.into_inner()).pending_nav = Some(id.clone());
+            self.shared.state.lock().unwrap_or_else(|p| p.into_inner()).pending_nav = Some((id.clone(), url.to_string()));
         }
         if let Err(e) = self
             .shared

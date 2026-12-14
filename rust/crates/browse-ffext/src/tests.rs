@@ -803,3 +803,47 @@ async fn capture_cleanup_closes_transport_when_disable_is_unacknowledged() {
 
     let _peer = peer_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn initial_about_blank_commit_does_not_consume_pending_navigation() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport,
+        HelloInfo { browser: "Firefox".into(), version: "162.0".into() },
+    );
+
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 95, "windowId": 1, "url": "about:blank" } })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "about:blank", "docToken": "d0" }]
+        })).await;
+        let nav = recv_json(&mut peer).await;
+        assert_eq!(nav["method"], "tabs.navigate");
+        assert_eq!(nav["params"]["url"], "https://example.com");
+        send_json(&mut peer, json!({ "id": nav["id"], "result": { "ok": true } })).await;
+
+        // Delayed initial about:blank commit from tabs.create must NOT steal nav_id from https://example.com/.
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.committed", "params": { "tabId": 95, "frameId": 0, "parentFrameId": -1, "url": "about:blank" } })).await;
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.committed", "params": { "tabId": 95, "frameId": 0, "parentFrameId": -1, "url": "https://example.com/" } })).await;
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("95")).await.unwrap();
+    let mut events = tab.events();
+    let nav_id = tab.navigate("https://example.com", None).await.unwrap().expect("nav_id");
+
+    let mut commits = Vec::new();
+    while commits.len() < 2 {
+        if let PageEvent::Committed { url, navigation, .. } =
+            tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap()
+        {
+            commits.push((url, navigation));
+        }
+    }
+    assert_eq!(commits[0], ("about:blank".to_string(), None));
+    assert_eq!(commits[1], ("https://example.com/".to_string(), Some(nav_id)));
+    let _peer = peer_task.await.unwrap();
+}
