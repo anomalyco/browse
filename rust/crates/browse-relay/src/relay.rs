@@ -522,6 +522,9 @@ pub struct State {
     pub update_notice: Option<(String, String)>,
     /// `install` is polling for a browser to pair; the extension's probe hears `installWaiting` until then.
     pub install_waiting_until: Option<Instant>,
+    /// Preferred browser id or name from `config.json` (`preferredBrowser`): gets unnamed new tabs whenever it is
+    /// connected, falling back to another connected browser while offline and returning automatically on reconnect.
+    pub preferred_browser: Option<String>,
 }
 
 impl State {
@@ -535,9 +538,39 @@ impl State {
         self.links.iter().find(|l| l.key == key).cloned()
     }
 
-    /// The browser agents use when they don't name one: the first that connected and is ready.
+    /// The connected or connecting extension link matching `preferred_browser`, if configured.
+    pub fn preferred_link(&self) -> Option<Arc<Link>> {
+        self.preferred_browser.as_deref().and_then(|name| self.link_by_name(name))
+    }
+
+    /// The direct driver matching `preferred_browser`, if configured.
+    pub fn preferred_driver(&self) -> Option<Arc<DriverEntry>> {
+        self.preferred_browser.as_deref().and_then(|name| self.driver_by_name(name))
+    }
+
+    /// The extension link agents use when they don't name one: the preferred browser when it is connected, else the
+    /// first connected link, else the preferred link if connecting, else the first link.
     pub fn default_link(&self) -> Option<Arc<Link>> {
-        self.links.iter().find(|l| l.connected()).or(self.links.first()).cloned()
+        self.preferred_link()
+            .filter(|l| l.connected())
+            .or_else(|| self.links.iter().find(|l| l.connected()).cloned())
+            .or_else(|| self.preferred_link())
+            .or_else(|| self.links.first().cloned())
+    }
+
+    /// The connected browser (extension or direct) agents use when they don't name one: the preferred browser when it
+    /// is connected, else fallback to the first connected extension link, else the first connected direct driver.
+    pub fn default_browser(&self) -> Option<crate::browser::BrowserRef> {
+        if let Some(link) = self.preferred_link().filter(|l| l.connected()) {
+            return Some(crate::browser::BrowserRef::Extension(link));
+        }
+        if let Some(entry) = self.preferred_driver().filter(|d| d.connected()) {
+            return Some(crate::browser::BrowserRef::Direct(entry));
+        }
+        if let Some(link) = self.links.iter().find(|l| l.connected()).cloned() {
+            return Some(crate::browser::BrowserRef::Extension(link));
+        }
+        self.drivers.iter().find(|d| d.connected()).cloned().map(crate::browser::BrowserRef::Direct)
     }
 
     pub fn link_by_name(&self, wanted: &str) -> Option<Arc<Link>> {
@@ -893,6 +926,7 @@ impl Relay {
         crate::paths::ensure_private_dir(&config.paths.data)?;
         let token = crate::secrets::relay_token(&config.paths)?;
         let known = crate::paths::read_json(&config.paths.browsers()).unwrap_or_default();
+        let preferred_browser = crate::config::read_preferred_browser(&config.paths);
         let file_roots = file_roots();
         Ok(Arc::new_cyclic(|me| Relay {
             me: me.clone(),
@@ -935,6 +969,7 @@ impl Relay {
                 last_connected: None,
                 update_notice: None,
                 install_waiting_until: None,
+                preferred_browser,
             }),
             changed: Notify::new(),
             persist: Notify::new(),
@@ -958,6 +993,20 @@ impl Relay {
 
     pub fn me(&self) -> Arc<Relay> {
         self.me.upgrade().expect("the relay outlives its work")
+    }
+
+    /// The configured preferred browser id or name, if any.
+    pub fn preferred_browser(&self) -> Option<String> {
+        self.st().preferred_browser.clone()
+    }
+
+    /// Persists and applies the preferred browser live without interrupting existing tabs or connections.
+    pub fn set_preferred_browser(&self, browser: Option<String>) -> anyhow::Result<Option<String>> {
+        let normalized = crate::config::write_preferred_browser(&self.paths, browser.as_deref())?;
+        self.st().preferred_browser = normalized.clone();
+        self.changed.notify_waiters();
+        crate::rlog!("config.preferred_browser", browser = normalized.clone());
+        Ok(normalized)
     }
 
     /// The relay's state. The lock is not re-entrant: taking it again on a thread that holds it panics instead of

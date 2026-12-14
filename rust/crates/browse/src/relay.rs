@@ -441,6 +441,14 @@ pub fn show_tab(tab: Option<&str>) -> anyhow::Result<Option<(u16, Value)>> {
     Ok(Some((response.status, serde_json::from_slice(&response.body).unwrap_or(Value::Null))))
 }
 
+/// Updates the running relay's preferred browser live without restarting it. Returns whether a relay was running.
+pub fn set_preferred_browser(browser: Option<&str>) -> anyhow::Result<bool> {
+    let Probe::Running(_) = probe() else { return Ok(false) };
+    let body = serde_json::to_vec(&serde_json::json!({ "preferredBrowser": browser }))?;
+    authorized("POST", "/config", &[], Some(&body), Some(Duration::from_secs(10)))?;
+    Ok(true)
+}
+
 /// Drops a revoked browser's connection right away.
 pub fn drop_browser(key: &str) {
     if let Probe::Running(_) = probe() {
