@@ -614,13 +614,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_browse_versions_count() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("browse-is-browse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = |name: &str, output: &str| {
             let file = dir.join(name);
-            std::fs::write(&file, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Write from a child process so this process never holds a writable fd that another test's `fork()`
+            // could inherit and turn the immediate exec into ETXTBSY on Linux.
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '#!/bin/sh\necho "%s"\n' "$1" > "$2" && chmod 755 "$2""#, "sh", output])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(status.success());
             file
         };
         // xdg-utils on Debian/Ubuntu installs /usr/bin/browse as a link to xdg-open.
