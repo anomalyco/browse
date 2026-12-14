@@ -9,12 +9,7 @@
   <main class="stack">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-            <rect x="1.5" y="1.5" width="9" height="9" rx="2" stroke="currentColor" stroke-width="1.6"/>
-            <circle cx="6" cy="6" r="1.6" fill="currentColor"/>
-          </svg>
-        </span>
+        <img class="brand-icon" src="icons/icon-32.png" width="16" height="16" alt="">
         <h1 class="brand-title">OpenCode Browse</h1>
       </div>
       <span id="version" class="version"></span>
@@ -27,16 +22,14 @@
 
     <section class="card">
       <div class="status-card">
-        <div class="status-card-main">
-          <span id="dot" class="dot"></span>
-          <div>
-            <h2 id="status-label" class="status-title">Checking relay…</h2>
-            <p id="status-sub" class="status-sub"></p>
-          </div>
+        <div>
+          <span id="dot" class="dot" aria-hidden="true"></span>
+          <h2 id="status-label" class="status-title">Checking relay…</h2>
+          <p id="status-sub" class="status-sub"></p>
         </div>
         <button id="reconnect-btn" class="btn" type="button">Reconnect</button>
       </div>
-      <div id="status-error" class="banner error" style="margin-top: 10px;" hidden></div>
+      <div id="status-error" class="banner error" style="margin-top: 12px;" hidden></div>
     </section>
 
     <section class="section-group">

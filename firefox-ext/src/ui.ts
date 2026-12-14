@@ -215,27 +215,26 @@ function renderTabsList(
     const li = document.createElement("li")
     const info = document.createElement("div")
     info.className = "tab-info"
-    const titleRow = document.createElement("div")
-    titleRow.className = "title-row"
     const title = document.createElement("span")
     title.className = "title"
     title.textContent = tab.title || "(untitled)"
-    const badge = document.createElement("span")
-    badge.className = `pill ${tab.source === "lent" ? "shared" : ""}`.trim()
-    badge.textContent = tab.source === "lent" ? "Shared" : "Agent"
-    titleRow.append(title, badge)
 
-    const host = document.createElement("div")
+    const host = document.createElement("span")
     host.className = "host"
-    host.textContent = hostnameLabel(tab.url) || tab.url || ""
-    info.append(titleRow, host)
+    const hostText = hostnameLabel(tab.url) || tab.url || ""
+    if (hostText) host.append(document.createTextNode(`${hostText} · `))
+    const role = document.createElement("span")
+    if (tab.source === "lent") role.className = "role-shared"
+    role.textContent = tab.source === "lent" ? "Shared" : "Agent"
+    host.append(role)
+    info.append(title, host)
     info.addEventListener("click", () => {
       void ffBrowser().runtime.sendMessage({ bfxUi: "focusTab", tabId: tab.id }).catch(() => {})
     })
 
     const revokeBtn = document.createElement("button")
     revokeBtn.type = "button"
-    revokeBtn.className = "btn sm"
+    revokeBtn.className = "btn ghost"
     revokeBtn.textContent = tab.source === "lent" ? "Release" : "Stop"
     revokeBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation()
