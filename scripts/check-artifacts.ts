@@ -162,17 +162,33 @@ export async function checkStoreZip(zip: string, version: string, allowlist?: Al
 
 const FIREFOX_REQUIRED_FILES = [
   "manifest.json",
-  "pairing-crypto.js",
-  "network.js",
-  "relay-client.js",
-  "background.js",
+  "background-bundle.js",
   "helpers-bundle.js",
-  "content-input.js",
-  "content.js",
+  "content-bundle.js",
   "popup.html",
   "options.html",
-  "ui.js",
+  "ui-bundle.js",
   "ui.css",
+]
+
+const FIREFOX_SOURCE_REQUIRED_FILES = [
+  "BUILD.md",
+  "package.json",
+  "bun.lock",
+  "tsconfig.json",
+  "vite.firefox.config.ts",
+  "firefox-ext/manifest.json",
+  "firefox-ext/src/background.ts",
+  "firefox-ext/src/network.ts",
+  "firefox-ext/src/relay-client.ts",
+  "firefox-ext/src/content/main.ts",
+  "firefox-ext/src/content/input.ts",
+  "firefox-ext/src/ui.ts",
+  "src/shared/pairing.ts",
+  "src/shared/wire.ts",
+  "src/shared/connection.ts",
+  "rust/crates/browse-page/js/helpers.js",
+  "rust/crates/browse-page/js/injected-script.js",
 ]
 
 /** Checks the AMO-ready Firefox MV2 WebExtension zip (`release/browse-firefox-<version>.zip`). */
@@ -207,6 +223,34 @@ export async function checkFirefoxZip(zip: string, version: string, allowlist?: 
     for (const name of names) if (!STORE_FILE_TYPES.test(name)) problems.push(`${label}: unexpected file type ${name}`)
     for (const required of FIREFOX_REQUIRED_FILES) if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
     problems.push(...versionProblems(manifest, version, label), ...capabilityProblems(manifest, allowed, label))
+    return problems
+  })
+}
+
+/** Checks the AMO source archive (`release/browse-firefox-source-<version>.zip`). */
+export async function checkFirefoxSourceZip(zip: string, version: string): Promise<string[]> {
+  const label = path.basename(zip)
+  const listing = (await $`unzip -Z1 ${zip}`.quiet().text()).split("\n").filter(Boolean)
+  const unsafe = listing.filter((name) => name.startsWith("/") || name.split("/").includes(".."))
+  if (unsafe.length) return [`${label}: unsafe entry paths ${unsafe.join(", ")}`]
+  const links = (await $`unzip -Z ${zip}`.quiet().text()).split("\n").filter((line) => /^l[rwx-]{9}/.test(line)).map((line) => line.split(/\s+/).pop())
+  if (links.length) return links.map((name) => `${label}: ${name} is a symbolic link`)
+  return extracted("browse-ffsrc-", async (directory) => void (await $`unzip -q ${zip} -d ${directory}`.quiet()), async (directory) => {
+    const structure = await structureProblems(directory, label)
+    if (structure.length) return structure
+    const names = await files(directory)
+    const problems: string[] = []
+    for (const name of names) {
+      if (path.basename(name) === "relay-pairing.json") problems.push(`${label}: contains ${name}, this machine's pairing code`)
+      if (name.startsWith("dist-firefox/") || name.startsWith(".git/")) problems.push(`${label}: unexpected build/git artifact ${name}`)
+    }
+    for (const required of FIREFOX_SOURCE_REQUIRED_FILES) {
+      if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
+    }
+    if (names.includes("firefox-ext/manifest.json")) {
+      const manifest = JSON.parse(await readFile(path.join(directory, "firefox-ext", "manifest.json"), "utf8")) as Record<string, unknown>
+      problems.push(...versionProblems(manifest, version, label))
+    }
     return problems
   })
 }

@@ -1,7 +1,7 @@
 //! Authenticated WebSocket JSON-RPC transport for a connected Firefox WebExtension background page.
 //!
-//! Authentication and origin checks live in `browse-relay`'s pairing handshake; this module only pumps RPC
-//! requests, responses, and events on an already-verified WebSocket.
+//! Authentication and origin checks live in `browse-relay`'s pairing handshake; this module pumps RPC
+//! requests, responses, and separates control/lifecycle events from high-volume network capture events.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,9 +21,12 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_CHANNEL_CAP: usize = 512;
+const CAPTURE_CHANNEL_CAP: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct ExtEvent {
+    pub seq: u64,
     pub event: String,
     pub params: Value,
 }
@@ -44,19 +47,30 @@ impl RpcError {
             "closed" => DriverError::Closed(CloseReason::Closed),
             "disconnected" => DriverError::Closed(CloseReason::BrowserDisconnected),
             "unsupported" => {
-                // Map known static reasons so callers get clean typed Unsupported errors.
                 let msg = self.message.to_lowercase();
                 if msg.contains("background tab screenshot") {
                     DriverError::Unsupported("background tab screenshot")
                 } else if msg.contains("main world") {
                     DriverError::Unsupported("MAIN world execution")
+                } else if msg.contains("isolated eval") {
+                    DriverError::Unsupported(
+                        "isolated eval is not available in the Firefox WebExtension driver; use world: \"main\"",
+                    )
                 } else if msg.contains("dialog") {
                     DriverError::Unsupported("dialog handling")
+                } else if msg.contains("tab focus traversal") {
+                    DriverError::Unsupported("Tab focus traversal requires native browser input")
+                } else if msg.contains("not editable") {
+                    DriverError::Unsupported("focused element is not editable")
+                } else if msg.contains("contenteditable") {
+                    DriverError::Unsupported("contentEditable input failed")
+                } else if msg.contains("helper") {
+                    DriverError::Unsupported("incompatible Firefox extension helper bundle")
                 } else {
                     DriverError::Unsupported("operation")
                 }
             }
-            "refused" => DriverError::Refused(self.message),
+            "refused" | "forbidden" => DriverError::Refused(self.message),
             "timeout" => DriverError::Timeout(RPC_TIMEOUT),
             _ => {
                 let lower = self.message.to_lowercase();
@@ -110,11 +124,19 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+fn is_capture_event(event: &str) -> bool {
+    matches!(event, "net.request" | "net.sendHeaders" | "net.response" | "net.finished" | "net.failed")
+}
+
 pub struct FfExtTransport {
     outgoing: Mutex<Option<mpsc::UnboundedSender<Message>>>,
     pending: Mutex<PendingState>,
-    events: broadcast::Sender<ExtEvent>,
+    control_events: broadcast::Sender<ExtEvent>,
+    capture_events: broadcast::Sender<ExtEvent>,
     next_id: AtomicU64,
+    next_lease: AtomicU64,
+    control_seq: AtomicU64,
+    capture_seq: AtomicU64,
     closed: AtomicBool,
     reader: Mutex<Option<tokio::task::AbortHandle>>,
     writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -151,12 +173,17 @@ impl FfExtTransport {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (events_tx, _) = broadcast::channel(512);
+        let (control_tx, _) = broadcast::channel(CONTROL_CHANNEL_CAP);
+        let (capture_tx, _) = broadcast::channel(CAPTURE_CHANNEL_CAP);
         let transport = Arc::new(Self {
             outgoing: Mutex::new(Some(outgoing)),
             pending: Mutex::new(PendingState { closed: false, map: HashMap::new() }),
-            events: events_tx,
+            control_events: control_tx,
+            capture_events: capture_tx,
             next_id: AtomicU64::new(1),
+            next_lease: AtomicU64::new(1),
+            control_seq: AtomicU64::new(0),
+            capture_seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             reader: Mutex::new(None),
             writer: Mutex::new(Some(writer)),
@@ -191,7 +218,7 @@ impl FfExtTransport {
                     && let Some(event) = value.get("event").and_then(Value::as_str)
                 {
                     let params = value.get("params").cloned().unwrap_or(Value::Null);
-                    let _ = read_transport.events.send(ExtEvent { event: event.to_string(), params });
+                    read_transport.dispatch_event(event, params);
                 }
             }
             read_transport.mark_closed();
@@ -201,8 +228,35 @@ impl FfExtTransport {
         transport
     }
 
-    pub fn events(&self) -> broadcast::Receiver<ExtEvent> {
-        self.events.subscribe()
+    fn dispatch_event(&self, event: &str, params: Value) {
+        if is_capture_event(event) {
+            let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = self.capture_events.send(ExtEvent { seq, event: event.to_string(), params });
+            return;
+        }
+        // Lifecycle/control events travel on the dedicated control channel so capture bursts cannot starve them.
+        let seq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.control_events.send(ExtEvent { seq, event: event.to_string(), params: params.clone() });
+        if event == "tab.removed" {
+            let cap_seq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = self.capture_events.send(ExtEvent { seq: cap_seq, event: event.to_string(), params });
+        }
+    }
+
+    /// Control/lifecycle event stream (tab open/close, navigation, net-quiet, transport close).
+    pub fn control_events(&self) -> broadcast::Receiver<ExtEvent> {
+        self.control_events.subscribe()
+    }
+
+    /// High-volume network capture event stream (isolated from control/lifecycle events).
+    pub fn capture_events(&self) -> broadcast::Receiver<ExtEvent> {
+        self.capture_events.subscribe()
+    }
+
+    /// Generates a unique lease identifier for attach or capture operations on this transport.
+    pub fn next_lease_id(&self, kind: &str) -> String {
+        let n = self.next_lease.fetch_add(1, Ordering::Relaxed);
+        format!("{kind}-{n}")
     }
 
     pub fn is_closed(&self) -> bool {
@@ -223,6 +277,10 @@ impl FfExtTransport {
     }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.send_with_timeout(method, params, RPC_TIMEOUT).await
+    }
+
+    pub async fn send_with_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -237,7 +295,7 @@ impl FfExtTransport {
         if !self.enqueue(Message::Text(payload.into())) {
             return Err(disconnected_error());
         }
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => {
                 guard.armed = false;
                 result
@@ -294,7 +352,10 @@ impl FfExtTransport {
         for (_, tx) in pending {
             let _ = tx.send(Err(disconnected_error()));
         }
-        let _ = self.events.send(ExtEvent { event: "transport.closed".into(), params: Value::Null });
+        let cseq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.control_events.send(ExtEvent { seq: cseq, event: "transport.closed".into(), params: Value::Null });
+        let nseq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.capture_events.send(ExtEvent { seq: nseq, event: "transport.closed".into(), params: Value::Null });
     }
 
     pub fn shutdown(&self) {
@@ -316,7 +377,7 @@ impl FfExtTransport {
 impl Drop for FfExtTransport {
     fn drop(&mut self) {
         // Drop outgoing first so the writer drains any already-queued Close frame and exits under WRITE_TIMEOUT
-        // without aborting a Close 4001/4006 mid-flush.
+        // without aborting a Close 4001/4006/4007 mid-flush.
         let _ = self.outgoing.lock().unwrap_or_else(|p| p.into_inner()).take();
         self.mark_closed();
         if let Some(reader) = self.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {

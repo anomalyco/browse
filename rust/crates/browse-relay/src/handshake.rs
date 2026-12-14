@@ -269,7 +269,18 @@ impl Handshake {
             rlog!("extension.rejected", reason = "wrong pairing code", exhausted = exhausted, profile = self.profile_name());
             return close(4006, if exhausted { "Too many wrong codes: run `pair` for a new one" } else { "Pairing failed: that code is wrong, used or expired" });
         };
-        let receipt = pairing::consume_pairing_code(&paths, &code_key);
+        let receipt = match pairing::consume_pairing_code(&paths, &code_key) {
+            Ok(receipt) => receipt,
+            Err(pairing::ConsumeCodeError::Absent) => {
+                self.refused();
+                rlog!("extension.rejected", reason = "pairing code already used or expired", profile = self.profile_name());
+                return close(4006, "Pairing failed: that code is wrong, used or expired");
+            }
+            Err(pairing::ConsumeCodeError::Io(e)) => {
+                rlog!("extension.error", reason = "pairing code persistence failed", error = e.to_string());
+                return close(1011, format!("Could not consume pairing code: {e}"));
+            }
+        };
         let challenge = self.challenge.as_mut().expect("still pending");
         let driver = (self.route == Route::FirefoxWebExt).then_some("firefox-webext");
         let token = pairing::issue_browser_token_for_driver(&paths, &challenge.key, None, receipt, driver).map_err(|e| Closing(1011, format!("Could not store the token: {e}")))?;

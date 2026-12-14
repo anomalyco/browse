@@ -106,8 +106,11 @@ fn read_pending(paths: &Paths, now: u64) -> PendingCodes {
 
 fn write_pending(paths: &Paths, pending: &PendingCodes) -> std::io::Result<()> {
     if pending.codes.is_empty() && pending.failures == 0 {
-        let _ = std::fs::remove_file(paths.pairing_codes());
-        return Ok(());
+        return match std::fs::remove_file(paths.pairing_codes()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
     }
     paths::write_private_json(&paths.pairing_codes(), pending)
 }
@@ -132,15 +135,28 @@ pub fn pending_code_keys(paths: &Paths) -> Vec<String> {
     read_pending(paths, now_ms()).codes.into_iter().map(|entry| entry.key).collect()
 }
 
-/// Uses up a code an extension proved; the failure count starts over. Returns its receipt.
-pub fn consume_pairing_code(paths: &Paths, key: &str) -> Option<String> {
+#[derive(Debug)]
+pub enum ConsumeCodeError {
+    /// The pairing code was missing, expired, or already consumed by another caller.
+    Absent,
+    /// Durable removal from disk failed; callers MUST NOT issue a token.
+    Io(std::io::Error),
+}
+
+/// Atomically rechecks under the write lock that `key` is still pending and unexpired, removes it,
+/// durably persists the updated pending-codes file, and returns its optional receipt.
+/// Distinguishes `Ok(None)` (receipt-less code consumed) from `Err(Absent)` and `Err(Io(_))`.
+pub fn consume_pairing_code(paths: &Paths, key: &str) -> Result<Option<String>, ConsumeCodeError> {
     let lock = pairing_write_lock(paths);
     let _writes = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let pending = read_pending(paths, now_ms());
-    let receipt = pending.codes.iter().find(|entry| entry.key == key).and_then(|entry| entry.receipt.clone());
-    let codes = pending.codes.into_iter().filter(|entry| entry.key != key).collect();
-    let _ = write_pending(paths, &PendingCodes { codes, failures: 0 });
-    receipt
+    let Some(pos) = pending.codes.iter().position(|entry| entry.key == key) else {
+        return Err(ConsumeCodeError::Absent);
+    };
+    let mut codes = pending.codes;
+    let removed = codes.remove(pos);
+    write_pending(paths, &PendingCodes { codes, failures: 0 }).map_err(ConsumeCodeError::Io)?;
+    Ok(removed.receipt)
 }
 
 /// Counts a wrong code; at the limit every pending code is thrown away. Returns whether that happened.
@@ -395,7 +411,8 @@ mod tests {
         let code = mint_pairing_code(&paths, PAIRING_CODE_TTL_MS, Some("r1")).unwrap();
         let key = pairing_code_key(&code);
         assert_eq!(pending_code_keys(&paths), vec![key.clone()]);
-        assert_eq!(consume_pairing_code(&paths, &key).as_deref(), Some("r1"));
+        assert_eq!(consume_pairing_code(&paths, &key).unwrap().as_deref(), Some("r1"));
+        assert!(matches!(consume_pairing_code(&paths, &key), Err(ConsumeCodeError::Absent)));
         assert!(pending_code_keys(&paths).is_empty());
         let _ = std::fs::remove_dir_all(&paths.data);
     }
@@ -476,5 +493,52 @@ mod tests {
         let s_chrome = pairing_session_key("mat", &[3u8; 32], &transcript);
         let s_ff = pairing_session_key_for("mat", &[3u8; 32], &transcript, crate::protocol::FIREFOX_EXTENSION_ROUTE);
         assert_ne!(s_chrome, s_ff);
+    }
+
+    #[test]
+    fn consume_pairing_code_is_atomic_under_concurrency_and_distinguishes_receiptless_absent_and_io() {
+        let paths = temp_paths();
+        let code = mint_pairing_code(&paths, PAIRING_CODE_TTL_MS, None).unwrap();
+        let key = pairing_code_key(&code);
+
+        // Concurrent redemption across 8 threads: exactly one gets Ok(None) (consumed without receipt),
+        // the remaining 7 get Err(ConsumeCodeError::Absent).
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = paths.clone();
+            let k = key.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                consume_pairing_code(&p, &k)
+            }));
+        }
+        let mut ok_none = 0usize;
+        let mut absent = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(None) => ok_none += 1,
+                Err(ConsumeCodeError::Absent) => absent += 1,
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert_eq!(ok_none, 1);
+        assert_eq!(absent, 7);
+
+        // Persistence failure (unwritable data directory) must fail closed with ConsumeCodeError::Io
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let code2 = mint_pairing_code(&paths, PAIRING_CODE_TTL_MS, Some("rcpt")).unwrap();
+            let key2 = pairing_code_key(&code2);
+            std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let res = consume_pairing_code(&paths, &key2);
+            std::fs::set_permissions(&paths.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(matches!(res, Err(ConsumeCodeError::Io(_))), "expected Io error, got {res:?}");
+            // Because consumption failed durably, the pending code file is still untouched on disk
+            assert_eq!(pending_code_keys(&paths), vec![key2]);
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
     }
 }

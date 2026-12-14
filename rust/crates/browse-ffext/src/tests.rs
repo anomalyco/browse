@@ -1,6 +1,7 @@
-//! Unit tests for `browse-ffext`: transport cancellation/shutdown, browser/tab lifecycle, attach races,
-//! frame detachments, recursive iframe routing, screenshot rect/scale, helpers-bundle intercept,
-//! delayed old-doc releases, network capture serialization/redirects/resource types, and `network_quiet`.
+//! Unit tests for `browse-ffext`: P0 eval privilege isolation, packaged helpers/InjectedScript/callHelper,
+//! P0 network capture `bodies: false`, P1 lease cancellation & bounded queues, P1 `docToken` reload/reply-before-pump
+//! & fail-closed lag, P1 honest synthetic input (scaled iframes, cross-frame drag, cancelled drag, undefined MAIN args),
+//! screenshot rect/scale, and `network_quiet` disarm.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,9 +9,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use browse_core::image::{Rgba, decode_png, encode_png};
 use browse_core::{
-    BodyKind, BrowserDriver, BrowserEvent, CallOptions, CloseReason, DriverError, Evaluated, FrameId, ImageFormat,
-    Modifiers, MouseButton, NetQuietDisarm, NetworkEvent, NetworkOptions, PageEvent, PointerEvent, Realm, Rect,
-    RequestId, Returns, Screenshot, ScreenshotArea, TabOptions, TargetId, WindowPlacement, World,
+    Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CloseReason, DragOutcome, DriverError, Evaluated, FrameId,
+    ImageFormat, Modifiers, MouseButton, NetQuietDisarm, NetworkEvent, NetworkOptions, PageEvent, PointerEvent, Realm,
+    Receiver, Rect, RequestId, Returns, Screenshot, ScreenshotArea, TabOptions, TargetId, WindowPlacement, World,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -21,7 +22,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::capture::normalize_resource_type;
 use crate::quiet::NetActivity;
-use crate::{FfExtBrowserDriver, FfExtTransport, HelloInfo, RpcError};
+use crate::{EXPECTED_HELPERS_VERSION, FfExtBrowserDriver, FfExtTransport, HelloInfo, RpcError};
 
 type ClientWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -65,6 +66,15 @@ fn rpc_error_maps_missing_tab_and_window_and_resource_types() {
     };
     assert!(matches!(err.into_driver_error(), DriverError::Closed(CloseReason::Closed)));
 
+    let forbidden = RpcError {
+        code: "forbidden".into(),
+        message: "tab 99 not authorized".into(),
+        name: None,
+        stack: None,
+        is_syntax: false,
+    };
+    assert!(matches!(forbidden.into_driver_error(), DriverError::Refused(_)));
+
     let win_err = RpcError {
         code: "protocol".into(),
         message: "Invalid window ID: 7".into(),
@@ -93,22 +103,19 @@ fn rpc_error_maps_missing_tab_and_window_and_resource_types() {
 async fn transport_close_flushes_close_frame_even_on_immediate_drop_and_send_is_cancel_safe() {
     let (transport, mut peer) = ws_pair().await;
 
-    // Cancel an in-flight send() mid-await and verify its pending entry is cleaned up and subsequent sends succeed
     let t_cancel = transport.clone();
-    let cancelled = tokio::spawn(async move { t_cancel.send("tabs.list", json!({})).await });
+    let cancelled = tokio::spawn(async move { t_cancel.send("tabs.windows", json!({})).await });
     let req = recv_json(&mut peer).await;
     cancelled.abort();
     let _ = cancelled.await;
-    // Reply to the cancelled request must be ignored without panicking
-    send_json(&mut peer, json!({ "id": req["id"], "result": [] })).await;
+    send_json(&mut peer, json!({ "id": req["id"], "result": {} })).await;
 
     let t_ok = transport.clone();
-    let ok_task = tokio::spawn(async move { t_ok.send("tabs.list", json!({})).await });
+    let ok_task = tokio::spawn(async move { t_ok.send("tabs.windows", json!({})).await });
     let req2 = recv_json(&mut peer).await;
-    send_json(&mut peer, json!({ "id": req2["id"], "result": [{ "id": 1 }] })).await;
-    assert_eq!(ok_task.await.unwrap().unwrap(), json!([{ "id": 1 }]));
+    send_json(&mut peer, json!({ "id": req2["id"], "result": { "1": "2" } })).await;
+    assert_eq!(ok_task.await.unwrap().unwrap(), json!({ "1": "2" }));
 
-    // Close(4006) followed by immediate drop of the last Arc must still flush Close(4006)
     transport.close(4006, "Pairing revoked");
     drop(transport);
     let frame = tokio::time::timeout(Duration::from_secs(3), peer.next()).await.unwrap().unwrap().unwrap();
@@ -176,8 +183,8 @@ async fn browser_driver_lifecycle_and_events() {
 }
 
 #[tokio::test]
-async fn attach_rejects_tab_closed_mid_attach_and_propagates_frame_refresh_errors() {
-    // 1. Tab closes while attach is in flight
+async fn attach_rejects_closed_tab_mismatched_helpers_and_cleans_up_lease_on_cancel() {
+    // 1. Tab closes while attach is in flight -> fails closed and detaches lease
     let (transport, mut peer) = ws_pair().await;
     let driver = FfExtBrowserDriver::from_transport(
         transport,
@@ -186,19 +193,23 @@ async fn attach_rejects_tab_closed_mid_attach_and_propagates_frame_refresh_error
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
         assert_eq!(attach["method"], "tabs.attach");
+        let lease_id = attach["params"]["leaseId"].as_str().unwrap().to_string();
+        send_json(&mut peer, json!({ "type": "event", "event": "tab.removed", "params": { "tabId": 88 } })).await;
         send_json(&mut peer, json!({
-            "type": "event",
-            "event": "tab.removed",
-            "params": { "tabId": 88 }
+            "id": attach["id"],
+            "result": { "tabId": 88, "windowId": 1, "url": "https://example.com", "helpersVersion": EXPECTED_HELPERS_VERSION }
         })).await;
-        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 88, "windowId": 1, "url": "https://example.com" } })).await;
+        let detach = recv_json(&mut peer).await;
+        assert_eq!(detach["method"], "tabs.detach");
+        assert_eq!(detach["params"]["leaseId"], lease_id);
+        send_json(&mut peer, json!({ "id": detach["id"], "result": { "ok": true } })).await;
         peer
     });
     let err = driver.attach(&TargetId::from("88")).await.err().expect("dead tab must fail attach");
     assert!(matches!(err, DriverError::Closed(CloseReason::Closed)));
     let _peer = peer_task.await.unwrap();
 
-    // 2. Initial tabs.frames error is propagated
+    // 2. Incompatible helpersVersion on attach is rejected with Unsupported and detaches lease
     let (transport2, mut peer2) = ws_pair().await;
     let driver2 = FfExtBrowserDriver::from_transport(
         transport2,
@@ -206,101 +217,302 @@ async fn attach_rejects_tab_closed_mid_attach_and_propagates_frame_refresh_error
     );
     let peer_task2 = tokio::spawn(async move {
         let attach = recv_json(&mut peer2).await;
-        send_json(&mut peer2, json!({ "id": attach["id"], "result": { "tabId": 89, "windowId": 1, "url": "https://example.com" } })).await;
-        let frames = recv_json(&mut peer2).await;
-        send_json(&mut peer2, json!({ "id": frames["id"], "error": { "code": "protocol", "message": "Invalid tab ID: 89" } })).await;
+        let lease_id = attach["params"]["leaseId"].as_str().unwrap().to_string();
+        send_json(&mut peer2, json!({
+            "id": attach["id"],
+            "result": { "tabId": 89, "windowId": 1, "url": "https://example.com", "helpersVersion": "stale-v0" }
+        })).await;
+        let detach = recv_json(&mut peer2).await;
+        assert_eq!(detach["method"], "tabs.detach");
+        assert_eq!(detach["params"]["leaseId"], lease_id);
+        send_json(&mut peer2, json!({ "id": detach["id"], "result": { "ok": true } })).await;
         peer2
     });
-    let err2 = driver2.attach(&TargetId::from("89")).await.err().expect("frames failure must propagate");
-    assert!(matches!(err2, DriverError::Closed(CloseReason::Closed)));
+    let err2 = driver2.attach(&TargetId::from("89")).await.err().expect("stale helpers must fail");
+    assert!(matches!(err2, DriverError::Unsupported(_)));
     let _peer2 = peer_task2.await.unwrap();
 }
 
 #[tokio::test]
-async fn evaluate_helpers_stale_doc_frame_detachment_and_delayed_release() {
+async fn p0_isolated_eval_is_refused_without_wire_send_while_packaged_ops_and_doctoken_work() {
     let (transport, mut peer) = ws_pair().await;
     let driver = FfExtBrowserDriver::from_transport(
         transport,
         HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
     );
-    let nav_committed_seen = Arc::new(Notify::new());
-    let nav_committed_seen_peer = nav_committed_seen.clone();
 
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
-        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 9, "windowId": 1, "url": "https://example.com" } })).await;
+        send_json(&mut peer, json!({
+            "id": attach["id"],
+            "result": { "tabId": 9, "windowId": 1, "url": "https://example.com", "helpersVersion": EXPECTED_HELPERS_VERSION }
+        })).await;
         let frames = recv_json(&mut peer).await;
         send_json(&mut peer, json!({
             "id": frames["id"],
             "result": [
-                { "frameId": 0, "parentFrameId": -1, "url": "https://example.com", "name": "" },
-                { "frameId": 10, "parentFrameId": 0, "url": "https://child.example", "name": "child" },
-                { "frameId": 11, "parentFrameId": 10, "url": "https://grandchild.example", "name": "grand" }
+                { "frameId": 0, "parentFrameId": -1, "url": "https://example.com", "name": "", "docToken": "doc-A", "helpersVersion": EXPECTED_HELPERS_VERSION },
+                { "frameId": 10, "parentFrameId": 0, "url": "https://child.example", "name": "child", "docToken": "doc-C1", "helpersVersion": EXPECTED_HELPERS_VERSION }
             ]
         })).await;
 
-        // 1. evaluate(helpers()) intercepts and sends installHelpers
-        let eval_helpers = recv_json(&mut peer).await;
-        assert_eq!(eval_helpers["params"]["action"], "installHelpers");
-        send_json(&mut peer, json!({ "id": eval_helpers["id"], "result": { "kind": "object", "token": "doc1:h1" } })).await;
+        // 1. Packaged installHelpers sends ONLY named action "installHelpers"
+        let req1 = recv_json(&mut peer).await;
+        assert_eq!(req1["params"]["action"], "installHelpers");
+        assert_eq!(req1["params"]["payload"]["expectedDocToken"], "doc-A");
+        send_json(&mut peer, json!({ "id": req1["id"], "result": { "docToken": "doc-A", "result": { "kind": "object", "token": "doc-A:h1" } } })).await;
 
-        // 2. Stale doc detection + parent navigation detaches child subtrees
-        let eval_stale = recv_json(&mut peer).await;
+        // 2. Packaged installInjected(7) sends ONLY named action "installInjected" + frameSeq:7 (never 325KB JS source)
+        let req2 = recv_json(&mut peer).await;
+        assert_eq!(req2["params"]["action"], "installInjected");
+        assert_eq!(req2["params"]["payload"]["frameSeq"], 7);
+        send_json(&mut peer, json!({ "id": req2["id"], "result": { "docToken": "doc-A", "result": { "kind": "json", "value": true } } })).await;
+
+        // 3. Packaged callHelper sends ONLY method name + structured specJson (never arbitrary functionDecl)
+        let req3 = recv_json(&mut peer).await;
+        assert_eq!(req3["params"]["action"], "callHelper");
+        assert_eq!(req3["params"]["payload"]["method"], "frameInfo");
+        send_json(&mut peer, json!({ "id": req3["id"], "result": { "docToken": "doc-A", "result": { "kind": "json", "value": { "title": "hi" } } } })).await;
+
+        // 4. Reply-before-pump race: probe returns a DIFFERENT docToken ("doc-B") BEFORE nav.committed is ever sent!
+        let req4 = recv_json(&mut peer).await;
+        assert_eq!(req4["params"]["action"], "probe");
+        send_json(&mut peer, json!({ "id": req4["id"], "result": { "docToken": "doc-B", "result": { "kind": "json", "value": 0 } } })).await;
+
+        // 5. Same-URL reload detected via changed docToken in tabs.frames -> new DocumentId!
+        let frames2 = recv_json(&mut peer).await;
+        assert_eq!(frames2["method"], "tabs.frames");
         send_json(&mut peer, json!({
-            "type": "event",
-            "event": "nav.committed",
-            "params": { "tabId": 9, "frameId": 0, "parentFrameId": -1, "url": "https://example.com/next" }
+            "id": frames2["id"],
+            "result": [
+                { "frameId": 0, "parentFrameId": -1, "url": "https://example.com", "name": "", "docToken": "doc-B", "helpersVersion": EXPECTED_HELPERS_VERSION }
+            ]
         })).await;
-        nav_committed_seen_peer.notified().await;
-        send_json(&mut peer, json!({ "id": eval_stale["id"], "result": { "kind": "json", "value": 1 } })).await;
 
-        // 3. Delayed release for old-doc ref must NOT be sent; next RPC is a normal evaluate on new doc
-        let next_eval = recv_json(&mut peer).await;
-        assert_eq!(next_eval["params"]["action"], "evaluate");
-        send_json(&mut peer, json!({ "id": next_eval["id"], "result": { "kind": "json", "value": 2 } })).await;
+        // 6. World::Main call preserves Arg::Undefined as tagged { kind: "undefined" }
+        let main_call = recv_json(&mut peer).await;
+        assert_eq!(main_call["method"], "frame.evalMain");
+        assert_eq!(main_call["params"]["args"], json!([{ "kind": "undefined" }, { "kind": "json", "value": 42 }]));
+        send_json(&mut peer, json!({ "id": main_call["id"], "result": { "docToken": "doc-B", "result": { "kind": "json", "value": "ok" } } })).await;
+
         peer
     });
 
     let tab = driver.attach(&TargetId::from("9")).await.unwrap();
     let mut evs = tab.events();
     let realm = Realm { frame: FrameId::from("9:0"), world: World::Isolated };
-    let opts = CallOptions { returns: Returns::Ref, await_promise: false, user_activation: false };
-    let Evaluated::Object(helpers_ref) = tab.evaluate(&realm, browse_page::helpers_source(), opts).await.unwrap().unwrap() else {
-        panic!("expected object ref");
+
+    // Arbitrary World::Isolated eval & call MUST be refused BEFORE touching the wire!
+    let evil_eval = tab
+        .evaluate(
+            &realm,
+            "browser.storage.local.get('bfxTokens')",
+            CallOptions { returns: Returns::Json, await_promise: true, user_activation: false },
+        )
+        .await;
+    assert!(matches!(evil_eval, Err(DriverError::Unsupported(msg)) if msg.contains("isolated eval")));
+
+    let evil_call = tab
+        .call(
+            &Receiver::Global(realm.clone()),
+            "async () => await browser.storage.local.get()",
+            &[],
+            CallOptions { returns: Returns::Json, await_promise: true, user_activation: false },
+        )
+        .await;
+    assert!(matches!(evil_call, Err(DriverError::Unsupported(msg)) if msg.contains("isolated eval")));
+
+    // Packaged installHelpers succeeds
+    let Evaluated::Object(helpers_ref) = tab
+        .evaluate(&realm, browse_page::helpers_source(), CallOptions { returns: Returns::Ref, await_promise: false, user_activation: false })
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected helpers object ref");
     };
-    assert_eq!(helpers_ref.token(), "doc1:h1");
 
-    // Start evaluate; meanwhile watch PageEvent stream for FrameDetached(9:10) followed by Committed(9:0)
-    let eval_fut = tab.evaluate(&realm, "1", CallOptions { returns: Returns::Json, await_promise: false, user_activation: false });
-    let ev_task = tokio::spawn(async move {
-        let first = evs.recv().await.unwrap();
-        let second = evs.recv().await.unwrap();
-        nav_committed_seen.notify_one();
-        (first, second)
-    });
-    let stale = eval_fut.await;
-    assert!(matches!(stale, Err(DriverError::Stale)));
-    let (first, second) = ev_task.await.unwrap();
-    assert!(matches!(first, PageEvent::FrameDetached(fid) if fid.as_str() == "9:10"));
-    assert!(matches!(second, PageEvent::Committed { frame, .. } if frame.as_str() == "9:0"));
+    // Arbitrary call on helpers_ref is STILL refused before wire!
+    let evil_ref_call = tab
+        .call(
+            &Receiver::Ref(helpers_ref.clone()),
+            "function() { return browser.storage.local.get(); }",
+            &[],
+            CallOptions { returns: Returns::Json, await_promise: false, user_activation: false },
+        )
+        .await;
+    assert!(matches!(evil_ref_call, Err(DriverError::Unsupported(_))));
 
-    // Delayed release of old-document ref must be ignored (no release RPC sent over wire)
-    tab.release(vec![helpers_ref.clone()]).await;
-    let ok = tab.evaluate(&realm, "2", CallOptions { returns: Returns::Json, await_promise: false, user_activation: false }).await.unwrap().unwrap();
-    assert!(matches!(ok, Evaluated::Json(v) if v == json!(2)));
+    // Packaged installInjected(7) succeeds
+    let inj = tab
+        .call(
+            &Receiver::Ref(helpers_ref.clone()),
+            &browse_page::install_injected_source(7),
+            &[],
+            CallOptions { returns: Returns::Json, await_promise: false, user_activation: false },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(inj, Evaluated::Json(v) if v == json!(true)));
 
-    // Unsupported operations report honest typed errors
-    assert!(matches!(tab.answer_dialog(true, None).await, Err(DriverError::Unsupported("dialog handling"))));
-    assert!(matches!(tab.set_files(&helpers_ref, &[]).await, Err(DriverError::Unsupported("native file upload"))));
-    assert!(matches!(tab.adopt(&helpers_ref, World::Main).await, Err(DriverError::Unsupported("cross-world handle adoption"))));
-    assert!(matches!(tab.capture().console().await, Err(DriverError::Unsupported("console capture"))));
-    assert!(matches!(tab.capture().body(&RequestId::from("r1"), BodyKind::Response).await, Err(DriverError::Unsupported("network response bodies"))));
+    // Packaged callHelper succeeds
+    let call_decl = "function (spec, ...handles) { const args = JSON.parse(spec).map((a) => \"h\" in a ? handles[a.h] : \"u\" in a ? undefined : a.v); return this.frameInfo(...args) }";
+    let info = tab
+        .call(
+            &Receiver::Ref(helpers_ref.clone()),
+            call_decl,
+            &[Arg::Json(json!("[]"))],
+            CallOptions { returns: Returns::Json, await_promise: true, user_activation: false },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(info, Evaluated::Json(v) if v == json!({ "title": "hi" })));
+
+    // Reply-before-pump race: changed docToken immediately returns Stale even without nav.committed!
+    let raced = tab
+        .evaluate(&realm, "0", CallOptions { returns: Returns::Json, await_promise: false, user_activation: false })
+        .await;
+    assert!(matches!(raced, Err(DriverError::Stale)));
+
+    // Same-URL reload via refresh_frames mints a brand-new DocumentId and emits FrameDetached + Committed
+    let frames_after = tab.frames().await.unwrap();
+    assert_ne!(frames_after[0].document, helpers_ref.document);
+    assert!(matches!(evs.recv().await.unwrap(), PageEvent::FrameDetached(f) if f.as_str() == "9:10"));
+    assert!(matches!(evs.recv().await.unwrap(), PageEvent::Committed { frame, document, .. } if frame.as_str() == "9:0" && document == frames_after[0].document));
+
+    // World::Main call preserves Arg::Undefined cleanly
+    let main_realm = Realm { frame: FrameId::from("9:0"), world: World::Main };
+    let main_res = tab
+        .call(
+            &Receiver::Global(main_realm),
+            "function(a, b) { return a === undefined ? 'ok' : 'bad'; }",
+            &[Arg::Undefined, Arg::Json(json!(42))],
+            CallOptions { returns: Returns::Json, await_promise: true, user_activation: false },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(main_res, Evaluated::Json(v) if v == json!("ok")));
 
     let _peer = peer_task.await.unwrap();
 }
 
 #[tokio::test]
-async fn nested_iframe_routing_screenshot_clip_scale_and_network_redirects() {
+async fn p0_capture_bodies_false_and_mid_flight_cancellation_cleanup_and_disarm() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport,
+        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
+    );
+
+    let enable_received = Arc::new(Notify::new());
+    let enable_received_peer = enable_received.clone();
+
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": attach["id"],
+            "result": { "tabId": 5, "windowId": 1, "url": "https://example.com", "helpersVersion": EXPECTED_HELPERS_VERSION }
+        })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://example.com", "docToken": "d1" }]
+        })).await;
+
+        // 1. Mid-flight cancellation: peer receives enable, delays reply while caller aborts -> reconcile sends disable!
+        let cap_cancel = recv_json(&mut peer).await;
+        assert_eq!(cap_cancel["method"], "tabs.captureNetwork");
+        assert_eq!(cap_cancel["params"]["enabled"], true);
+        assert_eq!(cap_cancel["params"]["bodies"], false);
+        let cancel_lease = cap_cancel["params"]["leaseId"].as_str().unwrap().to_string();
+        enable_received_peer.notify_one();
+
+        let cap_reconcile = recv_json(&mut peer).await;
+        assert_eq!(cap_reconcile["method"], "tabs.captureNetwork");
+        assert_eq!(cap_reconcile["params"]["enabled"], false);
+        assert_eq!(cap_reconcile["params"]["leaseId"], cancel_lease);
+        send_json(&mut peer, json!({ "id": cap_reconcile["id"], "result": { "ok": true } })).await;
+
+        // 2. Active capture with bodies:false passes bodies:false and defensively strips any postData
+        let cap_on = recv_json(&mut peer).await;
+        assert_eq!(cap_on["params"]["enabled"], true);
+        assert_eq!(cap_on["params"]["bodies"], false);
+        let active_lease = cap_on["params"]["leaseId"].as_str().unwrap().to_string();
+        send_json(&mut peer, json!({ "id": cap_on["id"], "result": { "ok": true } })).await;
+
+        send_json(&mut peer, json!({
+            "type": "event",
+            "event": "net.request",
+            "params": {
+                "tabId": 5, "frameId": 0, "requestId": "req-1",
+                "url": "https://example.com/login", "method": "POST", "resourceType": "fetch",
+                "postData": "should-never-survive-bodies-false"
+            }
+        })).await;
+        send_json(&mut peer, json!({
+            "type": "event",
+            "event": "net.sendHeaders",
+            "params": { "tabId": 5, "requestId": "req-1", "headers": [["Authorization", "Bearer secret"]] }
+        })).await;
+        send_json(&mut peer, json!({
+            "type": "event",
+            "event": "net.finished",
+            "params": { "tabId": 5, "requestId": "req-1", "status": 200, "headers": [] }
+        })).await;
+
+        let cap_off = recv_json(&mut peer).await;
+        assert_eq!(cap_off["params"]["enabled"], false);
+        assert_eq!(cap_off["params"]["leaseId"], active_lease);
+        send_json(&mut peer, json!({ "id": cap_off["id"], "result": { "ok": true } })).await;
+
+        // 3. network_quiet with NetQuietDisarm::Always sends tabs.disarmNetQuiet
+        let disarm_req = recv_json(&mut peer).await;
+        assert_eq!(disarm_req["method"], "tabs.disarmNetQuiet");
+        assert_eq!(disarm_req["params"]["tabId"], 5);
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("5")).await.unwrap();
+
+    // Cancel capture enable mid-flight after peer received it
+    let tab_cancel = tab.clone();
+    let cancel_task = tokio::spawn(async move {
+        let _ = tab_cancel.capture().network(NetworkOptions { bodies: false }).await;
+    });
+    enable_received.notified().await;
+    cancel_task.abort();
+    let _ = cancel_task.await;
+
+    // Start real bodies:false capture and verify postData & request headers are suppressed
+    let mut sub = tab.capture().network(NetworkOptions { bodies: false }).await.unwrap();
+    match sub.recv().await {
+        Some(NetworkEvent::Request(r)) => {
+            assert_eq!(r.post_data, None);
+            assert!(!r.has_body);
+            assert_eq!(r.resource_type, "Fetch");
+        }
+        other => panic!("expected request, got {other:?}"),
+    }
+    match sub.recv().await {
+        Some(NetworkEvent::Finished { request_headers, .. }) => {
+            assert_eq!(request_headers, None);
+        }
+        other => panic!("expected finished, got {other:?}"),
+    }
+    sub.stop().await;
+
+    // Verify network_quiet honors disarm
+    let quiet = tab.network_quiet(Duration::from_millis(5), Duration::from_millis(100), NetQuietDisarm::Always).await.unwrap();
+    assert!(quiet.quiet);
+
+    let _peer = peer_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn p1_honest_input_rejects_scaled_iframe_cross_frame_drag_and_cancelled_drag_and_screenshot_clip() {
     let (transport, mut peer) = ws_pair().await;
     let driver = FfExtBrowserDriver::from_transport(
         transport,
@@ -313,90 +525,81 @@ async fn nested_iframe_routing_screenshot_clip_scale_and_network_redirects() {
 
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
-        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 5, "windowId": 1, "url": "https://example.com" } })).await;
+        send_json(&mut peer, json!({
+            "id": attach["id"],
+            "result": { "tabId": 6, "windowId": 1, "url": "https://example.com", "helpersVersion": EXPECTED_HELPERS_VERSION }
+        })).await;
         let frames = recv_json(&mut peer).await;
         send_json(&mut peer, json!({
             "id": frames["id"],
             "result": [
-                { "frameId": 0, "parentFrameId": -1, "url": "https://example.com", "name": "" },
-                { "frameId": 10, "parentFrameId": 0, "url": "https://outer.example", "name": "outer" },
-                { "frameId": 20, "parentFrameId": 10, "url": "https://inner.example", "name": "inner" }
+                { "frameId": 0, "parentFrameId": -1, "url": "https://example.com", "name": "", "docToken": "t0" },
+                { "frameId": 10, "parentFrameId": 0, "url": "https://child.example", "name": "child", "docToken": "t10" }
             ]
         })).await;
 
-        // Recursive nested pointer descent: top(0) -> outer(10) -> inner(20)
-        let hit0 = recv_json(&mut peer).await;
-        assert_eq!(hit0["params"]["frameId"], 0);
-        assert_eq!(hit0["params"]["action"], "iframeHit");
-        send_json(&mut peer, json!({ "id": hit0["id"], "result": { "isIframe": true, "frameId": 10, "left": 50.0, "top": 20.0 } })).await;
+        // 1. Transformed/scaled iframe hit -> pointer returns Unsupported
+        let hit_scaled = recv_json(&mut peer).await;
+        assert_eq!(hit_scaled["params"]["action"], "iframeHit");
+        send_json(&mut peer, json!({
+            "id": hit_scaled["id"],
+            "result": { "docToken": "t0", "result": { "isIframe": true, "frameId": 10, "left": 50.0, "top": 20.0, "transformed": true } }
+        })).await;
 
-        let hit1 = recv_json(&mut peer).await;
-        assert_eq!(hit1["params"]["frameId"], 10);
-        assert_eq!(hit1["params"]["payload"], json!({ "x": 150.0, "y": 100.0 }));
-        send_json(&mut peer, json!({ "id": hit1["id"], "result": { "isIframe": true, "frameId": 20, "left": 10.0, "top": 5.0 } })).await;
+        // 2. Cross-frame drag: from hits frame 0, to hits frame 10 -> Unsupported("cross-frame drag")
+        let drag_from = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": drag_from["id"], "result": { "docToken": "t0", "result": { "isIframe": false } } })).await;
+        let drag_to = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": drag_to["id"],
+            "result": { "docToken": "t0", "result": { "isIframe": true, "frameId": 10, "left": 50.0, "top": 20.0, "transformed": false } }
+        })).await;
+        let drag_to_child = recv_json(&mut peer).await;
+        assert_eq!(drag_to_child["params"]["frameId"], 10);
+        send_json(&mut peer, json!({ "id": drag_to_child["id"], "result": { "docToken": "t10", "result": { "isIframe": false } } })).await;
 
-        let hit2 = recv_json(&mut peer).await;
-        assert_eq!(hit2["params"]["frameId"], 20);
-        assert_eq!(hit2["params"]["payload"], json!({ "x": 140.0, "y": 95.0 }));
-        send_json(&mut peer, json!({ "id": hit2["id"], "result": { "isIframe": false } })).await;
+        // 3. Same-frame drag where drop is not accepted -> Unsupported
+        let d2_from = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": d2_from["id"], "result": { "docToken": "t0", "result": { "isIframe": false } } })).await;
+        let d2_to = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": d2_to["id"], "result": { "docToken": "t0", "result": { "isIframe": false } } })).await;
+        let d2_exec = recv_json(&mut peer).await;
+        assert_eq!(d2_exec["params"]["action"], "drag");
+        send_json(&mut peer, json!({ "id": d2_exec["id"], "result": { "docToken": "t0", "result": { "outcome": "not_accepted" } } })).await;
 
-        let ptr = recv_json(&mut peer).await;
-        assert_eq!(ptr["params"]["frameId"], 20);
-        assert_eq!(ptr["params"]["action"], "pointer");
-        assert_eq!(ptr["params"]["payload"]["x"], 140.0);
-        assert_eq!(ptr["params"]["payload"]["y"], 95.0);
-        send_json(&mut peer, json!({ "id": ptr["id"], "result": { "ok": true } })).await;
+        // 4. Same-frame drag accepted -> Dropped
+        let d3_from = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": d3_from["id"], "result": { "docToken": "t0", "result": { "isIframe": false } } })).await;
+        let d3_to = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": d3_to["id"], "result": { "docToken": "t0", "result": { "isIframe": false } } })).await;
+        let d3_exec = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": d3_exec["id"], "result": { "docToken": "t0", "result": { "outcome": "dropped" } } })).await;
 
-        // Screenshot with Clip + scale (0.5 at DPR 2.0 => ImageDetails.scale == 1.0)
+        // 5. Screenshot clip + scale
         let vp = recv_json(&mut peer).await;
-        assert_eq!(vp["params"]["action"], "viewport");
-        send_json(&mut peer, json!({ "id": vp["id"], "result": [0, 0, 800, 600, 800, 600, 800, 1200, 2.0] })).await;
-
+        send_json(&mut peer, json!({ "id": vp["id"], "result": { "docToken": "t0", "result": [0, 0, 800, 600, 800, 600, 800, 1200, 2.0] } })).await;
         let shot = recv_json(&mut peer).await;
-        assert_eq!(shot["method"], "tabs.screenshot");
-        assert_eq!(shot["params"]["rect"], json!({ "x": 10.0, "y": 20.0, "width": 120.0, "height": 80.0 }));
         assert_eq!(shot["params"]["scale"], json!(1.0));
         send_json(&mut peer, json!({ "id": shot["id"], "result": { "base64": png_b64_clone, "format": "png" } })).await;
 
-        // Network capture enable error propagates without leaking refcount
-        let cap_fail = recv_json(&mut peer).await;
-        assert_eq!(cap_fail["method"], "tabs.captureNetwork");
-        send_json(&mut peer, json!({ "id": cap_fail["id"], "error": { "code": "protocol", "message": "boom" } })).await;
-
-        // Subsequent network capture enable succeeds, normalizes resource types, preserves redirect_of
-        let cap_on = recv_json(&mut peer).await;
-        assert_eq!(cap_on["params"]["enabled"], true);
-        send_json(&mut peer, json!({ "id": cap_on["id"], "result": { "ok": true } })).await;
-
-        send_json(&mut peer, json!({
-            "type": "event",
-            "event": "net.request",
-            "params": { "tabId": 5, "frameId": 0, "requestId": "req-1", "url": "https://example.com/old", "method": "GET", "resourceType": "main_frame" }
-        })).await;
-        send_json(&mut peer, json!({
-            "type": "event",
-            "event": "net.response",
-            "params": { "tabId": 5, "requestId": "req-1", "status": 302, "statusText": "302 Found", "headers": [] }
-        })).await;
-        send_json(&mut peer, json!({
-            "type": "event",
-            "event": "net.finished",
-            "params": { "tabId": 5, "requestId": "req-1", "status": 302, "headers": [] }
-        })).await;
-        send_json(&mut peer, json!({
-            "type": "event",
-            "event": "net.request",
-            "params": { "tabId": 5, "frameId": 0, "requestId": "req-1:r1", "redirectOf": "https://example.com/old", "url": "https://example.com/new", "method": "GET", "resourceType": "main_frame" }
-        })).await;
-
-        let cap_off = recv_json(&mut peer).await;
-        assert_eq!(cap_off["params"]["enabled"], false);
-        send_json(&mut peer, json!({ "id": cap_off["id"], "result": { "ok": true } })).await;
         peer
     });
 
-    let tab = driver.attach(&TargetId::from("5")).await.unwrap();
-    tab.pointer(PointerEvent::Down { x: 200.0, y: 120.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE }).await.unwrap();
+    let tab = driver.attach(&TargetId::from("6")).await.unwrap();
+
+    let scaled = tab
+        .pointer(PointerEvent::Down { x: 80.0, y: 40.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+        .await;
+    assert!(matches!(scaled, Err(DriverError::Unsupported("transformed or scaled iframe input"))));
+
+    let xframe = tab.drag((10.0, 10.0), (80.0, 40.0), &[], Modifiers::NONE).await;
+    assert!(matches!(xframe, Err(DriverError::Unsupported("cross-frame drag"))));
+
+    let unaccepted = tab.drag((10.0, 10.0), (20.0, 20.0), &[], Modifiers::NONE).await;
+    assert!(matches!(unaccepted, Err(DriverError::Unsupported("drag cancelled or drop not accepted"))));
+
+    let dropped = tab.drag((10.0, 10.0), (20.0, 20.0), &[], Modifiers::NONE).await.unwrap();
+    assert_eq!(dropped, DragOutcome::Dropped);
 
     let img = tab
         .screenshot(Screenshot {
@@ -409,30 +612,11 @@ async fn nested_iframe_routing_screenshot_clip_scale_and_network_redirects() {
         .unwrap();
     let decoded = decode_png(&img.bytes).unwrap();
     assert_eq!((decoded.width, decoded.height), (120, 80));
-    assert!(img.note.is_none());
 
-    assert!(tab.capture().network(NetworkOptions::default()).await.is_err());
-
-    let mut sub = tab.capture().network(NetworkOptions::default()).await.unwrap();
-    match sub.recv().await {
-        Some(NetworkEvent::Request(r)) => {
-            assert_eq!(r.id.as_str(), "req-1");
-            assert_eq!(r.resource_type, "Document");
-            assert_eq!(r.redirect_of, None);
-        }
-        other => panic!("expected first hop request, got {other:?}"),
-    }
-    assert!(matches!(sub.recv().await, Some(NetworkEvent::Response { head, .. }) if head.status == 302));
-    assert!(matches!(sub.recv().await, Some(NetworkEvent::Finished { .. })));
-    match sub.recv().await {
-        Some(NetworkEvent::Request(r)) => {
-            assert_eq!(r.id.as_str(), "req-1:r1");
-            assert_eq!(r.resource_type, "Document");
-            assert_eq!(r.redirect_of.as_deref(), Some("https://example.com/old"));
-        }
-        other => panic!("expected redirected hop request, got {other:?}"),
-    }
-    sub.stop().await;
+    // Unsupported capability checks
+    assert!(matches!(tab.answer_dialog(true, None).await, Err(DriverError::Unsupported("dialog handling"))));
+    assert!(matches!(tab.capture().console().await, Err(DriverError::Unsupported("console capture"))));
+    assert!(matches!(tab.capture().body(&RequestId::from("r1"), BodyKind::Response).await, Err(DriverError::Unsupported("network response bodies"))));
 
     let _peer = peer_task.await.unwrap();
 }
@@ -459,31 +643,35 @@ fn net_activity_ignores_static_assets_and_tracks_inflight() {
 }
 
 #[tokio::test]
-async fn network_quiet_and_tab_close_events() {
+async fn capture_burst_does_not_starve_tab_removed_control_events() {
     let (transport, mut peer) = ws_pair().await;
     let driver = FfExtBrowserDriver::from_transport(
         transport,
         HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
     );
-    let quiet_done = Arc::new(Notify::new());
-    let quiet_done_peer = quiet_done.clone();
 
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
         send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 77, "windowId": 1, "url": "https://example.com" } })).await;
         let frames = recv_json(&mut peer).await;
         send_json(&mut peer, json!({ "id": frames["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://example.com" }] })).await;
-        quiet_done_peer.notified().await;
+
+        // Flood 800 high-volume capture events (> 512 control channel capacity), then send tab.removed.
+        // Because capture and control channels are isolated, tab.removed is NEVER dropped!
+        for i in 0..800 {
+            send_json(&mut peer, json!({
+                "type": "event",
+                "event": "net.request",
+                "params": { "tabId": 77, "frameId": 0, "requestId": format!("r-{i}"), "url": "https://example.com/a", "method": "GET", "resourceType": "fetch" }
+            })).await;
+        }
         send_json(&mut peer, json!({ "type": "event", "event": "tab.removed", "params": { "tabId": 77 } })).await;
         peer
     });
 
     let tab = driver.attach(&TargetId::from("77")).await.unwrap();
     let mut evs = tab.events();
-    let quiet = tab.network_quiet(Duration::from_millis(10), Duration::from_millis(200), NetQuietDisarm::Never).await.unwrap();
-    assert!(quiet.quiet);
-    quiet_done.notify_one();
-
-    assert!(matches!(evs.recv().await.unwrap(), PageEvent::Closed(CloseReason::Closed)));
+    let closed = tokio::time::timeout(Duration::from_secs(3), evs.recv()).await.unwrap().unwrap();
+    assert!(matches!(closed, PageEvent::Closed(CloseReason::Closed)));
     let _peer = peer_task.await.unwrap();
 }

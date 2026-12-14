@@ -40,10 +40,7 @@
   ],
   "background": {
     "scripts": [
-      "pairing-crypto.js",
-      "network.js",
-      "relay-client.js",
-      "background.js"
+      "background-bundle.js"
     ],
     "persistent": true
   },
@@ -52,8 +49,7 @@
       "matches": ["<all_urls>"],
       "js": [
         "helpers-bundle.js",
-        "content-input.js",
-        "content.js"
+        "content-bundle.js"
       ],
       "run_at": "document_start",
       "all_frames": true,

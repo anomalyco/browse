@@ -1,4 +1,5 @@
-//! `TabDriver` state, lifecycle, frame tracking, navigation, and trait dispatch for `FfExtTabDriver`.
+//! `TabDriver` state, lifecycle, attach/capture leases, `docToken` tracking, fail-closed lag handling,
+//! navigation, and trait dispatch for `FfExtTabDriver`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -15,17 +16,33 @@ use browse_core::{
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
+use crate::EXPECTED_HELPERS_VERSION;
 use crate::quiet::NetActivity;
 use crate::transport::{ExtEvent, FfExtTransport, RpcError};
 
+const DETACH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureLeaseStatus {
+    Enabling,
+    Active,
+    Disabling,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureLeaseEntry {
+    pub(crate) bodies: bool,
+    pub(crate) status: CaptureLeaseStatus,
+}
+
 #[derive(Default)]
 pub(crate) struct NetCaptureState {
-    pub(crate) refs: usize,
-    pub(crate) enabled: bool,
+    pub(crate) leases: HashMap<String, CaptureLeaseEntry>,
 }
 
 pub(crate) struct TabState {
     pub(crate) frames: HashMap<FrameId, Frame>,
+    pub(crate) doc_tokens: HashMap<FrameId, String>,
     pub(crate) frame_epoch: u64,
     pub(crate) net: NetActivity,
     pub(crate) closed: Option<CloseReason>,
@@ -34,6 +51,7 @@ pub(crate) struct TabState {
 
 pub(crate) struct SharedTab {
     pub(crate) tab_id: i64,
+    pub(crate) lease_id: String,
     pub(crate) top: FrameId,
     pub(crate) transport: Arc<FfExtTransport>,
     pub(crate) state: Mutex<TabState>,
@@ -42,8 +60,12 @@ pub(crate) struct SharedTab {
     pub(crate) net_capture: tokio::sync::Mutex<NetCaptureState>,
 }
 
-/// Removes all descendants of `parent` from `frames` and returns the direct children that were detached.
-fn remove_descendants(frames: &mut HashMap<FrameId, Frame>, parent: &FrameId) -> Vec<FrameId> {
+/// Removes all descendants of `parent` from `frames` and `doc_tokens` and returns the direct children detached.
+fn remove_descendants(
+    frames: &mut HashMap<FrameId, Frame>,
+    doc_tokens: &mut HashMap<FrameId, String>,
+    parent: &FrameId,
+) -> Vec<FrameId> {
     let direct: Vec<FrameId> = frames
         .values()
         .filter(|f| f.parent.as_ref() == Some(parent))
@@ -55,6 +77,7 @@ fn remove_descendants(frames: &mut HashMap<FrameId, Frame>, parent: &FrameId) ->
     let mut queue: VecDeque<FrameId> = direct.iter().cloned().collect();
     while let Some(cur) = queue.pop_front() {
         frames.remove(&cur);
+        doc_tokens.remove(&cur);
         let kids: Vec<FrameId> = frames
             .values()
             .filter(|f| f.parent.as_ref() == Some(&cur))
@@ -80,6 +103,10 @@ impl SharedTab {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).frames.get(frame).map(|f| f.document)
     }
 
+    pub(crate) fn current_doc_token(&self, frame: &FrameId) -> Option<String> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).doc_tokens.get(frame).cloned()
+    }
+
     pub(crate) fn ensure_open(&self) -> DriverResult<()> {
         if let Some(reason) = self.state.lock().unwrap_or_else(|p| p.into_inner()).closed.clone() {
             return Err(DriverError::Closed(reason));
@@ -90,16 +117,66 @@ impl SharedTab {
         Ok(())
     }
 
+    /// Unwraps `{ result, docToken }` from `frame.rpc` / `frame.evalMain` and validates document identity
+    /// against both `expected_doc` and any recorded `docToken` (catching reply-before-pump navigation races).
+    pub(crate) fn verify_frame_reply(
+        &self,
+        frame: &FrameId,
+        expected_doc: DocumentId,
+        expected_token: Option<&str>,
+        raw: Value,
+    ) -> DriverResult<Value> {
+        let (result, reported_token) = if let Some(obj) = raw.as_object()
+            && obj.contains_key("result")
+            && obj.contains_key("docToken")
+        {
+            (
+                obj.get("result").cloned().unwrap_or(Value::Null),
+                obj.get("docToken").and_then(Value::as_str).map(str::to_string),
+            )
+        } else {
+            (raw, None)
+        };
+
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(reason) = st.closed.clone() {
+            return Err(DriverError::Closed(reason));
+        }
+        if st.frames.get(frame).map(|f| f.document) != Some(expected_doc) {
+            return Err(DriverError::Stale);
+        }
+        if let Some(rep) = reported_token {
+            if let Some(exp) = expected_token
+                && exp != rep
+            {
+                return Err(DriverError::Stale);
+            }
+            if let Some(known) = st.doc_tokens.get(frame) {
+                if known != &rep {
+                    return Err(DriverError::Stale);
+                }
+            } else {
+                st.doc_tokens.insert(frame.clone(), rep);
+            }
+        }
+        Ok(result)
+    }
+
+    fn fail_closed(&self, reason: CloseReason) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed.is_none() {
+            st.closed = Some(reason.clone());
+            st.frame_epoch = st.frame_epoch.wrapping_add(1);
+            st.doc_tokens.clear();
+            drop(st);
+            let _ = self.events.send(PageEvent::Closed(reason));
+            self.net_wake.send_modify(|n| *n += 1);
+        }
+    }
+
     fn handle_event(&self, ev: ExtEvent) {
         if ev.event == "transport.closed" {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.closed.is_none() {
-                st.closed = Some(CloseReason::BrowserDisconnected);
-                st.frame_epoch = st.frame_epoch.wrapping_add(1);
-                drop(st);
-                let _ = self.events.send(PageEvent::Closed(CloseReason::BrowserDisconnected));
-                self.net_wake.send_modify(|n| *n += 1);
-            }
+            self.fail_closed(CloseReason::BrowserDisconnected);
             return;
         }
         if ev.params.get("tabId").and_then(Value::as_i64) != Some(self.tab_id) {
@@ -107,14 +184,7 @@ impl SharedTab {
         }
         match ev.event.as_str() {
             "tab.removed" => {
-                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if st.closed.is_none() {
-                    st.closed = Some(CloseReason::Closed);
-                    st.frame_epoch = st.frame_epoch.wrapping_add(1);
-                    drop(st);
-                    let _ = self.events.send(PageEvent::Closed(CloseReason::Closed));
-                    self.net_wake.send_modify(|n| *n += 1);
-                }
+                self.fail_closed(CloseReason::Closed);
             }
             "nav.started" => {
                 let raw_fid = ev.params.get("frameId").and_then(Value::as_i64).unwrap_or(0);
@@ -158,7 +228,9 @@ impl SharedTab {
                 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     st.frame_epoch = st.frame_epoch.wrapping_add(1);
-                    detached = remove_descendants(&mut st.frames, &fid);
+                    st.doc_tokens.remove(&fid);
+                    let TabState { frames, doc_tokens, .. } = &mut *st;
+                    detached = remove_descendants(frames, doc_tokens, &fid);
                     if let Some(existing) = st.frames.get_mut(&fid) {
                         existing.url = url.clone();
                         existing.document = doc;
@@ -222,6 +294,9 @@ impl SharedTab {
             }
             "nav.aborted" => {
                 let raw_fid = ev.params.get("frameId").and_then(Value::as_i64).unwrap_or(0);
+                if raw_fid == 0 {
+                    self.state.lock().unwrap_or_else(|p| p.into_inner()).pending_nav = None;
+                }
                 let _ = self.events.send(PageEvent::NavigationAborted { frame: self.frame_id(raw_fid) });
             }
             "net.started" | "net.request" => {
@@ -240,18 +315,64 @@ impl SharedTab {
     }
 }
 
-struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+/// Ensures an in-flight `attach()` cleans up its browser-side lease if cancelled or dropped before returning.
+struct AttachLeaseGuard {
+    transport: Arc<FfExtTransport>,
+    tab_id: i64,
+    lease_id: String,
+    pump: Option<tokio::task::AbortHandle>,
+    armed: bool,
+}
 
-impl AbortOnDrop {
-    fn take(&mut self) -> tokio::task::AbortHandle {
-        self.0.take().expect("abort handle already taken")
+impl AttachLeaseGuard {
+    fn disarm(&mut self) -> tokio::task::AbortHandle {
+        self.armed = false;
+        self.pump.take().expect("pump handle already taken")
+    }
+
+    async fn cleanup_now(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(handle) = self.pump.take() {
+            handle.abort();
+        }
+        if !self.transport.is_closed() {
+            let _ = self
+                .transport
+                .send_with_timeout(
+                    "tabs.detach",
+                    json!({ "tabId": self.tab_id, "leaseId": self.lease_id }),
+                    DETACH_CLEANUP_TIMEOUT,
+                )
+                .await;
+        }
     }
 }
 
-impl Drop for AbortOnDrop {
+impl Drop for AttachLeaseGuard {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.pump.take() {
             handle.abort();
+        }
+        if self.armed && !self.transport.is_closed() {
+            let transport = self.transport.clone();
+            let tab_id = self.tab_id;
+            let lease_id = self.lease_id.clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = transport
+                        .send_with_timeout(
+                            "tabs.detach",
+                            json!({ "tabId": tab_id, "leaseId": lease_id }),
+                            DETACH_CLEANUP_TIMEOUT,
+                        )
+                        .await;
+                });
+            } else {
+                transport.fire_and_forget("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
+            }
         }
     }
 }
@@ -267,8 +388,9 @@ impl FfExtTabDriver {
             return Err(DriverError::Closed(CloseReason::BrowserDisconnected));
         }
 
-        // Subscribe BEFORE `tabs.attach` so a tab closing or navigating while attach is in flight is never missed.
-        let mut raw = transport.events();
+        // Establish lease identity and subscribe BEFORE `tabs.attach` so cancellation or concurrent close is clean.
+        let lease_id = transport.next_lease_id("attach");
+        let mut raw = transport.control_events();
         let top = FrameId::from(format!("{tab_id}:0"));
         let mut frames = HashMap::new();
         frames.insert(
@@ -280,10 +402,12 @@ impl FfExtTabDriver {
         let (net_wake, _) = watch::channel(0u64);
         let shared = Arc::new(SharedTab {
             tab_id,
+            lease_id: lease_id.clone(),
             top: top.clone(),
             transport: transport.clone(),
             state: Mutex::new(TabState {
                 frames,
+                doc_tokens: HashMap::new(),
                 frame_epoch: 0,
                 net: NetActivity::default(),
                 closed: None,
@@ -296,36 +420,99 @@ impl FfExtTabDriver {
 
         let pump_shared = shared.clone();
         let pump = tokio::spawn(async move {
+            let mut last_seq: Option<u64> = None;
             loop {
                 match raw.recv().await {
-                    Ok(ev) => pump_shared.handle_event(ev),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Ok(ev) => {
+                        if let Some(prev) = last_seq
+                            && ev.seq != prev.saturating_add(1)
+                        {
+                            // Fail closed on control sequence gap.
+                            pump_shared.fail_closed(CloseReason::BrowserDisconnected);
+                            break;
+                        }
+                        last_seq = Some(ev.seq);
+                        pump_shared.handle_event(ev);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Fail closed on upstream control lag so stale handles/URLs/frames cannot survive.
+                        pump_shared.fail_closed(CloseReason::BrowserDisconnected);
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        pump_shared.fail_closed(CloseReason::BrowserDisconnected);
+                        break;
+                    }
                 }
             }
         });
-        let mut pump_guard = AbortOnDrop(Some(pump.abort_handle()));
+        let mut guard = AttachLeaseGuard {
+            transport: transport.clone(),
+            tab_id,
+            lease_id: lease_id.clone(),
+            pump: Some(pump.abort_handle()),
+            armed: true,
+        };
 
-        let info = transport
-            .send("tabs.attach", json!({ "tabId": tab_id }))
-            .await
-            .map_err(RpcError::into_driver_error)?;
-        let top_url = info.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string();
+        let info = match transport.send("tabs.attach", json!({ "tabId": tab_id, "leaseId": lease_id })).await {
+            Ok(info) => info,
+            Err(err) => {
+                guard.cleanup_now().await;
+                return Err(err.into_driver_error());
+            }
+        };
+
+        if let Some(hv) = info.get("helpersVersion").and_then(Value::as_str)
+            && hv != EXPECTED_HELPERS_VERSION
         {
-            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(reason) = st.closed.clone() {
-                return Err(DriverError::Closed(reason));
-            }
-            if st.frame_epoch == 0
-                && let Some(top_frame) = st.frames.get_mut(&top)
-            {
-                top_frame.url = top_url;
-            }
+            guard.cleanup_now().await;
+            return Err(DriverError::Unsupported("incompatible Firefox extension helper bundle"));
         }
 
-        let driver = Arc::new(Self { shared, pump: pump_guard.take() });
-        driver.refresh_frames().await?;
-        driver.shared.ensure_open()?;
+        let top_url = info.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string();
+        let closed_early = {
+            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(reason) = st.closed.clone() {
+                Some(reason)
+            } else {
+                if st.frame_epoch == 0
+                    && let Some(top_frame) = st.frames.get_mut(&top)
+                {
+                    top_frame.url = top_url;
+                }
+                None
+            }
+        };
+        if let Some(reason) = closed_early {
+            guard.cleanup_now().await;
+            return Err(DriverError::Closed(reason));
+        }
+
+        let driver = Arc::new(Self { shared, pump: guard.disarm() });
+        if let Err(err) = driver.refresh_frames().await {
+            let _ = driver
+                .shared
+                .transport
+                .send_with_timeout(
+                    "tabs.detach",
+                    json!({ "tabId": driver.shared.tab_id, "leaseId": driver.shared.lease_id }),
+                    DETACH_CLEANUP_TIMEOUT,
+                )
+                .await;
+            return Err(err);
+        }
+        if let Err(err) = driver.shared.ensure_open() {
+            let _ = driver
+                .shared
+                .transport
+                .send_with_timeout(
+                    "tabs.detach",
+                    json!({ "tabId": driver.shared.tab_id, "leaseId": driver.shared.lease_id }),
+                    DETACH_CLEANUP_TIMEOUT,
+                )
+                .await;
+            return Err(err);
+        }
         Ok(driver)
     }
 
@@ -347,34 +534,84 @@ impl FfExtTabDriver {
                 .map_err(RpcError::into_driver_error)?;
             let list = raw.as_array().cloned().unwrap_or_default();
 
-            let (ordered, detached, stale_snapshot) = {
+            for item in &list {
+                if let Some(hv) = item.get("helpersVersion").and_then(Value::as_str)
+                    && hv != EXPECTED_HELPERS_VERSION
+                {
+                    return Err(DriverError::Unsupported("incompatible Firefox extension helper bundle"));
+                }
+            }
+
+            let (ordered, detached, replaced_docs, stale_snapshot) = {
                 let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(reason) = st.closed.clone() {
                     return Err(DriverError::Closed(reason));
                 }
                 if st.frame_epoch != before_epoch {
                     let current = order_frames(&st.frames, self.shared.top.clone(), |f| f.parent.as_ref(), Clone::clone);
-                    (current, Vec::new(), true)
+                    (current, Vec::new(), Vec::new(), true)
                 } else {
                     let mut next_map: HashMap<FrameId, Frame> = HashMap::new();
+                    let mut next_tokens: HashMap<FrameId, String> = HashMap::new();
+                    let mut replaced_docs: Vec<(FrameId, DocumentId, String, String)> = Vec::new();
+                    let mut extra_detached: Vec<FrameId> = Vec::new();
+
                     for item in &list {
                         let raw_fid = item.get("frameId").and_then(Value::as_i64).unwrap_or(0);
                         let raw_parent = item.get("parentFrameId").and_then(Value::as_i64).unwrap_or(-1);
                         let url = item.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                         let reported_name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let reported_token = item.get("docToken").and_then(Value::as_str).filter(|s| !s.is_empty());
                         let fid = self.shared.frame_id(raw_fid);
                         let parent = (raw_parent >= 0).then(|| self.shared.frame_id(raw_parent));
-                        let doc = st.frames.get(&fid).map(|f| f.document).unwrap_or_else(DocumentId::next);
+
+                        let prev_token = st.doc_tokens.get(&fid).map(String::as_str);
+                        let token_changed = match (prev_token, reported_token) {
+                            (Some(old), Some(new)) => old != new,
+                            _ => false,
+                        };
+
+                        let doc = if token_changed {
+                            let new_doc = DocumentId::next();
+                            replaced_docs.push((fid.clone(), new_doc, url.clone(), reported_name.to_string()));
+                            new_doc
+                        } else {
+                            st.frames.get(&fid).map(|f| f.document).unwrap_or_else(DocumentId::next)
+                        };
+
+                        if let Some(tok) = reported_token {
+                            next_tokens.insert(fid.clone(), tok.to_string());
+                        } else if let Some(old) = prev_token {
+                            next_tokens.insert(fid.clone(), old.to_string());
+                        }
+
                         let name = if !reported_name.is_empty() {
                             reported_name.to_string()
+                        } else if token_changed {
+                            String::new()
                         } else {
                             st.frames.get(&fid).map(|f| f.name.clone()).unwrap_or_default()
                         };
                         next_map.insert(fid.clone(), Frame { id: fid, parent, url, name, document: doc });
                     }
+
+                    // If a frame's document changed (e.g., same-URL reload), detach any descendants that belonged to the old doc.
+                    for (replaced_fid, _, _, _) in &replaced_docs {
+                        let old_children: Vec<FrameId> = st
+                            .frames
+                            .values()
+                            .filter(|f| f.parent.as_ref() == Some(replaced_fid) && !next_map.contains_key(&f.id))
+                            .map(|f| f.id.clone())
+                            .collect();
+                        extra_detached.extend(old_children);
+                    }
+
                     if !next_map.contains_key(&self.shared.top) {
                         if let Some(existing) = st.frames.get(&self.shared.top) {
                             next_map.insert(self.shared.top.clone(), existing.clone());
+                            if let Some(tok) = st.doc_tokens.get(&self.shared.top) {
+                                next_tokens.insert(self.shared.top.clone(), tok.clone());
+                            }
                         } else {
                             next_map.insert(
                                 self.shared.top.clone(),
@@ -388,15 +625,21 @@ impl FfExtTabDriver {
                             );
                         }
                     }
-                    let detached: Vec<FrameId> = st
+                    let mut detached: Vec<FrameId> = st
                         .frames
                         .keys()
                         .filter(|fid| *fid != &self.shared.top && !next_map.contains_key(*fid))
                         .cloned()
                         .collect();
+                    for fid in extra_detached {
+                        if !detached.contains(&fid) {
+                            detached.push(fid);
+                        }
+                    }
                     st.frames = next_map;
+                    st.doc_tokens = next_tokens;
                     let ordered = order_frames(&st.frames, self.shared.top.clone(), |f| f.parent.as_ref(), Clone::clone);
-                    (ordered, detached, false)
+                    (ordered, detached, replaced_docs, false)
                 }
             };
 
@@ -405,6 +648,15 @@ impl FfExtTabDriver {
             }
             for fid in detached {
                 let _ = self.shared.events.send(PageEvent::FrameDetached(fid));
+            }
+            for (fid, doc, url, name) in replaced_docs {
+                let _ = self.shared.events.send(PageEvent::Committed {
+                    frame: fid,
+                    document: doc,
+                    navigation: None,
+                    url,
+                    name,
+                });
             }
             return Ok(ordered);
         }
@@ -427,6 +679,7 @@ impl FfExtTabDriver {
         }
     }
 
+    /// Resolves a child frame strictly by unique `name` or unique `src`; never guesses a sole child on mismatch.
     pub(crate) async fn resolve_child_frame(&self, parent: &FrameId, src: &str, name: &str) -> Option<FrameId> {
         let frames = self.refresh_frames().await.ok()?;
         let children: Vec<&Frame> = frames.iter().filter(|f| f.parent.as_ref() == Some(parent)).collect();
@@ -442,9 +695,6 @@ impl FfExtTabDriver {
                 return Some(by_src[0].id.clone());
             }
         }
-        if children.len() == 1 {
-            return Some(children[0].id.clone());
-        }
         None
     }
 
@@ -456,7 +706,10 @@ impl FfExtTabDriver {
 impl Drop for FfExtTabDriver {
     fn drop(&mut self) {
         self.pump.abort();
-        self.shared.transport.fire_and_forget("tabs.detach", json!({ "tabId": self.shared.tab_id }));
+        self.shared.transport.fire_and_forget(
+            "tabs.detach",
+            json!({ "tabId": self.shared.tab_id, "leaseId": self.shared.lease_id }),
+        );
     }
 }
 
@@ -583,10 +836,10 @@ impl TabDriver for FfExtTabDriver {
         self.do_screenshot(shot).await
     }
 
-    async fn network_quiet(&self, quiet: Duration, max: Duration, _disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+    async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
         let deadline = Instant::now() + max;
         let mut wake = self.shared.net_wake.subscribe();
-        loop {
+        let answer = loop {
             wake.mark_unchanged();
             let (answer, next) = {
                 let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -596,13 +849,24 @@ impl TabDriver for FfExtTabDriver {
                 st.net.status(Instant::now(), quiet)
             };
             if answer.quiet || Instant::now() >= deadline {
-                return Ok(answer);
+                break answer;
             }
             tokio::select! {
                 _ = tokio::time::sleep_until(next.min(deadline).into()) => {}
                 _ = wake.changed() => {}
             }
+        };
+        let should_disarm = match disarm {
+            NetQuietDisarm::Never => false,
+            NetQuietDisarm::IfIdle => answer.inflight == 0,
+            NetQuietDisarm::Always => true,
+        };
+        if should_disarm {
+            self.shared
+                .transport
+                .fire_and_forget("tabs.disarmNetQuiet", json!({ "tabId": self.shared.tab_id }));
         }
+        Ok(answer)
     }
 
     fn capture(&self) -> &dyn CaptureDriver {

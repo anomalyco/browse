@@ -27,6 +27,9 @@ use tokio::sync::broadcast;
 pub use tab::FfExtTabDriver;
 pub use transport::{ExtEvent, FfExtTransport, HelloInfo, RpcError};
 
+/// Expected packaged helper bundle version advertised by the Firefox extension.
+pub const EXPECTED_HELPERS_VERSION: &str = "ffext-helpers-v1";
+
 pub struct FfExtBrowserDriver {
     info: DriverInfo,
     version: Option<String>,
@@ -49,45 +52,63 @@ impl FfExtBrowserDriver {
         };
         let (events, _) = broadcast::channel(256);
         let sender = events.clone();
-        let mut raw = transport.events();
+        let mut raw = transport.control_events();
+        let lag_transport = transport.clone();
         let pump = tokio::spawn(async move {
+            let mut last_seq: Option<u64> = None;
             loop {
                 match raw.recv().await {
-                    Ok(ev) => match ev.event.as_str() {
-                        "tab.created" => {
-                            if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
-                                let opener = ev
-                                    .params
-                                    .get("openerTabId")
-                                    .and_then(Value::as_i64)
-                                    .map(|id| TargetId::from(id.to_string()));
-                                let url = ev
-                                    .params
-                                    .get("url")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("about:blank")
-                                    .to_string();
-                                let _ = sender.send(BrowserEvent::TabOpened {
-                                    target: TargetId::from(tab_id.to_string()),
-                                    opener,
-                                    url,
-                                });
-                            }
-                        }
-                        "tab.removed" => {
-                            if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
-                                let _ = sender.send(BrowserEvent::TabClosed {
-                                    target: TargetId::from(tab_id.to_string()),
-                                });
-                            }
-                        }
-                        "transport.closed" => {
+                    Ok(ev) => {
+                        if let Some(prev) = last_seq
+                            && ev.seq != prev.saturating_add(1)
+                        {
+                            // Fail closed on sequence gap so stale browser/tab state cannot persist.
                             let _ = sender.send(BrowserEvent::Disconnected);
+                            lag_transport.close(1011, "control event sequence gap");
                             break;
                         }
-                        _ => {}
-                    },
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        last_seq = Some(ev.seq);
+                        match ev.event.as_str() {
+                            "tab.created" => {
+                                if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
+                                    let opener = ev
+                                        .params
+                                        .get("openerTabId")
+                                        .and_then(Value::as_i64)
+                                        .map(|id| TargetId::from(id.to_string()));
+                                    let url = ev
+                                        .params
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("about:blank")
+                                        .to_string();
+                                    let _ = sender.send(BrowserEvent::TabOpened {
+                                        target: TargetId::from(tab_id.to_string()),
+                                        opener,
+                                        url,
+                                    });
+                                }
+                            }
+                            "tab.removed" => {
+                                if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
+                                    let _ = sender.send(BrowserEvent::TabClosed {
+                                        target: TargetId::from(tab_id.to_string()),
+                                    });
+                                }
+                            }
+                            "transport.closed" => {
+                                let _ = sender.send(BrowserEvent::Disconnected);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Fail closed when upstream control events are lost.
+                        let _ = sender.send(BrowserEvent::Disconnected);
+                        lag_transport.close(1011, "control event stream lagged");
+                        break;
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = sender.send(BrowserEvent::Disconnected);
                         break;

@@ -938,6 +938,8 @@ pub struct Relay {
     pub(crate) firefox_busy: Mutex<Vec<String>>,
     /// Active Firefox WebExtension transports owned by this relay instance (keyed by `driver:ffext:<profile>`).
     pub(crate) ffext_transports: Mutex<HashMap<String, Weak<browse_ffext::FfExtTransport>>>,
+    /// Per-profile async lock serializing Firefox WebExtension replacement and revocation.
+    pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct RelayConfig {
@@ -1042,6 +1044,7 @@ impl Relay {
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
             ffext_transports: Mutex::new(HashMap::new()),
+            ffext_profile_locks: Mutex::new(HashMap::new()),
         }))
     }
 

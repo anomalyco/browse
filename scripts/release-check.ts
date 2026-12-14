@@ -14,8 +14,16 @@ import { readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
 import * as extensionProtocol from "../src/agent-relay/protocol.ts"
-import { checkFirefoxZip, checkPackageInstall, checkPackageTarball, checkStoreZip, FIREFOX_EXTENSION_ID } from "./check-artifacts.ts"
+import {
+  checkFirefoxSourceZip,
+  checkFirefoxZip,
+  checkPackageInstall,
+  checkPackageTarball,
+  checkStoreZip,
+  FIREFOX_EXTENSION_ID,
+} from "./check-artifacts.ts"
 import { packMain } from "./npm-package.ts"
+import { packageFirefox } from "./package-firefox.ts"
 import { cargoLockMemberVersions, cargoWorkspaceVersion, manifestVersionFields, parseReleaseVersion } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -63,6 +71,10 @@ const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
   ["unpackedReloadAdvice", extensionProtocol.unpackedReloadAdvice, "UNPACKED_RELOAD_ADVICE"],
   ["defaultRelayPort", extensionProtocol.defaultRelayPort, "DEFAULT_PORT"],
   ["relayFallbackPorts", extensionProtocol.relayFallbackPorts, "FALLBACK_PORTS"],
+  ["extensionRoute", extensionProtocol.extensionRoute, "EXTENSION_ROUTE"],
+  ["firefoxExtensionRoute", extensionProtocol.firefoxExtensionRoute, "FIREFOX_EXTENSION_ROUTE"],
+  ["extensionCapabilityFfextHelpers", extensionProtocol.extensionCapabilityFfextHelpers, "CAPABILITY_FFEXT_HELPERS"],
+  ["closeCodeUserDisconnect", extensionProtocol.closeCodeUserDisconnect, "CLOSE_USER_DISCONNECT"],
   ["firefoxExtensionId", FIREFOX_EXTENSION_ID, "FIREFOX_EXTENSION_ID"],
 ]
 
@@ -125,11 +137,12 @@ if (import.meta.main) {
   if (process.env.OPENCODE_BROWSER_TEST_HOOKS === "1") fail(["OPENCODE_BROWSER_TEST_HOOKS=1 is set; unset it, test hooks never ship"])
   await rm(release, { recursive: true, force: true })
   const zip = (await $`bun scripts/package.ts`.cwd(root).text()).trim().split("\n").pop()!
-  const firefoxZip = (await $`bun scripts/package-firefox.ts`.cwd(root).text()).trim().split("\n").pop()!
+  const { zip: firefoxZip, sourceZip: firefoxSourceZip } = await packageFirefox(root)
   const tarball = await packMain(version, release)
   const artifactProblems = [
     ...(await checkStoreZip(zip, version, undefined, dev)),
     ...(await checkFirefoxZip(firefoxZip, version)),
+    ...(await checkFirefoxSourceZip(firefoxSourceZip, version)),
     ...(await checkPackageTarball(tarball, version)),
   ]
   if (artifactProblems.length) fail(artifactProblems)
@@ -137,8 +150,10 @@ if (import.meta.main) {
     const installProblems = await checkPackageInstall(tarball, version, values["platform-tarball"])
     if (installProblems.length) fail(installProblems)
   }
-  const sums = await Promise.all([zip, firefoxZip, tarball].map(async (file) => `${await sha256(file)}  ${path.basename(file)}`))
+  const sums = await Promise.all(
+    [zip, firefoxZip, firefoxSourceZip, tarball].map(async (file) => `${await sha256(file)}  ${path.basename(file)}`),
+  )
   await writeFile(path.join(release, "SHA256SUMS"), sums.join("\n") + "\n")
-  console.log(`✓ ${path.basename(zip)}, ${path.basename(firefoxZip)} and ${path.basename(tarball)} passed the release checks`)
+  console.log(`✓ ${path.basename(zip)}, ${path.basename(firefoxZip)}, ${path.basename(firefoxSourceZip)} and ${path.basename(tarball)} passed the release checks`)
   console.log(sums.join("\n"))
 }

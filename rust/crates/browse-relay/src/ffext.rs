@@ -5,14 +5,14 @@
 //! alongside `cdp-extension` links and `webdriver-bidi` drivers.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use browse_core::BrowserDriver;
 use browse_ffext::{FfExtBrowserDriver, FfExtTransport, HelloInfo};
 use serde_json::{Value, json};
 
 use crate::pairing::{self, BrowserPairing};
-use crate::protocol::{FIREFOX_EXTENSION_ROUTE, str_field};
+use crate::protocol::{CAPABILITY_FFEXT_HELPERS, CLOSE_USER_DISCONNECT, FIREFOX_EXTENSION_ROUTE, str_field};
 use crate::relay::{DriverEntry, Relay};
 use crate::rlog;
 
@@ -26,26 +26,54 @@ pub fn profile_key(key: &str) -> Option<&str> {
     key.strip_prefix(KEY_PREFIX)
 }
 
+fn profile_lock(relay: &Relay, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    relay
+        .ffext_profile_locks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 fn remember_transport(relay: &Relay, key: &str, transport: &Arc<FfExtTransport>) {
     let mut map = relay.ffext_transports.lock().unwrap_or_else(|p| p.into_inner());
     map.retain(|_, weak| weak.strong_count() > 0);
     map.insert(key.to_string(), Arc::downgrade(transport));
 }
 
-fn close_transport(relay: &Relay, key: &str, code: u16, reason: &str) {
-    let transport = relay
-        .ffext_transports
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(key)
-        .and_then(|weak| weak.upgrade());
-    if let Some(transport) = transport {
+fn take_transport(relay: &Relay, key: &str, expected: Option<&Weak<FfExtTransport>>) -> Option<Arc<FfExtTransport>> {
+    let mut map = relay.ffext_transports.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(exp) = expected {
+        let matches = map.get(key).is_some_and(|cur| Weak::ptr_eq(cur, exp));
+        if !matches {
+            return None;
+        }
+    }
+    map.remove(key).and_then(|weak| weak.upgrade())
+}
+
+fn close_transport(relay: &Relay, key: &str, code: u16, reason: &str, expected: Option<&Weak<FfExtTransport>>) {
+    if let Some(transport) = take_transport(relay, key, expected) {
         transport.close(code, reason);
     }
 }
 
-/// Registers an authenticated Firefox WebExtension connection as a direct driver, replacing any
-/// prior connection for the same `profile_id`.
+/// Closes a connected Firefox WebExtension transport with the explicit user-disconnect close code (4007)
+/// so the extension stays disconnected instead of auto-reconnecting.
+pub fn close_for_user_disconnect(relay: &Relay, key: &str) {
+    close_transport(relay, key, CLOSE_USER_DISCONNECT, "Disconnected by user", None);
+}
+
+fn has_compatible_helpers(params: &Value) -> bool {
+    params
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(CAPABILITY_FFEXT_HELPERS)))
+}
+
+/// Registers an authenticated Firefox WebExtension connection as a direct driver, serializing
+/// replacement per profile so concurrent reconnects cannot race or clobber transport bindings.
 pub async fn register(
     relay: &Arc<Relay>,
     transport: Arc<FfExtTransport>,
@@ -55,6 +83,11 @@ pub async fn register(
     local: bool,
 ) -> anyhow::Result<Arc<DriverEntry>> {
     let params = &hello["params"];
+    if !has_compatible_helpers(params) {
+        transport.close(4003, "Extension helper bundle incompatible: update the Firefox extension");
+        anyhow::bail!("Firefox extension missing required helper capability {CAPABILITY_FFEXT_HELPERS}");
+    }
+
     let browser = str_field(params, "browser")
         .map(str::trim)
         .filter(|b| !b.is_empty())
@@ -67,9 +100,13 @@ pub async fn register(
         .to_string();
     let key = driver_key(&profile_id);
 
+    let lock = profile_lock(relay, &key);
+    let _guard = lock.lock().await;
+
     let existing = relay.st().drivers.iter().find(|d| d.key == key).cloned();
     if let Some(existing) = existing {
-        close_transport(relay, &key, 4001, "Extension replaced");
+        let prior_weak = relay.ffext_transports.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned();
+        close_transport(relay, &key, 4001, "Extension replaced", prior_weak.as_ref());
         relay.disconnect_driver(&existing, false).await;
     }
 
@@ -113,8 +150,17 @@ pub async fn revoke(relay: &Arc<Relay>, key_or_profile: &str) -> bool {
         return false;
     }
     for entry in matches {
+        let lock = profile_lock(relay, &entry.key);
+        let _guard = lock.lock().await;
         rlog!("extension.revoked", browser = entry.id.clone());
-        close_transport(relay, &entry.key, 4006, "Pairing revoked: run `pair` and enter the code to pair again");
+        let current_weak = relay.ffext_transports.lock().unwrap_or_else(|p| p.into_inner()).get(&entry.key).cloned();
+        close_transport(
+            relay,
+            &entry.key,
+            4006,
+            "Pairing revoked: run `pair` and enter the code to pair again",
+            current_weak.as_ref(),
+        );
         relay.disconnect_driver(&entry, false).await;
     }
     true
@@ -131,8 +177,17 @@ pub async fn drop_revoked(relay: &Arc<Relay>, pairings: &BTreeMap<String, Browse
         .cloned()
         .collect();
     for entry in revoked {
+        let lock = profile_lock(relay, &entry.key);
+        let _guard = lock.lock().await;
         rlog!("extension.revoked", browser = entry.id.clone());
-        close_transport(relay, &entry.key, 4006, "Pairing revoked: run `pair` and enter the code to pair again");
+        let current_weak = relay.ffext_transports.lock().unwrap_or_else(|p| p.into_inner()).get(&entry.key).cloned();
+        close_transport(
+            relay,
+            &entry.key,
+            4006,
+            "Pairing revoked: run `pair` and enter the code to pair again",
+            current_weak.as_ref(),
+        );
         relay.disconnect_driver(&entry, false).await;
     }
 }

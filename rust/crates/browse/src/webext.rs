@@ -37,7 +37,7 @@ pub fn connect(ext_dir: Option<&Path>) -> anyhow::Result<i32> {
         let pairings = pairing::read_browser_pairings(&paths);
         if let Some((key, browser)) = pairings
             .into_iter()
-            .find(|(_, b)| b.receipt.as_deref() == Some(&receipt) && b.last_seen.is_some())
+            .find(|(_, b)| b.receipt.as_deref() == Some(&receipt) && b.last_seen.is_some() && b.driver.as_deref() == Some("firefox-webext"))
         {
             println!("✓ Paired {}.", browser.name.or(browser.id).unwrap_or(key));
             return Ok(0);

@@ -37,11 +37,14 @@
   </form>
 
   <section class="section">
-    <h2>Active Agent Tabs (<span id="tab-count">0</span>)</h2>
+    <h2>Authorized Agent Tabs (<span id="tab-count">0</span>)</h2>
+    <div class="actions">
+      <button id="lend-btn" type="button" hidden>Lend current tab</button>
+    </div>
     <ul id="tabs" class="tabs"></ul>
-    <div id="tabs-empty" class="sub">No tabs currently driven by browse.</div>
+    <div id="tabs-empty" class="sub">No tabs currently authorized for browse.</div>
   </section>
 
-  <script src="ui.js"></script>
+  <script src="ui-bundle.js"></script>
 </body>
 </html>

@@ -32,7 +32,7 @@ fn ff_hello(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>) -> Value
         "params": {
             "version": "0.4.0",
             "protocolVersion": 3,
-            "capabilities": ["tab-release", "tab-windows", "keep-open", "net-quiet"],
+            "capabilities": ["tab-release", "tab-windows", "keep-open", "net-quiet", "ffext-helpers-v1"],
             "profileId": profile,
             "profileName": "browse",
             "browser": "Firefox",
@@ -228,4 +228,74 @@ async fn concurrent_relays_isolate_ffext_transports_for_same_profile_id() {
     // Revoking on h2 still cleanly closes h2's socket with 4006
     assert!(crate::ffext::revoke(&h2.handle.relay, "shared-profile").await);
     assert_eq!(next(&mut ws2).await["close"], 4006);
+}
+
+#[tokio::test]
+async fn firefox_extension_rejects_missing_helper_capability_and_sends_4007_on_user_disconnect() {
+    let h = harness().await;
+    let port = h.handle.port();
+
+    // 1. Missing ffext-helpers-v1 capability is rejected with 4003 (incompatible) after auth
+    let token = pairing::issue_browser_token_for_driver(&h.paths, "ff-old-helpers", None, None, Some("firefox-webext")).unwrap();
+    let mut old_ws = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
+    let nonce = b64url(&random_bytes::<32>());
+    send(&mut old_ws, json!({
+        "method": "hello",
+        "params": {
+            "version": "0.4.0",
+            "protocolVersion": 3,
+            "capabilities": ["tab-release", "tab-windows", "keep-open", "net-quiet"],
+            "profileId": "ff-old-helpers",
+            "profileName": "browse",
+            "browser": "Firefox",
+            "browserVersion": "145.0",
+            "pairing": { "nonce": nonce, "mode": "token" },
+        }
+    })).await;
+    let challenge = next(&mut old_ws).await;
+    let relay_nonce = challenge["params"]["nonce"].as_str().unwrap().to_string();
+    let ext_proof = pairing::pairing_proof_for(&token, "extension", port, FIREFOX_EXTENSION_ROUTE, &nonce, &relay_nonce);
+    send(&mut old_ws, json!({ "method": "auth.response", "params": { "proof": ext_proof } })).await;
+    assert_eq!(next(&mut old_ws).await["close"], 4003);
+    assert!(h.handle.relay.st().drivers.is_empty());
+
+    // 2. Deliberate user disconnect (`disconnect_driver(..., false)`) sends 4007 instead of 1000
+    let code = pairing::mint_pairing_code(&h.paths, pairing::PAIRING_CODE_TTL_MS, None).unwrap();
+    let (mut ws, _tok, _ready) = pair_ff_with_code(port, "ff-disconnect-4007", &code).await;
+    let entry = h.handle.relay.st().drivers.first().cloned().expect("driver registered");
+    h.handle.relay.disconnect_driver(&entry, false).await;
+    assert_eq!(next(&mut ws).await["close"], crate::protocol::CLOSE_USER_DISCONNECT);
+    assert!(h.handle.relay.st().drivers.is_empty());
+}
+
+#[tokio::test]
+async fn firefox_extension_concurrent_code_redemption_only_issues_one_token() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let code = pairing::mint_pairing_code(&h.paths, pairing::PAIRING_CODE_TTL_MS, Some("rcpt-once")).unwrap();
+
+    let redeem = |profile: &'static str, code: String| async move {
+        let mut ws = connect_ff(port, Some(FF_ORIGIN)).await.unwrap();
+        let nonce = b64url(&random_bytes::<32>());
+        let secret = loop { if let Ok(k) = p256::SecretKey::from_slice(&random_bytes::<32>()) { break k; } };
+        let pub_key = b64url(secret.public_key().to_encoded_point(false).as_bytes());
+        send(&mut ws, ff_hello(profile, "code", &nonce, Some(&pub_key))).await;
+        let ch = next(&mut ws).await;
+        let relay_nonce = ch["params"]["nonce"].as_str().unwrap().to_string();
+        let relay_ecdh = ch["params"]["ecdh"].as_str().unwrap().to_string();
+        let peer_pub = p256::PublicKey::from_sec1_bytes(&from_b64url(&relay_ecdh).unwrap()).unwrap();
+        let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer_pub.as_affine());
+        let transcript = pairing::Transcript { port, extension_nonce: nonce, relay_nonce, extension_key: pub_key, relay_key: relay_ecdh };
+        let mat = pairing::pairing_code_key(&code);
+        let secret_bytes: [u8; 32] = (*shared.raw_secret_bytes()).into();
+        let session = pairing::pairing_session_key_for(&mat, &secret_bytes, &transcript, FIREFOX_EXTENSION_ROUTE);
+        send(&mut ws, json!({ "method": "auth.code", "params": { "proof": pairing::session_proof(&session, "extension") } })).await;
+        next(&mut ws).await
+    };
+
+    let (r1, r2) = tokio::join!(redeem("ff-race-1", code.clone()), redeem("ff-race-2", code));
+    let tokens = [&r1, &r2].iter().filter(|m| m["method"] == "auth.token").count();
+    let refused = [&r1, &r2].iter().filter(|m| m["close"] == 4006).count();
+    assert_eq!(tokens, 1, "exactly one concurrent redeemer may receive a token: r1={r1}, r2={r2}");
+    assert_eq!(refused, 1, "the second concurrent redeemer must be refused with 4006: r1={r1}, r2={r2}");
 }

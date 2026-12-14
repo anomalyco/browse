@@ -605,6 +605,9 @@ impl Relay {
         } else {
             let closes = tabs.iter().map(|tab| self.close_or_release_why(*tab, "driver-disconnected"));
             let _ = tokio::time::timeout(Duration::from_secs(5), futures_util::future::join_all(closes)).await;
+            if entry.protocol == "firefox-webext" {
+                crate::ffext::close_for_user_disconnect(self, &entry.key);
+            }
             let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
         }
         self.driver_gone(entry, "driver-disconnected");

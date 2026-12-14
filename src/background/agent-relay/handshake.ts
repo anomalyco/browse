@@ -20,17 +20,20 @@ import {
   type PairingSource,
 } from "../../shared/protocol"
 import {
+  createStorageQueue,
+  rememberPairingToken,
+  selectPairingCredential,
+  spendPairingCode,
+  verifyHandshakeStep,
+} from "../../shared/connection"
+import {
   ecdhKeyPair,
   normalizePairingCode,
-  pairingCodeMaterial,
   pairingProof,
-  pairingSessionKey,
   randomNonce,
-  sameSecret,
-  sessionProof,
-  unwrapToken,
   type PairingCode,
-} from "../pairing"
+} from "../../shared/pairing"
+import { decodeJsonMessage, extensionRoute } from "../../shared/wire"
 import { DebuggerHub } from "../debugger-hub"
 import { TabCleanup } from "../tab-cleanup"
 import { relaySnapshot, type RelayContext } from "./context"
@@ -96,6 +99,13 @@ export function createRelayHandshake(
   let pairingFileRead: Promise<PairingFile | undefined> | undefined
   /** The file code whose port was applied, so the same code never overrides a later scan. */
   let pairingHintFileCode: string | undefined
+  const enqueueStorage = createStorageQueue()
+  const chromeStorage = {
+    get: (keys: string | string[]) => chrome.storage.local.get(keys) as Promise<Record<string, unknown>>,
+    set: (items: Record<string, unknown>) => chrome.storage.local.set(items),
+    remove: (keys: string | string[]) => chrome.storage.local.remove(keys),
+  }
+  const chromeKeys = { pairing: PAIRING_KEY, codePort: CODE_PORT_KEY, tokens: TOKENS_KEY, spent: SPENT_KEY }
 
   /**
    * Waiters for how the next connection attempt ends (`connectTo` on the status page), each with the generation it
@@ -179,23 +189,23 @@ export function createRelayHandshake(
     const address = `${host}:${port}`
     const local = host === "127.0.0.1"
     const stored = await chrome.storage.local.get([PAIRING_KEY, TOKENS_KEY, SPENT_KEY, CODE_PORT_KEY])
-    const spent = new Set(Array.isArray(stored[SPENT_KEY]) ? (stored[SPENT_KEY] as unknown[]) : [])
     const tokens = isJsonObject(stored[TOKENS_KEY]) ? stored[TOKENS_KEY] : {}
     const own = typeof tokens[address] === "string" ? tokens[address] : undefined
     // A fallback only moves an automatic connection to a browse port; an explicit port's token is its own key only.
-    const token = local && automatic ? (loopbackToken(tokens) ?? own) : own
-    const entered = normalizePairingCode(stored[PAIRING_KEY])
+    const tokenOverride = local && automatic ? (loopbackToken(tokens) ?? own) : own
     const file = local ? await pairingFile() : undefined
-    const usable = (code: PairingCode | undefined, here: boolean) =>
-      here && code !== undefined && !spent.has(code.code) && !(code.legacy && token !== undefined)
-    const next: Credential | undefined =
-      usable(entered, !automatic || port === codePort(stored[CODE_PORT_KEY])) ?
-        { kind: "code", code: entered!, source: "entered" }
-      : token !== undefined && tokenRefused !== address ? { kind: "token", token }
-      : usable(file?.code, !automatic || port === (file?.port ?? defaultRelayPort)) ?
-        { kind: "code", code: file!.code!, source: "bundled" }
-      : token !== undefined ? { kind: "token", token }
-      : undefined
+    const next: Credential | undefined = selectPairingCredential({
+      stored,
+      keys: chromeKeys,
+      address,
+      port,
+      allowLegacy: true,
+      tokenRefusedFor: tokenRefused,
+      tokenOverride,
+      codePortMatches: (storedCodePort) => !automatic || port === codePort(storedCodePort),
+      bundled: file,
+      bundledPortMatches: (bundledPort) => !automatic || port === (bundledPort ?? defaultRelayPort),
+    })
     const source: PairingSource = next?.kind ?? "none"
     if (source !== ctx.pairing.source || ctx.pairing.unpacked !== (file?.code !== undefined)) {
       ctx.pairing.source = source
@@ -206,17 +216,12 @@ export function createRelayHandshake(
   }
 
   /** A code that was tried is never tried again; one entered is removed (without restarting the connection). */
-  const spendCode = async (code: string) => {
-    const stored = await chrome.storage.local.get([PAIRING_KEY, SPENT_KEY])
-    const spent = Array.isArray(stored[SPENT_KEY])
-      ? (stored[SPENT_KEY] as unknown[]).filter((value) => typeof value === "string")
-      : []
-    await chrome.storage.local.set({ [SPENT_KEY]: [...spent.filter((value) => value !== code), code].slice(-20) })
-    if (normalizePairingCode(stored[PAIRING_KEY])?.code === code) {
-      clearingCode = true
-      await chrome.storage.local.remove([PAIRING_KEY, CODE_PORT_KEY])
-    }
-  }
+  const spendCode = (code: string) =>
+    enqueueStorage(() =>
+      spendPairingCode(chromeStorage, chromeKeys, code, true, () => {
+        clearingCode = true
+      }),
+    )
 
   /**
    * Opens the pairing handshake: the hello carries a fresh nonce (and, to exchange a code, an ECDH public key), and
@@ -297,17 +302,9 @@ export function createRelayHandshake(
    * fallback prefers the token stored most recently. A relay found on a new port keeps the token it already proved;
    * the proof is bound to the port, so a wrong relay simply rejects it.
    */
-  const rememberToken = async (token: string) => {
-    const { host, port } = ctx
-    const address = `${host}:${port}`
-    const stored = await chrome.storage.local.get(TOKENS_KEY)
-    const tokens = isJsonObject(stored[TOKENS_KEY]) ? stored[TOKENS_KEY] : {}
-    const keys = Object.keys(tokens)
-    if (tokens[address] === token && keys[keys.length - 1] === address) return
-    // Delete-then-set in one write: a plain overwrite keeps the old key position, which would misreport recency.
-    const reordered = Object.fromEntries(Object.entries(tokens).filter(([key]) => key !== address))
-    reordered[address] = token
-    await chrome.storage.local.set({ [TOKENS_KEY]: reordered })
+  const rememberToken = (token: string) => {
+    const address = `${ctx.host}:${ctx.port}`
+    return enqueueStorage(() => rememberPairingToken(chromeStorage, TOKENS_KEY, address, token))
   }
 
   /**
@@ -317,15 +314,7 @@ export function createRelayHandshake(
    */
   const verify = async (current: WebSocket, data: string) => {
     const pending = handshakes.get(current)
-    const message = (() => {
-      try {
-        const parsed: unknown = JSON.parse(data)
-        return isJsonObject(parsed) ? parsed : undefined
-      } catch {
-        return undefined
-      }
-    })()
-    const params = isJsonObject(message?.params) ? message.params : undefined
+    const message = decodeJsonMessage(data)
     const refuse = (reason: string) => {
       handshakes.delete(current)
       // An older relay, or a program posing as one on this port: it gets nothing.
@@ -335,57 +324,30 @@ export function createRelayHandshake(
     }
     if (!pending) return refuse(`unexpected ${String(message?.method ?? message?.id ?? "message")}`)
     const using = pending.credential
-    let token: string | undefined
-    let relayNonce: string
-    if (pending.session) {
-      // A code exchange's second round: the relay proves the code and sends the token.
-      if (message?.method !== "auth.token" || !sameSecret(await sessionProof(pending.session.key, "relay"), params?.proof))
-        return refuse("wrong code proof")
-      token = await unwrapToken(pending.session.key, params?.wrapped)
-      relayNonce = pending.session.relayNonce
-    } else {
-      const nonce =
-        typeof params?.nonce === "string" && /^[A-Za-z0-9_-]{22,128}$/.test(params.nonce) ? params.nonce : undefined
-      if (message?.method !== "auth.challenge" || nonce === undefined)
-        return refuse(`unexpected ${String(message?.method ?? message?.id ?? "message")}`)
-      relayNonce = nonce
-      if (isJsonObject(params?.protocol)) pending.protocol = params.protocol
-      if (using.kind === "token") {
-        if (!sameSecret(await pairingProof(using.token, "relay", pending.port, relayNonce, pending.nonce), params?.proof))
-          return refuse("wrong proof")
-        token = using.token
-      } else {
-        const secret = await pending.ecdh?.secret(params?.ecdh)
-        if (!secret || !pending.ecdh) return refuse("no key exchange")
-        const transcript = {
-          port: pending.port,
-          extensionNonce: pending.nonce,
-          relayNonce,
-          extensionKey: pending.ecdh.publicKey,
-          relayKey: String(params?.ecdh),
-        }
-        const key = await pairingSessionKey(await pairingCodeMaterial(using.code), secret, transcript)
-        if (!using.code.legacy) {
-          // Prove the code; the relay finds which of its pending codes it is and answers with auth.token.
-          if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
-          pending.session = { key, relayNonce }
-          current.send(JSON.stringify({ method: "auth.code", params: { proof: await sessionProof(key, "extension") } }))
-          return
-        }
-        if (!sameSecret(await sessionProof(key, "relay"), params?.proof)) return refuse("wrong proof")
-        token = await unwrapToken(key, params?.wrapped)
-      }
-    }
-    handshakes.delete(current)
+    const step = await verifyHandshakeStep(
+      { ...pending, address: `${ctx.host}:${pending.port}` },
+      message,
+      extensionRoute,
+      true,
+    )
     if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
-    if (token === undefined) return refuse("no token")
-    if (using.kind === "code") await adoptToken(token, using.code)
-    else await rememberToken(token)
+    if (step.kind === "refuse") return refuse(step.reason)
+    if (step.kind === "send_code_proof") {
+      const params = isJsonObject(message?.params) ? message.params : undefined
+      if (isJsonObject(params?.protocol)) pending.protocol = params.protocol
+      pending.session = step.session
+      current.send(JSON.stringify({ method: "auth.code", params: { proof: step.proof } }))
+      return
+    }
+    if (step.protocol) pending.protocol = step.protocol
+    handshakes.delete(current)
+    if (using.kind === "code") await adoptToken(step.token, using.code)
+    else await rememberToken(step.token)
     if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     current.send(
       JSON.stringify({
         method: "auth.response",
-        params: { proof: await pairingProof(token, "extension", pending.port, pending.nonce, relayNonce) },
+        params: { proof: await pairingProof(step.token, "extension", pending.port, pending.nonce, step.relayNonce) },
       }),
     )
     // The protocols the relay speaks (newer relays say): outside them, the relay keeps this connection but sends no

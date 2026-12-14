@@ -2,11 +2,13 @@
 //!
 //! - Console capture: honest `Unsupported` (isolated content scripts cannot observe page `console.*` without
 //!   injecting a page-visible MAIN-world monkeypatch).
-//! - Network capture: observe-only `browser.webRequest` metadata (URL, method, status, headers, request postData).
-//! - Response bodies: honest `Unsupported` (Firefox WebExtensions without `debugger` or blocking `filterResponseData`
-//!   cannot read raw response bodies).
+//! - Network capture: dynamic per-tab observe-only `browser.webRequest` with explicit lease identities,
+//!   bounded queue, strict `bodies: false` metadata-only enforcement, and byte-capped request bodies when `bodies: true`.
+//! - Response bodies: honest `Unsupported`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use browse_core::{
@@ -16,8 +18,12 @@ use browse_core::{
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::tab::FfExtTabDriver;
-use crate::transport::RpcError;
+use crate::tab::{CaptureLeaseEntry, CaptureLeaseStatus, FfExtTabDriver, SharedTab};
+
+const CAPTURE_QUEUE_CAPACITY: usize = 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+const DISABLE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const DISABLE_MAX_ATTEMPTS: usize = 3;
 
 /// Maps Firefox `webRequest.ResourceType` strings to DevTools-style resource types used by `network` filters.
 pub(crate) fn normalize_resource_type(raw: &str) -> &'static str {
@@ -55,45 +61,175 @@ fn mime_from_headers(headers: &[(String, String)]) -> Option<String> {
         .map(|(_, v)| v.split(';').next().unwrap_or(v).trim().to_string())
 }
 
+/// Idempotently disables a capture lease on the extension with bounded retries; removes the lease entry only
+/// after the extension acknowledges or the transport closes.
+async fn reconcile_disable_lease(shared: Arc<SharedTab>, lease_id: String) {
+    {
+        let mut cap = shared.net_capture.lock().await;
+        if let Some(entry) = cap.leases.get_mut(&lease_id) {
+            entry.status = CaptureLeaseStatus::Disabling;
+        }
+    }
+
+    let mut acknowledged = shared.transport.is_closed();
+    for attempt in 0..DISABLE_MAX_ATTEMPTS {
+        if acknowledged || shared.transport.is_closed() {
+            acknowledged = true;
+            break;
+        }
+        match shared
+            .transport
+            .send_with_timeout(
+                "tabs.captureNetwork",
+                json!({ "tabId": shared.tab_id, "enabled": false, "leaseId": lease_id }),
+                DISABLE_RPC_TIMEOUT,
+            )
+            .await
+        {
+            Ok(_) => {
+                acknowledged = true;
+                break;
+            }
+            Err(err) if matches!(err.code.as_str(), "closed" | "disconnected") => {
+                acknowledged = true;
+                break;
+            }
+            Err(_) if attempt + 1 < DISABLE_MAX_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+            }
+            Err(_) => break,
+        }
+    }
+
+    if acknowledged || shared.transport.is_closed() {
+        shared.net_capture.lock().await.leases.remove(&lease_id);
+    }
+}
+
+/// Drop guard armed BEFORE sending `tabs.captureNetwork { enabled: true }` so mid-flight cancellation
+/// reconciles the browser-side lease instead of leaving capture emitting events with no subscriber.
+struct EnableLeaseGuard {
+    shared: Arc<SharedTab>,
+    lease_id: String,
+    armed: bool,
+}
+
+impl Drop for EnableLeaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let shared = self.shared.clone();
+            let lease_id = self.lease_id.clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(reconcile_disable_lease(shared, lease_id));
+            } else {
+                shared.transport.fire_and_forget(
+                    "tabs.captureNetwork",
+                    json!({ "tabId": shared.tab_id, "enabled": false, "leaseId": lease_id }),
+                );
+            }
+        }
+    }
+}
+
+fn push_bounded(tx: &mpsc::Sender<NetworkEvent>, pending_lag: &mut u64, event: NetworkEvent) {
+    if *pending_lag > 0 {
+        match tx.try_send(NetworkEvent::Lagged(*pending_lag)) {
+            Ok(()) => *pending_lag = 0,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                *pending_lag = pending_lag.saturating_add(1);
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        }
+    }
+    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(event) {
+        *pending_lag = pending_lag.saturating_add(1);
+    }
+}
+
 #[async_trait]
 impl CaptureDriver for FfExtTabDriver {
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
         Err(DriverError::Unsupported("console capture"))
     }
 
-    async fn network(&self, _opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
+    async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
         self.shared.ensure_open()?;
-        // Subscribe before enabling capture so no initial events are missed between the RPC reply and pump start.
-        let mut raw = self.shared.transport.events();
+        // Subscribe BEFORE enabling capture so no initial events are missed between the RPC reply and pump start.
+        let mut raw = self.shared.transport.capture_events();
+        let lease_id = self.shared.transport.next_lease_id("netcap");
+
         {
             let mut cap = self.shared.net_capture.lock().await;
-            if !cap.enabled {
-                self.shared
-                    .transport
-                    .send("tabs.captureNetwork", json!({ "tabId": self.shared.tab_id, "enabled": true }))
-                    .await
-                    .map_err(RpcError::into_driver_error)?;
-                cap.enabled = true;
+            if cap.leases.values().any(|l| l.status != CaptureLeaseStatus::Disabling && l.bodies != opts.bodies) {
+                return Err(DriverError::Refused(
+                    "conflicting network capture bodies mode already active on tab".into(),
+                ));
             }
-            cap.refs += 1;
+            cap.leases.insert(
+                lease_id.clone(),
+                CaptureLeaseEntry { bodies: opts.bodies, status: CaptureLeaseStatus::Enabling },
+            );
         }
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        // Armed BEFORE the RPC await so cancellation mid-flight triggers idempotent browser-side disable.
+        let mut enable_guard = EnableLeaseGuard {
+            shared: self.shared.clone(),
+            lease_id: lease_id.clone(),
+            armed: true,
+        };
+
+        if let Err(err) = self
+            .shared
+            .transport
+            .send(
+                "tabs.captureNetwork",
+                json!({
+                    "tabId": self.shared.tab_id,
+                    "enabled": true,
+                    "leaseId": lease_id,
+                    "bodies": opts.bodies,
+                    "maxBodyBytes": MAX_REQUEST_BODY_BYTES,
+                }),
+            )
+            .await
+        {
+            enable_guard.armed = false;
+            // Reconcile on timeout/uncertain error so browser never stays enabled without a subscriber.
+            if err.code == "timeout" {
+                reconcile_disable_lease(self.shared.clone(), lease_id).await;
+            } else {
+                self.shared.net_capture.lock().await.leases.remove(&lease_id);
+            }
+            return Err(err.into_driver_error());
+        }
+
+        {
+            let mut cap = self.shared.net_capture.lock().await;
+            if let Some(entry) = cap.leases.get_mut(&lease_id) {
+                entry.status = CaptureLeaseStatus::Active;
+            }
+        }
+        enable_guard.armed = false;
+
+        let (tx, rx) = mpsc::channel(CAPTURE_QUEUE_CAPACITY);
         let tab_id = self.shared.tab_id;
+        let allow_bodies = opts.bodies;
 
         let pump = tokio::spawn(async move {
             let mut req_headers: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            let mut pending_lag: u64 = 0;
             loop {
                 match raw.recv().await {
                     Ok(ev) => {
                         if ev.event == "transport.closed" {
-                            let _ = tx.send(NetworkEvent::Closed(CloseReason::BrowserDisconnected));
+                            let _ = tx.try_send(NetworkEvent::Closed(CloseReason::BrowserDisconnected));
                             break;
                         }
                         if ev.event == "tab.removed"
                             && ev.params.get("tabId").and_then(Value::as_i64) == Some(tab_id)
                         {
-                            let _ = tx.send(NetworkEvent::Closed(CloseReason::Closed));
+                            let _ = tx.try_send(NetworkEvent::Closed(CloseReason::Closed));
                             break;
                         }
                         if ev.params.get("tabId").and_then(Value::as_i64) != Some(tab_id) {
@@ -110,7 +246,14 @@ impl CaptureDriver for FfExtTabDriver {
                                     .get("frameId")
                                     .and_then(Value::as_i64)
                                     .map(|fid| FrameId::from(format!("{tab_id}:{fid}")));
-                                let post_data = ev.params.get("postData").and_then(Value::as_str).map(str::to_string);
+                                let post_data = if allow_bodies {
+                                    ev.params
+                                        .get("postData")
+                                        .and_then(Value::as_str)
+                                        .map(|s| s.chars().take(MAX_REQUEST_BODY_BYTES).collect::<String>())
+                                } else {
+                                    None
+                                };
                                 let redirect_of = ev
                                     .params
                                     .get("redirectOf")
@@ -129,9 +272,9 @@ impl CaptureDriver for FfExtTabDriver {
                                     has_body: post_data.is_some(),
                                     post_data,
                                 };
-                                let _ = tx.send(NetworkEvent::Request(req));
+                                push_bounded(&tx, &mut pending_lag, NetworkEvent::Request(req));
                             }
-                            "net.sendHeaders" => {
+                            "net.sendHeaders" if allow_bodies => {
                                 if let Some(id) = ev.params.get("requestId").and_then(Value::as_str) {
                                     req_headers.insert(id.to_string(), parse_headers(ev.params.get("headers")));
                                 }
@@ -146,38 +289,45 @@ impl CaptureDriver for FfExtTabDriver {
                                     headers,
                                     mime_type,
                                 };
-                                let _ = tx.send(NetworkEvent::Response {
-                                    id: RequestId::from(id),
-                                    head,
-                                    committed: true,
-                                });
+                                push_bounded(
+                                    &tx,
+                                    &mut pending_lag,
+                                    NetworkEvent::Response { id: RequestId::from(id), head, committed: true },
+                                );
                             }
                             "net.finished" => {
                                 let id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
                                 let response_headers = Some(parse_headers(ev.params.get("headers")));
-                                let request_headers = req_headers.remove(&id);
-                                let _ = tx.send(NetworkEvent::Finished {
-                                    id: RequestId::from(id),
-                                    body_size: 0,
-                                    request_headers,
-                                    response_headers,
-                                });
+                                let request_headers = if allow_bodies { req_headers.remove(&id) } else { None };
+                                push_bounded(
+                                    &tx,
+                                    &mut pending_lag,
+                                    NetworkEvent::Finished {
+                                        id: RequestId::from(id),
+                                        body_size: 0,
+                                        request_headers,
+                                        response_headers,
+                                    },
+                                );
                             }
                             "net.failed" => {
                                 let id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
-                                let request_headers = req_headers.remove(&id);
+                                let request_headers = if allow_bodies { req_headers.remove(&id) } else { None };
                                 let error = ev.params.get("error").and_then(Value::as_str).unwrap_or("failed").to_string();
-                                let _ = tx.send(NetworkEvent::Failed {
-                                    id: RequestId::from(id),
-                                    error,
-                                    request_headers,
-                                });
+                                push_bounded(
+                                    &tx,
+                                    &mut pending_lag,
+                                    NetworkEvent::Failed { id: RequestId::from(id), error, request_headers },
+                                );
                             }
                             _ => {}
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        let _ = tx.send(NetworkEvent::Lagged(n));
+                        pending_lag = pending_lag.saturating_add(n);
+                        if let Ok(()) = tx.try_send(NetworkEvent::Lagged(pending_lag)) {
+                            pending_lag = 0;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -185,21 +335,13 @@ impl CaptureDriver for FfExtTabDriver {
         });
 
         let shared = self.shared.clone();
+        let cleanup_lease = lease_id;
         let cleanup = Box::new(move || {
-            Box::pin(async move {
-                let mut cap = shared.net_capture.lock().await;
-                cap.refs = cap.refs.saturating_sub(1);
-                if cap.refs == 0 && cap.enabled {
-                    cap.enabled = false;
-                    let _ = shared
-                        .transport
-                        .send("tabs.captureNetwork", json!({ "tabId": shared.tab_id, "enabled": false }))
-                        .await;
-                }
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            Box::pin(reconcile_disable_lease(shared, cleanup_lease))
+                as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         });
 
-        Ok(Subscription::new(rx, Some(pump.abort_handle()), Some(cleanup)))
+        Ok(Subscription::bounded(rx, Some(pump.abort_handle()), Some(cleanup)))
     }
 
     async fn body(&self, _request: &RequestId, _kind: BodyKind) -> DriverResult<Option<Vec<u8>>> {

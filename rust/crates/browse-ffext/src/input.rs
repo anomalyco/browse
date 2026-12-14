@@ -1,4 +1,7 @@
 //! Pointer, keyboard, drag, viewport, and screenshot operations for `FfExtTabDriver`.
+//!
+//! Rejects uncertain child-frame resolution, scaled/transformed iframe coordinate guessing,
+//! cross-frame drags, and document replacement during input.
 
 use std::collections::HashSet;
 
@@ -15,6 +18,37 @@ use crate::transport::RpcError;
 const MAX_FRAME_DEPTH: usize = 16;
 
 impl FfExtTabDriver {
+    async fn send_frame_rpc(
+        &self,
+        raw_fid: i64,
+        action: &str,
+        mut payload: Value,
+    ) -> DriverResult<Value> {
+        let fid = self.shared.frame_id(raw_fid);
+        let doc = self.shared.current_doc(&fid).ok_or(DriverError::Stale)?;
+        let expected_token = self.shared.current_doc_token(&fid);
+        if let Some(ref tok) = expected_token
+            && let Some(map) = payload.as_object_mut()
+        {
+            map.insert("expectedDocToken".into(), json!(tok));
+        }
+        let raw = self
+            .shared
+            .transport
+            .send(
+                "frame.rpc",
+                json!({
+                    "tabId": self.shared.tab_id,
+                    "frameId": raw_fid,
+                    "action": action,
+                    "payload": payload,
+                }),
+            )
+            .await
+            .map_err(RpcError::into_driver_error)?;
+        self.shared.verify_frame_reply(&fid, doc, expected_token.as_deref(), raw)
+    }
+
     async fn active_input_frame(&self) -> DriverResult<i64> {
         let mut current = 0i64;
         if !self.has_child_frames() {
@@ -23,15 +57,7 @@ impl FfExtTabDriver {
         let mut visited = HashSet::new();
         visited.insert(current);
         for _ in 0..MAX_FRAME_DEPTH {
-            let act = self
-                .shared
-                .transport
-                .send(
-                    "frame.rpc",
-                    json!({ "tabId": self.shared.tab_id, "frameId": current, "action": "activeIframe", "payload": {} }),
-                )
-                .await
-                .map_err(RpcError::into_driver_error)?;
+            let act = self.send_frame_rpc(current, "activeIframe", json!({})).await?;
             if !act.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
                 return Ok(current);
             }
@@ -52,112 +78,84 @@ impl FfExtTabDriver {
         Ok(current)
     }
 
+    /// Resolves a page coordinate `(x, y)` through any nested iframes, returning `(frame_id, local_x, local_y)`.
+    /// Rejects transformed/scaled iframes and ambiguous child frames instead of guessing coordinates.
+    async fn resolve_point_frame(&self, mut x: f64, mut y: f64) -> DriverResult<(i64, f64, f64)> {
+        let mut target_frame_id = 0i64;
+        if !self.has_child_frames() {
+            return Ok((target_frame_id, x, y));
+        }
+        let mut visited = HashSet::new();
+        visited.insert(target_frame_id);
+        for _ in 0..MAX_FRAME_DEPTH {
+            let hit = self.send_frame_rpc(target_frame_id, "iframeHit", json!({ "x": x, "y": y })).await?;
+            if !hit.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
+                break;
+            }
+            if hit.get("transformed").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(DriverError::Unsupported("transformed or scaled iframe input"));
+            }
+            let child_raw = if let Some(fid) = hit.get("frameId").and_then(Value::as_i64).filter(|&id| id >= 0) {
+                fid
+            } else {
+                let parent_fid = self.shared.frame_id(target_frame_id);
+                let src = hit.get("src").and_then(Value::as_str).unwrap_or("");
+                let name = hit.get("name").and_then(Value::as_str).unwrap_or("");
+                let child = self.resolve_child_frame(&parent_fid, src, name).await.ok_or(DriverError::Stale)?;
+                self.shared.parse_frame_id(&child)?
+            };
+            if !visited.insert(child_raw) {
+                return Err(DriverError::Stale);
+            }
+            x -= hit.get("left").and_then(Value::as_f64).unwrap_or(0.0);
+            y -= hit.get("top").and_then(Value::as_f64).unwrap_or(0.0);
+            target_frame_id = child_raw;
+        }
+        Ok((target_frame_id, x, y))
+    }
+
     pub(crate) async fn do_pointer(&self, event: PointerEvent) -> DriverResult<()> {
         self.shared.ensure_open()?;
-        let (mut x, mut y) = match &event {
+        let (x, y) = match &event {
             PointerEvent::Move { x, y, .. }
             | PointerEvent::Down { x, y, .. }
             | PointerEvent::Up { x, y, .. }
             | PointerEvent::Wheel { x, y, .. } => (*x, *y),
         };
-
-        let mut target_frame_id = 0i64;
-        if self.has_child_frames() {
-            let mut visited = HashSet::new();
-            visited.insert(target_frame_id);
-            for _ in 0..MAX_FRAME_DEPTH {
-                let hit = self
-                    .shared
-                    .transport
-                    .send(
-                        "frame.rpc",
-                        json!({
-                            "tabId": self.shared.tab_id,
-                            "frameId": target_frame_id,
-                            "action": "iframeHit",
-                            "payload": { "x": x, "y": y }
-                        }),
-                    )
-                    .await
-                    .map_err(RpcError::into_driver_error)?;
-                if !hit.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
-                    break;
-                }
-                let child_raw = if let Some(fid) = hit.get("frameId").and_then(Value::as_i64).filter(|&id| id >= 0) {
-                    fid
-                } else {
-                    let parent_fid = self.shared.frame_id(target_frame_id);
-                    let src = hit.get("src").and_then(Value::as_str).unwrap_or("");
-                    let name = hit.get("name").and_then(Value::as_str).unwrap_or("");
-                    let child = self.resolve_child_frame(&parent_fid, src, name).await.ok_or(DriverError::Stale)?;
-                    self.shared.parse_frame_id(&child)?
-                };
-                if !visited.insert(child_raw) {
-                    return Err(DriverError::Stale);
-                }
-                x -= hit.get("left").and_then(Value::as_f64).unwrap_or(0.0);
-                y -= hit.get("top").and_then(Value::as_f64).unwrap_or(0.0);
-                target_frame_id = child_raw;
-            }
-        }
-
-        self.shared
-            .transport
-            .send(
-                "frame.rpc",
-                json!({
-                    "tabId": self.shared.tab_id,
-                    "frameId": target_frame_id,
-                    "action": "pointer",
-                    "payload": pointer_payload(&event, x, y),
-                }),
-            )
-            .await
-            .map_err(RpcError::into_driver_error)?;
+        let (target_frame_id, local_x, local_y) = self.resolve_point_frame(x, y).await?;
+        self.send_frame_rpc(target_frame_id, "pointer", pointer_payload(&event, local_x, local_y)).await?;
         Ok(())
     }
 
     pub(crate) async fn do_key(&self, event: KeyEvent) -> DriverResult<()> {
         self.shared.ensure_open()?;
         let target_frame_id = self.active_input_frame().await?;
-        self.shared
-            .transport
-            .send(
-                "frame.rpc",
+        let res = self
+            .send_frame_rpc(
+                target_frame_id,
+                "key",
                 json!({
-                    "tabId": self.shared.tab_id,
-                    "frameId": target_frame_id,
-                    "action": "key",
-                    "payload": {
-                        "down": event.down,
-                        "key": event.key,
-                        "code": event.code,
-                        "text": event.text,
-                        "modifiers": event.modifiers.bits(),
-                    },
+                    "down": event.down,
+                    "key": event.key,
+                    "code": event.code,
+                    "text": event.text,
+                    "modifiers": event.modifiers.bits(),
                 }),
             )
-            .await
-            .map_err(RpcError::into_driver_error)?;
+            .await?;
+        if res.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(DriverError::Unsupported("key input failed"));
+        }
         Ok(())
     }
 
     pub(crate) async fn do_insert_text(&self, text: &str) -> DriverResult<()> {
         self.shared.ensure_open()?;
         let target_frame_id = self.active_input_frame().await?;
-        self.shared
-            .transport
-            .send(
-                "frame.rpc",
-                json!({
-                    "tabId": self.shared.tab_id,
-                    "frameId": target_frame_id,
-                    "action": "insertText",
-                    "payload": { "text": text },
-                }),
-            )
-            .await
-            .map_err(RpcError::into_driver_error)?;
+        let res = self.send_frame_rpc(target_frame_id, "insertText", json!({ "text": text })).await?;
+        if res.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(DriverError::Unsupported("focused element is not editable"));
+        }
         Ok(())
     }
 
@@ -169,46 +167,41 @@ impl FfExtTabDriver {
         modifiers: Modifiers,
     ) -> DriverResult<DragOutcome> {
         self.shared.ensure_open()?;
-        let step_json: Vec<Value> = steps.iter().map(|s| json!({ "x": s.x, "y": s.y })).collect();
+        let (from_frame, from_x, from_y) = self.resolve_point_frame(from.0, from.1).await?;
+        let (to_frame, to_x, to_y) = self.resolve_point_frame(to.0, to.1).await?;
+        if from_frame != to_frame {
+            return Err(DriverError::Unsupported("cross-frame drag"));
+        }
+        let dx = from.0 - from_x;
+        let dy = from.1 - from_y;
+        let step_json: Vec<Value> = steps.iter().map(|s| json!({ "x": s.x - dx, "y": s.y - dy })).collect();
         let res = self
-            .shared
-            .transport
-            .send(
-                "frame.rpc",
+            .send_frame_rpc(
+                from_frame,
+                "drag",
                 json!({
-                    "tabId": self.shared.tab_id,
-                    "frameId": 0,
-                    "action": "drag",
-                    "payload": {
-                        "fromX": from.0,
-                        "fromY": from.1,
-                        "toX": to.0,
-                        "toY": to.1,
-                        "steps": step_json,
-                        "modifiers": modifiers.bits(),
-                    },
+                    "fromX": from_x,
+                    "fromY": from_y,
+                    "toX": to_x,
+                    "toY": to_y,
+                    "steps": step_json,
+                    "modifiers": modifiers.bits(),
                 }),
             )
-            .await
-            .map_err(RpcError::into_driver_error)?;
-        if res.get("outcome").and_then(Value::as_str) == Some("dropped") {
-            Ok(DragOutcome::Dropped)
-        } else {
-            Ok(DragOutcome::NotDraggable)
+            .await?;
+        match res.get("outcome").and_then(Value::as_str) {
+            Some("dropped") => Ok(DragOutcome::Dropped),
+            Some("not_draggable") => Ok(DragOutcome::NotDraggable),
+            Some("cancelled") | Some("not_accepted") => {
+                Err(DriverError::Unsupported("drag cancelled or drop not accepted"))
+            }
+            _ => Err(DriverError::Protocol("unexpected drag outcome".into())),
         }
     }
 
     pub(crate) async fn do_viewport(&self) -> DriverResult<Viewport> {
         self.shared.ensure_open()?;
-        let metrics = self
-            .shared
-            .transport
-            .send(
-                "frame.rpc",
-                json!({ "tabId": self.shared.tab_id, "frameId": 0, "action": "viewport", "payload": {} }),
-            )
-            .await
-            .map_err(RpcError::into_driver_error)?;
+        let metrics = self.send_frame_rpc(0, "viewport", json!({})).await?;
         let number = |index: usize| metrics.get(index).and_then(Value::as_f64);
         let width = number(2).unwrap_or(0.0);
         let height = number(3).unwrap_or(0.0);
@@ -245,8 +238,6 @@ impl FfExtTabDriver {
                 "height": rect.height,
             });
         }
-        // `shot.scale` is relative to native device pixels (e.g. `1 / dpr` for CSS pixels), whereas Firefox's
-        // `extensionTypes.ImageDetails.scale` is pixels-per-CSS-pixel (defaulting to `devicePixelRatio`).
         if (shot.scale - 1.0).abs() > 0.001 && shot.scale > 0.0 {
             let dpr = self.do_viewport().await.map(|v| v.device_pixel_ratio).unwrap_or(1.0);
             params["scale"] = json!(shot.scale * dpr);

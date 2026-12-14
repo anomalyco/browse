@@ -1,7 +1,15 @@
 import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { autoUpdateMode, BROWSER_NAME_KEY, relayInstallMethods, type RelayAutoUpdate, type RelayUpdateFailure } from "../../shared/protocol"
 import type { createAgentRelayLog } from "./log"
-import type { ecdhKeyPair, PairingCode } from "../pairing"
+import type { ecdhKeyPair, PairingCode } from "../../shared/pairing"
+export {
+  BACKOFF_BASE,
+  BACKOFF_CAP,
+  BACKOFF_CAP_UNOPENED,
+  CLOSE_CODES,
+  CONNECT_TIMEOUT,
+  retryDelay,
+} from "../../shared/wire"
 
 export type AgentRelayLog = ReturnType<typeof createAgentRelayLog>
 
@@ -56,19 +64,7 @@ export const GROUP_COLOR = "grey"
 export const MAX_RECORDING_BUFFER = 16 * 1024 * 1024
 /** The largest message the relay accepts, in bytes (256 MiB, as Playwright's CDP client); kept a little under. */
 export const MAX_MESSAGE = 255 * 1024 * 1024
-export const CONNECT_TIMEOUT = 10_000
 export const KEEPALIVE = 20_000
-export const BACKOFF_BASE = 500
-export const BACKOFF_CAP = 15_000
-/** A never-opened socket usually means nothing is listening (or the upgrade was refused or timed out); retries are
- * cheap, and the 30 s reconnect alarm still governs a suspended worker. */
-export const BACKOFF_CAP_UNOPENED = 3_000
-
-/** The wait before the next attempt: jittered, and shorter when the last socket never opened. */
-export function retryDelay(attempt: number, opened: boolean, random = Math.random()): number {
-  const base = Math.min(opened ? BACKOFF_CAP : BACKOFF_CAP_UNOPENED, BACKOFF_BASE * 2 ** attempt)
-  return Math.round(base * (0.75 + random * 0.5))
-}
 
 /** A connection that lasted this long was healthy; the next failure starts the backoff over. */
 export const STABLE_AFTER = 5_000
@@ -88,19 +84,6 @@ export const INTERRUPTED_COMMAND =
 /** Followed by the tab's current url; the relay reads it from there (NAVIGATE_DETACHED in relay.rs). */
 export const NAVIGATE_DETACHED = "Navigation detached the debugger; the tab is at "
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."
-
-export const CLOSE_CODES: Record<number, string> = {
-  1000: "normal",
-  1001: "going away",
-  1006: "abnormal (no relay, or the connection dropped)",
-  1011: "handshake failed",
-  4001: "replaced by a newer connection",
-  4002: "hello missing or liveness probe failed",
-  4003: "protocol incompatible",
-  4004: "another browser or profile is connected",
-  4005: "relay requires pairing (this extension is too old)",
-  4006: "pairing failed",
-}
 
 /** The browser's own name for the relay to name it by: Chrome, Edge, Brave, Opera or Chromium. */
 export function browserBrand(): string {

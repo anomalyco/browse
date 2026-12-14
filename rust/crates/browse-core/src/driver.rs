@@ -722,8 +722,13 @@ type CleanupFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + 
 type FlushFn = Box<dyn Fn() + Send + Sync>;
 
 /// A live driver stream that cleanly stops the underlying browser subscription on `stop()` or `Drop`.
+enum SubRx<T> {
+    Unbounded(mpsc::UnboundedReceiver<T>),
+    Bounded(mpsc::Receiver<T>),
+}
+
 pub struct Subscription<T> {
-    rx: mpsc::UnboundedReceiver<T>,
+    rx: SubRx<T>,
     abort: Option<tokio::task::AbortHandle>,
     cleanup: Option<CleanupFn>,
     flush: Option<FlushFn>,
@@ -735,7 +740,16 @@ impl<T> Subscription<T> {
         abort: Option<tokio::task::AbortHandle>,
         cleanup: Option<CleanupFn>,
     ) -> Self {
-        Self { rx, abort, cleanup, flush: None }
+        Self { rx: SubRx::Unbounded(rx), abort, cleanup, flush: None }
+    }
+
+    /// Creates a subscription backed by a bounded channel so high-volume capture cannot grow unboundedly.
+    pub fn bounded(
+        rx: mpsc::Receiver<T>,
+        abort: Option<tokio::task::AbortHandle>,
+        cleanup: Option<CleanupFn>,
+    ) -> Self {
+        Self { rx: SubRx::Bounded(rx), abort, cleanup, flush: None }
     }
 
     /// Reports anything the driver is holding for late protocol data before a stop drains the stream.
@@ -752,12 +766,18 @@ impl<T> Subscription<T> {
     }
 
     pub async fn recv(&mut self) -> Option<T> {
-        self.rx.recv().await
+        match &mut self.rx {
+            SubRx::Unbounded(rx) => rx.recv().await,
+            SubRx::Bounded(rx) => rx.recv().await,
+        }
     }
 
     /// Takes an event without waiting. `None` means none is queued now.
     pub fn try_recv(&mut self) -> Option<T> {
-        self.rx.try_recv().ok()
+        match &mut self.rx {
+            SubRx::Unbounded(rx) => rx.try_recv().ok(),
+            SubRx::Bounded(rx) => rx.try_recv().ok(),
+        }
     }
 
     /// Stops the subscription and awaits its cleanup hook.

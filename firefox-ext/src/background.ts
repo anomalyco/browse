@@ -1,0 +1,607 @@
+// RPC dispatcher and popup/options UI handler for OpenCode Browse (Firefox MV2 WebExtension).
+// Enforces strict per-connection tab ownership grants, targeted-only screenshots (no captureVisibleTab fallback),
+// explicit `about:blank` preservation, lease-aware attach/capture lifecycle, and docToken forwarding.
+
+import { decodeNetworkCaptureParams, firefoxHelperBundleVersion } from "../../src/shared/wire"
+import {
+  ffBrowser,
+  hasFfBrowser,
+  type BrowserEventTarget,
+  type BrowserFrameInfo,
+  type BrowserNavDetails,
+} from "./browser"
+import { createNetworkManager, type NetworkManager } from "./network"
+import { createFirefoxRelayClient } from "./relay-client"
+
+const CONTENT_SCRIPTS = ["helpers-bundle.js", "content-bundle.js"] as const
+
+type ContentResponse = {
+  ok?: boolean
+  docToken?: string
+  result?: unknown
+  error?: Record<string, unknown>
+}
+
+function errorMessage(err: unknown): string {
+  if (err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string") {
+    return (err as { message: string }).message
+  }
+  return String(err)
+}
+
+function isClosedTabError(err: unknown): boolean {
+  const m = errorMessage(err).toLowerCase()
+  return m.includes("invalid tab id") || m.includes("no tab with id")
+}
+
+function requireTabIdNumber(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    throw { code: "protocol", message: "missing or invalid tabId" }
+  }
+  return raw
+}
+
+export function createBackgroundController(net: NetworkManager, onBadgeUpdate: () => void) {
+  function requireAuthorizedTab(raw: unknown): number {
+    const tabId = requireTabIdNumber(raw)
+    if (!net.isAuthorized(tabId)) {
+      throw { code: "refused", message: `tab ${tabId} is not authorized for this connection` }
+    }
+    return tabId
+  }
+
+  async function ensureContentAndSend(
+    tabId: number,
+    frameId: number,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<ContentResponse> {
+    const msg = { __bfx: true, action, payload }
+    try {
+      return (await ffBrowser().tabs.sendMessage(tabId, msg, { frameId })) as ContentResponse
+    } catch (err) {
+      const m = errorMessage(err)
+      if (isClosedTabError(err)) throw { code: "closed", message: m }
+      if (
+        m.includes("Could not establish connection") ||
+        m.includes("Receiving end does not exist") ||
+        m.includes("No matching message handler")
+      ) {
+        try {
+          for (const file of CONTENT_SCRIPTS) {
+            await ffBrowser().tabs.executeScript(tabId, {
+              file,
+              frameId,
+              runAt: "document_start",
+              matchAboutBlank: true,
+            })
+          }
+        } catch (injErr) {
+          if (isClosedTabError(injErr)) throw { code: "closed", message: errorMessage(injErr) }
+          throw { code: "stale", message: "content script unavailable in frame: " + errorMessage(injErr) }
+        }
+        return (await ffBrowser().tabs.sendMessage(tabId, msg, { frameId })) as ContentResponse
+      }
+      throw { code: "stale", message: m }
+    }
+  }
+
+  async function captureTabScreenshot(tabId: number, opts: Record<string, unknown>): Promise<string> {
+    // Strictly targeted tab capture only. NEVER fall back to `captureVisibleTab(windowId)` which can capture
+    // an unrelated personal tab if focus changes.
+    if (typeof ffBrowser().tabs.captureTab !== "function") {
+      throw { code: "unsupported", message: "background tab screenshot (browser.tabs.captureTab unavailable)" }
+    }
+    try {
+      return await ffBrowser().tabs.captureTab!(tabId, opts)
+    } catch (err) {
+      if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
+      throw {
+        code: "unsupported",
+        message: "background tab screenshot (browser.tabs.captureTab failed: " + errorMessage(err) + ")",
+      }
+    }
+  }
+
+  async function traverseStep(tabId: number, direction: number): Promise<{ ok: boolean; before: string } | null> {
+    const fn = direction < 0 ? ffBrowser().tabs.goBack : ffBrowser().tabs.goForward
+    if (typeof fn !== "function") return null
+    const before = (await ffBrowser().tabs.get(tabId)).url || ""
+    let navigated = false
+    let resolveNav!: (value: boolean) => void
+    const navSeen = new Promise<boolean>((resolve) => {
+      resolveNav = resolve
+    })
+    const onNav = (d: BrowserNavDetails) => {
+      if (d && d.tabId === tabId && d.frameId === 0) {
+        navigated = true
+        resolveNav(true)
+      }
+    }
+    const sources = [
+      ffBrowser().webNavigation?.onBeforeNavigate,
+      ffBrowser().webNavigation?.onCommitted,
+      ffBrowser().webNavigation?.onHistoryStateUpdated,
+      ffBrowser().webNavigation?.onReferenceFragmentUpdated,
+    ].filter((s): s is BrowserEventTarget<(details: BrowserNavDetails) => void> => Boolean(s))
+    for (const s of sources) s.addListener(onNav)
+    try {
+      await fn.call(ffBrowser().tabs, tabId)
+      if (!navigated) {
+        await Promise.race([navSeen, new Promise((r) => setTimeout(r, 150))])
+      }
+      if (!navigated) {
+        const after = (await ffBrowser().tabs.get(tabId)).url || ""
+        navigated = after !== before
+      }
+      return { ok: navigated, before }
+    } catch {
+      return { ok: false, before }
+    } finally {
+      for (const s of sources) s.removeListener(onNav)
+    }
+  }
+
+  async function handleRpc(
+    method: string,
+    params: Record<string, unknown>,
+    isCurrent: () => boolean = () => true,
+  ): Promise<unknown> {
+    switch (method) {
+      // `tabs.list` is intentionally removed: the extension never enumerates unlent personal tabs.
+
+      case "tabs.create": {
+        // Preserve explicit `about:blank` so Firefox does not substitute a customized new-tab page.
+        const url = typeof params.url === "string" && params.url.length > 0 ? params.url : "about:blank"
+        const active = Boolean(params.active)
+        if (params.newWindow) {
+          const win = await ffBrowser().windows.create({ focused: active, url })
+          const tab = win.tabs?.[0]
+          if (!tab || typeof tab.id !== "number") {
+            throw { code: "protocol", message: "windows.create returned no tab" }
+          }
+          if (!isCurrent()) throw { code: "disconnected", message: "connection closed during tabs.create" }
+          net.grantTab(tab.id, "created")
+          return { tabId: tab.id, windowId: win.id }
+        }
+        let windowId: number | undefined
+        if (params.besideTabId !== undefined) {
+          const besideId = requireAuthorizedTab(params.besideTabId)
+          try {
+            const refTab = await ffBrowser().tabs.get(besideId)
+            windowId = refTab.windowId
+          } catch (err) {
+            throw { code: "stale", message: "reference tab gone: " + errorMessage(err) }
+          }
+        }
+        const createOpts: { url: string; active: boolean; windowId?: number } = { url, active }
+        if (typeof windowId === "number") createOpts.windowId = windowId
+        const tab = await ffBrowser().tabs.create(createOpts)
+        if (typeof tab.id !== "number") throw { code: "protocol", message: "tabs.create returned no tabId" }
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed during tabs.create" }
+        net.grantTab(tab.id, "created")
+        if (active) {
+          if (typeof tab.windowId === "number") {
+            try {
+              await ffBrowser().windows.update(tab.windowId, { focused: true })
+            } catch {}
+          }
+          try {
+            await ffBrowser().tabs.update(tab.id, { active: true })
+          } catch {}
+        }
+        return { tabId: tab.id, windowId: tab.windowId, active: tab.active }
+      }
+
+      case "tabs.close": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        const allTabs = await ffBrowser().tabs.query({})
+        if (allTabs.length <= 1) {
+          await ffBrowser().tabs.update(tabId, { url: "about:blank" })
+          net.revokeTab(tabId, false)
+          return { ok: true, navigatedBlank: true }
+        }
+        net.revokeTab(tabId, false)
+        await ffBrowser().tabs.remove(tabId)
+        return { ok: true }
+      }
+
+      case "tabs.windows": {
+        // Only inspect explicitly authorized tabs; never enumerate unrelated personal tabs.
+        const requested =
+          Array.isArray(params.tabIds) && params.tabIds.length > 0
+            ? params.tabIds.filter((id): id is number => typeof id === "number" && Number.isInteger(id))
+            : Array.from(net.authorizedTabs.keys())
+        const out: Record<string, string> = {}
+        for (const tabId of requested) {
+          if (!net.isAuthorized(tabId)) continue
+          try {
+            const tab = await ffBrowser().tabs.get(tabId)
+            if (typeof tab.windowId === "number") out[String(tabId)] = String(tab.windowId)
+          } catch {}
+        }
+        return out
+      }
+
+      case "tabs.attach": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        const leaseId = typeof params.leaseId === "string" && params.leaseId.trim() ? params.leaseId.trim() : "default"
+        const tab = await ffBrowser().tabs.get(tabId).catch((err) => {
+          if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
+          throw { code: "protocol", message: errorMessage(err) }
+        })
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed during attach" }
+        if (!net.isAuthorized(tabId)) throw { code: "refused", message: `tab ${tabId} authorization revoked` }
+        net.addAttachLease(tabId, leaseId)
+        onBadgeUpdate()
+        return {
+          tabId: tab.id,
+          windowId: tab.windowId,
+          url: tab.url || "about:blank",
+          leaseId,
+          helpersVersion: firefoxHelperBundleVersion,
+        }
+      }
+
+      case "tabs.detach": {
+        const tabId = requireTabIdNumber(params.tabId)
+        const leaseId = typeof params.leaseId === "string" && params.leaseId.trim() ? params.leaseId.trim() : undefined
+        if (leaseId && net.hasAttachLease(tabId, leaseId)) {
+          net.removeAttachLease(tabId, leaseId)
+          onBadgeUpdate()
+          return { ok: true }
+        }
+        if (!net.isAuthorized(tabId)) {
+          // Idempotent success if lease was already torn down; refuse unauthorized tab detach without known lease.
+          if (leaseId) return { ok: true }
+          throw { code: "refused", message: `tab ${tabId} is not authorized for this connection` }
+        }
+        net.removeAttachLease(tabId, leaseId)
+        if (!net.isTracked(tabId)) net.disableCaptureLease(tabId)
+        onBadgeUpdate()
+        return { ok: true }
+      }
+
+      case "tabs.captureNetwork": {
+        const parsed = decodeNetworkCaptureParams(params)
+        if (!parsed) throw { code: "protocol", message: "invalid captureNetwork params" }
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed during captureNetwork" }
+        if (parsed.enabled) {
+          requireAuthorizedTab(parsed.tabId)
+          net.enableCaptureLease(parsed.tabId, {
+            leaseId: parsed.leaseId,
+            bodies: parsed.bodies,
+            maxBodyBytes: parsed.maxBodyBytes,
+          })
+          return { ok: true, leaseId: parsed.leaseId, bodies: parsed.bodies }
+        }
+        // Idempotent disable by leaseId (allowed even if tab already closed or was already disabled).
+        if (!net.isAuthorized(parsed.tabId) && !net.hasCaptureLease(parsed.tabId, parsed.leaseId)) {
+          if (typeof params.leaseId === "string" && params.leaseId.trim()) return { ok: true }
+          throw { code: "refused", message: `tab ${parsed.tabId} is not authorized for this connection` }
+        }
+        net.disableCaptureLease(parsed.tabId, typeof params.leaseId === "string" ? parsed.leaseId : undefined)
+        return { ok: true }
+      }
+
+      case "tabs.armNetQuiet": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        const durationMs = typeof params.durationMs === "number" && params.durationMs > 0 ? params.durationMs : undefined
+        net.armNetQuiet(tabId, durationMs)
+        return { ok: true }
+      }
+
+      case "tabs.disarmNetQuiet": {
+        const tabId = requireTabIdNumber(params.tabId)
+        if (!net.isAuthorized(tabId)) return { ok: true }
+        net.disarmNetQuiet(tabId)
+        return { ok: true }
+      }
+
+      case "tabs.frames": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        const tab = await ffBrowser().tabs.get(tabId).catch((err) => {
+          if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
+          throw { code: "protocol", message: errorMessage(err) }
+        })
+        let frames: BrowserFrameInfo[] | null = null
+        try {
+          frames = await ffBrowser().webNavigation.getAllFrames({ tabId })
+        } catch {
+          frames = null
+        }
+        const list: Array<{
+          frameId: number
+          parentFrameId: number
+          url: string
+          name: string
+          docToken: string | null
+          helpersVersion: string | null
+        }> =
+          Array.isArray(frames) && frames.length > 0
+            ? frames.map((f) => ({
+                frameId: f.frameId,
+                parentFrameId: f.parentFrameId,
+                url: f.url || "",
+                name: "",
+                docToken: null,
+                helpersVersion: null,
+              }))
+            : [{ frameId: 0, parentFrameId: -1, url: tab.url || "about:blank", name: "", docToken: null, helpersVersion: null }]
+        await Promise.all(
+          list.map(async (f) => {
+            try {
+              const ping = (await ffBrowser().tabs.sendMessage(
+                tabId,
+                { __bfx: true, action: "ping", payload: {} },
+                { frameId: f.frameId },
+              )) as ContentResponse | undefined
+              if (ping?.ok && ping.result && typeof ping.result === "object") {
+                const info = ping.result as Record<string, unknown>
+                if (typeof info.name === "string") f.name = info.name
+                if (typeof info.docToken === "string") f.docToken = info.docToken
+                else if (typeof ping.docToken === "string") f.docToken = ping.docToken
+                if (typeof info.helpersVersion === "string") f.helpersVersion = info.helpersVersion
+              }
+            } catch {}
+          }),
+        )
+        return list
+      }
+
+      case "tabs.navigate": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        if (typeof params.url !== "string") throw { code: "protocol", message: "missing url" }
+        await ffBrowser().tabs.update(tabId, { url: params.url })
+        return { ok: true }
+      }
+
+      case "tabs.reload": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        await ffBrowser().tabs.reload(tabId, { bypassCache: Boolean(params.bypassCache) })
+        return { ok: true }
+      }
+
+      case "tabs.traverseHistory": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        const delta = Number(params.delta || 0)
+        if (delta === 0) return { ok: true }
+        if (delta === -1 || delta === 1) {
+          const step = await traverseStep(tabId, delta)
+          if (step !== null) return step
+        }
+        const res = await ensureContentAndSend(tabId, 0, "historyGo", { delta })
+        const ok = Boolean(res?.ok && res.result && typeof res.result === "object" && (res.result as { ok?: unknown }).ok)
+        return { ok }
+      }
+
+      case "tabs.screenshot": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        await ffBrowser().tabs.get(tabId).catch((err) => {
+          if (isClosedTabError(err)) throw { code: "closed", message: errorMessage(err) }
+          throw { code: "protocol", message: errorMessage(err) }
+        })
+        const format = params.format === "jpeg" ? "jpeg" : "png"
+        const opts: Record<string, unknown> = { format }
+        if (format === "jpeg" && typeof params.quality === "number") {
+          opts.quality = Math.max(0, Math.min(100, Math.round(params.quality)))
+        }
+        if (params.rect && typeof params.rect === "object") {
+          const rect = params.rect as Record<string, unknown>
+          const { x, y, width, height } = rect
+          if (
+            typeof x === "number" &&
+            typeof y === "number" &&
+            typeof width === "number" &&
+            typeof height === "number" &&
+            [x, y, width, height].every((v) => Number.isFinite(v)) &&
+            width > 0 &&
+            height > 0
+          ) {
+            opts.rect = { x, y, width, height }
+          }
+        }
+        if (typeof params.scale === "number" && Number.isFinite(params.scale) && params.scale > 0) {
+          opts.scale = params.scale
+        }
+        const dataUrl = await captureTabScreenshot(tabId, opts)
+        const comma = dataUrl.indexOf(",")
+        return { base64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl, format }
+      }
+
+      case "frame.rpc": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        const frameId = typeof params.frameId === "number" ? params.frameId : 0
+        const action = typeof params.action === "string" ? params.action : ""
+        const payload =
+          params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
+            ? (params.payload as Record<string, unknown>)
+            : {}
+        const res = await ensureContentAndSend(tabId, frameId, action, payload)
+        if (!res) throw { code: "stale", message: "empty response from content script" }
+        if (!res.ok) throw res.error || { code: "protocol", message: "content script error" }
+        return { result: res.result, docToken: typeof res.docToken === "string" ? res.docToken : null }
+      }
+
+      case "frame.evalMain": {
+        const tabId = requireAuthorizedTab(params.tabId)
+        const frameId = typeof params.frameId === "number" ? params.frameId : 0
+        const scripting = ffBrowser().scripting
+        if (!scripting || typeof scripting.executeScript !== "function") {
+          throw { code: "unsupported", message: "MAIN world execution (browser.scripting unavailable)" }
+        }
+        const expectedDocToken = typeof params.expectedDocToken === "string" ? params.expectedDocToken : null
+        let docToken: string | null = null
+        if (expectedDocToken) {
+          const ping = await ensureContentAndSend(tabId, frameId, "ping", {})
+          docToken = typeof ping?.docToken === "string" ? ping.docToken : null
+          if (!docToken || docToken !== expectedDocToken) {
+            throw { code: "stale", message: "document changed before MAIN world eval" }
+          }
+        }
+        const rawArgs = Array.isArray(params.args) ? params.args : []
+        const results = await scripting.executeScript({
+          target: { tabId, frameIds: [frameId] },
+          world: "MAIN",
+          func: async (isCall: boolean, code: string, taggedArgs: unknown[], awaitPromise: boolean) => {
+            try {
+              let val: unknown
+              if (isCall) {
+                const decoded = taggedArgs.map((entry) => {
+                  if (entry && typeof entry === "object" && (entry as { kind?: unknown }).kind === "undefined") {
+                    return undefined
+                  }
+                  if (entry && typeof entry === "object" && (entry as { kind?: unknown }).kind === "json") {
+                    return (entry as { value?: unknown }).value
+                  }
+                  return entry
+                })
+                const fn = (0, eval)("(" + code + ")") as (...fnArgs: unknown[]) => unknown
+                val = fn.apply(globalThis, decoded)
+              } else {
+                val = (0, eval)(code)
+              }
+              if (awaitPromise && val && typeof (val as PromiseLike<unknown>).then === "function") {
+                val = await (val as PromiseLike<unknown>)
+              }
+              if (val === undefined) return { ok: true, value: null }
+              const s = JSON.stringify(val)
+              return { ok: true, value: s === undefined ? null : JSON.parse(s) }
+            } catch (err) {
+              const isObj = err !== null && typeof err === "object"
+              const rec = isObj ? (err as Record<string, unknown>) : undefined
+              return {
+                ok: false,
+                error: {
+                  code: "js_error",
+                  name: rec && typeof rec.name === "string" ? rec.name : null,
+                  message: rec && typeof rec.message === "string" ? rec.message : String(err),
+                  stack: rec && typeof rec.stack === "string" ? rec.stack : null,
+                  isSyntax: err instanceof SyntaxError,
+                },
+              }
+            }
+          },
+          args: [Boolean(params.isCall), String(params.code || ""), rawArgs, Boolean(params.awaitPromise)],
+        })
+        const first = Array.isArray(results) && results[0] ? (results[0].result as Record<string, unknown> | undefined) : null
+        if (!first) throw { code: "stale", message: "MAIN world script returned no result" }
+        if (!first.ok) throw first.error || { code: "js_error", message: "MAIN world error" }
+        if (expectedDocToken) {
+          const postPing = await ensureContentAndSend(tabId, frameId, "ping", {}).catch(() => null)
+          const afterToken = typeof postPing?.docToken === "string" ? postPing.docToken : null
+          if (afterToken && afterToken !== expectedDocToken) {
+            throw { code: "stale", message: "document changed during MAIN world eval" }
+          }
+        }
+        return { result: { kind: "json", value: first.value }, docToken }
+      }
+
+      default:
+        throw { code: "unsupported", message: "unknown method: " + method }
+    }
+  }
+
+  return { handleRpc, captureTabScreenshot }
+}
+
+async function listAuthorizedTabs(net: NetworkManager) {
+  const tabs: Array<{ id: number; title: string; url: string; active: boolean; source: string }> = []
+  for (const [tabId, grant] of net.authorizedTabs.entries()) {
+    try {
+      const t = await ffBrowser().tabs.get(tabId)
+      if (typeof t.id === "number") {
+        tabs.push({
+          id: t.id,
+          title: t.title || "(untitled)",
+          url: t.url || "",
+          active: Boolean(t.active),
+          source: grant.source,
+        })
+      }
+    } catch {
+      net.revokeTab(tabId, false)
+    }
+  }
+  return tabs
+}
+
+// Bootstrap only when running in a real WebExtension background environment (not during direct unit imports).
+if (hasFfBrowser() && ffBrowser().tabs) {
+  let relayRef: ReturnType<typeof createFirefoxRelayClient> | undefined
+  const net = createNetworkManager(() => relayRef?.updateBadge())
+  const relay = createFirefoxRelayClient({
+    getAuthorizedTabCount: () => net.authorizedTabs.size,
+    onConnectionReset: () => net.clearAll(),
+  })
+  relayRef = relay
+  const controller = createBackgroundController(net, () => relay.updateBadge())
+
+  const extOrigin = typeof ffBrowser().runtime.getURL === "function" ? ffBrowser().runtime.getURL("") : ""
+
+  ffBrowser().runtime.onMessage.addListener((msg, sender) => {
+    // Only accept UI messages from this extension's own moz-extension:// UI pages (popup.html / options.html),
+    // never from content scripts injected into web pages.
+    if (
+      !sender ||
+      sender.id !== ffBrowser().runtime.id ||
+      !extOrigin ||
+      typeof sender.url !== "string" ||
+      !sender.url.startsWith(extOrigin)
+    ) {
+      return
+    }
+    if (!msg || typeof msg !== "object" || typeof (msg as { bfxUi?: unknown }).bfxUi !== "string") return
+    const payload = msg as Record<string, unknown>
+    switch (payload.bfxUi) {
+      case "getStatus":
+        return listAuthorizedTabs(net).then((tabs) => ({
+          ...relay.getStatus(),
+          version: ffBrowser().runtime.getManifest().version,
+          tabs,
+        }))
+      case "connect":
+        return relay.connectTo(payload.address, payload.code)
+      case "reconnect":
+        relay.reconnect()
+        return Promise.resolve({ ok: true })
+      case "unpair":
+        return relay.unpair()
+      case "lendCurrentTab":
+        return ffBrowser().tabs
+          .query({ active: true, currentWindow: true })
+          .then((activeTabs) => {
+            const tab = activeTabs[0]
+            if (!tab || typeof tab.id !== "number") return { ok: false, error: "No active tab to lend" }
+            net.grantTab(tab.id, "lent")
+            relay.emit("tab.created", {
+              tabId: tab.id,
+              openerTabId: null,
+              windowId: tab.windowId ?? null,
+              url: tab.url || "about:blank",
+              lent: true,
+            })
+            return { ok: true, tabId: tab.id }
+          })
+          .catch((err) => ({ ok: false, error: errorMessage(err) }))
+      case "revokeTab":
+        if (typeof payload.tabId !== "number") return Promise.resolve({ ok: false })
+        net.revokeTab(payload.tabId, true)
+        return Promise.resolve({ ok: true })
+      case "focusTab":
+        if (typeof payload.tabId !== "number" || !net.isAuthorized(payload.tabId)) return Promise.resolve({ ok: false })
+        return ffBrowser().tabs
+          .update(payload.tabId, { active: true })
+          .then((tab) =>
+            tab && typeof tab.windowId === "number" ? ffBrowser().windows.update(tab.windowId, { focused: true }) : undefined,
+          )
+          .then(() => ({ ok: true }))
+          .catch(() => ({ ok: false }))
+      default:
+        return undefined
+    }
+  })
+
+  net.attachListeners(relay.emit)
+  relay.start(controller.handleRpc)
+}
