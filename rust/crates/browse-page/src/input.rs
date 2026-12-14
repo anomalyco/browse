@@ -215,6 +215,11 @@ impl Drop for CancelButtonGuard<'_> {
     }
 }
 
+enum DispatchOutcome {
+    Acked,
+    TimedOut,
+}
+
 const BOUNDED_REPLY: std::time::Duration = std::time::Duration::from_millis(800);
 /// Hidden Chromium tabs pause BeginMainFrame so `mouseMoved` stalls 5 s until `mousePressed` flushes it;
 /// active tabs ack in ~1–3 ms so `mouseenter` dialogs still pause before `down`.
@@ -230,18 +235,19 @@ impl<'a> Input<'a> {
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
         let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false };
-        input.release_abandoned().await;
+        let _ = input.release_abandoned().await;
         input
     }
 
-    /// Releases any mouse buttons left down or uncertain by a cancelled press before the next input action.
-    async fn release_abandoned(&mut self) {
+    /// Releases any mouse buttons left down or uncertain by a cancelled, timed-out, or failed press before the next input action.
+    async fn release_abandoned(&mut self) -> Result<()> {
         if self.state.abandoned_buttons == 0 {
-            return;
+            return Ok(());
         }
         let abandoned = self.state.abandoned_buttons;
         let at = self.state.pointer.unwrap_or(Point { x: 0.0, y: 0.0 });
         let driver = self.page.driver().clone();
+        let mut first_err: Option<anyhow::Error> = None;
         for name in ["left", "right", "middle", "back", "forward"] {
             let bit = Self::button_bit(name);
             if abandoned & bit == 0 {
@@ -250,26 +256,37 @@ impl<'a> Input<'a> {
             if self.page.dialog().is_some() {
                 let remaining = std::mem::take(&mut self.state.abandoned_buttons);
                 self.state.buttons &= !remaining;
-                return;
+                return if self.page.blocking_dialog().is_some() { Err(Interrupted.into()) } else { Ok(()) };
             }
             let event = PointerEvent::Up {
                 x: at.x, y: at.y, button: MouseButton::from_name(name).unwrap_or(MouseButton::Left),
                 click_count: 1, modifiers: self.modifiers,
             };
-            let cleared = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
-                result = driver.pointer(event) => result.is_ok(),
+                result = driver.pointer(event) => result.map_err(crate::page::driver_error),
                 _ = Self::dialog_pauses_on(self.page) => {
                     let remaining = std::mem::take(&mut self.state.abandoned_buttons);
                     self.state.buttons &= !remaining;
-                    return;
+                    return Err(Interrupted.into());
                 }
-                _ = tokio::time::sleep(BOUNDED_REPLY) => false,
+                _ = tokio::time::sleep(BOUNDED_REPLY) => Err(anyhow!("timed out releasing abandoned {name} mouse button")),
             };
-            if cleared {
-                self.state.abandoned_buttons &= !bit;
-                self.state.buttons &= !bit;
+            match outcome {
+                Ok(()) => {
+                    self.state.abandoned_buttons &= !bit;
+                    self.state.buttons &= !bit;
+                }
+                Err(error) => {
+                    if first_err.is_none() {
+                        first_err = Some(error);
+                    }
+                }
             }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -293,10 +310,6 @@ impl<'a> Input<'a> {
     /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
     /// is not the caller's to answer and closes on its own: wait for that and keep going, so the action finishes
     /// and reports what it did. A dialog the caller must answer stops input; so does one that never closes.
-    async fn dialog_pauses(&self) {
-        Self::dialog_pauses_on(self.page).await;
-    }
-
     async fn dialog_pauses_on(page: &TabPage) {
         loop {
             page.dialog_opened().await;
@@ -314,10 +327,10 @@ impl<'a> Input<'a> {
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), DriverError>> + Send + 'static,
     {
-        Self::dispatch_on(self.page, self.bounded, send).await
+        Self::dispatch_on(self.page, self.bounded, send).await.map(|_| ())
     }
 
-    async fn dispatch_on<F, Fut>(page: &TabPage, bounded: bool, send: F) -> Result<()>
+    async fn dispatch_on<F, Fut>(page: &TabPage, bounded: bool, send: F) -> Result<DispatchOutcome>
     where
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), DriverError>> + Send + 'static,
@@ -326,7 +339,8 @@ impl<'a> Input<'a> {
             return Err(Interrupted.into());
         }
         let driver = page.driver().clone();
-        let task = tokio::spawn(async move { send(driver).await.map_err(crate::page::driver_error) });
+        let fut = send(driver);
+        tokio::pin!(fut);
         let held = async move {
             if bounded {
                 tokio::time::sleep(BOUNDED_REPLY).await;
@@ -335,13 +349,10 @@ impl<'a> Input<'a> {
             }
         };
         tokio::select! {
-            _ = held => Ok(()),
-            result = task => match result {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(error),
-                Err(error) => Err(anyhow!("input task failed: {error}")),
-            },
+            biased;
+            result = &mut fut => result.map_err(crate::page::driver_error).map(|()| DispatchOutcome::Acked),
             _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
+            _ = held => Ok(DispatchOutcome::TimedOut),
         }
     }
 
@@ -399,7 +410,7 @@ impl<'a> Input<'a> {
     }
 
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
-        self.release_abandoned().await;
+        self.release_abandoned().await?;
         let target = if self.human {
             self.state.take_pre_aimed(to).unwrap_or_else(|| self.state.aim(to))
         } else {
@@ -436,7 +447,7 @@ impl<'a> Input<'a> {
     /// Moves to `at` and presses `button` for non-human clicks on drivers whose hidden-tab `Move` ack is
     /// flushed by a following `Down`. Both futures are polled in-place so cancellation stops them immediately.
     async fn move_and_down(&mut self, at: Point, button: &str, click_count: i64) -> Result<()> {
-        self.release_abandoned().await;
+        self.release_abandoned().await?;
         if self.page.blocking_dialog().is_some() { return Err(Interrupted.into()); }
         let modifiers = self.modifiers;
         let driver = self.page.driver().clone();
@@ -544,7 +555,7 @@ impl<'a> Input<'a> {
     }
 
     pub async fn down(&mut self, button: &str, click_count: i64) -> Result<()> {
-        self.release_abandoned().await;
+        self.release_abandoned().await?;
         let at = self.state.pointer.unwrap_or(Point { x: 0.0, y: 0.0 });
         if self.human {
             self.state.before_press().await;
@@ -570,7 +581,7 @@ impl<'a> Input<'a> {
         if outcome.is_ok() {
             cancel_guard.state.buttons |= bit;
         }
-        outcome
+        outcome.map(|_| ())
     }
 
     pub async fn up(&mut self, button: &str, click_count: i64) -> Result<()> {
@@ -598,16 +609,36 @@ impl<'a> Input<'a> {
                 if error.downcast_ref::<Interrupted>().is_none()
                     && page.wait_until(std::time::Duration::from_millis(500), std::time::Duration::from_millis(25), |page| !page.alive()).await =>
             {
-                Ok(())
+                Ok(DispatchOutcome::Acked)
             }
             other => other,
         };
-        if outcome.is_ok() || outcome.as_ref().is_err_and(|e| e.downcast_ref::<Interrupted>().is_some()) {
-            armed.store(false, std::sync::atomic::Ordering::Relaxed);
-            cancel_guard.state.buttons &= !bit;
-            cancel_guard.state.abandoned_buttons &= !bit;
+        match outcome {
+            Ok(DispatchOutcome::Acked) => {
+                armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.buttons &= !bit;
+                cancel_guard.state.abandoned_buttons &= !bit;
+                Ok(())
+            }
+            Ok(DispatchOutcome::TimedOut) => {
+                // The bounded reply expired before the driver acknowledged Up: keep any pressed bit
+                // marked abandoned (via cancel_guard on drop) so the next input action reconciles it.
+                if page.dialog().is_some() {
+                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                    cancel_guard.state.buttons &= !bit;
+                    cancel_guard.state.abandoned_buttons &= !bit;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if error.downcast_ref::<Interrupted>().is_some() || page.dialog().is_some() {
+                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                    cancel_guard.state.buttons &= !bit;
+                    cancel_guard.state.abandoned_buttons &= !bit;
+                }
+                Err(error)
+            }
         }
-        outcome
     }
 
     fn is_new_tab_click(button: &str, m: Modifiers) -> bool {
@@ -668,7 +699,7 @@ impl<'a> Input<'a> {
     }
 
     pub async fn wheel_direct(&mut self, at: Point, dx: f64, dy: f64) -> Result<()> {
-        self.release_abandoned().await;
+        self.release_abandoned().await?;
         let modifiers = self.modifiers;
         let mv = PointerEvent::Move { x: at.x, y: at.y, modifiers };
         self.dispatch(move |d| async move { d.pointer(mv).await }).await?;
@@ -807,7 +838,7 @@ impl<'a> Input<'a> {
 
     /// Performs a drag from `from` to `to`, delegating HTML5 drag interception to the driver.
     pub async fn drag(&mut self, from: Point, to: Point, steps: usize) -> Result<DragOutcome> {
-        self.release_abandoned().await;
+        self.release_abandoned().await?;
         let path: Vec<PointerStep> = if self.human {
             let bounds = self.viewport().await;
             human::trajectory(from, to)
@@ -834,14 +865,38 @@ impl<'a> Input<'a> {
         if self.page.blocking_dialog().is_some() {
             return Err(Interrupted.into());
         }
+        let bit = Self::button_bit("left");
+        let page = self.page.as_ref();
+        let driver = self.page.driver().clone();
+        let modifiers = self.modifiers;
+        let armed = std::sync::atomic::AtomicBool::new(false);
+        let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
+        let mut raw_drag_fut = driver.drag((from.x, from.y), (to.x, to.y), &path, modifiers);
+        let drag_fut = std::pin::pin!(std::future::poll_fn(|cx| {
+            // Arm before polling drag so a mid-drag error, failed Up, or cancellation forces a reconciling Up.
+            armed.store(true, std::sync::atomic::Ordering::Relaxed);
+            raw_drag_fut.as_mut().poll(cx)
+        }));
         let outcome = tokio::select! {
-            result = self.page.driver().drag((from.x, from.y), (to.x, to.y), &path, self.modifiers) => {
-                result.map_err(crate::page::driver_error)?
-            }
-            _ = self.dialog_pauses() => return Err(Interrupted.into()),
+            biased;
+            result = drag_fut => result.map_err(crate::page::driver_error),
+            _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
         };
-        self.state.pointer = Some(to);
-        Ok(outcome)
+        match outcome {
+            Ok(drag_outcome) => {
+                armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.pointer = Some(to);
+                Ok(drag_outcome)
+            }
+            Err(error) => {
+                if error.downcast_ref::<Interrupted>().is_some() {
+                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    cancel_guard.state.pointer = Some(to);
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn reset(&mut self) {
@@ -852,7 +907,8 @@ impl<'a> Input<'a> {
             }
         }
         for button in ["left", "right", "middle", "back", "forward"] {
-            if self.state.buttons & Self::button_bit(button) != 0 {
+            let bit = Self::button_bit(button);
+            if (self.state.buttons | self.state.abandoned_buttons) & bit != 0 {
                 let _ = self.up(button, 1).await;
             }
         }
@@ -1114,6 +1170,7 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum RealCdpCase {
+        ImmediateOk,
         DialogBlocksDown,
         DialogAfterFastDown,
         MoveErrorAfterDown,
@@ -1180,9 +1237,13 @@ mod tests {
             if method == "Input.dispatchMouseEvent" {
                 self.mouse_events.lock().unwrap().push(params.clone());
                 match params["type"].as_str() {
-                    Some("mouseMoved") if !self.first_move_held.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+                    Some("mouseMoved")
+                        if !matches!(self.case, RealCdpCase::ImmediateOk)
+                            && !self.first_move_held.swap(true, std::sync::atomic::Ordering::SeqCst) =>
+                    {
                         self.flush.notified().await;
                         match self.case {
+                            RealCdpCase::ImmediateOk => {}
                             RealCdpCase::DialogBlocksDown | RealCdpCase::MoveHangsAfterDown | RealCdpCase::DownHangsAfterDispatch => std::future::pending().await,
                             RealCdpCase::DialogAfterFastDown => { self.emit_dialog(true); tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
                             RealCdpCase::MoveErrorAfterDown => return Err(browse_cdp::CdpError::Protocol("move failed".into())),
@@ -1197,7 +1258,7 @@ mod tests {
                             RealCdpCase::DownHangsAfterDispatch => std::future::pending().await,
                             RealCdpCase::MoveErrorAfterDown => tokio::time::sleep(std::time::Duration::from_millis(15)).await,
                             RealCdpCase::DownError => return Err(browse_cdp::CdpError::Protocol("down failed".into())),
-                            RealCdpCase::DialogAfterFastDown | RealCdpCase::MoveHangsAfterDown => {}
+                            RealCdpCase::ImmediateOk | RealCdpCase::DialogAfterFastDown | RealCdpCase::MoveHangsAfterDown => {}
                         }
                     }
                     Some("mouseReleased") => {
@@ -1387,5 +1448,87 @@ mod tests {
             cdp.emit_dialog(true);
         });
         assert_eq!((input.state.abandoned_buttons, input.state.buttons), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn cdp_failed_reconcile_blocks_move_and_bounded_or_drag_release_recovers() {
+        // Blocker 1: When release_abandoned fails or times out inside move_to on a reused Input after an
+        // acknowledged Down, move_to returns Err and never dispatches a pressed mouseMoved (buttons != 0).
+        for failure in [UpAction::Fail, UpAction::Pend] {
+            let (cdp, page) = RealPointerCdp::attach(RealCdpCase::MoveHangsAfterDown).await;
+            let mut input = Input::new(&page, false).await;
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(45), input.click(Point { x: 10.0, y: 20.0 }, "left", 1)).await.is_err());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (1, 1));
+            cdp.queue_up(&[failure, UpAction::Ok]);
+            let moves_before = cdp.mouse_events.lock().unwrap().iter().filter(|e| e["type"] == "mouseMoved").count();
+            assert!(input.move_to(Point { x: 50.0, y: 60.0 }, 1).await.is_err(), "move_to must fail when reconciling Up does not succeed");
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (1, 1));
+            let moves_after_err = cdp.mouse_events.lock().unwrap().iter().filter(|e| e["type"] == "mouseMoved").count();
+            assert_eq!(moves_after_err, moves_before, "move_to must not dispatch mouseMoved while button is still pressed");
+            assert!(cdp.mouse_events.lock().unwrap().iter().all(|e| e["type"] != "mouseMoved" || e["buttons"] == 0));
+
+            input.move_to(Point { x: 50.0, y: 60.0 }, 1).await.unwrap();
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (0, 0));
+            let events = cdp.mouse_events.lock().unwrap();
+            let last = events.last().unwrap();
+            assert_eq!((&last["type"], &last["buttons"], &last["button"], &last["force"]),
+                (&serde_json::json!("mouseMoved"), &serde_json::json!(0), &serde_json::json!("none"), &serde_json::json!(0.0)));
+        }
+
+        // Blocker 2: Bounded releases (middle-click and modifier-click) that time out after BOUNDED_REPLY
+        // return Ok(()) to the caller while preserving abandoned/pressed state so subsequent moves reconcile.
+        for (button, modifiers, expected_bit) in [
+            ("middle", Modifiers::NONE, 4),
+            ("left", Modifiers::CONTROL, 1),
+        ] {
+            let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
+            cdp.queue_up(&[UpAction::Pend, UpAction::Fail, UpAction::Ok]);
+            let mut input = Input::new(&page, false).await;
+            input.modifiers = modifiers;
+            input.click(Point { x: 10.0, y: 20.0 }, button, 1).await.unwrap();
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (expected_bit, expected_bit));
+            // Reconcile fails once: move_to refuses to send a pressed mouseMoved.
+            assert!(input.move_to(Point { x: 50.0, y: 60.0 }, 1).await.is_err());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (expected_bit, expected_bit));
+            assert!(cdp.mouse_events.lock().unwrap().iter().all(|e| e["type"] != "mouseMoved" || e["buttons"] == 0));
+            // Reconcile succeeds next: clears both CDP and InputState and moves cleanly.
+            input.move_to(Point { x: 50.0, y: 60.0 }, 1).await.unwrap();
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (0, 0));
+            let events = cdp.mouse_events.lock().unwrap();
+            let last = events.last().unwrap();
+            assert_eq!((&last["type"], &last["buttons"], &last["button"], &last["force"]),
+                (&serde_json::json!("mouseMoved"), &serde_json::json!(0), &serde_json::json!("none"), &serde_json::json!(0.0)));
+        }
+
+        // Blocker 3: Failed drag release tracks the left-button press so reset() and release_abandoned() reconcile CDP.
+        // (a) reset() succeeds in reconciling the failed drag Up.
+        let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
+        cdp.queue_up(&[UpAction::Fail, UpAction::Ok]);
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.drag(Point { x: 10.0, y: 20.0 }, Point { x: 80.0, y: 90.0 }, 1).await.is_err());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (1, 1));
+            input.reset().await;
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (0, 0));
+        }
+        cdp.assert_next_move_clean(&page).await;
+
+        // (b) When reset() also fails to release (or is bypassed), abandoned_buttons remains set and blocks pressed moves until Up succeeds.
+        let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
+        cdp.queue_up(&[UpAction::Fail, UpAction::Fail, UpAction::Fail, UpAction::Ok]);
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.drag(Point { x: 10.0, y: 20.0 }, Point { x: 80.0, y: 90.0 }, 1).await.is_err());
+            input.reset().await;
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (1, 1));
+            assert!(input.move_to(Point { x: 50.0, y: 60.0 }, 1).await.is_err());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (1, 1));
+            input.move_to(Point { x: 50.0, y: 60.0 }, 1).await.unwrap();
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons), (0, 0));
+            let events = cdp.mouse_events.lock().unwrap();
+            let last = events.last().unwrap();
+            assert_eq!((&last["type"], &last["buttons"], &last["button"], &last["force"]),
+                (&serde_json::json!("mouseMoved"), &serde_json::json!(0), &serde_json::json!("none"), &serde_json::json!(0.0)));
+        }
     }
 }
