@@ -10,6 +10,7 @@ import path from "node:path"
 
 const repoRoot = path.resolve(import.meta.dir, "..")
 const script = path.join(repoRoot, ".github", "release", "push-aur.sh")
+const withSecretsScript = path.join(repoRoot, ".github", "release", "with-secrets.sh")
 
 const tempDirs: string[] = []
 afterAll(() => {
@@ -257,5 +258,114 @@ describe("push-aur.sh", () => {
     const tampered = runPushAur(fx.binaries, fx.bin, { BROWSE_VERSION: "0.4.0", BROWSE_DRY_RUN: "true" })
     expect(tampered.status).toBe(1)
     expect(tampered.stderr).toContain("Checksum mismatch")
+  })
+})
+
+describe("with-secrets.sh", () => {
+  function runWithSecrets(args: string[], bin: string, extraEnv: Record<string, string | undefined>) {
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      AWS_ACCESS_KEY_ID: "test-access-key-id",
+      AWS_SECRET_ACCESS_KEY: "test-secret-access-key",
+      AWS_SESSION_TOKEN: "test-session-token",
+      AUR_SSH_PRIVATE_KEY: undefined,
+      ...extraEnv,
+    }
+    for (const key of Object.keys(env)) {
+      if (env[key] === undefined) delete env[key]
+    }
+    return spawnSync("bash", [withSecretsScript, ...args], {
+      cwd: repoRoot,
+      env: env as Record<string, string>,
+      encoding: "utf8",
+    })
+  }
+
+  function makeAwsStub(secretValue: string) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-with-secrets-"))
+    tempDirs.push(dir)
+    const bin = path.join(dir, "bin")
+    fs.mkdirSync(bin)
+    const secretFile = path.join(dir, "secret.txt")
+    fs.writeFileSync(secretFile, secretValue)
+    const awsLog = path.join(dir, "aws.log")
+    fs.writeFileSync(
+      path.join(bin, "aws"),
+      [
+        "#!/usr/bin/env bash",
+        `printf '%s\n' "$*" >> "${awsLog}"`,
+        `cat "${secretFile}"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    )
+    return { dir, bin, awsLog }
+  }
+
+  test("validates required AWS credentials and CLI arguments", () => {
+    const stub = makeAwsStub("ignored\n")
+
+    for (const missing of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"]) {
+      const res = runWithSecrets(["AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY", "--", "true"], stub.bin, {
+        [missing]: undefined,
+      })
+      expect(res.status, missing).toBe(1)
+      expect(res.stderr, missing).toContain(`${missing} is not set`)
+    }
+
+    for (const badArg of ["bad_name=shared/AUR_SSH_KEY", "NOEQUALS", "EMPTY_ID="]) {
+      const res = runWithSecrets([badArg, "--", "true"], stub.bin, {})
+      expect(res.status, badArg).toBe(1)
+      expect(res.stderr, badArg).toContain("Expected NAME=<secret id>")
+    }
+
+    const noSep = runWithSecrets(["AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY"], stub.bin, {})
+    expect(noSep.status).toBe(1)
+    expect(noSep.stderr).toContain("Usage: with-secrets.sh")
+
+    const noCmd = runWithSecrets(["AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY", "--"], stub.bin, {})
+    expect(noCmd.status).toBe(1)
+    expect(noCmd.stderr).toContain("Usage: with-secrets.sh")
+  })
+
+  test("masks multiline secrets line-by-line, drops AWS credentials, and exports only the secret", () => {
+    const stub = makeAwsStub(
+      "HEADER-LINE\nline-one-secret\n\nline-two-secret\nFOOTER-LINE\n",
+    )
+    const res = runWithSecrets(
+      [
+        "AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY",
+        "--",
+        "bash",
+        "-c",
+        'printf "KEY=%s\nAWS=%s|%s|%s\nVAL=%s\n" "$AUR_SSH_PRIVATE_KEY" "${AWS_ACCESS_KEY_ID:-unset}" "${AWS_SECRET_ACCESS_KEY:-unset}" "${AWS_SESSION_TOKEN:-unset}" "${value:-unset}"',
+      ],
+      stub.bin,
+      {},
+    )
+    expect(res.status, `stdout: ${res.stdout}\nstderr: ${res.stderr}`).toBe(0)
+    expect(fs.readFileSync(stub.awsLog, "utf8")).toContain(
+      "secretsmanager get-secret-value --region us-east-1 --secret-id shared/AUR_SSH_KEY --query SecretString --output text",
+    )
+    expect(res.stdout).toContain("::add-mask::HEADER-LINE\n")
+    expect(res.stdout).toContain("::add-mask::line-one-secret\n")
+    expect(res.stdout).toContain("::add-mask::line-two-secret\n")
+    expect(res.stdout).toContain("::add-mask::FOOTER-LINE\n")
+    expect(res.stdout).not.toContain("::add-mask::\n")
+    expect(res.stdout).toContain("AWS=unset|unset|unset\n")
+    expect(res.stdout).toContain("VAL=unset\n")
+    expect(res.stdout).toContain(
+      "KEY=HEADER-LINE\nline-one-secret\n\nline-two-secret\nFOOTER-LINE\n",
+    )
+  })
+
+  test("rejects empty or None secret values", () => {
+    for (const empty of ["", "None\n"]) {
+      const stub = makeAwsStub(empty)
+      const res = runWithSecrets(["AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY", "--", "true"], stub.bin, {})
+      expect(res.status, JSON.stringify(empty)).toBe(1)
+      expect(res.stderr, JSON.stringify(empty)).toContain("shared/AUR_SSH_KEY is empty.")
+    }
   })
 })

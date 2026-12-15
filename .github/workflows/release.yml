@@ -886,20 +886,32 @@ jobs:
         with:
           pattern: binaries
           digests: binaries=${{ needs.build-binaries.outputs.digest }}
-      - name: Configure AWS credentials
+      # Step outputs only, for the one step that reads the key.
+      - id: aws
+        name: Configure AWS credentials
         if: needs.plan.outputs.dry_run != 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::604439173067:role/github/browse-release
           role-session-name: browse-${{ github.run_id }}
+          role-duration-seconds: 900
           aws-region: us-east-1
-      - name: Read the AUR SSH key
-        if: needs.plan.outputs.dry_run != 'true'
-        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
-        with:
-          secret-ids: AUR_SSH_KEY,shared/AUR_SSH_KEY
-          parse-json-secrets: false
+          output-env-credentials: false
+          output-credentials: true
       - name: Publish
+        if: needs.plan.outputs.dry_run != 'true'
+        run: >-
+          bash .github/release/with-secrets.sh AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY
+          -- bash .github/release/push-aur.sh "$RUNNER_TEMP/in/binaries"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          GH_TOKEN: ${{ github.token }}
+          BROWSE_VERSION: ${{ needs.plan.outputs.version }}
+          BROWSE_DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+      - name: Publish (dry run)
+        if: needs.plan.outputs.dry_run == 'true'
         run: bash .github/release/push-aur.sh "$RUNNER_TEMP/in/binaries"
         env:
           GH_TOKEN: ${{ github.token }}

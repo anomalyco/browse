@@ -69,7 +69,7 @@ publish-npm  +  publish-cws   npm latest (--ignore-scripts, provenance; the plat
 publish-github-release        the release on v<version>: notes, zip, tarball, SHA256SUMS, attestation
 publish-aur                   optional (repository variable AUR_PUBLISH=true): generates PKGBUILD + .SRCINFO for
                               opencode-browse-bin from the verified Linux tarballs and pushes to the AUR
-                              (shared/AUR_SSH_KEY); skipped on stable until enabled, dry-run on check
+                              (shared/AUR_SSH_KEY via with-secrets.sh); skipped on stable until enabled, dry-run on check
 push-release-to-dev           pushes the release commit to dev (deploy key), so dev builds count up from it
 ```
 
@@ -215,8 +215,9 @@ older installers: relative `url`s, flat target objects, and `release.version` be
 12. **AUR publishing (optional).** Off on stable releases until enabled (still runs as a dry run on `check` to
     validate `PKGBUILD`/`.SRCINFO` without secrets). Before turning it on: grant `role/github/browse-release`
     read access to `shared/AUR_SSH_KEY` in [anomalyco/secrets](https://github.com/anomalyco/secrets), ensure the AUR
-    account for that key is maintainer or co-maintainer of `opencode-browse-bin` (check with
-    `.github/release/push-aur.sh check`), then `gh variable set AUR_PUBLISH --body true`.
+    account for that key is maintainer or co-maintainer of `opencode-browse-bin` (dispatch **Actions → AUR key check**
+    on `dev`, [.github/workflows/aur-check.yml](.github/workflows/aur-check.yml), which runs
+    `push-aur.sh check` through `with-secrets.sh`), then `gh variable set AUR_PUBLISH --body true`.
 
 ## Secrets
 
@@ -232,7 +233,7 @@ publishing).
 | `browse/release/RELEASE_TAG_KEY` | the release deploy key: `tag` pushes `v<version>`, `push-release-to-dev` pushes the release commit |
 | `browse/release/CWS_CLIENT_SECRET`, `browse/release/CWS_REFRESH_TOKEN`, var `CWS_CLIENT_ID` | the Chrome Web Store API (`publish-cws`) |
 | `shared/APPLE_SIGNING_CERTIFICATE` | `sign-macos`, when the repository variable `MACOS_SIGNING` is true |
-| `shared/AUR_SSH_KEY` | `publish-aur`, when the repository variable `AUR_PUBLISH` is true |
+| `shared/AUR_SSH_KEY` | `publish-aur` (when `AUR_PUBLISH` is true) and `aur-check.yml`, read per step via `with-secrets.sh` |
 
 The Chrome Web Store ids are repository variables, not secrets: `CWS_CLIENT_ID`, `CWS_PUBLISHER_ID` and `CWS_ITEM_ID`, as
 are the optional feature switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`, `AUR_PUBLISH`) and the Azure ids the Windows signer logs in with.
