@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use ureq::tls::{RootCerts, TlsConfig};
 
 pub use crate::method::{Global, Install, Manager, dist_tag, install};
-use crate::method::{PACKAGE, Runner};
+use crate::method::{PACKAGE, Runner, plain};
 use crate::relay_api::paths;
 use crate::protocol::{self, Decision};
 use crate::{VERSION, session};
@@ -357,7 +357,7 @@ pub fn install_binary(release: &Release, binary: &Path) -> anyhow::Result<()> {
         drop(bytes);
         let entry = format!("package/bin/{}", if cfg!(windows) { "browse.exe" } else { "browse" });
         let mut command = Command::new(tar());
-        command.arg("-xzf").arg(&archive).arg("-C").arg(&work).arg(&entry);
+        command.arg("-xzf").arg(plain(&archive)).arg("-C").arg(plain(&work)).arg(&entry);
         let output = browse_core::sys::no_window(&mut command).output().context("tar is needed to unpack updates")?;
         if !output.status.success() {
             bail!("couldn't unpack browse {}: {}", release.version, String::from_utf8_lossy(&output.stderr).trim());
@@ -423,7 +423,7 @@ fn registry_override() -> Option<String> {
 
 /// The version an executable reports (`--version`).
 fn executable_version(file: &Path) -> Option<String> {
-    let mut command = Command::new(file);
+    let mut command = Command::new(plain(file));
     command.arg("--version").env("OPENCODE_BROWSER_AUTOSTART", "0");
     let output = run(command, Duration::from_secs(30)).ok().filter(|o| o.status.success())?;
     let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -471,7 +471,7 @@ pub fn package_install(global: &Global, version: &str) -> anyhow::Result<Install
                 message.push_str(&format!(
                     " ({} can't write to {}: run `{}` yourself, or `browse install` to switch to the self-updating binary)",
                     global.manager.name(),
-                    global.manager.folder().display(),
+                    plain(global.manager.folder()).display(),
                     global.manager.words(dist_tag(VERSION)),
                 ));
             }
