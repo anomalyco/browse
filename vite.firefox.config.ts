@@ -25,7 +25,7 @@ const rawEntry = (process.env.BROWSE_FF_ENTRY ?? "background") as EntryKey
 const selected = ENTRIES[rawEntry] ?? ENTRIES.background
 const outDir = process.env.BROWSE_FF_OUT_DIR || "dist-firefox"
 
-// Builds readable, unminified classic IIFE bundles for Firefox MV2 (AMO-reviewable, zero remote code).
+// Builds readable, unminified classic IIFE bundles (and ui.css from @opencode/ui tokens) for Firefox MV2.
 export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
   publicDir: false,
@@ -34,12 +34,19 @@ export default defineConfig({
     emptyOutDir: false,
     target: "es2022",
     minify: false,
+    cssMinify: false,
     sourcemap: false,
     lib: {
       entry: fileURLToPath(new URL(selected.entry, import.meta.url)),
       formats: ["iife"],
       name: selected.name,
       fileName: () => selected.fileName,
+    },
+    rollupOptions: {
+      output: {
+        assetFileNames: (assetInfo) =>
+          assetInfo.names?.some((n) => n.endsWith(".css")) ? "ui.css" : "[name][extname]",
+      },
     },
   },
 })

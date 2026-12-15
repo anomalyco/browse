@@ -2,15 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>OpenCode Browse</title>
+  <title>browse</title>
   <link rel="stylesheet" href="ui.css">
 </head>
 <body class="popup">
   <div class="stack">
     <header class="topbar">
       <div class="brand">
-        <img class="brand-icon" src="icons/icon-32.png" width="16" height="16" alt="">
-        <h1 class="brand-title">OpenCode Browse</h1>
+        <img class="brand-icon" src="icons/icon-48.png" width="20" height="20" alt="">
+        <h1 class="brand-name">browse</h1>
       </div>
       <div class="topbar-right">
         <span id="status-pill" class="status-pill" data-status="offline">
@@ -28,7 +28,6 @@
 
     <div id="status-error" class="banner error" hidden></div>
 
-    <!-- Unpaired / Offline / Refused setup view -->
     <section id="pair-card" class="zone" hidden>
       <form id="pair-form" class="pair-form">
         <div class="pair-intro">
@@ -39,24 +38,27 @@
           <div class="field-head">
             <label for="code">Pairing code</label>
           </div>
-          <input id="code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+          <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+            <input id="code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+          </div>
         </div>
         <div class="field">
           <div class="field-head">
             <label for="address">Relay address</label>
             <span class="field-hint">loopback</span>
           </div>
-          <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+          <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+            <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+          </div>
         </div>
         <div class="actions">
-          <button id="connect-btn" class="btn primary full" type="submit">Connect</button>
-          <button id="pair-reconnect-btn" class="btn full" type="button" hidden>Reconnect</button>
-          <button id="pair-unpair-btn" class="btn danger full" type="button" hidden>Unpair</button>
+          <button id="connect-btn" class="btn-full" data-component="button-v2" data-variant="contrast" data-size="large" type="submit">Connect</button>
+          <button id="pair-reconnect-btn" class="btn-full" data-component="button-v2" data-variant="neutral" data-size="large" type="button" hidden>Reconnect</button>
+          <button id="pair-unpair-btn" class="btn-full" data-component="button-v2" data-variant="danger" data-size="normal" type="button" hidden>Unpair</button>
         </div>
       </form>
     </section>
 
-    <!-- Connected daily-driver view -->
     <div id="connected-view" class="stack" hidden>
       <section id="current-tab-card" class="zone hero-tab">
         <div class="hero-tab-head">
@@ -66,7 +68,7 @@
           </div>
           <span id="current-tab-pill" class="hero-state-tag" hidden>Shared</span>
         </div>
-        <button id="lend-btn" class="btn primary full" type="button">Let agents use this tab</button>
+        <button id="lend-btn" class="btn-full" data-component="button-v2" data-variant="contrast" data-size="large" type="button">Let agents use this tab</button>
         <p id="current-tab-hint" class="hero-hint" hidden>Internal browser pages cannot be shared.</p>
       </section>
 
@@ -92,8 +94,8 @@
         <div class="disclosure-body">
           <div id="conn-meta" class="disclosure-meta"></div>
           <div class="actions">
-            <button id="reconnect-btn" class="btn sm" type="button">Reconnect</button>
-            <button id="unpair-btn" class="btn sm danger" type="button">Unpair</button>
+            <button id="reconnect-btn" data-component="button-v2" data-variant="neutral" data-size="small" type="button">Reconnect</button>
+            <button id="unpair-btn" data-component="button-v2" data-variant="ghost-danger" data-size="small" type="button">Unpair</button>
           </div>
           <div class="divider"></div>
           <form id="repair-form" class="pair-form">
@@ -102,16 +104,20 @@
                 <label for="repair-address">Relay address</label>
                 <span class="field-hint">re-pair</span>
               </div>
-              <input id="repair-address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+              <div class="input-shell" data-component="text-input-v2" data-appearance="normal">
+                <input id="repair-address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+              </div>
             </div>
             <div class="field">
               <div class="field-head">
                 <label for="repair-code">New pairing code</label>
               </div>
-              <input id="repair-code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+              <div class="input-shell" data-component="text-input-v2" data-appearance="normal">
+                <input id="repair-code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+              </div>
             </div>
             <div class="actions">
-              <button id="repair-btn" class="btn sm primary" type="submit">Update connection</button>
+              <button id="repair-btn" data-component="button-v2" data-variant="contrast" data-size="small" type="submit">Update connection</button>
             </div>
           </form>
         </div>

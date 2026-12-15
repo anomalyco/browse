@@ -2,15 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>OpenCode Browse — Settings</title>
+  <title>browse — Settings</title>
   <link rel="stylesheet" href="ui.css">
 </head>
 <body class="options">
   <main class="stack">
     <header class="topbar">
       <div class="brand">
-        <img class="brand-icon" src="icons/icon-32.png" width="16" height="16" alt="">
-        <h1 class="brand-title">OpenCode Browse</h1>
+        <img class="brand-icon" src="icons/icon-48.png" width="24" height="24" alt="">
+        <span class="brand-name">browse</span>
+        <span class="brand-page">Settings</span>
       </div>
       <span id="version" class="version"></span>
     </header>
@@ -27,14 +28,14 @@
           <h2 id="status-label" class="status-title">Checking relay…</h2>
           <p id="status-sub" class="status-sub"></p>
         </div>
-        <button id="reconnect-btn" class="btn" type="button">Reconnect</button>
+        <button id="reconnect-btn" data-component="button-v2" data-variant="neutral" data-size="normal" type="button">Reconnect</button>
       </div>
       <div id="status-error" class="banner error" style="margin-top: 12px;" hidden></div>
     </section>
 
     <section class="section-group">
       <div class="section-heading">
-        <h2>Connection &amp; Pairing</h2>
+        <h2>Connection &amp; pairing</h2>
       </div>
       <div class="card">
         <form id="pair-form" class="pair-form">
@@ -43,18 +44,22 @@
               <label for="address">Relay address</label>
               <span class="field-hint">loopback only</span>
             </div>
-            <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+            <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+              <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+            </div>
           </div>
           <div class="field">
             <div class="field-head">
               <label for="code">Pairing code</label>
               <span class="field-hint">from <code>browse firefox --webext</code></span>
             </div>
-            <input id="code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+            <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+              <input id="code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+            </div>
           </div>
           <div class="actions">
-            <button id="connect-btn" class="btn primary" type="submit">Connect</button>
-            <button id="unpair-btn" class="btn danger" type="button" hidden>Unpair</button>
+            <button id="connect-btn" data-component="button-v2" data-variant="contrast" data-size="normal" type="submit">Connect</button>
+            <button id="unpair-btn" data-component="button-v2" data-variant="ghost-danger" data-size="normal" type="button" hidden>Unpair</button>
           </div>
         </form>
       </div>

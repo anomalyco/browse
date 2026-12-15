@@ -2,6 +2,7 @@
 
 import { isShareableTabUrl } from "./autopair"
 import { ffBrowser, hasFfBrowser } from "./browser"
+import "../ui.css"
 
 export type UiTab = {
   readonly id: number
@@ -234,7 +235,9 @@ function renderTabsList(
 
     const revokeBtn = document.createElement("button")
     revokeBtn.type = "button"
-    revokeBtn.className = "btn ghost"
+    revokeBtn.dataset.component = "button-v2"
+    revokeBtn.dataset.variant = "ghost-muted"
+    revokeBtn.dataset.size = "small"
     revokeBtn.textContent = tab.source === "lent" ? "Release" : "Stop"
     revokeBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation()
@@ -247,7 +250,18 @@ function renderTabsList(
   }
 }
 
+function applyColorScheme() {
+  if (typeof globalThis.matchMedia !== "function" || typeof document === "undefined") return
+  const light = globalThis.matchMedia("(prefers-color-scheme: light)")
+  const apply = () => {
+    document.documentElement.dataset.colorScheme = light.matches ? "light" : "dark"
+  }
+  apply()
+  light.addEventListener?.("change", apply)
+}
+
 function bootstrapUi() {
+  applyColorScheme()
   const isPopup = document.body.classList.contains("popup")
   const pairMode = parsePairBannerMode(globalThis.location?.search || "")
 

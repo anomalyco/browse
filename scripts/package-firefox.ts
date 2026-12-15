@@ -265,7 +265,7 @@ export async function packageFirefox(
 
   for (const entry of await readdir(src, { withFileTypes: true })) {
     if (!entry.isFile()) continue
-    if (entry.name === "README.md" || entry.name === "relay-pairing.json" || entry.name === ".DS_Store") continue
+    if (entry.name === "README.md" || entry.name === "ui.css" || entry.name === "relay-pairing.json" || entry.name === ".DS_Store") continue
     await cp(path.join(src, entry.name), path.join(dist, entry.name))
   }
 
