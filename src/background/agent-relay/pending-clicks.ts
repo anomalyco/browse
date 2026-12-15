@@ -30,6 +30,8 @@ export function createPendingClicks(ctx: RelayContext) {
   const pendingAttach = new Map<number, boolean>()
   /** Tabs closed while the stored queue loaded; a `tabs.get` answer that came first must not queue them. */
   let closedWhileRestoring: Set<number> | undefined
+  /** Incremented on cancelAll so an in-flight restore stops and never repopulates the queue. */
+  let epoch = 0
   /** Writes run in order and each carries the queue as it is when it runs, so an older list can't land last. */
   let pendingWrites: Promise<unknown> = Promise.resolve()
 
@@ -41,12 +43,13 @@ export function createPendingClicks(ctx: RelayContext) {
         return chrome.storage.session.set({ [PENDING_KEY]: list })
       })
       .catch(() => undefined)
+    return pendingWrites
   }
 
   /** Takes a queued click back: the tab goes back to what it was, badge and storage included. */
   const cancel = (tabId: number) => {
     if (!pendingAttach.delete(tabId)) return false
-    save()
+    void save()
     ctx.badgesChanged()
     return true
   }
@@ -56,33 +59,52 @@ export function createPendingClicks(ctx: RelayContext) {
     const tabs = pendingAttach.size
     if (!tabs) return
     pendingAttach.clear()
-    save()
+    void save()
     ctx.badgesChanged()
     ctx.log.add("attach.dropped", { reason, tabs })
   }
 
   /** The queue a previous worker left. attachTab and flush wait for it, so neither acts on half a queue. */
   const restored = (async () => {
+    const startEpoch = epoch
     const closing = (closedWhileRestoring = new Set<number>())
     const stored = (await chrome.storage.session.get(PENDING_KEY).catch(() => ({}))) as Record<string, unknown>
     const list = Array.isArray(stored[PENDING_KEY]) ? stored[PENDING_KEY].filter(pendingClick) : []
     let dropped = 0
     for (const { tabId, lending } of list) {
+      if (epoch !== startEpoch) {
+        dropped++
+        continue
+      }
       const tab = await chrome.tabs.get(tabId).catch(() => undefined)
       // A tab closed while no worker ran isn't handed over; nor is one whose close landed while Chrome answered.
-      if (!tab || closing.has(tabId)) {
+      if (!tab || closing.has(tabId) || epoch !== startEpoch) {
         dropped++
         continue
       }
       pendingAttach.set(tabId, lending)
     }
     closedWhileRestoring = undefined
-    if (dropped) save()
+    if (dropped) void save()
     if (list.length) ctx.log.add("attach.restored", { queued: pendingAttach.size, ...(dropped ? { dropped } : {}) })
     // A relay that refused this browser, or speaks another version, was found while the queue loaded: drop it.
     if (isUnusableRelay(ctx.status)) dropNow(ctx.status)
     else if (pendingAttach.size) ctx.badgesChanged()
   })()
+
+  /** Cancels every queued click (including persisted ones still restoring) and waits for storage to clear. */
+  const cancelAll = async () => {
+    epoch++
+    const dropped = pendingAttach.size
+    if (dropped) {
+      pendingAttach.clear()
+      ctx.badgesChanged()
+      ctx.log.add("attach.dropped", { reason: "canceled_by_user", tabs: dropped })
+    }
+    await restored
+    await (dropped ? save() : pendingWrites)
+    return dropped
+  }
 
   /** Waits for the queue a previous worker left, then drops it if the relay still can't take it. */
   const dropIfUnusable = async () => {
@@ -119,6 +141,7 @@ export function createPendingClicks(ctx: RelayContext) {
       ctx.badgesChanged()
     },
     cancel,
+    cancelAll,
     dropIfUnusable,
     flush,
     onTabClosed(tabId: number) {

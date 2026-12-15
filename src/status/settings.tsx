@@ -72,6 +72,11 @@ function Settings() {
   }
 
   const reconnect = () => relay.send({ type: "agents.reconnect" })
+  const activeTabs = () => state()?.tabs.length ?? 0
+  const disconnectAll = () => {
+    relay.send({ type: "tabs.disconnectAll" })
+    showToast({ title: "Disconnected all tabs", variant: "success" })
+  }
   const action = () => primaryAction(state())
 
   // The pairing code fields live in Advanced; the pair action opens it and brings them into view.
@@ -111,16 +116,25 @@ function Settings() {
               )}
             </Show>
           </div>
-          <Show when={action()}>
-            {(kind) => (
-              <Button
-                variant="neutral"
-                icon={kind() === "reconnect" ? "refresh" : undefined}
-                onClick={kind() === "pair" ? openAdvanced : reconnect}
-              >
-                {kind() === "pair" ? "Pair with a code" : "Reconnect"}
-              </Button>
-            )}
+          <Show when={activeTabs() > 0 || action()}>
+            <div class="status-actions">
+              <Show when={activeTabs() > 0}>
+                <Button variant="danger" onClick={disconnectAll}>
+                  {`Disconnect all tabs (${activeTabs()})`}
+                </Button>
+              </Show>
+              <Show when={action()}>
+                {(kind) => (
+                  <Button
+                    variant="neutral"
+                    icon={kind() === "reconnect" ? "refresh" : undefined}
+                    onClick={kind() === "pair" ? openAdvanced : reconnect}
+                  >
+                    {kind() === "pair" ? "Pair with a code" : "Reconnect"}
+                  </Button>
+                )}
+              </Show>
+            </div>
           </Show>
         </div>
         <Show when={cliUpdateNotice(state()?.autoUpdate)}>
@@ -442,8 +456,13 @@ function statusDetail(state: AgentRelayState | undefined) {
   if (state === undefined) return undefined
   const remote = state.relay.remote ? state.relay.address : undefined
   switch (state.status) {
-    case "connected":
-      return state.browser ? `\`${state.browser.id}\` is how agents call this browser.` : "No agent is using a tab yet."
+    case "connected": {
+      const tabs = state.tabs.length
+      const active = tabs ? `Agents are using ${tabs} active tab${tabs === 1 ? "" : "s"}.` : undefined
+      if (state.browser)
+        return active ? `\`${state.browser.id}\` · ${active}` : `\`${state.browser.id}\` is how agents call this browser.`
+      return active ?? "No agent is using a tab yet."
+    }
     case "offline":
       return remote
         ? "It starts the first time an agent there uses the browse tools."

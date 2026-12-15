@@ -4,10 +4,18 @@
 // connection.
 import { AGENT_DIAGNOSTICS, STATUS_PORT, type FromStatusPage, type ToStatusPage } from "../shared/protocol"
 import { createAgentRelay } from "./agent-relay"
+import { serialQueue } from "./serial"
 import { TabCleanup } from "./tab-cleanup"
 
 // Neutral by default; amber while an agent runs, blue while it waits for the user.
 const BADGE_COLORS: Record<string, string> = { default: "#3b3b3b", RUN: "#b45309", WAIT: "#2563eb" }
+const DEFAULT_ICON = { 16: "icons/icon-16.png", 32: "icons/icon-32.png" }
+const ACTIVE_ICON = { 16: "icons/icon-active-16.png", 32: "icons/icon-active-32.png" }
+const DEFAULT_TITLE = "OpenCode Browse · Click to let agents use this tab"
+const activeTitle = (count: number) =>
+  `OpenCode Browse · ${count} active tab${count === 1 ? "" : "s"} · Click to share this tab`
+const badgeQueue = serialQueue()
+let refreshQueued = false
 const pages = new Set<chrome.runtime.Port>()
 const agents = createAgentRelay({
   changed: (state) => broadcast({ type: "agents", state }),
@@ -44,6 +52,7 @@ chrome.runtime.onConnect.addListener((port) => {
     if (typeof message !== "object" || message === null) return
     if (message.type === "agents.reconnect") agents.reconnect()
     if (message.type === "tabs.cleanup") void TabCleanup.cleanup({ minutes: 0 })
+    if (message.type === "tabs.disconnectAll") void agents.disconnectAll()
     if (message.type === "autoUpdate.set") agents.setAutoUpdate(message.mode)
     if (message.type === "pairing.link")
       void agents.pairLink(message.code, message.port).then((ok) => post(port, { type: "pairing.link.result", ok }))
@@ -79,7 +88,12 @@ async function openOnboarding() {
   if (open.windowId !== undefined) await chrome.windows.update(open.windowId, { focused: true })
 }
 
-// Tab-specific badges reset when a tab navigates; the relay's state for it doesn't.
+// Newly opened tabs inherit the global icon/tooltip and get explicit per-tab sync immediately.
+chrome.tabs.onCreated.addListener((tab) => {
+  void updateBadges([tab])
+})
+
+// Tab-specific badges and icons reset when a tab navigates; the relay's state for it doesn't.
 chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
   if (change.url || change.status === "loading") void updateBadges([tab])
 })
@@ -87,22 +101,43 @@ chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
 void chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.default })
 void chrome.action.setBadgeTextColor?.({ color: "#ffffff" })
 
-/** The toolbar badge shows the agents' state for a tab they use: ON, RUN while one works, WAIT for the user. */
-async function updateBadges(tabs?: chrome.tabs.Tab[]) {
-  const targets = tabs ?? (await chrome.tabs.query({}))
-  await Promise.all(
-    targets.map(async (tab) => {
-      if (tab.id === undefined) return
-      const badge = agents.badge(tab.id)
-      await chrome.action.setBadgeText({ tabId: tab.id, text: badge?.text ?? "" }).catch(() => undefined)
-      await chrome.action
-        .setBadgeBackgroundColor({ tabId: tab.id, color: BADGE_COLORS[badge?.text ?? ""] ?? BADGE_COLORS.default })
-        .catch(() => undefined)
-      await chrome.action
-        .setTitle({ tabId: tab.id, title: badge?.title ?? "OpenCode Browse · Click to let agents use this tab" })
-        .catch(() => undefined)
-    }),
-  )
+/**
+ * The toolbar badge shows the agents' state for attached tabs (ON, RUN, WAIT) with the default icon.
+ * Unattached tabs show the subtle green-dot active icon, empty badge text, and active-count tooltip while any tab is
+ * attached, and revert to the default icon and tooltip once none remain.
+ */
+function updateBadges(tabs?: chrome.tabs.Tab[]) {
+  // A disconnect burst can request a full refresh per tab. One queued pass reads the latest state for all of them.
+  if (!tabs && refreshQueued) return
+  if (!tabs) refreshQueued = true
+  return badgeQueue(async () => {
+    if (!tabs) refreshQueued = false
+    const count = agents.activeCount()
+    const unattachedIcon = count > 0 ? ACTIVE_ICON : DEFAULT_ICON
+    const unattachedTitle = count > 0 ? activeTitle(count) : DEFAULT_TITLE
+    if (tabs === undefined) {
+      await chrome.action.setIcon({ path: unattachedIcon }).catch(() => undefined)
+      await chrome.action.setBadgeText({ text: "" }).catch(() => undefined)
+      await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.default }).catch(() => undefined)
+      await chrome.action.setTitle({ title: unattachedTitle }).catch(() => undefined)
+    }
+    const targets = tabs ?? (await chrome.tabs.query({}).catch(() => []))
+    await Promise.all(
+      targets.map(async (tab) => {
+        if (tab.id === undefined) return
+        const badge = agents.badge(tab.id)
+        const attached = badge !== undefined || agents.isAttached(tab.id)
+        const text = badge?.text ?? ""
+        const color = BADGE_COLORS[text] ?? BADGE_COLORS.default
+        const icon = attached ? DEFAULT_ICON : unattachedIcon
+        const title = attached ? (badge?.title ?? DEFAULT_TITLE) : unattachedTitle
+        await chrome.action.setIcon({ tabId: tab.id, path: icon }).catch(() => undefined)
+        await chrome.action.setBadgeText({ tabId: tab.id, text }).catch(() => undefined)
+        await chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color }).catch(() => undefined)
+        await chrome.action.setTitle({ tabId: tab.id, title }).catch(() => undefined)
+      }),
+    )
+  })
 }
 
 function broadcast(message: ToStatusPage) {

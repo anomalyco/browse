@@ -20,11 +20,14 @@ async function inject(tabId: number) {
  * the script (about:blank, chrome://, the Web Store) get nothing: the caller keeps the status, and the script asks for
  * it ("page-status.ready") once the tab navigates to a page that takes the injection.
  */
-export async function send(tabId: number, message: object) {
+export async function send(tabId: number, message: object, shouldSend?: () => boolean) {
+  if (shouldSend && !shouldSend()) return undefined
   try {
     return await chrome.tabs.sendMessage(tabId, message)
   } catch {
+    if (shouldSend && !shouldSend()) return undefined
     await inject(tabId)
+    if (shouldSend && !shouldSend()) return undefined
     return await chrome.tabs.sendMessage(tabId, message).catch(() => undefined)
   }
 }
