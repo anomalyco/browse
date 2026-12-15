@@ -176,15 +176,34 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             out.insert("challenge".into(), serde_json::to_value(&outcome).unwrap_or(Value::Null));
             if outcome.status == "cleared" {
                 if page.dialog().is_none() {
-                    let _ = crate::navigation::wait_lifecycle(
-                        page,
-                        browse_core::LoadState::DomContentLoaded,
-                        None,
-                        Instant::now() + Duration::from_secs(10),
-                    )
-                    .await;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let settled = if page.pending_navigation().is_some() {
+                        page.wait_until(
+                            deadline.saturating_duration_since(Instant::now()),
+                            Duration::from_millis(50),
+                            |page| page.pending_navigation().is_none() || page.blocking_dialog().is_some(),
+                        )
+                        .await
+                    } else {
+                        true
+                    };
+                    if settled && page.blocking_dialog().is_none() {
+                        let _ = crate::navigation::wait_lifecycle(
+                            page,
+                            browse_core::LoadState::DomContentLoaded,
+                            None,
+                            deadline,
+                        )
+                        .await;
+                    }
                 }
-                out.insert("url".into(), json!(page.main_url()));
+                let url = page.main_url();
+                out.insert("url".into(), json!(url));
+                if let Some(pending) = page.pending_navigation().filter(|p| *p != url) {
+                    out.insert("pending".into(), json!(pending));
+                } else {
+                    out.remove("pending");
+                }
                 let main = page.main_frame();
                 if page.dialog().is_none()
                     && let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await
@@ -211,13 +230,23 @@ mod tests {
 
     use super::*;
 
-    /// Fake tab that serves a non-interactive Akamai challenge, then reloads into a cleared document whose
-    /// `DomContentLoaded` arrives only after `challenge::detect` already observes the challenge element gone.
+    #[derive(Clone, Copy)]
+    enum ReloadMode {
+        /// Reload commits before the cleared probe, and `DomContentLoaded` arrives afterwards.
+        AlreadyCommitted,
+        /// Reload is still pending (pre-commit) when the cleared probe runs, then commits and loads.
+        PendingCommit,
+        /// Reload is pending when the cleared probe runs, then aborts back to the current document.
+        PendingAbort,
+    }
+
+    /// Fake tab that serves a non-interactive Akamai challenge, then transitions according to `ReloadMode`.
     struct ReloadAfterChallengeTab {
         events: broadcast::Sender<PageEvent>,
-        doc: AtomicU64,
+        doc: Arc<AtomicU64>,
         probes: AtomicU32,
         dom_ready: Arc<AtomicBool>,
+        mode: ReloadMode,
     }
 
     #[async_trait::async_trait]
@@ -268,16 +297,27 @@ mod tests {
             if declaration.contains("this.probe(") {
                 let n = self.probes.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    // First probe sees the Akamai non-interactive challenge, then the page starts a reload whose
-                    // new document commits without DomContentLoaded yet.
-                    self.doc.store(3, Ordering::SeqCst);
-                    let _ = self.events.send(PageEvent::Committed {
-                        frame: FrameId::from("top"),
-                        document: DocumentId(3),
-                        navigation: Some(NavigationId::from("reload")),
-                        url: "https://shop.example/product".into(),
-                        name: String::new(),
-                    });
+                    // First probe sees the Akamai non-interactive challenge; then the reload either commits
+                    // immediately (AlreadyCommitted) or starts without committing yet (PendingCommit / PendingAbort).
+                    match self.mode {
+                        ReloadMode::AlreadyCommitted => {
+                            self.doc.store(3, Ordering::SeqCst);
+                            let _ = self.events.send(PageEvent::Committed {
+                                frame: FrameId::from("top"),
+                                document: DocumentId(3),
+                                navigation: Some(NavigationId::from("reload")),
+                                url: "https://shop.example/product".into(),
+                                name: String::new(),
+                            });
+                        }
+                        ReloadMode::PendingCommit | ReloadMode::PendingAbort => {
+                            let _ = self.events.send(PageEvent::NavigationStarted {
+                                frame: FrameId::from("top"),
+                                navigation: Some(NavigationId::from("reload")),
+                                url: "https://shop.example/product".into(),
+                            });
+                        }
+                    }
                     return Ok(Ok(Evaluated::Json(json!({
                         "url": "https://shop.example/",
                         "title": "",
@@ -287,33 +327,86 @@ mod tests {
                         "visibleSelectors": []
                     }))));
                 }
-                // Second probe sees the challenge gone while the reloaded document is still parsing (<head> empty).
-                // DomContentLoaded arrives shortly afterwards.
+                // Second probe sees the challenge gone.
                 let events = self.events.clone();
+                let doc = self.doc.clone();
                 let dom_ready = self.dom_ready.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    dom_ready.store(true, Ordering::SeqCst);
-                    let _ = events.send(PageEvent::Loaded {
-                        frame: FrameId::from("top"),
-                        document: DocumentId(3),
-                        state: LoadState::DomContentLoaded,
-                    });
-                });
-                return Ok(Ok(Evaluated::Json(json!({
-                    "url": "https://shop.example/product",
-                    "title": "",
-                    "text": "",
-                    "textLength": 0,
-                    "selectors": [],
-                    "visibleSelectors": []
-                }))));
+                match self.mode {
+                    ReloadMode::AlreadyCommitted => {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            dom_ready.store(true, Ordering::SeqCst);
+                            let _ = events.send(PageEvent::Loaded {
+                                frame: FrameId::from("top"),
+                                document: DocumentId(3),
+                                state: LoadState::DomContentLoaded,
+                            });
+                        });
+                        return Ok(Ok(Evaluated::Json(json!({
+                            "url": "https://shop.example/product",
+                            "title": "",
+                            "text": "",
+                            "textLength": 0,
+                            "selectors": [],
+                            "visibleSelectors": []
+                        }))));
+                    }
+                    ReloadMode::PendingCommit => {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            doc.store(3, Ordering::SeqCst);
+                            let _ = events.send(PageEvent::Committed {
+                                frame: FrameId::from("top"),
+                                document: DocumentId(3),
+                                navigation: Some(NavigationId::from("reload")),
+                                url: "https://shop.example/product".into(),
+                                name: String::new(),
+                            });
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            dom_ready.store(true, Ordering::SeqCst);
+                            let _ = events.send(PageEvent::Loaded {
+                                frame: FrameId::from("top"),
+                                document: DocumentId(3),
+                                state: LoadState::DomContentLoaded,
+                            });
+                        });
+                        return Ok(Ok(Evaluated::Json(json!({
+                            "url": "https://shop.example/",
+                            "title": "Challenge Interstitial",
+                            "text": "",
+                            "textLength": 0,
+                            "selectors": [],
+                            "visibleSelectors": []
+                        }))));
+                    }
+                    ReloadMode::PendingAbort => {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let _ = events.send(PageEvent::NavigationAborted { frame: FrameId::from("top") });
+                        });
+                        return Ok(Ok(Evaluated::Json(json!({
+                            "url": "https://shop.example/",
+                            "title": "Inline Storefront Title",
+                            "text": "",
+                            "textLength": 0,
+                            "selectors": [],
+                            "visibleSelectors": []
+                        }))));
+                    }
+                }
             }
             if declaration.contains("this.frameInfo(") {
+                let doc = self.doc.load(Ordering::SeqCst);
                 let ready = self.dom_ready.load(Ordering::SeqCst);
+                let (title, ready_state) = match (self.mode, doc, ready) {
+                    (_, 3, true) => ("Real Storefront Title", "interactive"),
+                    (_, 3, false) => ("", "loading"),
+                    (ReloadMode::PendingAbort, _, _) => ("Inline Storefront Title", "interactive"),
+                    _ => ("Challenge Interstitial", "interactive"),
+                };
                 return Ok(Ok(Evaluated::Json(json!({
-                    "title": if ready { "Real Storefront Title" } else { "" },
-                    "readyState": if ready { "interactive" } else { "loading" },
+                    "title": title,
+                    "readyState": ready_state,
                     "status": 200,
                     "redirects": 0
                 }))));
@@ -359,13 +452,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn describe_waits_for_dom_content_loaded_after_non_interactive_challenge_clears() {
+    async fn run_challenge_reload_scenario(mode: ReloadMode) -> Map<String, Value> {
         let driver = Arc::new(ReloadAfterChallengeTab {
             events: broadcast::channel(32).0,
-            doc: AtomicU64::new(1),
+            doc: Arc::new(AtomicU64::new(1)),
             probes: AtomicU32::new(0),
             dom_ready: Arc::new(AtomicBool::new(false)),
+            mode,
         });
         let page = TabPage::attach(1, driver.clone()).await.unwrap();
         let ctx = ToolContext {
@@ -401,10 +494,34 @@ mod tests {
             .await
         );
 
-        let result = describe(&ctx, &page, &before, AfterOptions::default()).await;
+        describe(&ctx, &page, &before, AfterOptions::default()).await
+    }
+
+    #[tokio::test]
+    async fn describe_waits_for_dom_content_loaded_after_non_interactive_challenge_clears() {
+        let result = run_challenge_reload_scenario(ReloadMode::AlreadyCommitted).await;
         assert_eq!(result.get("challenge").and_then(|c| c.get("status")), Some(&json!("cleared")));
         assert_eq!(result.get("challenge").and_then(|c| c.get("vendor")), Some(&json!("akamai")));
         assert_eq!(result.get("url"), Some(&json!("https://shop.example/product")));
         assert_eq!(result.get("title"), Some(&json!("Real Storefront Title")));
+    }
+
+    #[tokio::test]
+    async fn describe_waits_for_pending_reload_to_commit_and_load_after_challenge_clears() {
+        let result = run_challenge_reload_scenario(ReloadMode::PendingCommit).await;
+        assert_eq!(result.get("challenge").and_then(|c| c.get("status")), Some(&json!("cleared")));
+        assert_eq!(result.get("challenge").and_then(|c| c.get("vendor")), Some(&json!("akamai")));
+        assert_eq!(result.get("url"), Some(&json!("https://shop.example/product")));
+        assert_eq!(result.get("title"), Some(&json!("Real Storefront Title")));
+        assert_eq!(result.get("pending"), None);
+    }
+
+    #[tokio::test]
+    async fn describe_handles_aborted_pending_reload_after_challenge_clears() {
+        let result = run_challenge_reload_scenario(ReloadMode::PendingAbort).await;
+        assert_eq!(result.get("challenge").and_then(|c| c.get("status")), Some(&json!("cleared")));
+        assert_eq!(result.get("url"), Some(&json!("https://shop.example/")));
+        assert_eq!(result.get("title"), Some(&json!("Inline Storefront Title")));
+        assert_eq!(result.get("pending"), None);
     }
 }

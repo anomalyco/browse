@@ -51,6 +51,9 @@ pub struct ExtensionTab {
     pub children: HashMap<String, Child>,
     pub suppressed: HashSet<String>,
     pub focused: bool,
+    /// Serializes `Emulation.setFocusEmulationEnabled` commands for this tab so a queued navigation re-assertion
+    /// cannot land after `release_focus` or a handoff disables focus emulation.
+    pub focus_lock: Arc<tokio::sync::Mutex<()>>,
     /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
     /// it (cli/src/cdp/protected-frames.ts).
     pub protected_ui: bool,
@@ -76,6 +79,7 @@ impl ExtensionTab {
             children: HashMap::new(),
             suppressed: HashSet::new(),
             focused: false,
+            focus_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_ui: false,
             protected_frames: HashSet::new(),
             unattachable: false,

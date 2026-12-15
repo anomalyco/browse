@@ -854,3 +854,59 @@ async fn keep_visible_agent_tab_retains_focus_emulation_until_forced_release() {
     })
     .await;
 }
+
+/// A navigation focus re-assertion queued right before handoff disables focus must be serialized and discarded so
+/// Chromium never ends up focused after handoff turns focus emulation off.
+#[tokio::test]
+async fn navigation_focus_reassertion_is_discarded_when_handoff_disables_focus() {
+    let (h, seen, events) = connected("profile-nav-handoff-race", 796).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    browser.set_busy(tab, "work", true);
+    relay.focus_for_call(tab).await;
+    assert!(relay.st().tabs[&tab].is_focused());
+    let before = seen.cdp("Emulation.setFocusEmulationEnabled").len();
+
+    // Hold the tab's focus lock so the navigation re-assertion queues up before handoff runs.
+    let focus_lock = relay.st().tabs[&tab].extension().unwrap().focus_lock.clone();
+    let held = focus_lock.lock_owned().await;
+
+    relay.debugger_event(
+        tab,
+        &json!({
+            "method": "Page.frameNavigated",
+            "params": { "frame": { "id": "F1", "url": "https://example.com/reloaded" } }
+        }),
+    );
+
+    let handoff_relay = relay.clone();
+    let handoff_task = tokio::spawn(async move {
+        handoff_relay.run_handoff(tab, "Complete check", Duration::from_secs(30)).await
+    });
+    eventually("handoff registered and cleared focus", || {
+        relay.st().handoffs.contains_key(&tab) && !relay.st().tabs[&tab].is_focused()
+    })
+    .await;
+
+    // Release the focus lock: both queued tasks run in serialized order; the stale re-assertion is discarded.
+    drop(held);
+    eventually("handoff disables focus emulation", || {
+        seen.cdp("Emulation.setFocusEmulationEnabled").len() > before
+            && seen.cdp("Emulation.setFocusEmulationEnabled").last().is_some_and(|c| c["params"]["params"]["enabled"] == json!(false))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after: Vec<Value> = seen
+        .cdp("Emulation.setFocusEmulationEnabled")
+        .into_iter()
+        .skip(before)
+        .map(|c| c["params"]["params"]["enabled"].clone())
+        .collect();
+    assert_eq!(after, vec![json!(false)], "stale navigation focus re-assertion must not fire after handoff");
+
+    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
+    assert_eq!(handoff_task.await.unwrap().unwrap().outcome, "continued");
+}
