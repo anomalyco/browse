@@ -21,12 +21,13 @@ impl Relay {
         let event_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
         let source = params.get("sessionId").and_then(Value::as_str).map(str::to_string);
         let mut follow_up: Vec<(Option<String>, &'static str, Value)> = Vec::new();
+        let mut reassert_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
         let mut committed: Option<String> = None;
         let mut crashed = false;
         {
             let mut st = self.st();
+            let waiting = st.handoffs.contains_key(&tab);
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            let allows_focus = entry.allows_focus_emulation();
             let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
             if let Some(source) = &source {
                 if !ext.children.contains_key(source) && !ext.suppressed.contains(source) {
@@ -102,8 +103,8 @@ impl Relay {
                             entry.url = url.to_string();
                             entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
                             committed = Some(url.to_string());
-                            if ext.focused && allows_focus {
-                                follow_up.push((None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })));
+                            if ext.focused && !waiting {
+                                reassert_focus = Some(ext.focus_lock.clone());
                             }
                         }
                 }
@@ -122,6 +123,9 @@ impl Relay {
             if forward {
                 let _ = ext.events.send(CdpEvent { method: method.clone(), params: event_params.clone(), session_id: source.clone() });
             }
+        }
+        if let Some(lock) = reassert_focus {
+            self.reassert_focus(tab, lock);
         }
         return_follow_up(self, tab, follow_up);
         if crashed {

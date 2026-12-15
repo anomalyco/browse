@@ -284,87 +284,77 @@ impl Relay {
         st.calls.stop_ids(&picked, message)
     }
 
-    /// While a call works in an active (visible) tab (or an explicit `keepVisible` agent tab), the page sees it
-    /// focused even when its window isn't frontmost. Default inactive/background tabs never enable focus emulation:
-    /// forcing `document.hasFocus()` true while `document.hidden` is true is an immediate anti-bot contradiction.
+    /// Whether `tab` should currently hold `Emulation.setFocusEmulationEnabled(true)` on this `focus_lock` instance.
+    fn focus_desired(st: &State, tab: i64, lock: &Arc<tokio::sync::Mutex<()>>) -> Option<bool> {
+        let ext = st.tabs.get(&tab)?.extension()?;
+        if !Arc::ptr_eq(&ext.focus_lock, lock) {
+            return None;
+        }
+        Some(ext.focused && !st.handoffs.contains_key(&tab))
+    }
+
+    /// Drops `ext.focused` under an existing lock and returns the tab's focus lock if Chromium needs `enabled: false`.
+    fn clear_focus(st: &mut State, tab: i64, all: bool) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        match st.tabs.get_mut(&tab) {
+            Some(t) if all || !(t.options.keep_visible && t.owner == Owner::Relay) => {
+                let ext = t.extension_mut().filter(|e| e.focused)?;
+                ext.focused = false;
+                let lock = ext.focus_lock.clone();
+                t.touch();
+                Some(lock)
+            }
+            _ => None,
+        }
+    }
+
+    fn spawn_focus_sync(&self, tab: i64, lock: Arc<tokio::sync::Mutex<()>>, enabled: bool) {
+        let relay = self.me();
+        tokio::spawn(async move {
+            let _guard = lock.lock().await;
+            if Self::focus_desired(&relay.st(), tab, &lock) == Some(enabled) {
+                let _ = relay
+                    .debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": enabled }), Some(Duration::from_secs(5)))
+                    .await;
+            }
+        });
+    }
+
+    /// While a call works in a tab, the page sees it focused, so background tabs aren't throttled.
+    /// Chromium reports `document.visibilityState === "visible"`, `document.hidden === false`, and
+    /// `document.hasFocus() === true` together while unthrottling `requestAnimationFrame` without stealing focus.
     pub async fn focus_for_call(&self, tab: i64) {
-        let needed = {
+        let lock = {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
             let waiting = st.handoffs.contains_key(&tab);
-            match st.tabs.get_mut(&tab) {
-                Some(entry) if busy && !waiting && entry.allows_focus_emulation() => match entry.extension_mut() {
-                    Some(ext) if !ext.focused => {
-                        ext.focused = true;
-                        true
-                    }
-                    _ => false,
-                },
-                _ => false,
+            match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
+                Some(ext) if busy && !waiting && !ext.focused => {
+                    ext.focused = true;
+                    Some(ext.focus_lock.clone())
+                }
+                _ => None,
             }
         };
-        if needed {
-            let _ = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(Duration::from_secs(3))).await;
-            if self.st().tabs.get(&tab).is_some_and(|t| !t.is_focused()) {
-                self.debugger_best_effort(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }));
+        if let Some(lock) = lock {
+            let _guard = lock.lock().await;
+            if Self::focus_desired(&self.st(), tab, &lock) == Some(true) {
+                let _ = self
+                    .debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(Duration::from_secs(3)))
+                    .await;
             }
         }
     }
 
-    /// Updates whether the tab is active (visible) in its Chrome window and reconciles focus emulation immediately:
-    /// leaving a non-`keepVisible` tab disables emulation so it never reports `document.hidden && document.hasFocus()`;
-    /// switching to a busy tab enables it.
-    pub fn set_tab_active(&self, tab: i64, active: bool) {
-        let change = {
-            let mut st = self.st();
-            st.pending_active.insert(tab, active);
-            let busy = st.tab_busy(tab);
-            let waiting = st.handoffs.contains_key(&tab);
-            match st.tabs.get_mut(&tab) {
-                Some(entry) => {
-                    if let Some(ext) = entry.extension_mut() {
-                        ext.active = active;
-                    }
-                    let allowed = entry.allows_focus_emulation();
-                    match entry.extension_mut() {
-                        Some(ext) if !allowed && ext.focused => {
-                            ext.focused = false;
-                            Some(false)
-                        }
-                        Some(ext) if allowed && busy && !waiting && !ext.focused => {
-                            ext.focused = true;
-                            Some(true)
-                        }
-                        _ => None,
-                    }
-                }
-                None => None,
-            }
-        };
-        if let Some(enabled) = change {
-            self.debugger_best_effort(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": enabled }));
-        }
+    /// Re-applies `Emulation.setFocusEmulationEnabled(true)` after a main-frame navigation if the tab still wants
+    /// focus emulation once its turn on `focus_lock` arrives.
+    pub(crate) fn reassert_focus(&self, tab: i64, lock: Arc<tokio::sync::Mutex<()>>) {
+        self.spawn_focus_sync(tab, lock, true);
     }
 
     /// Drops the focus a call held; a keepVisible agent tab keeps it unless `all`.
     pub fn release_focus(&self, tab: i64, all: bool) {
-        let release = {
-            let mut st = self.st();
-            match st.tabs.get_mut(&tab) {
-                Some(t) if all || !(t.options.keep_visible && t.owner == Owner::Relay) => {
-                    if let Some(ext) = t.extension_mut().filter(|e| e.focused) {
-                        ext.focused = false;
-                        t.touch();
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            }
-        };
-        if release {
-            self.debugger_best_effort(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }));
+        if let Some(lock) = Self::clear_focus(&mut self.st(), tab, all) {
+            self.spawn_focus_sync(tab, lock, false);
         }
     }
 
@@ -373,7 +363,7 @@ impl Relay {
     /// driven tabs draw a closed-shadow-root card in the page's isolated world.
     pub async fn run_handoff(self: &Arc<Self>, tab: i64, message: &str, timeout: Duration) -> anyhow::Result<HandoffResult> {
         enum HandoffUi {
-            Extension(Value),
+            Extension(Value, Option<Arc<tokio::sync::Mutex<()>>>),
             Direct(Arc<dyn browse_core::TabDriver>),
         }
         let message = message.trim();
@@ -409,17 +399,20 @@ impl Relay {
                     presented.epoch = epoch;
                     presented.status = Some(status.clone());
                     presented.badge = Some(badge.clone());
+                    let release_focus = Self::clear_focus(&mut st, tab, true);
                     self.ext_best_effort(tab, "action.setBadge", badge);
-                    HandoffUi::Extension(status)
+                    HandoffUi::Extension(status, release_focus)
                 }
             }
         };
         // A call stopped while it waits (its client went away, the toolbar button) takes its card down with it.
         let mut pending = PendingHandoff { relay: self.clone(), id: id.clone(), tab, armed: true };
         let (outcome, is_extension) = match ui {
-            HandoffUi::Extension(status) => {
+            HandoffUi::Extension(status, release_focus) => {
                 // Release any focus emulation already held by a prior call or keepVisible tab so the user controls real focus.
-                self.release_focus(tab, true);
+                if let Some(lock) = release_focus {
+                    self.spawn_focus_sync(tab, lock, false);
+                }
                 rlog!("handoff.started", tabId = tab);
                 if let Err(error) = self.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await {
                     drop(pending);
