@@ -28,9 +28,9 @@ async fn the_client_name_decides_tools_and_instructions() {
     assert!(plain["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{plain}");
     let scripted = get("/instructions", "cursor").await;
     assert!(scripted["instructions"].as_str().unwrap().contains("execute"), "{scripted}");
-    // A login is handed off only without credentials: an unconditional rule makes strict models refuse every login.
+    // Logins and 2FA are handed off only without credentials/codes: an unconditional rule blocks authorized vaults (e.g. Deadbolt).
     for given in [&plain, &scripted] {
-        assert!(given["instructions"].as_str().unwrap().contains("Sign in yourself when you have the credentials"), "{given}");
+        assert!(given["instructions"].as_str().unwrap().contains("Complete logins and 2FA yourself when you have the credentials or codes"), "{given}");
     }
     // A client that asks for its tools (`browse mcp --tools`) gets them whatever its name.
     assert!(names(ask("/tools", "codex", Some("plain")).await).contains(&"handoff".to_string()));
