@@ -3,6 +3,7 @@
 //!   global   @opencode/browse installed globally by npm, bun, pnpm, yarn classic or volta: the npm launcher
 //!            (npm/browse.mjs) runs its platform package's binary, which is this one
 //!   runner   a one-off run that npx, bunx, pnpm dlx or yarn dlx resolves itself
+//!   pacman   an Arch/AUR package (opencode-browse-bin or opencode-browse) at /usr/bin/browse, managed by pacman
 //!   checkout a build in a checkout's cargo target folder
 //!   other    anything else
 //! Each is told apart by where the package that runs this binary lives, as each package manager lays out its global
@@ -21,8 +22,16 @@ pub enum Install {
     Binary(PathBuf),
     Global(Global),
     Runner(Runner),
+    Pacman(Pacman),
     Checkout,
     Other,
+}
+
+/// An Arch/AUR package managed by pacman (for example `opencode-browse-bin` installed at `/usr/bin/browse`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pacman {
+    pub binary: PathBuf,
+    pub package: String,
 }
 
 /// A package runner that resolves @opencode/browse itself on every run.
@@ -114,6 +123,7 @@ impl Install {
             Install::Binary(_) => "binary",
             Install::Global(global) => global.manager.name(),
             Install::Runner(runner) => runner.name(),
+            Install::Pacman(_) => "pacman",
             Install::Checkout => "checkout",
             Install::Other => "other",
         }
@@ -121,14 +131,15 @@ impl Install {
 
     /// The closest install kind extensions before the method field know (binary, npm, npx, checkout, other). Their
     /// update command for `binary` is `browse update`, which updates every global install, so bun, pnpm, yarn and
-    /// volta read as that; their npm command would install a second copy with npm.
+    /// volta read as that; their npm command would install a second copy with npm. Pacman installs don't self-update,
+    /// so they read as `other` (while `method` and `updateCommand` name pacman and its AUR helper command).
     pub fn compatible_name(&self) -> &'static str {
         match self {
             Install::Global(Global { manager: Manager::Npm { .. }, .. }) => "npm",
             Install::Binary(_) | Install::Global(_) => "binary",
             Install::Runner(_) => "npx",
             Install::Checkout => "checkout",
-            Install::Other => "other",
+            Install::Pacman(_) | Install::Other => "other",
         }
     }
 
@@ -146,13 +157,14 @@ impl Install {
     }
 
     /// The command that updates this install in a terminal for `version`'s channel; for one that can't update, the
-    /// command that switches it to one that can.
+    /// command that switches it to one that can (or updates it via its system package manager).
     pub fn update_command(&self, version: &str, exe: &Path) -> String {
         let tag = dist_tag(version);
         match self {
             Install::Binary(_) => "browse update".into(),
             Install::Global(global) => global.manager.words(tag),
             Install::Runner(runner) => format!("{} install", runner.run(tag)),
+            Install::Pacman(pacman) => format!("yay -Syu {}", pacman.package),
             Install::Checkout => format!("{} update", exe.display()),
             Install::Other => format!("{} install", exe.display()),
         }
@@ -392,6 +404,12 @@ fn is_package(package: &Path) -> bool {
 
 /// What kind of install the executable `exe` belongs to; `installed` is the bin folder's executable.
 pub fn detect(exe: &Path, launcher: &Launcher, installed: &Path) -> Install {
+    detect_with_root(exe, launcher, installed, Path::new("/"))
+}
+
+/// Same as `detect`, with an injectable filesystem `root` for pacman/AUR detection (`<root>/usr/bin/browse` and
+/// `<root>/var/lib/pacman/local/opencode-browse-*`).
+pub fn detect_with_root(exe: &Path, launcher: &Launcher, installed: &Path, root: &Path) -> Install {
     let exe = canonical(exe);
     if installed.is_file() && canonical(installed) == exe {
         return Install::Binary(installed.to_path_buf());
@@ -399,8 +417,65 @@ pub fn detect(exe: &Path, launcher: &Launcher, installed: &Path) -> Install {
     if let Some(install) = package_install(&exe, launcher) {
         return install;
     }
+    if let Some(pacman) = pacman_install(&exe, root) {
+        return Install::Pacman(pacman);
+    }
     let checkout = exe.ancestors().any(|dir| dir.file_name().is_some_and(|n| n == "target") && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file()));
     if checkout { Install::Checkout } else { Install::Other }
+}
+
+/// Parses `<pkgname>-<pkgver>-<pkgrel>` from a pacman local DB directory name.
+fn pacman_dir_package(name: &str) -> Option<&str> {
+    let (rest, pkgrel) = name.rsplit_once('-')?;
+    let (pkg, pkgver) = rest.rsplit_once('-')?;
+    if pkg.is_empty() || pkgver.is_empty() || pkgrel.is_empty() {
+        return None;
+    }
+    Some(pkg)
+}
+
+fn is_browse_pacman_package(pkg: &str) -> bool {
+    pkg == "opencode-browse-bin" || pkg == "opencode-browse" || (pkg.starts_with("opencode-browse-") && !pkg.ends_with("-debug"))
+}
+
+/// Returns the pacman package owning `exe` under `root` (`<root>/usr/bin/browse` + a matching entry in
+/// `<root>/var/lib/pacman/local/`), or `None` when `exe` is not managed by pacman.
+pub fn pacman_install(exe: &Path, root: &Path) -> Option<Pacman> {
+    let exe = canonical(exe);
+    let system_bin = root.join("usr").join("bin").join(EXECUTABLE);
+    if canonical(&system_bin) != exe {
+        return None;
+    }
+    let db = root.join("var").join("lib").join("pacman").join("local");
+    let entries = std::fs::read_dir(&db).ok()?;
+    let rel_bin = format!("usr/bin/{EXECUTABLE}");
+    let mut matches: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pkg) = pacman_dir_package(name).filter(|p| is_browse_pacman_package(p)) else { continue };
+        let files_meta = path.join("files");
+        if files_meta.is_file() {
+            let Ok(text) = std::fs::read_to_string(&files_meta) else { continue };
+            if !text.lines().any(|line| line.trim() == rel_bin) {
+                continue;
+            }
+        }
+        matches.push(pkg.to_owned());
+    }
+    matches.sort_by(|a, b| {
+        let rank = |p: &str| match p {
+            "opencode-browse-bin" => 0,
+            "opencode-browse" => 1,
+            _ => 2,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+    matches.into_iter().next().map(|package| Pacman { binary: exe, package })
 }
 
 /// An install of @opencode/browse whose platform package (`node_modules/@opencode/browse-<target>/bin/`) holds `exe`.
@@ -549,7 +624,7 @@ pub fn install() -> Install {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{EXECUTABLE, Global, Install, Launcher, Manager, Runner, detect};
+    use super::{EXECUTABLE, Global, Install, Launcher, Manager, Pacman, Runner, detect, detect_with_root};
 
     const V: &str = "0.1.0";
 
@@ -858,6 +933,7 @@ mod tests {
             (Install::Runner(Runner::Bunx), "bunx", "npx", "bunx @opencode/browse@dev install"),
             (Install::Runner(Runner::PnpmDlx), "pnpm-dlx", "npx", "pnpm dlx @opencode/browse@dev install"),
             (Install::Runner(Runner::YarnDlx), "yarn-dlx", "npx", "yarn dlx @opencode/browse@dev install"),
+            (Install::Pacman(Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() }), "pacman", "other", "yay -Syu opencode-browse-bin"),
             (Install::Checkout, "checkout", "checkout", "/somewhere/browse update"),
             (Install::Other, "other", "other", "/somewhere/browse install"),
         ];
@@ -866,5 +942,64 @@ mod tests {
         }
         assert_eq!(Install::Runner(Runner::Npx).update_command("0.2.0", exe), "npx @opencode/browse install");
         assert_eq!(Runner::Bunx.global_words("dev"), "bun add -g @opencode/browse@dev");
+        assert!(!Install::Pacman(Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() }).updates_itself());
+    }
+
+    #[test]
+    fn detects_pacman_installs_and_ignores_non_arch_usr_bin() {
+        let tree = Tree::new("pacman");
+        let installed = tree.path("home/.local/bin/browse");
+
+        // Arch root with opencode-browse-bin in /var/lib/pacman/local and /usr/bin/browse.
+        let arch = tree.path("arch");
+        let usr_bin = tree.file(&format!("arch/usr/bin/{EXECUTABLE}"), "");
+        std::fs::create_dir_all(tree.path("arch/var/lib/pacman/local/opencode-browse-bin-0.4.0-1")).unwrap();
+        let found = detect_with_root(&usr_bin, &Launcher::default(), &installed, &arch);
+        assert_eq!(found, Install::Pacman(Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() }));
+        assert!(!found.updates_itself());
+        assert_eq!(found.executable(), None);
+        assert_eq!(found.name(), "pacman");
+        assert_eq!(found.compatible_name(), "other");
+        assert_eq!(found.update_command("0.4.0", &usr_bin), "yay -Syu opencode-browse-bin");
+
+        // A pacman DB entry with a `files` manifest must list usr/bin/browse; unrelated or debug packages are skipped.
+        let filtered = tree.path("filtered");
+        let filtered_bin = tree.file(&format!("filtered/usr/bin/{EXECUTABLE}"), "");
+        tree.file("filtered/var/lib/pacman/local/opencode-browse-bin-debug-0.4.0-1/files", "%FILES%
+usr/lib/debug/usr/bin/browse.debug
+");
+        tree.file("filtered/var/lib/pacman/local/opencode-browse-docs-0.4.0-1/files", "%FILES%
+usr/share/doc/browse/README.md
+");
+        assert_eq!(detect_with_root(&filtered_bin, &Launcher::default(), &installed, &filtered), Install::Other);
+        tree.file(
+            "filtered/var/lib/pacman/local/opencode-browse-0.4.0-1/files",
+            &format!("%FILES%
+usr/
+usr/bin/
+usr/bin/{EXECUTABLE}
+"),
+        );
+        assert_eq!(
+            detect_with_root(&filtered_bin, &Launcher::default(), &installed, &filtered),
+            Install::Pacman(Pacman { binary: filtered_bin, package: "opencode-browse".into() })
+        );
+
+        // Non-Arch /usr/bin/browse (no pacman local DB) is Install::Other.
+        let debian = tree.path("debian");
+        let debian_bin = tree.file(&format!("debian/usr/bin/{EXECUTABLE}"), "");
+        assert_eq!(detect_with_root(&debian_bin, &Launcher::default(), &installed, &debian), Install::Other);
+
+        // Arch machine with pacman DB, but /usr/bin/browse is NOT owned by an opencode-browse package.
+        let unmanaged = tree.path("unmanaged");
+        let unmanaged_bin = tree.file(&format!("unmanaged/usr/bin/{EXECUTABLE}"), "");
+        std::fs::create_dir_all(tree.path("unmanaged/var/lib/pacman/local/bash-5.2.037-1")).unwrap();
+        assert_eq!(detect_with_root(&unmanaged_bin, &Launcher::default(), &installed, &unmanaged), Install::Other);
+
+        // A separate binary elsewhere on an Arch machine with opencode-browse-bin installed is NOT detected as pacman.
+        let elsewhere = tree.file(&format!("elsewhere/usr/bin/{EXECUTABLE}"), "");
+        assert_eq!(detect_with_root(&elsewhere, &Launcher::default(), &installed, &arch), Install::Other);
+        let home_bin = tree.file(&format!("home/.local/bin/{EXECUTABLE}"), "");
+        assert_eq!(detect_with_root(&home_bin, &Launcher::default(), &home_bin, &arch), Install::Binary(home_bin));
     }
 }

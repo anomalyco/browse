@@ -35,6 +35,7 @@ Other ways to install, all of which end in the same `browse install`:
 | npm | `npm i -g @opencode/browse`, then `browse install` | npm's global `browse`; browse runs `npm install -g` to update |
 | bun | `bun add -g @opencode/browse`, then `browse install` | `~/.bun/bin/browse`; browse runs `bun add -g` to update |
 | pnpm, yarn, volta | `pnpm add -g` / `yarn global add` / `volta install @opencode/browse`, then `browse install` | that manager's `browse`; updated with the same manager |
+| Arch Linux (AUR) | `yay -S opencode-browse-bin` (or `paru -S opencode-browse-bin`), then `browse install` | `/usr/bin/browse`; updated with your AUR helper / pacman |
 
 There's always exactly one `browse`: a global package install is left to its package manager (nothing is copied next
 to it, and a leftover `~/.local/bin/browse` from an earlier install is removed), and agents run the same `browse` your
@@ -183,7 +184,9 @@ channel's release when it isn't the one running (a rollback reaches everyone too
   release reaches the service a few minutes before npm, so a package manager that doesn't have the version yet is
   retried quietly;
 - `npx`, `bunx`, `pnpm dlx` and `yarn dlx` runs resolve the package themselves: they only tell you another release is
-  out.
+  out;
+- Arch Linux pacman/AUR installs (`opencode-browse-bin`) never self-update: they tell you when a newer release is out
+  so you can update with your AUR helper (`yay -Syu opencode-browse-bin` or `paru -Syu opencode-browse-bin`).
 
 Update checks and downloads use this computer's trusted certificates — the system store on macOS, Windows and Linux; on
 Linux `SSL_CERT_FILE`/`SSL_CERT_DIR` replace the system bundle, as with `curl` — and fall back to the bundled
@@ -212,8 +215,8 @@ browse uninstall
 ```
 
 It removes browse from every agent config it was added to, stops the relay, deletes `~/.local/bin/browse` (for the
-install script and npx installs), the PATH line it added and browse's files. A global package stays with its package
-manager: uninstall prints the command (`npm rm -g @opencode/browse`, `bun remove -g @opencode/browse`, ...). Remove the
+install script and npx installs), the PATH line it added and browse's files. A global or pacman package stays with its package
+manager: uninstall prints the command (`npm rm -g @opencode/browse`, `bun remove -g @opencode/browse`, `sudo pacman -R opencode-browse-bin`, ...). Remove the
 extension from your browser to finish.
 
 ## Using it

@@ -9,8 +9,9 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 #   push to dev                        dev:    <next>-dev.<run> to the release service (extension + every binary
 #                                              target) and npm dist-tag dev
 #   dispatch on dev, bump or version   stable: tag v<version>, the release service (extension + every binary target),
-#                                              npm latest, the Chrome Web Store, the GitHub release;
-#                                              repository admins and maintainers only, release_notes required
+#                                              npm latest, the Chrome Web Store, the GitHub release, the AUR package
+#                                              (opencode-browse-bin); repository admins and maintainers only,
+#                                              release_notes required
 #   dispatch without bump or version   check:  builds, checks and attests the stable artifacts; every publish script
 #                                              runs as a dry run and publishes nothing
 #
@@ -25,7 +26,7 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 # - attest and every publish job check out only .github/release/, verify each artifact against the digest of the job
 #   that made it (and the attestation), and run those scripts on the artifacts as data. They never execute repository
 #   code. Jobs that hold a secret or publish run in environment release, which admits only dev.
-# - the jobs that need an AWS secret (tag, sign-macos, publish-cws, push-release-to-dev) assume
+# - the jobs that need an AWS secret (tag, sign-macos, publish-cws, publish-aur, push-release-to-dev) assume
 #   arn:aws:iam::604439173067:role/github/browse-release over GitHub OIDC in environment release and read only the
 #   secrets they use from AWS Secrets Manager; the Chrome Web Store ids are repository variables.
 # .github/ (CODEOWNERS) is the security boundary for releases.
@@ -853,6 +854,55 @@ jobs:
           BROWSE_VERSION: ${{ needs.plan.outputs.version }}
           BROWSE_DRY_RUN: ${{ needs.plan.outputs.dry_run }}
           BROWSE_RELEASE_NOTES: ${{ inputs.release_notes }}
+
+  # Stable (and check, as a dry run): publishes opencode-browse-bin (PKGBUILD + .SRCINFO) to the AUR, pointing at the
+  # verified linux-x64 and linux-arm64 tarballs already published to Anomaly's release service. A dry run fetches no
+  # AWS secret and generates + validates PKGBUILD/.SRCINFO without pushing.
+  publish-aur:
+    name: Publish to the AUR
+    needs: [plan, build-binaries, attest, publish-release-service, publish-github-release]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.channel == 'latest' && needs.attest.result == 'success'
+      && needs.publish-release-service.result == 'success' && needs.publish-github-release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    steps:
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download
+        uses: ./.github/release/download
+        with:
+          pattern: binaries
+          digests: binaries=${{ needs.build-binaries.outputs.digest }}
+      - name: Configure AWS credentials
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/browse-release
+          role-session-name: browse-${{ github.run_id }}
+          aws-region: us-east-1
+      - name: Read the AUR SSH key
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: aws-actions/aws-secretsmanager-get-secrets@2297f9a879480a9e3af9b293ed15c70caf8e1c88 # v3.0.2
+        with:
+          secret-ids: AUR_SSH_KEY,shared/AUR_SSH_KEY
+          parse-json-secrets: false
+      - name: Publish
+        run: bash .github/release/push-aur.sh "$RUNNER_TEMP/in/binaries"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BROWSE_VERSION: ${{ needs.plan.outputs.version }}
+          BROWSE_DRY_RUN: ${{ needs.plan.outputs.dry_run }}
 
   # Brings the release commit back to dev, so dev builds count up from the new version: pushed straight to dev with the
   # release deploy key (the dev ruleset admits it besides admins), replayed on the newest dev if dev moved. Git only.

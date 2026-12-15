@@ -93,6 +93,7 @@ export type RelayInstallMethod =
   | "bunx"
   | "pnpm-dlx"
   | "yarn-dlx"
+  | "pacman"
   | "checkout"
   | "other"
 export const relayInstallMethods: readonly RelayInstallMethod[] = [
@@ -106,6 +107,7 @@ export const relayInstallMethods: readonly RelayInstallMethod[] = [
   "bunx",
   "pnpm-dlx",
   "yarn-dlx",
+  "pacman",
   "checkout",
   "other",
 ]

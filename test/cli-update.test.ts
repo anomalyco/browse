@@ -120,9 +120,22 @@ describe("package manager installs", () => {
     expect(selfUpdatingInstall({ install: "npm" })).toBe(true)
     expect(selfUpdatingInstall({ install: "binary", method: "pnpm" })).toBe(true)
     expect(selfUpdatingInstall({ install: "binary", method: "binary" })).toBe(true)
+    expect(selfUpdatingInstall({ install: "other", method: "pacman" })).toBe(false)
     expect(selfUpdatingInstall({ install: "checkout", method: "checkout" })).toBe(false)
     expect(selfUpdatingInstall({ install: "npx", method: "bunx" })).toBe(false)
     expect(selfUpdatingInstall(undefined)).toBe(false)
+  })
+
+  test("notifies pacman installs with their AUR helper command without self-updating", () => {
+    expect(
+      cliUpdateNotice(
+        { ...base, install: "other", method: "pacman", mode: "on", effective: "off", updateCommand: "yay -Syu opencode-browse-bin" },
+        NOW,
+      ),
+    ).toMatchObject({
+      reason: "install",
+      command: "yay -Syu opencode-browse-bin",
+    })
   })
 })
 
@@ -130,6 +143,8 @@ describe("relayAutoUpdate", () => {
   test("keeps the exact method and update command a newer relay sends", () => {
     const update = relayAutoUpdate({ install: "binary", method: "yarn", updateCommand: "yarn global add @opencode/browse", mode: "on", effective: "on" })
     expect(update).toMatchObject({ install: "binary", method: "yarn", updateCommand: "yarn global add @opencode/browse" })
+    const pacman = relayAutoUpdate({ install: "other", method: "pacman", updateCommand: "yay -Syu opencode-browse-bin", mode: "on", effective: "off" })
+    expect(pacman).toMatchObject({ install: "other", method: "pacman", updateCommand: "yay -Syu opencode-browse-bin" })
     expect(relayAutoUpdate({ install: "binary", method: "brew", mode: "on", effective: "on" })?.method).toBeUndefined()
     expect(relayAutoUpdate({ install: "binary", updateCommand: "x".repeat(501), mode: "on", effective: "on" })?.updateCommand).toBeUndefined()
   })
