@@ -284,7 +284,19 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
       }
 
       case "tabs.attach": {
-        const { tabId, grant } = requireGrant(params.tabId, isCurrent)
+        if (!isCurrent()) {
+          throw { code: "disconnected", message: "connection closed" }
+        }
+        const tabId = requireTabIdNumber(params.tabId)
+        let grant = net.getTabGrant(tabId)
+        let promotedPopup = false
+        if (!grant) {
+          grant = net.promotePendingPopup(tabId)
+          promotedPopup = Boolean(grant)
+        }
+        if (!grant) {
+          throw { code: "refused", message: `tab ${tabId} is not authorized for this connection` }
+        }
         const leaseId = typeof params.leaseId === "string" && params.leaseId.trim() ? params.leaseId.trim() : "default"
         // Reserve BEFORE awaiting `tabs.get` so a concurrent `tabs.detach` invalidates this pending lease.
         const reservation = net.reserveAttachLease(tabId, leaseId)
@@ -300,6 +312,9 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
           }
         } catch (err) {
           net.cancelAttachReservation(tabId, leaseId, reservation)
+          if (promotedPopup && net.hasExactGrant(tabId, grant) && !net.hasAnyAttachOrReservation(tabId)) {
+            net.revokeTab(tabId, false)
+          }
           throw err
         }
         onBadgeUpdate()

@@ -307,6 +307,15 @@ impl SharedTab {
             "nav.aborted" => {
                 let raw_fid = ev.params.get("frameId").and_then(Value::as_i64).unwrap_or(0);
                 let url = ev.params.get("url").and_then(Value::as_str).unwrap_or("");
+                let error = ev.params.get("error").and_then(Value::as_str).unwrap_or("");
+                // Firefox Fission cross-process navigations (e.g. about:blank -> http://, or cross-origin swaps)
+                // abort the old process's load with NS_BINDING_ABORTED (0x804B0002 = 2152398850) immediately before
+                // restarting and committing the same navigation in the target content process. Process swaps are
+                // invisible to the harness, so never clear pending_nav on NS_BINDING_ABORTED.
+                let fission_binding_abort = error.contains("2152398850") || error.contains("NS_BINDING_ABORTED");
+                if fission_binding_abort {
+                    return;
+                }
                 if raw_fid == 0 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     if !(url.eq_ignore_ascii_case("about:blank")

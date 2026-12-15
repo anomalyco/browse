@@ -559,9 +559,21 @@ impl Relay {
             if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
                 return;
             }
-            let Some(opener) = st.tabs.values().find(|t| is_entry(t, entry) && t.target_id == opener.as_str() && !t.closing) else { return };
+            let Some(opener) = st.tabs.values().find(|t| is_entry(t, entry) && t.target_id == opener.as_str() && !t.closing) else {
+                drop(st);
+                let entry = entry.clone();
+                tokio::spawn(async move {
+                    let _ = entry.driver.release(&target).await;
+                });
+                return;
+            };
             // Match Chrome extension rule: a lent tab's popups are only adopted while an agent is actively working in it.
             if opener.owner == Owner::User && !st.tab_busy(opener.id) {
+                drop(st);
+                let entry = entry.clone();
+                tokio::spawn(async move {
+                    let _ = entry.driver.release(&target).await;
+                });
                 return;
             }
             (opener.id, opener.options.clone())
@@ -573,6 +585,7 @@ impl Relay {
                 Ok(raw) => raw,
                 Err(error) => {
                     rlog!("tab.opened.error", openerTabId = opener_tab, error = error.to_string());
+                    let _ = entry.driver.release(&target).await;
                     return;
                 }
             };

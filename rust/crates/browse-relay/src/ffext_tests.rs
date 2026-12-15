@@ -419,3 +419,93 @@ async fn pair_landing_page_serves_strict_csp_html_on_loopback_and_refuses_remote
     assert_eq!(crate::serve::pair_page_response(&remote_v4, &hyper::Method::GET).status(), hyper::StatusCode::FORBIDDEN);
     assert_eq!(crate::serve::pair_page_response(&remote_v6, &hyper::Method::GET).status(), hyper::StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn idle_lent_tab_popup_is_not_adopted_and_triggers_extension_release() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let code = pairing::mint_pairing_code(&h.paths, pairing::PAIRING_CODE_TTL_MS, None).unwrap();
+    let (mut ws, _token, _) = pair_ff_with_code(port, "ff-idle-lent-popup", &code).await;
+
+    // 1. User lends tab 80.
+    send(
+        &mut ws,
+        json!({
+            "type": "event",
+            "event": "tab.created",
+            "params": { "tabId": 80, "openerTabId": null, "windowId": 1, "url": "https://user.personal", "lent": true }
+        }),
+    )
+    .await;
+    let attach = next(&mut ws).await;
+    assert_eq!(attach["method"], "tabs.attach");
+    send(&mut ws, json!({ "id": attach["id"], "result": { "tabId": 80, "windowId": 1, "url": "https://user.personal", "helpersVersion": "ffext-helpers-v1" } })).await;
+    let f1 = next(&mut ws).await;
+    send(&mut ws, json!({ "id": f1["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://user.personal", "docToken": "dt-80" }] })).await;
+    let f2 = next(&mut ws).await;
+    send(&mut ws, json!({ "id": f2["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://user.personal", "docToken": "dt-80" }] })).await;
+
+    let lent_tab_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(id) = h.handle.relay.st().tabs.values().find(|t| t.target_id == "80").map(|t| t.id) {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lent tab adopted");
+    assert_eq!(h.handle.relay.st().tabs[&lent_tab_id].owner, crate::relay::Owner::User);
+
+    // 2. While lent tab 80 is IDLE, user opens popup 81 from it -> relay MUST NOT adopt and MUST send tabs.release(81).
+    send(
+        &mut ws,
+        json!({
+            "type": "event",
+            "event": "tab.created",
+            "params": { "tabId": 81, "openerTabId": 80, "windowId": 1, "url": "https://personal.popup" }
+        }),
+    )
+    .await;
+    let rel_cmd = next(&mut ws).await;
+    assert_eq!(rel_cmd["method"], "tabs.release", "idle lent popup must be released back to Firefox: {rel_cmd}");
+    assert_eq!(rel_cmd["params"]["tabId"], 81);
+    send(&mut ws, json!({ "id": rel_cmd["id"], "result": { "ok": true } })).await;
+    assert!(
+        h.handle.relay.st().tabs.values().all(|t| t.target_id != "81"),
+        "idle lent popup must never be registered in relay tabs"
+    );
+
+    // 3. While lent tab 80 IS busy, popup 82 opened from it IS attached and adopted as an agent tab.
+    h.handle.relay.st().tabs.get_mut(&lent_tab_id).unwrap().busy_keys.insert("test".into());
+    send(
+        &mut ws,
+        json!({
+            "type": "event",
+            "event": "tab.created",
+            "params": { "tabId": 82, "openerTabId": 80, "windowId": 1, "url": "https://agent.popup" }
+        }),
+    )
+    .await;
+    let popup_attach = next(&mut ws).await;
+    assert_eq!(popup_attach["method"], "tabs.attach");
+    assert_eq!(popup_attach["params"]["tabId"], 82);
+    send(&mut ws, json!({ "id": popup_attach["id"], "result": { "tabId": 82, "windowId": 1, "url": "https://agent.popup", "helpersVersion": "ffext-helpers-v1" } })).await;
+    let pf1 = next(&mut ws).await;
+    send(&mut ws, json!({ "id": pf1["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://agent.popup", "docToken": "dt-82" }] })).await;
+    let pf2 = next(&mut ws).await;
+    send(&mut ws, json!({ "id": pf2["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://agent.popup", "docToken": "dt-82" }] })).await;
+    let pf3 = next(&mut ws).await;
+    send(&mut ws, json!({ "id": pf3["id"], "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://agent.popup", "docToken": "dt-82" }] })).await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if h.handle.relay.st().tabs.values().any(|t| t.target_id == "82") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("busy lent popup adopted");
+}

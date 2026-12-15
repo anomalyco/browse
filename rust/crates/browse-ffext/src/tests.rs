@@ -847,3 +847,47 @@ async fn initial_about_blank_commit_does_not_consume_pending_navigation() {
     assert_eq!(commits[1], ("https://example.com/".to_string(), Some(nav_id)));
     let _peer = peer_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn fission_binding_aborted_does_not_clear_pending_navigation() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport,
+        HelloInfo { browser: "Firefox".into(), version: "163.0".into() },
+    );
+
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 96, "windowId": 1, "url": "about:blank" } })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "about:blank", "docToken": "d0" }]
+        })).await;
+        let nav = recv_json(&mut peer).await;
+        assert_eq!(nav["method"], "tabs.navigate");
+        send_json(&mut peer, json!({ "id": nav["id"], "result": { "ok": true } })).await;
+
+        // Real Firefox Fission process-swap sequence: nav.started -> nav.aborted (NS_BINDING_ABORTED / 2152398850) -> nav.started -> nav.committed.
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.started", "params": { "tabId": 96, "frameId": 0, "parentFrameId": -1, "url": "http://127.0.0.1:9999/simple" } })).await;
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.aborted", "params": { "tabId": 96, "frameId": 0, "url": "http://127.0.0.1:9999/simple", "error": "Error code 2152398850" } })).await;
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.started", "params": { "tabId": 96, "frameId": 0, "parentFrameId": -1, "url": "http://127.0.0.1:9999/simple" } })).await;
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.committed", "params": { "tabId": 96, "frameId": 0, "parentFrameId": -1, "url": "http://127.0.0.1:9999/simple" } })).await;
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("96")).await.unwrap();
+    let mut events = tab.events();
+    let nav_id = tab.navigate("http://127.0.0.1:9999/simple", None).await.unwrap().expect("nav_id");
+
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+        assert!(!matches!(ev, PageEvent::NavigationAborted { .. }), "Fission NS_BINDING_ABORTED must not emit NavigationAborted");
+        if let PageEvent::Committed { url, navigation, .. } = ev {
+            assert_eq!(url, "http://127.0.0.1:9999/simple");
+            assert_eq!(navigation, Some(nav_id));
+            break;
+        }
+    }
+    let _peer = peer_task.await.unwrap();
+}

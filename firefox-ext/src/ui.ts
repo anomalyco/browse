@@ -142,7 +142,7 @@ export function computeUiViewModel(
   const shareable =
     typeof active?.shareable === "boolean" ? active.shareable : isShareableTabUrl(active?.url)
   const canToggle = Boolean(active) && (authorized || shareable)
-  const buttonLabel = authorized ? "Stop sharing tab" : "Let agents use this tab"
+  const buttonLabel = authorized ? "Stop sharing" : "Share this tab"
 
   const pendingAddr = data.pendingPair?.address || data.address
   let bannerTone: "success" | "warn" = "warn"

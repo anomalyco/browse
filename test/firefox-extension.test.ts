@@ -20,6 +20,8 @@ import {
   pairingCodeMaterial,
   pairingProof,
 } from "../src/shared/pairing"
+import { createBackgroundController } from "../firefox-ext/src/background"
+import { createNetworkManager } from "../firefox-ext/src/network"
 import { computeBadge } from "../firefox-ext/src/relay-client"
 import {
   buildTabAuthorizationMessage,
@@ -440,7 +442,7 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
       title: "Example Docs",
       host: "example.com",
       authorized: false,
-      buttonLabel: "Let agents use this tab",
+      buttonLabel: "Share this tab",
       buttonDisabled: false,
       showHint: false,
     })
@@ -450,7 +452,7 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
       authorized: true,
     })
 
-    // 3. Connected popup after lending active tab: toggles to "Stop sharing tab" with explicit authorized:false intent
+    // 3. Connected popup after lending active tab: toggles to "Stop sharing" with explicit authorized:false intent
     const connectedShared = computeUiViewModel(
       {
         status: "connected",
@@ -463,7 +465,7 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
     )
     expect(connectedShared.showTabsHeading).toBe(true)
     expect(connectedShared.currentTab.authorized).toBe(true)
-    expect(connectedShared.currentTab.buttonLabel).toBe("Stop sharing tab")
+    expect(connectedShared.currentTab.buttonLabel).toBe("Stop sharing")
     expect(connectedShared.currentTab.buttonDisabled).toBe(false)
     expect(buildTabAuthorizationMessage({ id: 42, authorized: true })).toEqual({
       bfxUi: "setTabAuthorization",
@@ -545,5 +547,76 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
     expect(popupHtml).toContain('<details id="connection-disclosure" class="disclosure">')
     expect(popupHtml).toContain('<div class="field-head">')
     expect(optionsHtml).toContain('<div class="field-head">')
+  })
+
+  test("popups from user-lent tabs stay unauthorized until explicit relay attach and revoke cleanly on release", async () => {
+    const g = globalThis as Record<string, unknown>
+    const prevBrowser = g.browser
+    const onCreatedListeners: Array<(tab: { id?: number; openerTabId?: number; windowId?: number; url?: string }) => void> = []
+    const noopEvent = { addListener: () => {}, removeListener: () => {} }
+    g.browser = {
+      tabs: {
+        onCreated: {
+          addListener: (fn: (tab: { id?: number; openerTabId?: number; windowId?: number; url?: string }) => void) =>
+            onCreatedListeners.push(fn),
+          removeListener: () => {},
+        },
+        onRemoved: noopEvent,
+        get: async (id: number) => ({ id, windowId: 1, url: `https://example.test/tab-${id}` }),
+      },
+      webNavigation: {
+        onBeforeNavigate: noopEvent,
+        onCommitted: noopEvent,
+        onDOMContentLoaded: noopEvent,
+        onCompleted: noopEvent,
+        onReferenceFragmentUpdated: noopEvent,
+        onHistoryStateUpdated: noopEvent,
+        onErrorOccurred: noopEvent,
+      },
+      webRequest: {
+        onBeforeRequest: noopEvent,
+        onSendHeaders: noopEvent,
+        onBeforeRedirect: noopEvent,
+        onResponseStarted: noopEvent,
+        onCompleted: noopEvent,
+        onErrorOccurred: noopEvent,
+      },
+    }
+
+    try {
+      const emitted: Array<{ event: string; params: Record<string, unknown> }> = []
+      const net = createNetworkManager()
+      const ctrl = createBackgroundController(net, () => {})
+      net.attachListeners((event, params) => emitted.push({ event, params }))
+
+      // Lent tab 50 opens personal popup 51 while idle: NEVER granted upfront!
+      net.grantTab(50, "lent")
+      for (const fn of onCreatedListeners) {
+        fn({ id: 51, openerTabId: 50, windowId: 1, url: "https://personal.test/popup" })
+      }
+      expect(net.isAuthorized(51)).toBe(false)
+      expect(emitted).toContainEqual({
+        event: "tab.created",
+        params: { tabId: 51, openerTabId: 50, windowId: 1, url: "https://personal.test/popup" },
+      })
+      await expect(ctrl.handleRpc("tabs.frames", { tabId: 51 })).rejects.toMatchObject({ code: "refused" })
+      await expect(ctrl.handleRpc("tabs.screenshot", { tabId: 51 })).rejects.toMatchObject({ code: "refused" })
+      expect(await ctrl.handleRpc("tabs.windows", { tabIds: [51] })).toEqual({})
+
+      // Relay rejects adoption and sends tabs.release -> even tabs.attach is now permanently refused.
+      await ctrl.handleRpc("tabs.release", { tabId: 51 })
+      await expect(ctrl.handleRpc("tabs.attach", { tabId: 51, leaseId: "l-51" })).rejects.toMatchObject({ code: "refused" })
+
+      // Lent tab 50 opens popup 52 while busy: relay explicitly calls tabs.attach -> promotes cleanly to popup grant.
+      for (const fn of onCreatedListeners) {
+        fn({ id: 52, openerTabId: 50, windowId: 1, url: "https://agent.test/popup" })
+      }
+      expect(net.isAuthorized(52)).toBe(false)
+      const attached = (await ctrl.handleRpc("tabs.attach", { tabId: 52, leaseId: "l-52" })) as { tabId: number }
+      expect(attached.tabId).toBe(52)
+      expect(net.getTabGrant(52)?.source).toBe("popup")
+    } finally {
+      g.browser = prevBrowser
+    }
   })
 })

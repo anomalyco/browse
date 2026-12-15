@@ -26,6 +26,7 @@ export type EmitFn = (event: string, params: Record<string, unknown>) => void
 
 const MAX_HOPS = 2000
 const NET_QUIET_ARM_MS = 5_000
+const PENDING_POPUP_TTL_MS = 10_000
 const NET_QUIET_TYPES = ["main_frame", "sub_frame", "script", "xmlhttprequest", "other"]
 
 const METADATA_SAFE_HEADERS = new Set([
@@ -210,6 +211,7 @@ export function decodeBodyCapped(rb: BrowserRequestBody | undefined, maxBytes: n
 
 export function createNetworkManager(onBadgeChange?: () => void) {
   const authorizedTabs = new Map<number, TabGrant>()
+  const pendingPopups = new Map<number, { readonly openerTabId: number; readonly createdAt: number }>()
   const attachLeases = new Map<number, Set<string>>()
   const pendingAttachLeases = new Map<number, Map<string, symbol>>()
   const captureLeases = new Map<number, Map<string, CaptureLease>>()
@@ -237,12 +239,22 @@ export function createNetworkManager(onBadgeChange?: () => void) {
   }
 
   function grantTab(tabId: number, source: TabGrantSource): TabGrant {
+    pendingPopups.delete(tabId)
     const existing = authorizedTabs.get(tabId)
     if (existing) return existing
     const grant: TabGrant = { id: Symbol("tab-grant"), source, grantedAt: Date.now() }
     authorizedTabs.set(tabId, grant)
     onBadgeChange?.()
     return grant
+  }
+
+  function promotePendingPopup(tabId: number): TabGrant | undefined {
+    const pending = pendingPopups.get(tabId)
+    if (!pending) return undefined
+    pendingPopups.delete(tabId)
+    if (Date.now() - pending.createdAt > PENDING_POPUP_TTL_MS) return undefined
+    if (!authorizedTabs.has(pending.openerTabId)) return undefined
+    return grantTab(tabId, "popup")
   }
 
   /** Reserves an attach lease BEFORE awaiting browser APIs so a concurrent detach invalidates it. */
@@ -558,6 +570,10 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     const wasAuthorized = authorizedTabs.has(tabId)
     const wasTracked = isTracked(tabId)
     authorizedTabs.delete(tabId)
+    pendingPopups.delete(tabId)
+    for (const [childId, pending] of pendingPopups.entries()) {
+      if (pending.openerTabId === tabId) pendingPopups.delete(childId)
+    }
     attachLeases.delete(tabId)
     pendingAttachLeases.delete(tabId)
     disableCaptureLease(tabId)
@@ -572,6 +588,7 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     for (const tabId of [...captureListeners.keys()]) removeCaptureListeners(tabId)
     for (const tabId of [...netQuietListeners.keys()]) disarmNetQuiet(tabId)
     authorizedTabs.clear()
+    pendingPopups.clear()
     attachLeases.clear()
     pendingAttachLeases.clear()
     captureLeases.clear()
@@ -583,9 +600,17 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     emitFn = emit
 
     ffBrowser().tabs.onCreated.addListener((tab) => {
-      // Only grant and forward popups opened by an already-authorized agent tab; never forward personal tabs.
-      if (typeof tab.id !== "number" || typeof tab.openerTabId !== "number" || !authorizedTabs.has(tab.openerTabId)) return
-      grantTab(tab.id, "popup")
+      // Only forward popups opened by an already-authorized tab; never forward personal tabs.
+      if (typeof tab.id !== "number" || typeof tab.openerTabId !== "number") return
+      const openerGrant = authorizedTabs.get(tab.openerTabId)
+      if (!openerGrant) return
+      // Popups from a user-lent tab are only adopted while an agent is actively working in it; never grant
+      // them upfront so an idle lent tab's personal popup cannot be used unless the relay explicitly attaches.
+      if (openerGrant.source === "lent") {
+        pendingPopups.set(tab.id, { openerTabId: tab.openerTabId, createdAt: Date.now() })
+      } else {
+        grantTab(tab.id, "popup")
+      }
       emitFn("tab.created", {
         tabId: tab.id,
         openerTabId: tab.openerTabId,
@@ -659,6 +684,7 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     hasExactGrant,
     isTracked,
     grantTab,
+    promotePendingPopup,
     revokeTab,
     reserveAttachLease,
     cancelAttachReservation,
