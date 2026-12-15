@@ -314,7 +314,7 @@ async fn timers_state_and_limits() {
     let (kept, _) = run_in(&ctx, json!({ "code": "state.slow", "tab": 7 })).await;
     assert_eq!(kept, "tab: 7\n\n1");
 
-    let memory = err("const a = []; for (let i = 0; i < 1e8; i++) a.push('x'.repeat(100) + i); return a.length").await;
+    let memory = err("const a = [], chunk = 'x'.repeat(65536); for (let i = 0; i < 1e6; i++) a.push(chunk + i); return a.length").await;
     assert!(memory.contains("out of memory"), "{memory}");
     let deep = err("const f = (n) => f(n + 1); f(0)").await;
     assert!(deep.contains("stack") || deep.contains("RangeError") || deep.contains("InternalError"), "{deep}");
