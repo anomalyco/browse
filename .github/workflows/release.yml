@@ -238,8 +238,8 @@ jobs:
           - { build: linux-x64-musl, runner: ubuntu-24.04, triple: x86_64-unknown-linux-musl, zig: x86_64-unknown-linux-musl, run: true }
           - { build: linux-arm64, runner: ubuntu-24.04, triple: aarch64-unknown-linux-gnu, zig: aarch64-unknown-linux-gnu.2.17 }
           - { build: linux-arm64-musl, runner: ubuntu-24.04, triple: aarch64-unknown-linux-musl, zig: aarch64-unknown-linux-musl }
-          - { build: darwin-arm64, runner: macos-15, triple: aarch64-apple-darwin, run: true }
-          - { build: darwin-x64, runner: macos-15, triple: x86_64-apple-darwin }
+          - { build: darwin-arm64, runner: blacksmith-6vcpu-macos-15, triple: aarch64-apple-darwin, run: true }
+          - { build: darwin-x64, runner: blacksmith-6vcpu-macos-15, triple: x86_64-apple-darwin }
           - { build: windows-x64, runner: windows-2025, triple: x86_64-pc-windows-msvc, run: true }
     env:
       MODE: ${{ needs.plan.outputs.mode }}
@@ -253,6 +253,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: package.json
+          no-cache: true
 
       - name: Stamp the dev version
         if: needs.plan.outputs.mode == 'dev'
