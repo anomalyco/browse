@@ -952,13 +952,13 @@ mod tests {
         let command = bun(None).command("0.2.0", None);
         assert_eq!(command.get_program(), exe("bun").as_str());
         assert_eq!(args(&command), ["add", "--global", "--no-progress", "@opencode/browse@0.2.0"]);
-        assert_eq!(env(&command, "BUN_INSTALL"), Some(root.clone()));
+        assert_eq!(env(&command, "BUN_INSTALL"), Some(plain(&root)));
         let own = tree.file(&format!(".bun/bin/{}", exe("bun")), "");
-        assert_eq!(bun(None).command("0.2.0", Some("http://r")).get_program(), own.as_os_str());
+        assert_eq!(Path::new(bun(None).command("0.2.0", Some("http://r")).get_program()), plain(&own));
         assert_eq!(args(&bun(None).command("0.2.0", Some("http://r"))).last().unwrap(), "--registry=http://r");
         let ran = tree.file(&format!("opt/bun/{}", exe("bun")), "");
-        assert_eq!(bun(Some(ran.clone())).command("0.2.0", None).get_program(), ran.as_os_str());
-        assert_eq!(bun(Some(tree.path("gone/bun"))).command("0.2.0", None).get_program(), own.as_os_str());
+        assert_eq!(Path::new(bun(Some(ran.clone())).command("0.2.0", None).get_program()), plain(&ran));
+        assert_eq!(Path::new(bun(Some(tree.path("gone/bun"))).command("0.2.0", None).get_program()), plain(&own));
 
         // pnpm: the pnpm that ran the launcher, PNPM_HOME's, corepack's beside node, else PATH; PNPM_HOME and its bin
         // folders on PATH, as pnpm requires.
@@ -968,28 +968,28 @@ mod tests {
         let command = pnpm(Launcher::default()).command("0.2.0", Some("http://r"));
         assert_eq!(command.get_program(), shim("pnpm").as_str());
         assert_eq!(args(&command), ["add", "--global", "@opencode/browse@0.2.0", "--registry=http://r"]);
-        assert_eq!(env(&command, "PNPM_HOME"), Some(home.clone()));
+        assert_eq!(env(&command, "PNPM_HOME"), Some(plain(&home)));
         let path = env(&command, "PATH").unwrap();
-        assert_eq!(std::env::split_paths(&path).take(2).collect::<Vec<_>>(), [home.join("bin"), home.clone()]);
+        assert_eq!(std::env::split_paths(&path).take(2).collect::<Vec<_>>(), [plain(&home).join("bin"), plain(&home)]);
         let corepack = tree.file(&format!("node/bin/{}", shim("pnpm")), "");
         let by_node = Launcher { node: Some(node.clone()), ..Launcher::default() };
-        assert_eq!(pnpm(by_node.clone()).command("0.2.0", None).get_program(), corepack.as_os_str());
+        assert_eq!(Path::new(pnpm(by_node.clone()).command("0.2.0", None).get_program()), plain(&corepack));
         let standalone = tree.file(&format!("pnpm/{}", exe("pnpm")), "");
-        assert_eq!(pnpm(by_node.clone()).command("0.2.0", None).get_program(), standalone.as_os_str());
+        assert_eq!(Path::new(pnpm(by_node.clone()).command("0.2.0", None).get_program()), plain(&standalone));
         let cli = tree.file("pnpm-cli/bin/pnpm.cjs", "");
         let by_pnpm = Launcher { user_agent: Some("pnpm/11.3.0 npm/? node/v22.11.0 linux x64".into()), exec_path: Some(cli.clone()), ..by_node.clone() };
         let command = pnpm(by_pnpm.clone()).command("0.2.0", None);
-        assert_eq!((command.get_program(), args(&command)[0].as_str()), (node.as_os_str(), cli.to_str().unwrap()));
+        assert_eq!((Path::new(command.get_program()), args(&command)[0].as_str()), (plain(&node).as_path(), plain(&cli).to_str().unwrap()));
         // Another package manager's npm_execpath is no pnpm.
         let by_npm = Launcher { user_agent: Some("npm/10.9.0 node/v22.11.0".into()), ..by_pnpm };
-        assert_eq!(pnpm(by_npm).command("0.2.0", None).get_program(), standalone.as_os_str());
+        assert_eq!(Path::new(pnpm(by_npm).command("0.2.0", None).get_program()), plain(&standalone));
 
         // yarn classic: into its global folder.
         let folder = tree.path("home/.config/yarn/global");
         let yarn = global(Manager::Yarn { folder: folder.clone() }, Launcher::default());
         let command = yarn.command("0.2.0", Some("http://r"));
         assert_eq!(command.get_program(), shim("yarn").as_str());
-        assert_eq!(args(&command), ["global", "add", "@opencode/browse@0.2.0", "--global-folder", folder.to_str().unwrap(), "--non-interactive", "--no-progress", "--registry", "http://r"]);
+        assert_eq!(args(&command), ["global", "add", "@opencode/browse@0.2.0", "--global-folder", plain(&folder).to_str().unwrap(), "--non-interactive", "--no-progress", "--registry", "http://r"]);
 
         // volta: VOLTA_HOME's volta.
         let home = tree.path(".volta");
@@ -997,8 +997,8 @@ mod tests {
         assert_eq!(args(&volta.command("0.2.0", None)), ["install", "@opencode/browse@0.2.0"]);
         assert_eq!(volta.command("0.2.0", None).get_program(), exe("volta").as_str());
         let own = tree.file(&format!(".volta/bin/{}", exe("volta")), "");
-        assert_eq!(volta.command("0.2.0", None).get_program(), own.as_os_str());
-        assert_eq!(env(&volta.command("0.2.0", None), "VOLTA_HOME"), Some(home));
+        assert_eq!(Path::new(volta.command("0.2.0", None).get_program()), plain(&own));
+        assert_eq!(env(&volta.command("0.2.0", None), "VOLTA_HOME"), Some(plain(&home)));
     }
 
     #[test]
