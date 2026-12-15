@@ -175,9 +175,19 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             let warning = challenge::warning(&outcome);
             out.insert("challenge".into(), serde_json::to_value(&outcome).unwrap_or(Value::Null));
             if outcome.status == "cleared" {
+                if page.dialog().is_none() {
+                    let _ = crate::navigation::wait_lifecycle(
+                        page,
+                        browse_core::LoadState::DomContentLoaded,
+                        None,
+                        Instant::now() + Duration::from_secs(10),
+                    )
+                    .await;
+                }
                 out.insert("url".into(), json!(page.main_url()));
                 let main = page.main_frame();
-                if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await
+                if page.dialog().is_none()
+                    && let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await
                     && let Some(title) = info["title"].as_str() {
                         out.insert("title".into(), json!(title));
                     }
@@ -187,4 +197,214 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             }
         }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+    use browse_core::testing::SingleTabBrowser;
+    use browse_core::{
+        Arg as DriverArg, CallOptions, CaptureDriver, ConsoleEvent, DocumentId, DriverError, DriverResult, Eval, Evaluated, Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screenshot, Subscription, TabDriver, Viewport, World,
+    };
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    /// Fake tab that serves a non-interactive Akamai challenge, then reloads into a cleared document whose
+    /// `DomContentLoaded` arrives only after `challenge::detect` already observes the challenge element gone.
+    struct ReloadAfterChallengeTab {
+        events: broadcast::Sender<PageEvent>,
+        doc: AtomicU64,
+        probes: AtomicU32,
+        dom_ready: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl CaptureDriver for ReloadAfterChallengeTab {
+        async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
+            Err(DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
+            Err(DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &RequestId, _: browse_core::BodyKind) -> DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TabDriver for ReloadAfterChallengeTab {
+        fn events(&self) -> broadcast::Receiver<PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> DriverResult<Vec<Frame>> {
+            Ok(vec![Frame {
+                id: FrameId::from("top"),
+                parent: None,
+                url: "about:blank".into(),
+                name: String::new(),
+                document: DocumentId(self.doc.load(Ordering::SeqCst)),
+            }])
+        }
+        async fn navigate(&self, _: &str, _: Option<&str>) -> DriverResult<Option<NavigationId>> {
+            Err(DriverError::Unsupported("navigate"))
+        }
+        async fn reload(&self, _: bool) -> DriverResult<()> {
+            Err(DriverError::Unsupported("reload"))
+        }
+        async fn traverse_history(&self, _: i32) -> DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, realm: &Realm, _: &str, _: CallOptions) -> Eval {
+            Ok(Ok(Evaluated::Object(RemoteRef::new(
+                realm.frame.clone(),
+                realm.world,
+                DocumentId(self.doc.load(Ordering::SeqCst)),
+                "helpers",
+            ))))
+        }
+        async fn call(&self, _: &Receiver, declaration: &str, _: &[DriverArg], _: CallOptions) -> Eval {
+            if declaration.contains("this.probe(") {
+                let n = self.probes.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First probe sees the Akamai non-interactive challenge, then the page starts a reload whose
+                    // new document commits without DomContentLoaded yet.
+                    self.doc.store(3, Ordering::SeqCst);
+                    let _ = self.events.send(PageEvent::Committed {
+                        frame: FrameId::from("top"),
+                        document: DocumentId(3),
+                        navigation: Some(NavigationId::from("reload")),
+                        url: "https://shop.example/product".into(),
+                        name: String::new(),
+                    });
+                    return Ok(Ok(Evaluated::Json(json!({
+                        "url": "https://shop.example/",
+                        "title": "",
+                        "text": "",
+                        "textLength": 0,
+                        "selectors": ["#sec-if-cpt-container"],
+                        "visibleSelectors": []
+                    }))));
+                }
+                // Second probe sees the challenge gone while the reloaded document is still parsing (<head> empty).
+                // DomContentLoaded arrives shortly afterwards.
+                let events = self.events.clone();
+                let dom_ready = self.dom_ready.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    dom_ready.store(true, Ordering::SeqCst);
+                    let _ = events.send(PageEvent::Loaded {
+                        frame: FrameId::from("top"),
+                        document: DocumentId(3),
+                        state: LoadState::DomContentLoaded,
+                    });
+                });
+                return Ok(Ok(Evaluated::Json(json!({
+                    "url": "https://shop.example/product",
+                    "title": "",
+                    "text": "",
+                    "textLength": 0,
+                    "selectors": [],
+                    "visibleSelectors": []
+                }))));
+            }
+            if declaration.contains("this.frameInfo(") {
+                let ready = self.dom_ready.load(Ordering::SeqCst);
+                return Ok(Ok(Evaluated::Json(json!({
+                    "title": if ready { "Real Storefront Title" } else { "" },
+                    "readyState": if ready { "interactive" } else { "loading" },
+                    "status": 200,
+                    "redirects": 0
+                }))));
+            }
+            Ok(Ok(Evaluated::Json(Value::Null)))
+        }
+        async fn release(&self, _: Vec<RemoteRef>) {}
+        async fn adopt(&self, _: &RemoteRef, _: World) -> DriverResult<RemoteRef> {
+            Err(DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &FrameId) -> DriverResult<RemoteRef> {
+            Err(DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &RemoteRef) -> DriverResult<Option<FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, _: &RemoteRef, _: &[std::path::PathBuf]) -> DriverResult<()> {
+            Err(DriverError::Unsupported("set_files"))
+        }
+        async fn pointer(&self, _: PointerEvent) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, _: KeyEvent) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn insert_text(&self, _: &str) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> DriverResult<browse_core::DragOutcome> {
+            Ok(browse_core::DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn viewport(&self) -> DriverResult<Viewport> {
+            Err(DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: Screenshot) -> DriverResult<Image> {
+            Err(DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn CaptureDriver {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn describe_waits_for_dom_content_loaded_after_non_interactive_challenge_clears() {
+        let driver = Arc::new(ReloadAfterChallengeTab {
+            events: broadcast::channel(32).0,
+            doc: AtomicU64::new(1),
+            probes: AtomicU32::new(0),
+            dom_ready: Arc::new(AtomicBool::new(false)),
+        });
+        let page = TabPage::attach(1, driver.clone()).await.unwrap();
+        let ctx = ToolContext {
+            browser: Arc::new(SingleTabBrowser::new(driver.clone())),
+            file_roots: Vec::new(),
+        };
+        let before = before(&ctx, &page).await;
+
+        // Initial navigation commits the challenge page (doc 2) and reaches DomContentLoaded.
+        driver.doc.store(2, Ordering::SeqCst);
+        driver
+            .events
+            .send(PageEvent::Committed {
+                frame: FrameId::from("top"),
+                document: DocumentId(2),
+                navigation: Some(NavigationId::from("initial")),
+                url: "https://shop.example/".into(),
+                name: String::new(),
+            })
+            .unwrap();
+        driver
+            .events
+            .send(PageEvent::Loaded {
+                frame: FrameId::from("top"),
+                document: DocumentId(2),
+                state: LoadState::DomContentLoaded,
+            })
+            .unwrap();
+        assert!(
+            page.wait_until(Duration::from_secs(2), Duration::from_millis(10), |p| {
+                p.main_url() == "https://shop.example/" && p.lifecycle_has("top", LoadState::DomContentLoaded)
+            })
+            .await
+        );
+
+        let result = describe(&ctx, &page, &before, AfterOptions::default()).await;
+        assert_eq!(result.get("challenge").and_then(|c| c.get("status")), Some(&json!("cleared")));
+        assert_eq!(result.get("challenge").and_then(|c| c.get("vendor")), Some(&json!("akamai")));
+        assert_eq!(result.get("url"), Some(&json!("https://shop.example/product")));
+        assert_eq!(result.get("title"), Some(&json!("Real Storefront Title")));
+    }
 }

@@ -49,19 +49,11 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "debugger.attached" => {
             if let Some(tab) = tab {
-                relay.queue_inventory(
-                    link,
-                    tab,
-                    params.get("agent") == Some(&Value::Bool(true)),
-                    params.get("active").and_then(Value::as_bool),
-                );
+                relay.queue_inventory(link, tab, params.get("agent") == Some(&Value::Bool(true)));
             }
         }
-        "tabs.active" => {
-            if let (Some(tab), Some(active)) = (tab, params.get("active").and_then(Value::as_bool)) {
-                relay.set_tab_active(tab, active);
-            }
-        }
+        // Kept as a no-op for v0.4.0 extensions that still emit tabs.active.
+        "tabs.active" => {}
         "toolbar.clicked" => {
             if let Some(tab) = tab {
                 link.announced.lock().unwrap().insert(tab);

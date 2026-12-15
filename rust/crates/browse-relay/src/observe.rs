@@ -26,7 +26,6 @@ impl Relay {
         {
             let mut st = self.st();
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            let allows_focus = entry.allows_focus_emulation();
             let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
             if let Some(source) = &source {
                 if !ext.children.contains_key(source) && !ext.suppressed.contains(source) {
@@ -102,7 +101,7 @@ impl Relay {
                             entry.url = url.to_string();
                             entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
                             committed = Some(url.to_string());
-                            if ext.focused && allows_focus {
+                            if ext.focused {
                                 follow_up.push((None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })));
                             }
                         }
