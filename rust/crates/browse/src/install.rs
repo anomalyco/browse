@@ -157,7 +157,9 @@ fn needs_node(file: &Path) -> bool {
 
 /// Whether `file` is a browse executable: it answers `--version` with a version.
 fn is_browse(file: &Path) -> bool {
-    let output = std::process::Command::new(file).arg("--version").env("OPENCODE_BROWSER_AUTOSTART", "0").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
+    let mut command = std::process::Command::new(file);
+    command.arg("--version").env("OPENCODE_BROWSER_AUTOSTART", "0").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let output = browse_core::sys::no_window(&mut command).output();
     output.is_ok_and(|o| {
         let text = String::from_utf8_lossy(&o.stdout);
         let text = text.trim();

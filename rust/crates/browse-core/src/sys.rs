@@ -1,4 +1,7 @@
-//! Small OS primitives shared across crates: process liveness, executable PATH lookup, and Unix uid.
+//! Small OS primitives shared across crates: process liveness, headless Windows spawns, executable PATH lookup, and Unix uid.
+
+/// Win32 `CREATE_NO_WINDOW`: run a console application with an invisible console instead of opening a visible window.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use std::path::PathBuf;
 
@@ -64,4 +67,20 @@ pub fn first_on_path(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Suppresses a visible console window for a headless console subprocess on Windows; no-op elsewhere.
+pub fn no_window(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Suppresses a visible console window for a headless async console subprocess on Windows; no-op elsewhere.
+pub fn no_window_tokio(command: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    no_window(command.as_std_mut());
+    command
 }

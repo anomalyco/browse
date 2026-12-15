@@ -225,11 +225,9 @@ pub fn add_to_path(dir: &Path) -> Option<String> {
     }
     if cfg!(windows) {
         let script = "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (($p -split ';') -notcontains $env:BROWSE_DIR) { [Environment]::SetEnvironmentVariable('Path', ($(if ($p) { \"$p;\" }) + $env:BROWSE_DIR), 'User') }";
-        let ok = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("BROWSE_DIR", dir)
-            .status()
-            .is_ok_and(|s| s.success());
+        let mut command = std::process::Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("BROWSE_DIR", dir);
+        let ok = browse_core::sys::no_window(&mut command).status().is_ok_and(|s| s.success());
         return ok.then(|| "Windows user PATH".into());
     }
     let (candidates, line) = path_line(dir);

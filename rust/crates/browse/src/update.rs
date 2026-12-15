@@ -352,7 +352,9 @@ pub fn install_binary(release: &Release, binary: &Path) -> anyhow::Result<()> {
         }
         drop(bytes);
         let entry = format!("package/bin/{}", if cfg!(windows) { "browse.exe" } else { "browse" });
-        let output = Command::new(tar()).arg("-xzf").arg(&archive).arg("-C").arg(&work).arg(&entry).output().context("tar is needed to unpack updates")?;
+        let mut command = Command::new(tar());
+        command.arg("-xzf").arg(&archive).arg("-C").arg(&work).arg(&entry);
+        let output = browse_core::sys::no_window(&mut command).output().context("tar is needed to unpack updates")?;
         if !output.status.success() {
             bail!("couldn't unpack browse {}: {}", release.version, String::from_utf8_lossy(&output.stderr).trim());
         }
@@ -384,12 +386,8 @@ pub fn package_wanted(latest: &str, running: &str, on_disk: Option<&str>) -> boo
 /// Runs `command` with no stdin, collecting its output, and kills it after `timeout`.
 fn run(mut command: Command, timeout: Duration) -> anyhow::Result<std::process::Output> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // The relay has no console; don't let npm open one.
-        command.creation_flags(0x0800_0000);
-    }
+    // Don't let package managers or version probes open a console window on Windows.
+    browse_core::sys::no_window(&mut command);
     let mut child = command.spawn()?;
     let pipe = |mut from: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
