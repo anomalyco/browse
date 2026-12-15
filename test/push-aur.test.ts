@@ -82,6 +82,7 @@ function runPushAur(binaries: string, bin: string, extraEnv: Record<string, stri
     AUR_SSH_PRIVATE_KEY: undefined,
     AUR_REPO_URL: undefined,
     AUR_OUT_DIR: undefined,
+    BROWSE_RELEASE_SERVICE: undefined,
     ...extraEnv,
   }
   for (const key of Object.keys(env)) {
@@ -222,6 +223,31 @@ describe("push-aur.sh", () => {
     })
     expect(withKey.status).toBe(1)
     expect(withKey.stderr).toContain("cannot be combined with AUR_SSH_KEY")
+
+    // Unsafe BROWSE_RELEASE_SERVICE overrides (HTTP, untrusted host, shell substitutions) are rejected.
+    for (const unsafeUrl of [
+      "http://anoma.ly/release",
+      "https://evil.example/release",
+      "https://anoma.ly/release$(id)",
+      "https://anoma.ly/release`id`",
+      'https://anoma.ly/release";id;#',
+    ]) {
+      const badRelease = runPushAur(fx.binaries, fx.bin, {
+        BROWSE_VERSION: "0.4.0",
+        BROWSE_DRY_RUN: "true",
+        BROWSE_RELEASE_SERVICE: unsafeUrl,
+      })
+      expect(badRelease.status, unsafeUrl).toBe(1)
+      expect(badRelease.stderr, unsafeUrl).toContain("BROWSE_RELEASE_SERVICE override is not permitted")
+    }
+
+    // Exact production HTTPS URL (with optional trailing slash) is accepted.
+    const pinnedRelease = runPushAur(fx.binaries, fx.bin, {
+      BROWSE_VERSION: "0.4.0",
+      BROWSE_DRY_RUN: "true",
+      BROWSE_RELEASE_SERVICE: "https://anoma.ly/release/",
+    })
+    expect(pinnedRelease.status, pinnedRelease.stderr).toBe(0)
 
     // Tampered SHA256SUMS rejected.
     fs.writeFileSync(

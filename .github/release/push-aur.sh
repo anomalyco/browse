@@ -39,9 +39,11 @@ binaries_dir=$(posix "${1:?Usage: push-aur.sh <binaries dir> | check}")
 : "${BROWSE_VERSION:?Set BROWSE_VERSION}"
 stable_version "$BROWSE_VERSION" || die "Not a stable version: $BROWSE_VERSION"
 
-release=${BROWSE_RELEASE_SERVICE:-https://anoma.ly/release}
-release=${release%/}
-[[ "$release" =~ ^https?:// ]] || die "Invalid BROWSE_RELEASE_SERVICE: $release"
+release='https://anoma.ly/release'
+if [ -n "${BROWSE_RELEASE_SERVICE:-}" ]; then
+  candidate=${BROWSE_RELEASE_SERVICE%/}
+  [ "$candidate" = "$release" ] || die "BROWSE_RELEASE_SERVICE override is not permitted (must be $release): $BROWSE_RELEASE_SERVICE"
+fi
 
 sums_file="$binaries_dir/SHA256SUMS"
 test -s "$sums_file" || die "Missing $sums_file"
@@ -137,6 +139,10 @@ bash -n "$stage/PKGBUILD" || die "Generated PKGBUILD has a syntax error"
 [ "$(sed -n 's/^[[:space:]]*sha256sums_x86_64 = //p' "$stage/.SRCINFO")" = "$sha256_x64" ] || die ".SRCINFO x86_64 checksum mismatch"
 [ "$(sed -n "s/^sha256sums_aarch64=('\([^']*\)')/\1/p" "$stage/PKGBUILD")" = "$sha256_arm64" ] || die "PKGBUILD aarch64 checksum mismatch"
 [ "$(sed -n 's/^[[:space:]]*sha256sums_aarch64 = //p' "$stage/.SRCINFO")" = "$sha256_arm64" ] || die ".SRCINFO aarch64 checksum mismatch"
+grep -Fqx "source_x86_64=(\"$release/browse/files/$sha256_x64/opencode-browse-linux-x64-\${pkgver}.tgz\")" "$stage/PKGBUILD" || die "PKGBUILD x86_64 source mismatch"
+grep -Fqx $'\tsource_x86_64 = '"$url_x64" "$stage/.SRCINFO" || die ".SRCINFO x86_64 source mismatch"
+grep -Fqx "source_aarch64=(\"$release/browse/files/$sha256_arm64/opencode-browse-linux-arm64-\${pkgver}.tgz\")" "$stage/PKGBUILD" || die "PKGBUILD aarch64 source mismatch"
+grep -Fqx $'\tsource_aarch64 = '"$url_arm64" "$stage/.SRCINFO" || die ".SRCINFO aarch64 source mismatch"
 
 if [ -n "${AUR_OUT_DIR:-}" ]; then
   out_dir=$(posix "$AUR_OUT_DIR")

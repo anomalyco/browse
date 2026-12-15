@@ -411,14 +411,14 @@ pub fn detect(exe: &Path, launcher: &Launcher, installed: &Path) -> Install {
 /// `<root>/var/lib/pacman/local/opencode-browse-*`).
 pub fn detect_with_root(exe: &Path, launcher: &Launcher, installed: &Path, root: &Path) -> Install {
     let exe = canonical(exe);
+    if let Some(pacman) = pacman_install(&exe, root) {
+        return Install::Pacman(pacman);
+    }
     if installed.is_file() && canonical(installed) == exe {
         return Install::Binary(installed.to_path_buf());
     }
     if let Some(install) = package_install(&exe, launcher) {
         return install;
-    }
-    if let Some(pacman) = pacman_install(&exe, root) {
-        return Install::Pacman(pacman);
     }
     let checkout = exe.ancestors().any(|dir| dir.file_name().is_some_and(|n| n == "target") && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file()));
     if checkout { Install::Checkout } else { Install::Other }
@@ -1001,5 +1001,25 @@ usr/bin/{EXECUTABLE}
         assert_eq!(detect_with_root(&elsewhere, &Launcher::default(), &installed, &arch), Install::Other);
         let home_bin = tree.file(&format!("home/.local/bin/{EXECUTABLE}"), "");
         assert_eq!(detect_with_root(&home_bin, &Launcher::default(), &home_bin, &arch), Install::Binary(home_bin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_in_user_bin_to_pacman_binary_stays_pacman() {
+        let tree = Tree::new("pacman-symlink");
+        let arch = tree.path("arch");
+        let usr_bin = tree.file(&format!("arch/usr/bin/{EXECUTABLE}"), "");
+        std::fs::create_dir_all(tree.path("arch/var/lib/pacman/local/opencode-browse-bin-0.4.0-1")).unwrap();
+        let user_bin_rel = format!("home/.local/bin/{EXECUTABLE}");
+        tree.link(&user_bin_rel, usr_bin.to_str().unwrap());
+        let user_bin = tree.path(&user_bin_rel);
+
+        let via_usr = detect_with_root(&usr_bin, &Launcher::default(), &user_bin, &arch);
+        assert_eq!(via_usr, Install::Pacman(Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() }));
+        assert!(!via_usr.updates_itself());
+
+        let via_symlink = detect_with_root(&user_bin, &Launcher::default(), &user_bin, &arch);
+        assert_eq!(via_symlink, Install::Pacman(Pacman { binary: usr_bin, package: "opencode-browse-bin".into() }));
+        assert!(!via_symlink.updates_itself());
     }
 }

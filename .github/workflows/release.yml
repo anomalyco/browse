@@ -9,9 +9,9 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 #   push to dev                        dev:    <next>-dev.<run> to the release service (extension + every binary
 #                                              target) and npm dist-tag dev
 #   dispatch on dev, bump or version   stable: tag v<version>, the release service (extension + every binary target),
-#                                              npm latest, the Chrome Web Store, the GitHub release, the AUR package
-#                                              (opencode-browse-bin); repository admins and maintainers only,
-#                                              release_notes required
+#                                              npm latest, the Chrome Web Store, the GitHub release, and optionally the
+#                                              AUR package (opencode-browse-bin, when AUR_PUBLISH is true); repository
+#                                              admins and maintainers only, release_notes required
 #   dispatch without bump or version   check:  builds, checks and attests the stable artifacts; every publish script
 #                                              runs as a dry run and publishes nothing
 #
@@ -855,15 +855,17 @@ jobs:
           BROWSE_DRY_RUN: ${{ needs.plan.outputs.dry_run }}
           BROWSE_RELEASE_NOTES: ${{ inputs.release_notes }}
 
-  # Stable (and check, as a dry run): publishes opencode-browse-bin (PKGBUILD + .SRCINFO) to the AUR, pointing at the
-  # verified linux-x64 and linux-arm64 tarballs already published to Anomaly's release service. A dry run fetches no
-  # AWS secret and generates + validates PKGBUILD/.SRCINFO without pushing.
+  # OPTIONAL on stable releases, off by default: publishes opencode-browse-bin (PKGBUILD + .SRCINFO) to the AUR once
+  # repository variable AUR_PUBLISH is true (requires role/github/browse-release access to shared/AUR_SSH_KEY and
+  # maintainer/co-maintainer access on opencode-browse-bin). Always runs on `check` as a dry run (fetches no AWS
+  # secret and validates PKGBUILD/.SRCINFO without pushing).
   publish-aur:
-    name: Publish to the AUR
+    name: Publish to the AUR (optional)
     needs: [plan, build-binaries, attest, publish-release-service, publish-github-release]
     if: >-
       ${{ !cancelled() && needs.plan.outputs.channel == 'latest' && needs.attest.result == 'success'
-      && needs.publish-release-service.result == 'success' && needs.publish-github-release.result == 'success' }}
+      && needs.publish-release-service.result == 'success' && needs.publish-github-release.result == 'success'
+      && (needs.plan.outputs.dry_run == 'true' || vars.AUR_PUBLISH == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
