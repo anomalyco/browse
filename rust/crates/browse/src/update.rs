@@ -7,6 +7,7 @@
 //!               minutes, and a version its registry doesn't have yet is simply tried again later
 //!   runner      npx, bunx, pnpm dlx and yarn dlx resolve the package themselves: the manifest only says another release
 //!               is out
+//!   pacman      an Arch/AUR package managed by pacman (/usr/bin/browse): checks for notices, never self-updates
 //!   a checkout build, anything else: no updates
 //! Every check sends `browse/<channel>/<version>/cli/<install kind>` as its User-Agent: the protocol allows segments
 //! after the tool, and the last one lets the service's analytics split installs by how they update.
@@ -149,6 +150,7 @@ pub enum Kind {
     Bunx,
     PnpmDlx,
     YarnDlx,
+    Pacman,
     /// A build from a checkout: it doesn't update, but `browse update` still checks the channel for it, with no kind.
     Checkout,
     /// An install browse didn't make: its relay checks in, and never installs.
@@ -168,6 +170,7 @@ impl Kind {
             Install::Runner(Runner::Bunx) => Kind::Bunx,
             Install::Runner(Runner::PnpmDlx) => Kind::PnpmDlx,
             Install::Runner(Runner::YarnDlx) => Kind::YarnDlx,
+            Install::Pacman(_) => Kind::Pacman,
             Install::Checkout => Kind::Checkout,
             Install::Other => Kind::Other,
         }
@@ -187,6 +190,7 @@ impl Kind {
             Kind::Bunx => Some("bunx"),
             Kind::PnpmDlx => Some("pnpm-dlx"),
             Kind::YarnDlx => Some("yarn-dlx"),
+            Kind::Pacman => Some("pacman"),
             Kind::Other => Some("other"),
             Kind::Checkout => None,
         }
@@ -649,6 +653,27 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
             println!("For automatic updates run `{} install` once (the self-updating binary), or install it globally: `{}`.", runner.run(tag), runner.global_words(tag));
             return Ok(());
         }
+        Install::Pacman(pacman) => {
+            let pkg = &pacman.package;
+            println!("browse is managed by pacman ({pkg}); it doesn't update itself.");
+            match check(&install) {
+                Ok(Check::Available(release)) => {
+                    let _ = record_check(Some(&release.version));
+                    println!("browse {} is available (running {VERSION}).", release.version);
+                }
+                Ok(Check::Deferred(version)) => {
+                    let _ = record_check(None);
+                    println!("browse {version} is out, but not for everyone yet. Running {VERSION}.");
+                }
+                Ok(Check::UpToDate(_)) => {
+                    let _ = record_check(None);
+                    println!("browse {VERSION} is up to date.");
+                }
+                Err(error) => println!("! couldn't check for a release: {error:#}"),
+            }
+            println!("Update it with your AUR helper or pacman: `yay -Syu {pkg}` or `paru -Syu {pkg}`.");
+            return Ok(());
+        }
         Install::Other => {
             let exe = crate::relay::current_exe()?;
             println!("{} wasn't installed in a way browse can update.", exe.display());
@@ -707,6 +732,7 @@ pub fn pending_notice() -> Option<(String, String)> {
     let command = match install() {
         Install::Binary(_) | Install::Global(_) if mode == Mode::Notify => "browse update".to_owned(),
         Install::Runner(runner) if mode != Mode::Off => format!("{} install", runner.run(dist_tag(VERSION))),
+        Install::Pacman(pacman) if mode != Mode::Off => format!("yay -Syu {}", pacman.package),
         _ => return None,
     };
     let latest = state().get("latest")?.as_str()?.to_owned();
@@ -768,9 +794,14 @@ pub fn describe_mode(mode: Mode) -> &'static str {
 pub fn describe() -> String {
     let install = install();
     let state = state();
+    let exe = crate::relay::current_exe().unwrap_or_else(|_| "browse".into());
+    describe_for(&install, &state, effective_mode(), &exe)
+}
+
+fn describe_for(install: &Install, state: &Value, mode: Mode, exe: &Path) -> String {
     let latest = state.get("latest").and_then(Value::as_str).filter(|l| *l != VERSION);
     let tag = dist_tag(VERSION);
-    let source = match &install {
+    let source = match install {
         Install::Runner(runner) => {
             let mut line = format!("{} resolves {PACKAGE} itself, so it doesn't update", runner.name().replace('-', " "));
             if let Some(latest) = latest {
@@ -779,21 +810,28 @@ pub fn describe() -> String {
             line.push_str(&format!("; for automatic updates run `{} install` or `{}`", runner.run(tag), runner.global_words(tag)));
             return line;
         }
+        Install::Pacman(pacman) => {
+            let mut line = format!("managed by pacman ({})", pacman.package);
+            if let Some(latest) = latest {
+                line.push_str(&format!(" ({latest} is out)"));
+            }
+            line.push_str(&format!("; update with your AUR helper (`yay -Syu {}` or `paru -Syu {}`)", pacman.package, pacman.package));
+            return line;
+        }
         Install::Checkout => return "a build from a checkout; it doesn't update itself".into(),
         Install::Other => {
-            let exe = crate::relay::current_exe().unwrap_or_else(|_| "browse".into());
-            return format!("not installed in a way that updates; {}", switch_hint(&exe));
+            return format!("not installed in a way that updates; {}", switch_hint(exe));
         }
         Install::Global(global) => format!("{} {PACKAGE}@{tag}", global.manager.name()),
         Install::Binary(_) => format!("{} channel", channel()),
     };
-    let mut line = format!("{} ({source})", describe_mode(effective_mode()));
+    let mut line = format!("{} ({source})", describe_mode(mode));
     if let Some(latest) = latest {
         line.push_str(&format!(", {latest} available"));
     }
     if let Some(error) = state.get("lastError").and_then(|e| e.get("message")).and_then(Value::as_str) {
         line.push_str(&format!(", last attempt failed: {error}"));
-    } else if let Some(failed) = check_failure(&state) {
+    } else if let Some(failed) = check_failure(state) {
         line.push_str(&format!(", last check failed: {failed}"));
     }
     line
@@ -1077,6 +1115,7 @@ mod tests {
             (Install::Runner(Runner::Bunx), "bunx"),
             (Install::Runner(Runner::PnpmDlx), "pnpm-dlx"),
             (Install::Runner(Runner::YarnDlx), "yarn-dlx"),
+            (Install::Pacman(crate::method::Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() }), "pacman"),
             (Install::Other, "other"),
             (Install::Checkout, "cli"),
         ];
@@ -1142,6 +1181,14 @@ mod tests {
         assert!(super::Updater::new(Install::Checkout, idle()).is_none());
         let (mut other, worker) = super::Updater::new(Install::Other, idle()).unwrap();
         assert!(!worker.updates && other.replacement().is_none());
+        let pacman = Install::Pacman(crate::method::Pacman { binary: "/usr/bin/browse".into(), package: "opencode-browse-bin".into() });
+        let (mut pacman_updater, pacman_worker) = super::Updater::new(pacman.clone(), idle()).unwrap();
+        assert!(!pacman_worker.updates && pacman_updater.replacement().is_none(), "pacman installs never self-update");
+        let described = super::describe_for(&pacman, &serde_json::json!({ "latest": "9.9.9" }), Mode::On, std::path::Path::new("/usr/bin/browse"));
+        assert!(described.contains("managed by pacman (opencode-browse-bin)"));
+        assert!(described.contains("9.9.9 is out"));
+        assert!(described.contains("yay -Syu opencode-browse-bin"));
+        assert!(described.contains("paru -Syu opencode-browse-bin"));
         let lost = Install::Global(Global { package: "/nowhere/@opencode/browse".into(), platform: "browse-linux-x64".into(), manager: Manager::Npm { prefix: "/nowhere".into() }, launcher: crate::method::Launcher::default() });
         assert!(lost.executable().is_none());
         let (mut updater, worker) = super::Updater::new(lost, idle()).unwrap();

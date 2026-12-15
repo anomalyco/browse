@@ -28,7 +28,7 @@ secrets locally, and nothing is built, tagged or published from a laptop. Work l
 | Mode | Starts from | Version | Publishes |
 | --- | --- | --- | --- |
 | dev | every push to `dev` (not Markdown-only) | `<next patch>-dev.<run>`, e.g. `0.2.1-dev.57` | the [release service](#the-release-service) channel `dev` (`browse-extension-<version>.zip`, loaded unpacked, and every CLI binary target), then npm dist-tag `dev` (the binaries, then `@opencode/browse`) |
-| stable | **Actions → Release → Run workflow** on `dev` with a bump or version and release notes | `x.y.z` | tag `v<version>`, the [release service](#the-release-service) channel `stable` (the extension zip and every CLI binary target), npm `latest`, the public Chrome Web Store item (`browse-extension-<version>.zip`), the GitHub release |
+| stable | **Actions → Release → Run workflow** on `dev` with a bump or version and release notes | `x.y.z` | tag `v<version>`, the [release service](#the-release-service) channel `stable` (the extension zip and every CLI binary target), npm `latest`, the public Chrome Web Store item (`browse-extension-<version>.zip`), the GitHub release, and optionally the AUR package `opencode-browse-bin` (when `AUR_PUBLISH=true`) |
 | check | the same button with bump `check` and no version, on any branch (`gh workflow run release.yml --ref <branch>`) | `cli/package.json` | nothing: builds, checks and attests the stable artifacts and runs every publish script, the release service included, as a dry run |
 
 There's no `production` branch: browse has no website. If it gets one, the site deploys from `production`, as in
@@ -67,6 +67,9 @@ publish-release-service       the extension and every CLI binary target to the r
 publish-npm  +  publish-cws   npm latest (--ignore-scripts, provenance; the platform packages first, then
         @opencode/browse) and Chrome Web Store upload + submit (none when the extension is unchanged)
 publish-github-release        the release on v<version>: notes, zip, tarball, SHA256SUMS, attestation
+publish-aur                   optional (repository variable AUR_PUBLISH=true): generates PKGBUILD + .SRCINFO for
+                              opencode-browse-bin from the verified Linux tarballs and pushes to the AUR
+                              (shared/AUR_SSH_KEY via with-secrets.sh); skipped on stable until enabled, dry-run on check
 push-release-to-dev           pushes the release commit to dev (deploy key), so dev builds count up from it
 ```
 
@@ -131,7 +134,7 @@ checks the token against `registry/browse.json` there ([scripts/release-registry
 Every target has a `.../<target>/info` with its version, size and SHA-256. `install` reads the manifest, checks the
 file's size and SHA-256 and installs it; every relay (except a checkout build) polls `cli/<stable|dev>.json` at launch
 and hourly, even with updates off, with User-Agent `browse/<channel>/<version>/cli/<kind>` (`binary`, `npm`, `bun`,
-`pnpm`, `yarn`, `volta`, `npx`, `bunx`, `pnpm-dlx`, `yarn-dlx`, `other` for an install browse didn't make, which only checks), which the protocol allows after its artifact segment
+`pnpm`, `yarn`, `volta`, `pacman`, `npx`, `bunx`, `pnpm-dlx`, `yarn-dlx`, `other` for an install browse didn't make, which only checks), which the protocol allows after its artifact segment
 and lets analytics split installs by kind. A binary install downloads the manifest's file; a global install runs its
 package manager for `@opencode/browse@<the manifest's version>`, and retries quietly while npm doesn't have that version
 yet. `--version` stays on npm because the protocol has one current release per channel and no version lookup.
@@ -209,13 +212,19 @@ older installers: relative `url`s, flat target objects, and `release.version` be
     job signs every `browse.exe` in the Windows tarballs over OIDC (no secret), checks each signature and repacks them,
     and publish-npm and the release service take the Windows packages only from it. macOS and Windows signing are
     independent; either, both or neither can be on.
+12. **AUR publishing (optional).** Off on stable releases until enabled (still runs as a dry run on `check` to
+    validate `PKGBUILD`/`.SRCINFO` without secrets). Before turning it on: grant `role/github/browse-release`
+    read access to `shared/AUR_SSH_KEY` in [anomalyco/secrets](https://github.com/anomalyco/secrets), ensure the AUR
+    account for that key is maintainer or co-maintainer of `opencode-browse-bin` (the key is shared, so hex's **AUR
+    key check** workflow lists that account's packages; browse has no workflow of its own for it, because the release
+    role trusts only release.yml), then `gh variable set AUR_PUBLISH --body true`.
 
 ## Secrets
 
 Release secrets live in AWS Secrets Manager (account `anomaly-secrets`), managed from
 [anomalyco/secrets](https://github.com/anomalyco/secrets). A job that needs one runs in the `release` environment and
 assumes `role/github/browse-release` with its GitHub OIDC token, fetching only the secrets it uses; the role's trust
-requires that environment, and it can read `browse/release/*` and `shared/APPLE_SIGNING_CERTIFICATE`. Set a value with
+requires that environment and `.github/workflows/release.yml@refs/heads/dev`, and it can read `browse/release/*`, `shared/APPLE_SIGNING_CERTIFICATE` and `shared/AUR_SSH_KEY`. Set a value with
 `bun set browse release <NAME>` in that repo; no release secret is stored in GitHub. npm needs none (trusted
 publishing).
 
@@ -224,9 +233,10 @@ publishing).
 | `browse/release/RELEASE_TAG_KEY` | the release deploy key: `tag` pushes `v<version>`, `push-release-to-dev` pushes the release commit |
 | `browse/release/CWS_CLIENT_SECRET`, `browse/release/CWS_REFRESH_TOKEN`, var `CWS_CLIENT_ID` | the Chrome Web Store API (`publish-cws`) |
 | `shared/APPLE_SIGNING_CERTIFICATE` | `sign-macos`, when the repository variable `MACOS_SIGNING` is true |
+| `shared/AUR_SSH_KEY` | `publish-aur` (when `AUR_PUBLISH` is true), read in that one step via `with-secrets.sh` |
 
 The Chrome Web Store ids are repository variables, not secrets: `CWS_CLIENT_ID`, `CWS_PUBLISHER_ID` and `CWS_ITEM_ID`, as
-are the signing switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`) and the Azure ids the Windows signer logs in with.
+are the optional feature switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`, `AUR_PUBLISH`) and the Azure ids the Windows signer logs in with.
 
 ## Undoing a bad release
 
