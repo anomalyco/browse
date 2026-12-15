@@ -16,9 +16,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::pairing;
-use crate::paths::Paths;
 use crate::serve::{RelayHandle, ServeOptions, start};
+use crate::{pairing, paths::Paths};
 use browse_core::rand::{b64url, from_b64url, random_bytes};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -27,6 +26,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 mod drivers_tests;
 #[path = "ffext_tests.rs"]
 mod ffext_tests;
+#[path = "lend_tests.rs"]
+mod lend_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[path = "preferred_tests.rs"]

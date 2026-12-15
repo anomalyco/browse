@@ -96,14 +96,21 @@ export function createPendingClicks(ctx: RelayContext) {
     // Only a relay that is connected right now gets them.
     if (!ctx.open() || ctx.status !== "connected" || !pendingAttach.size) return
     const queued = Array.from(pendingAttach)
-    pendingAttach.clear()
+    let sent = 0
+    for (const [tabId, lending] of queued) {
+      if (!ctx.open() || ctx.status !== "connected") break
+      if (lending) ToolbarNotice.expect(tabId)
+      if (!ctx.send({ method: "toolbar.clicked", params: { tabId } })) {
+        if (lending) void ToolbarNotice.clear(tabId)
+        break
+      }
+      pendingAttach.delete(tabId)
+      sent++
+    }
+    if (!sent) return
     save()
     ctx.badgesChanged()
-    ctx.log.add("attach.flush", { tabs: queued.length })
-    for (const [tabId, lending] of queued) {
-      if (lending) ToolbarNotice.expect(tabId)
-      ctx.send({ method: "toolbar.clicked", params: { tabId } })
-    }
+    ctx.log.add("attach.flush", { tabs: sent, ...(pendingAttach.size ? { remaining: pendingAttach.size } : {}) })
   }
 
   return {

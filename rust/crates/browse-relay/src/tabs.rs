@@ -231,37 +231,47 @@ impl Relay {
             }
             self.ext_tab(tab, "debugger.attach", params).await?;
         }
-        let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. }) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
-        self.debugger(tab, None, "Page.enable", json!({}), enable_limit).await?;
-        if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
-            bail!(message);
-        }
-        let info = self.debugger(tab, None, "Target.getTargetInfo", json!({}), limit).await?;
-        let (target_id, _, url, title) = target_info(&info).context("Target.getTargetInfo did not return targetInfo")?;
-        if let AttachKind::Reattach { expect_target: Some(expected), .. } = &attach.kind
-            && expected != &target_id
-        {
-            if !already_attached {
-                self.ext_best_effort(tab, "debugger.detach", json!({}));
+        let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. } | AttachKind::UserLend) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
+        let initialized: anyhow::Result<_> = async {
+            self.debugger(tab, None, "Page.enable", json!({}), enable_limit).await?;
+            if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
+                bail!(message);
             }
-            bail!("Tab {tab} shows another page now");
+            let info = self.debugger(tab, None, "Target.getTargetInfo", json!({}), limit).await?;
+            let (target_id, _, url, title) = target_info(&info).context("Target.getTargetInfo did not return targetInfo")?;
+            if let AttachKind::Reattach { expect_target: Some(expected), .. } = &attach.kind
+                && expected != &target_id
+            {
+                bail!("Tab {tab} shows another page now");
+            }
+            let (reclaimed, prior) = match attach.kind {
+                AttachKind::Inventory { reclaim_held } => self
+                    .restored_owner(&link, &target_id, reclaim_held)
+                    .map_or_else(|| (false, PriorTab::new(Owner::User)), |prior| (true, prior)),
+                AttachKind::Fresh { options, opener, chosen, .. } => (false, PriorTab { options, opener, chosen, ..PriorTab::new(Owner::Relay) }),
+                AttachKind::UserLend => (false, PriorTab::new(Owner::User)),
+                AttachKind::Reattach { prior, .. } => (false, prior),
+            };
+            let PriorTab { mut owner, mut options, opener, state, created_at, chosen } = prior;
+            if reclaimed && owner == Owner::Relay && !url_allowed(&options, &url) {
+                rlog!("allowlist.reclaim-refused", tabId = tab);
+                self.debugger_best_effort(tab, None, "Page.navigate", json!({ "url": "about:blank" }));
+                owner = Owner::User;
+                options = TabOptions::default();
+            }
+            self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
+            Ok((target_id, url, title, owner, options, opener, state, created_at, chosen))
         }
-        let (reclaimed, prior) = match attach.kind {
-            AttachKind::Inventory { reclaim_held } => self
-                .restored_owner(&link, &target_id, reclaim_held)
-                .map_or_else(|| (false, PriorTab::new(Owner::User)), |prior| (true, prior)),
-            AttachKind::Fresh { options, opener, chosen, .. } => (false, PriorTab { options, opener, chosen, ..PriorTab::new(Owner::Relay) }),
-            AttachKind::UserLend => (false, PriorTab::new(Owner::User)),
-            AttachKind::Reattach { prior, .. } => (false, prior),
+        .await;
+        let (target_id, url, title, owner, options, opener, state, created_at, chosen) = match initialized {
+            Ok(ready) => ready,
+            Err(error) => {
+                if !already_attached && !self.st().tabs.contains_key(&tab) {
+                    self.ext_best_effort(tab, "debugger.detach", json!({}));
+                }
+                return Err(error);
+            }
         };
-        let PriorTab { mut owner, mut options, opener, state, created_at, chosen } = prior;
-        if reclaimed && owner == Owner::Relay && !url_allowed(&options, &url) {
-            rlog!("allowlist.reclaim-refused", tabId = tab);
-            self.debugger_best_effort(tab, None, "Page.navigate", json!({ "url": "about:blank" }));
-            owner = Owner::User;
-            options = TabOptions::default();
-        }
-        self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
         let keep_open = options.keep_open;
         let committed_url = url.clone();
         {
@@ -331,6 +341,7 @@ impl Relay {
                     transport: crate::relay::TabTransport::Extension(Box::new(ext)),
                 },
             );
+            link.announced.lock().unwrap().insert(tab);
             st.reconnect_owners.remove(&target_id);
             st.restorable.remove(&target_id);
         }
@@ -930,10 +941,10 @@ impl Relay {
         if !self.st().links.iter().any(|l| Arc::ptr_eq(l, &link)) {
             return;
         }
-        let announced: HashSet<i64> = link.announced.lock().unwrap().clone();
         let agent: HashSet<i64> = std::mem::take(&mut *link.announced_agent.lock().unwrap());
-        let (failed, missing, tombstoned, orphaned, own) = {
+        let (announced, failed, missing, tombstoned, orphaned, own) = {
             let st = self.st();
+            let announced: HashSet<i64> = link.announced.lock().unwrap().clone();
             let mine: Vec<&Tab> = st.tabs.values().filter(|t| t.link_key == link.key).collect();
             let failed: Vec<i64> = announced.iter().copied().filter(|id| !st.tabs.contains_key(id) && !still_pending.contains(id)).collect();
             let missing: Vec<i64> = mine.iter().filter(|t| !announced.contains(&t.id)).map(|t| t.id).collect();
@@ -944,7 +955,7 @@ impl Relay {
                 .map(|t| t.id)
                 .collect();
             let own: Vec<i64> = mine.iter().map(|t| t.id).collect();
-            (failed, missing, tombstoned, orphaned, own)
+            (announced, failed, missing, tombstoned, orphaned, own)
         };
         for tab in failed {
             rlog!("extension.inventory.dropped", tabId = tab);

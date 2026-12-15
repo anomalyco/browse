@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test"
+import { beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { extensionProtocolVersion } from "../../src/agent-relay/protocol"
 import { installChrome, settle, type StubEvent } from "../chrome-stub"
 import { installFakeRelaySocket, type RelayWireMessage } from "../relay-stub"
@@ -62,6 +62,8 @@ class HungSocket {
 }
 
 const { createAgentRelay } = await import("../../src/background/agent-relay")
+const { TabCleanup } = await import("../../src/background/tab-cleanup")
+const { ToolbarNotice } = await import("../../src/background/toolbar-notice")
 
 async function until(check: () => boolean | Promise<boolean>) {
   for (let i = 0; i < 400 && !(await check()); i++) await settle()
@@ -316,5 +318,118 @@ describe("toolbar clicks that wait for the relay", () => {
     } finally {
       stub.chrome.tabs.get = get
     }
+  })
+
+  test("a click whose socket closes while lendTab awaits is queued and delivered on reconnect", async () => {
+    const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "connected")
+    const tabId = await tab()
+
+    // Drop the WebSocket right inside TabCleanup.isTracked (awaited by lendTab): the click must not be dropped.
+    const orig = TabCleanup.isTracked
+    const spy = spyOn(TabCleanup, "isTracked").mockImplementationOnce(async (id: number) => {
+      socket().drop()
+      globalThis.WebSocket = NoRelaySocket as unknown as typeof WebSocket
+      return orig(id)
+    })
+    try {
+      await relay.attachTab(tabId)
+    } finally {
+      spy.mockRestore()
+    }
+
+    expect(socket().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === tabId)).toBe(false)
+    expect(ToolbarNotice.take(tabId)).toBe(false)
+    expect(relay.badge(tabId)).toEqual(WAITING)
+    await until(async () => (await queued()).length === 1)
+    expect(await queued()).toEqual([{ tabId, lending: true }])
+
+    await settle()
+    const reconnected = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    await connect(relay)
+    await until(() => reconnected().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === tabId))
+    expect(reconnected().received.filter((message) => message.method === "toolbar.clicked" && message.params?.tabId === tabId)).toHaveLength(1)
+    expect(relay.badge(tabId)).toBeUndefined()
+    await until(async () => (await queued()).length === 0)
+  })
+
+  test("a click whose socket.send throws clears the notice, queues the click, and delivers it on reconnect", async () => {
+    const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "connected")
+    const tabId = await tab()
+
+    // Throw synchronously inside socket.send for toolbar.clicked (e.g. closing socket race).
+    const sock = socket() as unknown as { send(data: string): void }
+    const origSend = sock.send.bind(sock)
+    sock.send = (data: string) => {
+      if ((JSON.parse(data) as RelayWireMessage).method === "toolbar.clicked") {
+        throw new Error("WebSocket is already in CLOSING or CLOSED state")
+      }
+      origSend(data)
+    }
+    await relay.attachTab(tabId)
+
+    expect(socket().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === tabId)).toBe(false)
+    expect(ToolbarNotice.take(tabId)).toBe(false)
+    expect(relay.badge(tabId)).toEqual(WAITING)
+    await until(async () => (await queued()).length === 1)
+    expect(await queued()).toEqual([{ tabId, lending: true }])
+
+    socket().drop()
+    const reconnected = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    await connect(relay)
+    await until(() => reconnected().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === tabId))
+    expect(reconnected().received.filter((message) => message.method === "toolbar.clicked" && message.params?.tabId === tabId)).toHaveLength(1)
+    expect(relay.badge(tabId)).toBeUndefined()
+    await until(async () => (await queued()).length === 0)
+  })
+
+  test("flush keeps unsent clicks queued and clears notices when socket.send throws mid-flush", async () => {
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "offline")
+    const first = await tab("https://first.example/")
+    const second = await tab("https://second.example/")
+    await relay.attachTab(first)
+    await relay.attachTab(second)
+    await until(async () => (await queued()).length === 2)
+
+    await settle()
+    const flaky = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const Fake = globalThis.WebSocket as unknown as { prototype: { send(data: string): void } }
+    const origSend = Fake.prototype.send as (this: unknown, data: string) => void
+    Fake.prototype.send = function (this: unknown, data: string) {
+      const msg = JSON.parse(data) as RelayWireMessage
+      if (msg.method === "toolbar.clicked" && msg.params?.tabId === second) {
+        throw new Error("WebSocket is already in CLOSING or CLOSED state")
+      }
+      origSend.call(this, data)
+    }
+    try {
+      await connect(relay)
+      await until(() => flaky().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === first))
+      await settle()
+    } finally {
+      Fake.prototype.send = origSend
+    }
+
+    // First click was sent and cleared; second click failed send, cleared its notice, and remained queued.
+    expect(flaky().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === second)).toBe(false)
+    expect(ToolbarNotice.take(second)).toBe(false)
+    expect(relay.badge(first)).toBeUndefined()
+    expect(relay.badge(second)).toEqual(WAITING)
+    await until(async () => (await queued()).length === 1)
+    expect(await queued()).toEqual([{ tabId: second, lending: true }])
+
+    // Reconnecting delivers the remaining click.
+    flaky().drop()
+    const clean = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    await connect(relay)
+    await until(() => clean().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === second))
+    expect(clean().received.filter((message) => message.method === "toolbar.clicked" && message.params?.tabId === second)).toHaveLength(1)
+    expect(clean().received.some((message) => message.method === "toolbar.clicked" && message.params?.tabId === first)).toBe(false)
+    expect(relay.badge(second)).toBeUndefined()
+    await until(async () => (await queued()).length === 0)
   })
 })
