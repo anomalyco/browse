@@ -180,6 +180,20 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
     params: Record<string, unknown>,
     isCurrent: () => boolean = () => true,
   ): Promise<unknown> {
+    async function openTabInNewWindow(url: string, active: boolean, isCurrent: () => boolean) {
+      const win = await ffBrowser().windows.create({ focused: active, url })
+      const tab = win.tabs?.[0]
+      if (!tab || typeof tab.id !== "number") {
+        throw { code: "protocol", message: "windows.create returned no tab" }
+      }
+      if (!isCurrent()) {
+        void ffBrowser().tabs.remove(tab.id).catch(() => {})
+        throw { code: "disconnected", message: "connection closed during tabs.create" }
+      }
+      net.grantTab(tab.id, "created")
+      return { tabId: tab.id, windowId: win.id }
+    }
+
     switch (method) {
       // `tabs.list` is intentionally removed: the extension never enumerates unlent personal tabs.
 
@@ -189,17 +203,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
         const url = typeof params.url === "string" && params.url.length > 0 ? params.url : "about:blank"
         const active = Boolean(params.active)
         if (params.newWindow) {
-          const win = await ffBrowser().windows.create({ focused: active, url })
-          const tab = win.tabs?.[0]
-          if (!tab || typeof tab.id !== "number") {
-            throw { code: "protocol", message: "windows.create returned no tab" }
-          }
-          if (!isCurrent()) {
-            void ffBrowser().tabs.remove(tab.id).catch(() => {})
-            throw { code: "disconnected", message: "connection closed during tabs.create" }
-          }
-          net.grantTab(tab.id, "created")
-          return { tabId: tab.id, windowId: win.id }
+          return openTabInNewWindow(url, active, isCurrent)
         }
         let windowId: number | undefined
         if (params.besideTabId !== undefined) {
@@ -215,7 +219,24 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
         if (!isCurrent()) throw { code: "disconnected", message: "connection closed before tabs.create" }
         const createOpts: { url: string; active: boolean; windowId?: number } = { url, active }
         if (typeof windowId === "number") createOpts.windowId = windowId
-        const tab = await ffBrowser().tabs.create(createOpts)
+        let tab
+        try {
+          tab = await ffBrowser().tabs.create(createOpts)
+        } catch (err) {
+          if (
+            windowId === undefined &&
+            params.besideTabId === undefined &&
+            isCurrent() &&
+            typeof ffBrowser().windows.getAll === "function"
+          ) {
+            const normalWindows = await ffBrowser().windows.getAll!({ windowTypes: ["normal"] }).catch(() => null)
+            if (Array.isArray(normalWindows) && normalWindows.length === 0) {
+              if (!isCurrent()) throw { code: "disconnected", message: "connection closed before tabs.create" }
+              return openTabInNewWindow(url, active, isCurrent)
+            }
+          }
+          throw err
+        }
         if (typeof tab.id !== "number") throw { code: "protocol", message: "tabs.create returned no tabId" }
         if (!isCurrent()) {
           void ffBrowser().tabs.remove(tab.id).catch(() => {})

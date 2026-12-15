@@ -619,4 +619,93 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
       g.browser = prevBrowser
     }
   })
+
+  test("tabs.create falls back to windows.create only when no normal window exists and cleans up on disconnect", async () => {
+    const g = globalThis as Record<string, unknown>
+    const prevBrowser = g.browser
+    let normalWindows: Array<{ id: number }> = []
+    let tabsCreateError: Error = new Error("An unexpected error occurred")
+    const getAllCalls: unknown[] = []
+    const winCreateCalls: unknown[] = []
+    const removedTabs: number[] = []
+    let nextWindowCreateHook: ((win: { id: number; tabs: Array<{ id: number; windowId: number }> }) => Promise<{ id: number; tabs: Array<{ id: number; windowId: number }> }>) | null = null
+
+    g.browser = {
+      tabs: {
+        get: async (id: number) => ({ id, windowId: 7, url: "https://example.test/" }),
+        create: async () => {
+          throw tabsCreateError
+        },
+        remove: async (tabId: number) => {
+          removedTabs.push(tabId)
+        },
+      },
+      windows: {
+        getAll: async (info?: unknown) => {
+          getAllCalls.push(info)
+          return normalWindows
+        },
+        create: async (opts: unknown) => {
+          winCreateCalls.push(opts)
+          const win = { id: 90, tabs: [{ id: 901, windowId: 90 }] }
+          if (nextWindowCreateHook) {
+            const hook = nextWindowCreateHook
+            nextWindowCreateHook = null
+            return hook(win)
+          }
+          return win
+        },
+      },
+    }
+
+    try {
+      const net = createNetworkManager()
+      const ctrl = createBackgroundController(net, () => {})
+
+      // (a) No normal window open: falls back to windows.create, grants tab, and returns { tabId, windowId }.
+      normalWindows = []
+      const created = await ctrl.handleRpc("tabs.create", { url: "https://example.com/", active: false })
+      expect(created).toEqual({ tabId: 901, windowId: 90 })
+      expect(getAllCalls).toEqual([{ windowTypes: ["normal"] }])
+      expect(winCreateCalls).toEqual([{ focused: false, url: "https://example.com/" }])
+      expect(net.getTabGrant(901)?.source).toBe("created")
+
+      // (b) Normal window exists: genuine tabs.create error propagates without opening a spurious window.
+      normalWindows = [{ id: 1 }]
+      tabsCreateError = new Error("Illegal URL: about:config")
+      winCreateCalls.length = 0
+      await expect(ctrl.handleRpc("tabs.create", { url: "about:config", active: false })).rejects.toThrow(
+        "Illegal URL: about:config",
+      )
+      expect(winCreateCalls).toEqual([])
+
+      // Explicit besideTabId never falls back to a new window even if 0 normal windows remain.
+      normalWindows = []
+      tabsCreateError = new Error("Invalid window ID: 7")
+      net.grantTab(70, "created")
+      getAllCalls.length = 0
+      await expect(ctrl.handleRpc("tabs.create", { besideTabId: 70, url: "https://example.com/", active: false })).rejects.toThrow(
+        "Invalid window ID: 7",
+      )
+      expect(getAllCalls).toEqual([])
+      expect(winCreateCalls).toEqual([])
+
+      // (c) Connection closes mid-fallback windows.create: created tab is removed, not granted, and disconnected is thrown.
+      normalWindows = []
+      tabsCreateError = new Error("An unexpected error occurred")
+      let connected = true
+      nextWindowCreateHook = async (win) => {
+        connected = false
+        return { id: 91, tabs: [{ id: 902, windowId: 91 }] }
+      }
+      await expect(
+        ctrl.handleRpc("tabs.create", { url: "https://example.com/dc", active: true }, () => connected),
+      ).rejects.toMatchObject({ code: "disconnected" })
+      expect(winCreateCalls).toEqual([{ focused: true, url: "https://example.com/dc" }])
+      expect(removedTabs).toEqual([902])
+      expect(net.isAuthorized(902)).toBe(false)
+    } finally {
+      g.browser = prevBrowser
+    }
+  })
 })
