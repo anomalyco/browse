@@ -203,6 +203,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "browse-ffext"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "browse-core",
+ "browse-page",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.27.0",
+]
+
+[[package]]
 name = "browse-page"
 version = "0.4.0"
 dependencies = [
@@ -229,6 +243,7 @@ dependencies = [
  "browse-bidi",
  "browse-cdp",
  "browse-core",
+ "browse-ffext",
  "browse-page",
  "bytes",
  "futures-util",

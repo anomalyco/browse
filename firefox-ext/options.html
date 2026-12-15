@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>browse — Settings</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="options">
+  <main class="stack">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-icon" src="icons/icon-48.png" width="24" height="24" alt="">
+        <span class="brand-name">browse</span>
+        <span class="brand-page">Settings</span>
+      </div>
+      <span id="version" class="version"></span>
+    </header>
+
+    <div id="paired-banner" class="banner warn" hidden>
+      <span id="paired-banner-dot" class="dot" aria-hidden="true"></span>
+      <span id="paired-banner-text">Enter the pairing code from browse firefox --webext below to confirm pairing.</span>
+    </div>
+
+    <section class="card">
+      <div class="status-card">
+        <div>
+          <span id="dot" class="dot" aria-hidden="true"></span>
+          <h2 id="status-label" class="status-title">Checking relay…</h2>
+          <p id="status-sub" class="status-sub"></p>
+        </div>
+        <button id="reconnect-btn" data-component="button-v2" data-variant="neutral" data-size="normal" type="button">Reconnect</button>
+      </div>
+      <div id="status-error" class="banner error" style="margin-top: 12px;" hidden></div>
+    </section>
+
+    <section class="section-group">
+      <div class="section-heading">
+        <h2>Connection &amp; pairing</h2>
+      </div>
+      <div class="card">
+        <form id="pair-form" class="pair-form">
+          <div class="field">
+            <div class="field-head">
+              <label for="address">Relay address</label>
+              <span class="field-hint">loopback only</span>
+            </div>
+            <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+              <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="code">Pairing code</label>
+              <span class="field-hint">from <code>browse firefox --webext</code></span>
+            </div>
+            <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+              <input id="code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
+          <div class="actions">
+            <button id="connect-btn" data-component="button-v2" data-variant="contrast" data-size="normal" type="submit">Connect</button>
+            <button id="unpair-btn" data-component="button-v2" data-variant="ghost-danger" data-size="normal" type="button" hidden>Unpair</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="tabs-section" class="section-group">
+      <div class="section-heading">
+        <h2>Active agent tabs</h2>
+        <span id="tab-count" class="section-count">0</span>
+      </div>
+      <div class="card">
+        <ul id="tabs" class="tabs"></ul>
+        <div id="tabs-empty" class="tabs-empty">No active agent tabs</div>
+      </div>
+    </section>
+
+    <p class="foot-note">
+      Drives Firefox over the local relay without <code>--remote-debugging-port</code> (<code>navigator.webdriver === false</code>).
+      Pairing exchanges a one-time code over ephemeral ECDH for a per-profile token stored locally in Firefox.
+      To revoke access, click Unpair or run <code>browse pair --revoke &lt;browser&gt;</code>.
+    </p>
+  </main>
+
+  <script src="ui-bundle.js"></script>
+</body>
+</html>

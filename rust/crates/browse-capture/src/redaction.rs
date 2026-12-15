@@ -135,6 +135,18 @@ impl SecretRedactor {
             return Some(restore(&serde_json::to_string(&protected).ok()?));
         }
         if kind.contains("application/x-www-form-urlencoded") {
+            let trimmed = body.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                return None;
+            }
+            for raw_pair in body.strip_prefix('?').unwrap_or(body).split('&').filter(|p| !p.is_empty()) {
+                if !raw_pair.contains('=') {
+                    let decoded = percent_decode(raw_pair, true).unwrap_or_default();
+                    if is_secret_name(&decoded) {
+                        return None;
+                    }
+                }
+            }
             return Some(restore(&self.protect_pairs(body, false)));
         }
         if kind.contains("multipart/form-data") {
@@ -660,5 +672,22 @@ mod tests {
         assert_eq!(redactor.redact_text("longsecretvalue123"), "[redacted]");
         redactor.protect_headers(&[header("X-Token", "short")]);
         assert_eq!(redactor.redact_text("a short word"), "a short word");
+    }
+
+    #[test]
+    fn form_body_rejects_json_masquerading_as_urlencoded() {
+        let mut redactor = SecretRedactor::new();
+        assert!(
+            redactor
+                .protect_body(r#"{"username":["alice"],"password":["hunter2"]}"#, Some("application/x-www-form-urlencoded"))
+                .is_none(),
+            "JSON serialized under form MIME type must fail closed instead of leaking credentials"
+        );
+        assert_eq!(
+            redactor
+                .protect_body("username=alice&password=hunter2&note=hello+world", Some("application/x-www-form-urlencoded"))
+                .unwrap(),
+            "username=alice&password=[redacted]&note=hello+world"
+        );
     }
 }

@@ -309,7 +309,7 @@ async fn network(shared: Arc<Shared>, opts: NetworkOptions) -> DriverResult<Subs
         }
         subscriptions.captures += 1;
     }
-    let collector = if opts.bodies {
+    let collector = if opts.bodies.unwrap_or(true) {
         shared
             .transport
             .send(

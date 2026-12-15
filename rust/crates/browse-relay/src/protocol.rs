@@ -24,6 +24,10 @@ pub const CAPABILITY_KEEP_OPEN: &str = "keep-open";
 pub const CAPABILITY_TAB_PAGES: &str = "tab-pages";
 /// The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed.
 pub const CAPABILITY_NET_QUIET: &str = "net-quiet";
+/// The Firefox WebExtension packages browse's isolated-world helpers + InjectedScript locally at this version.
+pub const CAPABILITY_FFEXT_HELPERS: &str = "ffext-helpers-v1";
+/// Explicit user-initiated disconnect (`browse disconnect`), distinct from transient drops.
+pub const CLOSE_USER_DISCONNECT: u16 = 4007;
 pub const PAIRING_SCHEME: &str = "opencode-browser-pairing-v3";
 
 /// The extension version that started handling keep-open without announcing it: 0.1.2 through 0.1.5 handle
@@ -47,6 +51,9 @@ pub fn version_keeps_open(version: &str) -> bool {
 
 pub const UNPACKED_EXTENSION_ID: &str = "afeafocngkodbmaipcngoamamfmekgfo";
 pub const PUBLIC_STORE_ID: &str = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
+pub const EXTENSION_ROUTE: &str = "/extension";
+pub const FIREFOX_EXTENSION_ID: &str = "browse@opencode.ai";
+pub const FIREFOX_EXTENSION_ROUTE: &str = "/firefox-extension";
 pub const DEFAULT_PORT: u16 = 19988;
 /// After 19988; not 19989, which is Browser Control's. Must match the extension's relayFallbackPorts.
 pub const FALLBACK_PORTS: [u16; 8] = [19990, 19991, 19992, 19993, 19994, 19995, 19996, 19997];

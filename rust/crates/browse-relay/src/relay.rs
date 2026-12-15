@@ -121,8 +121,12 @@ pub struct DirectWindows {
     agent_window: Option<String>,
 }
 
+static NEXT_DRIVER_REG_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A browser the relay drives directly (`POST /drivers/connect`), next to the extension's links.
 pub struct DriverEntry {
+    /// Unique registration identity distinguishing replacement connections that share the same profile `key`.
+    pub(crate) reg_id: u64,
     /// Stable key (`driver:bidi:127.0.0.1:<port>`, or the caller's), which browsers.json and tabs' `link_key` use.
     pub key: String,
     /// The browser's id agents pass as `browser` (a slug of its base name, so an update doesn't rename it).
@@ -147,6 +151,7 @@ impl DriverEntry {
     pub fn new(key: String, id: String, name: String, version: Option<String>, endpoint: Option<String>, local: bool, driver: Arc<dyn browse_core::BrowserDriver>) -> Self {
         let info = driver.info();
         Self {
+            reg_id: NEXT_DRIVER_REG_ID.fetch_add(1, Ordering::Relaxed),
             key,
             id,
             name,
@@ -936,6 +941,10 @@ pub struct Relay {
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
     pub(crate) firefox_busy: Mutex<Vec<String>>,
+    /// Active Firefox WebExtension transports bound strictly to their `DriverEntry::reg_id`.
+    pub(crate) ffext_transports: Mutex<HashMap<u64, Weak<browse_ffext::FfExtTransport>>>,
+    /// Per-profile async lock serializing Firefox WebExtension replacement and revocation.
+    pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct RelayConfig {
@@ -1039,6 +1048,8 @@ impl Relay {
             profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
+            ffext_transports: Mutex::new(HashMap::new()),
+            ffext_profile_locks: Mutex::new(HashMap::new()),
         }))
     }
 

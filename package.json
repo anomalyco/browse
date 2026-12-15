@@ -9,9 +9,11 @@
   "scripts": {
     "setup": "bun install && cd cli && bun install && bun run build && node dist/cli.mjs install",
     "build": "vite build && vite build -c vite.content.config.ts",
+    "build:firefox": "bun scripts/package-firefox.ts",
     "dev": "vite build -c vite.content.config.ts --mode development && (vite build -c vite.content.config.ts --watch --mode development & vite build --watch --mode development)",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test ./test && cd cli && bun test",
+    "test:firefox-e2e": "bun stress/firefox-webext-e2e.ts",
     "package": "bun scripts/package.ts",
     "release": "bun scripts/release.ts",
     "release:check": "bun scripts/release-check.ts"

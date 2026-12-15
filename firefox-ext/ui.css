@@ -1,0 +1,626 @@
+/* OpenCode Browse (Firefox) — built directly on @opencode/ui v2 tokens, button-v2, and text-input-v2
+ * to match OpenCode Desktop / Rune and the Chrome extension's settings & onboarding pages. */
+@layer properties, theme, base, components, utilities;
+@import "@opencode/ui/styles/tokens";
+@import "@opencode/ui/button.css";
+@import "@opencode/ui/text-input.css";
+
+/* Match src/status/pages.css font stack & system-font weight calibration. */
+:root {
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-family-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-family-mono: "OpenMono", "Berkeley Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    border: 0 solid;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  html {
+    background: var(--v2-background-bg-base);
+    color: var(--v2-text-text-base);
+    font-family: var(--font-family-sans);
+    font-size: 13px;
+    line-height: 20px;
+    letter-spacing: -0.04px;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    background: var(--v2-background-bg-base);
+    color: var(--v2-text-text-base);
+  }
+
+  button {
+    font: inherit;
+  }
+}
+
+body.popup {
+  width: 328px;
+}
+
+body.options {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 32px 24px 64px;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+}
+
+body.options .stack {
+  gap: 28px;
+}
+
+/* Brand header — mirrors src/status/ui.tsx Brand verbatim */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 44px;
+  padding: 0 12px 0 16px;
+  border-bottom: 0.5px solid var(--v2-border-border-muted);
+}
+
+body.options .topbar {
+  height: auto;
+  padding: 0;
+  border-bottom: 0;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.brand-icon {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  flex: none;
+}
+
+body.options .brand-icon {
+  width: 24px;
+  height: 24px;
+}
+
+.brand-name {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+  line-height: 20px;
+  color: var(--v2-text-text-base);
+}
+
+body.options .brand-name {
+  font-size: 15px;
+}
+
+.brand-page {
+  color: var(--v2-text-text-muted);
+  font-size: 15px;
+  font-weight: var(--font-weight-regular);
+}
+
+.brand-page::before {
+  content: "/";
+  margin-right: 8px;
+  color: var(--v2-text-text-faint);
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.version {
+  font-size: 12px;
+  color: var(--v2-text-text-faint);
+}
+
+/* Status — quiet OpenCode typography, zero dots or chunky pill chrome */
+.dot {
+  display: none;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  color: var(--v2-text-text-muted);
+  white-space: nowrap;
+}
+
+.status-pill[data-status="connected"] {
+  color: var(--v2-state-fg-success);
+}
+
+.status-pill[data-status="unpaired"],
+.status-pill[data-status="connecting"] {
+  color: var(--v2-state-fg-warning);
+}
+
+.status-pill[data-status="refused"],
+.status-pill[data-status="offline"],
+.status-pill[data-status="incompatible"],
+.status-pill[data-status="replaced"],
+.status-pill[data-status="disconnected"] {
+  color: var(--v2-state-fg-danger);
+}
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--v2-icon-icon-muted);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.icon-btn:hover {
+  background: var(--v2-overlay-simple-overlay-hover);
+  color: var(--v2-icon-icon-base);
+}
+
+.icon-btn:active {
+  background: var(--v2-overlay-simple-overlay-pressed);
+}
+
+.icon-btn:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus);
+  outline-offset: 1px;
+}
+
+/* Flush popup zones & OpenCode Settings cards (src/status/settings.css) */
+.zone {
+  padding: 16px;
+}
+
+.zone + .zone {
+  border-top: 0.5px solid var(--v2-border-border-muted);
+}
+
+body.options .card {
+  padding: 20px;
+  border-radius: 8px;
+  background: var(--v2-background-bg-layer-01);
+  box-shadow: inset 0 0 0 0.5px var(--v2-border-border-muted);
+}
+
+.section-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+body.options .section-heading {
+  margin-bottom: 0;
+}
+
+.section-heading h2 {
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  line-height: 16px;
+  color: var(--v2-text-text-muted);
+}
+
+body.options .section-heading h2 {
+  font-size: 13px;
+  color: var(--v2-text-text-base);
+}
+
+.section-count {
+  font-size: 12px;
+  color: var(--v2-text-text-faint);
+}
+
+/* Notice & error banners — matches src/status/pages.css .note[data-tone] */
+.banner {
+  padding: 10px 16px;
+  font-size: 12.5px;
+  line-height: 18px;
+  border-bottom: 0.5px solid var(--v2-border-border-muted);
+}
+
+body.options .banner {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 0.5px solid var(--v2-border-border-muted);
+}
+
+.banner.error {
+  background: var(--v2-state-bg-danger);
+  color: var(--v2-state-fg-danger);
+}
+
+.banner.success {
+  background: var(--v2-state-bg-success);
+  color: var(--v2-state-fg-success);
+}
+
+.banner.warn {
+  background: var(--v2-state-bg-warning);
+  border-color: var(--v2-state-border-warning);
+  color: var(--v2-state-fg-warning);
+}
+
+/* Options status card */
+.status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.status-title {
+  font-size: 15px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+  color: var(--v2-text-text-base);
+}
+
+.status-sub {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--v2-text-text-muted);
+  word-break: break-word;
+}
+
+/* Popup current-tab hero */
+.hero-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hero-tab-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hero-tab-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.hero-tab-title {
+  font-size: 13.5px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+  color: var(--v2-text-text-base);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero-tab-host {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--v2-text-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero-state-tag {
+  font-size: 11.5px;
+  font-weight: var(--font-weight-medium);
+  color: var(--v2-state-fg-success);
+  flex: none;
+}
+
+.hero-hint {
+  margin-top: -4px;
+  font-size: 12px;
+  color: var(--v2-text-text-faint);
+}
+
+/* Forms using authentic @opencode/ui text-input-v2 & button-v2 */
+.pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pair-intro {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pair-intro-title {
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+  color: var(--v2-text-text-base);
+}
+
+.pair-intro-sub {
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--v2-text-text-muted);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.field-head label {
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  line-height: 16px;
+  color: var(--v2-text-text-base);
+  white-space: nowrap;
+  flex: none;
+}
+
+.field-hint {
+  font-size: 11.5px;
+  color: var(--v2-text-text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.input-shell[data-component="text-input-v2"] {
+  width: 100%;
+  padding-inline: 10px;
+}
+
+.input-shell[data-component="text-input-v2"] input {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--v2-text-text-base);
+  font-family: var(--font-family-sans);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.input-shell[data-component="text-input-v2"] input::placeholder {
+  color: var(--v2-text-text-faint);
+}
+
+.input-shell[data-component="text-input-v2"] input.code {
+  font-family: var(--font-family-mono);
+  font-size: 13px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn-full {
+  width: 100%;
+}
+
+/* Override button-v2 font weight to stay crisp on system fallback (same as pages.css) */
+[data-component="button-v2"] {
+  font-weight: var(--font-weight-medium);
+}
+
+[data-component="button-v2"].active-share {
+  background: var(--v2-state-bg-success);
+  color: var(--v2-state-fg-success);
+  box-shadow: inset 0 0 0 0.5px var(--v2-state-border-success);
+}
+
+[data-component="button-v2"].active-share:hover:not(:disabled) {
+  background: var(--v2-state-bg-danger);
+  color: var(--v2-state-fg-danger);
+  box-shadow: inset 0 0 0 0.5px var(--v2-state-border-danger);
+}
+
+/* Flush Agent tabs list */
+.tabs {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tabs li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-inline: -8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.tabs li:hover {
+  background: var(--v2-overlay-simple-overlay-hover);
+}
+
+.tabs .tab-info {
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.tabs .title {
+  display: block;
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  line-height: 18px;
+  color: var(--v2-text-text-base);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tabs .host {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--v2-text-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tabs .host .role-shared {
+  color: var(--v2-state-fg-success);
+}
+
+.tabs-empty {
+  font-size: 12.5px;
+  color: var(--v2-text-text-faint);
+}
+
+/* Flush Connection footer disclosure (matches settings.css .advanced-toggle) */
+.disclosure {
+  background: var(--v2-background-bg-layer-01);
+  border-top: 0.5px solid var(--v2-border-border-muted);
+}
+
+.disclosure summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  font-size: 12px;
+  color: var(--v2-text-text-muted);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure summary:hover {
+  background: var(--v2-overlay-simple-overlay-hover);
+  color: var(--v2-text-text-base);
+}
+
+.disclosure-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.disclosure-addr {
+  font-family: var(--font-family-mono);
+  font-size: 11.5px;
+  color: var(--v2-text-text-faint);
+}
+
+.disclosure-chevron {
+  flex: none;
+  color: var(--v2-icon-icon-faint);
+  transition: transform 160ms var(--ease-out);
+}
+
+.disclosure[open] .disclosure-chevron {
+  transform: rotate(90deg);
+}
+
+.disclosure-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 16px;
+  border-top: 0.5px solid var(--v2-border-border-muted);
+  background: var(--v2-background-bg-base);
+}
+
+.disclosure-meta {
+  font-size: 12px;
+  color: var(--v2-text-text-muted);
+  word-break: break-word;
+}
+
+/* Softening hairline matching src/status/pages.css .hr */
+.divider {
+  height: 1px;
+  background: linear-gradient(
+    transparent 0.25px,
+    var(--v2-border-border-strong) 0.25px,
+    var(--v2-border-border-strong) 0.75px,
+    transparent 0.75px
+  );
+}
+
+.foot-note {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--v2-text-text-faint);
+}
+
+code {
+  font-family: var(--font-family-mono);
+  font-size: 12px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--v2-background-bg-layer-01);
+  color: var(--v2-text-text-base);
+}

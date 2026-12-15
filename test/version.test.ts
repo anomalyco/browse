@@ -45,6 +45,7 @@ function checkout(eol: "\n" | "\r\n") {
     "cli/package.json": `{\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
     "package.json": `{\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
     "public/manifest.json": `{\n  "manifest_version": 3,\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
+    "firefox-ext/manifest.json": `{\n  "manifest_version": 2,\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
     "rust/Cargo.toml": CARGO_TOML,
     "rust/Cargo.lock": CARGO_LOCK,
   }
@@ -56,7 +57,7 @@ function checkout(eol: "\n" | "\r\n") {
 }
 
 const read = (dir: string, file: string) => fs.readFileSync(path.join(dir, file), "utf8")
-const stamped = ["cli/package.json", "package.json", "public/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"]
+const stamped = ["cli/package.json", "package.json", "public/manifest.json", "firefox-ext/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"]
 
 describe("version stamping", () => {
   test("reads and stamps a CRLF checkout without changing its line endings", async () => {
@@ -72,6 +73,7 @@ describe("version stamping", () => {
     expect(JSON.parse(read(dir, "cli/package.json")).version).toBe("0.0.18-dev.197")
     expect(JSON.parse(read(dir, "package.json")).version).toBe("0.0.18-dev.197")
     expect(JSON.parse(read(dir, "public/manifest.json"))).toMatchObject({ version: "0.0.18.197", version_name: "0.0.18-dev.197" })
+    expect(JSON.parse(read(dir, "firefox-ext/manifest.json"))).toMatchObject({ version: "0.0.18.197", version_name: "0.0.18-dev.197" })
     expect(cargoWorkspaceVersion(read(dir, "rust/Cargo.toml"))).toBe("0.0.18-dev.197")
     expect(cargoLockMemberVersions(read(dir, "rust/Cargo.lock"))).toEqual([
       { name: "browse-core", version: "0.0.18-dev.197" },

@@ -35,6 +35,16 @@ pub fn install_injected(frame_seq: u32) -> String {
     )
 }
 
+/// Recognizes a declaration produced by `install_injected(frame_seq)` and extracts its `frame_seq`, so drivers
+/// that package `injected-script.js` locally can invoke it as a named operation without transmitting source.
+pub fn parse_install_injected_frame_seq(declaration: &str) -> Option<u32> {
+    const MARKER: &str = "\"frameSeq\":";
+    let start = declaration.find(MARKER)? + MARKER.len();
+    let digits: String = declaration[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let seq: u32 = digits.parse().ok()?;
+    (declaration == install_injected(seq)).then_some(seq)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

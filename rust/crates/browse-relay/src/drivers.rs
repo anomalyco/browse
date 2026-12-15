@@ -429,14 +429,30 @@ impl Relay {
         }
     }
 
-    /// Registers an attached direct tab and starts following its page events (subscribed before anything else, so no
-    /// commit is missed).
+    /// Registers an attached direct tab owned by the relay.
     #[allow(clippy::too_many_arguments)]
     async fn insert_direct_tab(
         self: &Arc<Self>,
         entry: &Arc<DriverEntry>,
         target: &TargetId,
         raw: Arc<dyn TabDriver>,
+        options: TabOptions,
+        opener: Option<i64>,
+        chosen: Option<String>,
+        fresh_popup: bool,
+    ) -> i64 {
+        self.insert_direct_tab_with_owner(entry, target, raw, Owner::Relay, options, opener, chosen, fresh_popup).await
+    }
+
+    /// Registers an attached direct tab with explicit `owner` (`Relay` or user-lent `User`) and starts
+    /// following its page events (subscribed before anything else, so no commit is missed).
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_direct_tab_with_owner(
+        self: &Arc<Self>,
+        entry: &Arc<DriverEntry>,
+        target: &TargetId,
+        raw: Arc<dyn TabDriver>,
+        owner: Owner,
         options: TabOptions,
         opener: Option<i64>,
         chosen: Option<String>,
@@ -459,7 +475,7 @@ impl Relay {
                     target_id: target.to_string(),
                     url,
                     title: String::new(),
-                    owner: Owner::Relay,
+                    owner,
                     chosen,
                     options,
                     opener,
@@ -484,7 +500,7 @@ impl Relay {
             Some(direct) => direct.observer = Some(observer.abort_handle()),
             None => observer.abort(),
         }
-        rlog!("target.attached", tabId = tab, owner = "relay", browser = entry.id.clone());
+        rlog!("target.attached", tabId = tab, owner = owner.name(), browser = entry.id.clone());
         tab
     }
 
@@ -511,13 +527,55 @@ impl Relay {
 
     /// A popup an agent tab's page opened in a direct browser is an agent tab too, with the opener's options. Its
     /// current URL is checked at once: a commit before it was registered never reached its observer.
+    /// Adopts a tab the user explicitly lent from a direct browser (e.g. Firefox WebExtension popup):
+    /// owned by `Owner::User`, so `tabs.close` / idle cleanup releases it without closing the user's tab.
+    fn adopt_direct_lent(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId) {
+        {
+            let st = self.st();
+            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
+                return;
+            }
+        }
+        let relay = self.clone();
+        let entry = entry.clone();
+        tokio::spawn(async move {
+            let raw = match entry.driver.attach(&target).await {
+                Ok(raw) => raw,
+                Err(error) => {
+                    rlog!("tab.lent.error", browser = entry.id.clone(), error = error.to_string());
+                    return;
+                }
+            };
+            let tab = relay
+                .insert_direct_tab_with_owner(&entry, &target, raw, Owner::User, TabOptions::default(), None, None, false)
+                .await;
+            rlog!("tab.lent", tabId = tab, browser = entry.id.clone());
+        });
+    }
+
     fn adopt_direct_popup(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId, opener: TargetId) {
         let (opener_tab, options) = {
             let st = self.st();
             if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
                 return;
             }
-            let Some(opener) = st.tabs.values().find(|t| is_entry(t, entry) && t.target_id == opener.as_str() && !t.closing) else { return };
+            let Some(opener) = st.tabs.values().find(|t| is_entry(t, entry) && t.target_id == opener.as_str() && !t.closing) else {
+                drop(st);
+                let entry = entry.clone();
+                tokio::spawn(async move {
+                    let _ = entry.driver.release(&target).await;
+                });
+                return;
+            };
+            // Match Chrome extension rule: a lent tab's popups are only adopted while an agent is actively working in it.
+            if opener.owner == Owner::User && !st.tab_busy(opener.id) {
+                drop(st);
+                let entry = entry.clone();
+                tokio::spawn(async move {
+                    let _ = entry.driver.release(&target).await;
+                });
+                return;
+            }
             (opener.id, opener.options.clone())
         };
         let relay = self.clone();
@@ -527,6 +585,7 @@ impl Relay {
                 Ok(raw) => raw,
                 Err(error) => {
                     rlog!("tab.opened.error", openerTabId = opener_tab, error = error.to_string());
+                    let _ = entry.driver.release(&target).await;
                     return;
                 }
             };
@@ -591,9 +650,19 @@ impl Relay {
         }
     }
 
-    /// Lets a direct browser go (`POST /drivers/disconnect`): calls in its tabs stop, its agent tabs close, its session
-    /// ends (or, with `quit`, the browser quits, tabs and all).
+    /// Lets a direct browser go (`POST /drivers/disconnect`): calls in its tabs stop, its agent tabs close
+    /// (lent tabs release without closing), its session ends (or, with `quit`, the browser quits, tabs and all).
     pub async fn disconnect_driver(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool) {
+        self.disconnect_driver_inner(entry, quit, true).await;
+    }
+
+    /// Variant called from `ffext::*` while the per-profile lock is already held and the entry's bound
+    /// WebSocket has already been closed with its specific close code (4001/4006).
+    pub(crate) async fn disconnect_driver_after_ffext_close(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool) {
+        self.disconnect_driver_inner(entry, quit, false).await;
+    }
+
+    async fn disconnect_driver_inner(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool, close_ffext_user: bool) {
         entry.disconnect();
         let tabs: HashSet<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
         self.stop_calls_where(&format!("{} was disconnected from browse while this ran, so it was stopped.", entry.name), |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
@@ -605,6 +674,9 @@ impl Relay {
         } else {
             let closes = tabs.iter().map(|tab| self.close_or_release_why(*tab, "driver-disconnected"));
             let _ = tokio::time::timeout(Duration::from_secs(5), futures_util::future::join_all(closes)).await;
+            if close_ffext_user && entry.protocol == "firefox-webext" {
+                crate::ffext::close_for_user_disconnect(self, entry).await;
+            }
             let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
         }
         self.driver_gone(entry, "driver-disconnected");
@@ -751,6 +823,7 @@ async fn pump(relay: Arc<Relay>, entry: Arc<DriverEntry>, mut events: broadcast:
     loop {
         match events.recv().await {
             Ok(BrowserEvent::TabOpened { target, opener: Some(opener), .. }) => relay.adopt_direct_popup(&entry, target, opener),
+            Ok(BrowserEvent::TabOpened { target, opener: None, lent: true, .. }) => relay.adopt_direct_lent(&entry, target),
             Ok(BrowserEvent::TabOpened { .. }) => {}
             Ok(BrowserEvent::TabClosed { target }) => {
                 let tab = relay.st().tabs.values().find(|t| is_entry(t, &entry) && t.target_id == target.as_str()).map(|t| t.id);

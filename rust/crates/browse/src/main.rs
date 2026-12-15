@@ -37,6 +37,7 @@ mod session;
 mod setup;
 mod show;
 mod update;
+mod webext;
 
 pub const VERSION: &str = match option_env!("BROWSE_VERSION") {
     Some(version) => version,
@@ -94,6 +95,9 @@ SETUP
     --dedicated               Use a separate browse profile instead of yours
     --headless                A dedicated profile with no window (browse disconnect quits it)
     --url <ws://...>          Connect a WebDriver BiDi endpoint that's already listening
+    --webext                  Pair Firefox via the WebExtension add-on (no --remote-debugging-port)
+    --ext-dir <dir>           Write relay-pairing.json into an unpacked Firefox WebExtension directory (with --webext)
+    --no-open                 Print the pairing code and URL without opening Firefox automatically (with --webext)
   disconnect [browser]        Let a directly connected browser go; browse stops reconnecting it
   pair [--wait-seconds <s>]   Print a one-time pairing code and wait for the browser that redeems it
     --list                    Show paired browsers

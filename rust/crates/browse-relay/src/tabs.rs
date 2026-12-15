@@ -672,6 +672,17 @@ impl Relay {
         let mut closing = Closing { relay: self, tab, done: false };
         if let Some(entry) = direct_entry {
             let target = browse_core::TargetId::from(target_id);
+            if owner == Owner::User {
+                let released = tokio::time::timeout(Duration::from_secs(10), entry.driver.release(&target)).await;
+                match released {
+                    Ok(Ok(())) | Ok(Err(browse_core::DriverError::Closed(_) | browse_core::DriverError::Stale)) => {}
+                    Ok(Err(error)) => bail!("Couldn't release tab {tab}: {error}"),
+                    Err(_) => bail!("The browser didn't release tab {tab} within 10 s"),
+                }
+                closing.done = true;
+                self.remove_tab(tab, Release { gone: true, ..Release::default() }, "released");
+                return Ok("released");
+            }
             let closed = tokio::time::timeout(Duration::from_secs(10), entry.driver.close(&target)).await;
             match closed {
                 Ok(Ok(())) | Ok(Err(browse_core::DriverError::Closed(_) | browse_core::DriverError::Stale)) => {}

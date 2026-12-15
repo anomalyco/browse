@@ -185,6 +185,7 @@ fn browser_event(event: &BiDiEvent) -> Option<BrowserEvent> {
             target: TargetId::from(context),
             opener: params.get("originalOpener").and_then(Value::as_str).map(TargetId::from),
             url: params.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+            lent: false,
         }),
         "browsingContext.contextDestroyed" => Some(BrowserEvent::TabClosed { target: TargetId::from(context) }),
         _ => None,

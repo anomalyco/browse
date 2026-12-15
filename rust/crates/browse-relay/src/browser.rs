@@ -190,16 +190,25 @@ impl Relay {
         changed
     }
 
+    /// Whether a `browser-tokens.json` entry belongs to a Firefox WebExtension pairing rather than a Chromium Link.
+    fn is_ffext_pairing(st: &State, profile_key: &str, pairing: &crate::pairing::BrowserPairing) -> bool {
+        pairing.driver.as_deref() == Some("firefox-webext")
+            || st.drivers.iter().any(|d| d.protocol == "firefox-webext" && crate::ffext::profile_key(&d.key) == Some(profile_key))
+            || st.known.contains_key(&crate::ffext::driver_key(profile_key))
+    }
+
     /// The browser to open a tab in, extension or direct. A named one: a connected extension link, else a connected
-    /// direct driver, else the extension wait. Unnamed: the extension when it's connected or expected back (paired in
-    /// the cold-start window, a link not ready yet, connected in the last two minutes), else the first direct driver.
+    /// direct driver, else wait if it's a paired extension (Chrome or Firefox WebExtension). Unnamed: the Chrome
+    /// extension when connected or expected back (a paired Chromium link in the cold-start window, a link not ready
+    /// yet, or recently connected), else the first connected direct driver (waiting for any paired browser if none is
+    /// connected yet).
     pub async fn target_for(self: &Arc<Self>, browser: Option<&str>) -> anyhow::Result<BrowserRef> {
         let nothing = !self.st().any_connected();
         if nothing {
             self.auto_attach_firefox().await;
         }
         if let Some(name) = browser.map(str::trim).filter(|n| !n.is_empty()) {
-            {
+            let ffext_wait = {
                 let st = self.st();
                 if let Some(link) = st.link_by_name(name).filter(|l| l.connected()) {
                     return Ok(BrowserRef::Extension(link));
@@ -207,16 +216,45 @@ impl Relay {
                 if let Some(entry) = st.driver_by_name(name).filter(|d| d.connected()) {
                     return Ok(BrowserRef::Direct(entry));
                 }
-                // A browser browse drove directly doesn't reconnect by itself: no point waiting for it.
                 let wanted = name.to_lowercase();
-                let direct = st.known.iter().any(|(key, k)| key.starts_with("driver:") && (k.id == wanted || k.name.to_lowercase() == wanted));
-                if direct && st.link_by_name(name).is_none() {
-                    bail!("Browser '{name}' isn't connected to browse right now. Ask the user to run `browse firefox` to connect it again, then retry.");
+                let pairings = crate::pairing::read_browser_pairings(&self.paths);
+                let known_ffext_profile = st.known.iter().find_map(|(key, k)| {
+                    crate::ffext::profile_key(key)
+                        .filter(|_| k.id == wanted || k.name.to_lowercase() == wanted)
+                        .map(str::to_string)
+                });
+                let paired_ffext = known_ffext_profile.as_deref().is_some_and(|p| pairings.contains_key(p))
+                    || pairings.iter().any(|(k, p)| {
+                        Self::is_ffext_pairing(&st, k, p)
+                            && (p.id.as_deref().is_some_and(|id| id.to_lowercase() == wanted)
+                                || p.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
+                    });
+                if paired_ffext && st.link_by_name(name).is_none() {
+                    Some(if self.age() < COLD_START_WAIT { self.cold_start_wait() } else { RECONNECT_WAIT })
+                } else {
+                    // A BiDi browser browse drove directly doesn't reconnect by itself: no point waiting for it.
+                    let direct_bidi = st.known.iter().any(|(key, k)| {
+                        key.starts_with("driver:")
+                            && crate::ffext::profile_key(key).is_none()
+                            && (k.id == wanted || k.name.to_lowercase() == wanted)
+                    });
+                    if direct_bidi && st.link_by_name(name).is_none() {
+                        bail!("Browser '{name}' isn't connected to browse right now. Ask the user to run `browse firefox` to connect it again, then retry.");
+                    }
+                    None
                 }
+            };
+            if let Some(wait) = ffext_wait {
+                self.wait_until(wait, |st| st.driver_by_name(name).is_some_and(|d| d.connected())).await;
+                if let Some(entry) = self.st().driver_by_name(name).filter(|d| d.connected()) {
+                    return Ok(BrowserRef::Direct(entry));
+                }
+                bail!("Browser '{name}' isn't connected to browse right now. Open Firefox with the browse extension enabled, then retry.");
             }
             return self.link_for(Some(name)).await.map(BrowserRef::Extension);
         }
-        let wait = {
+        let pairings = crate::pairing::read_browser_pairings(&self.paths);
+        let (has_direct, wait) = {
             let st = self.st();
             match st.default_browser() {
                 Some(BrowserRef::Extension(link)) => return Ok(BrowserRef::Extension(link)),
@@ -224,18 +262,28 @@ impl Relay {
                     return Ok(BrowserRef::Direct(entry));
                 }
                 Some(BrowserRef::Direct(_)) => {
-                    let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
-                    Some(self.extension_wait_window(&st, paired, Duration::ZERO))
+                    let chrome_paired = pairings.iter().any(|(k, p)| !Self::is_ffext_pairing(&st, k, p));
+                    (true, self.extension_wait_window(&st, chrome_paired, Duration::ZERO))
                 }
-                None => None,
+                None => {
+                    let any_paired = !pairings.is_empty();
+                    (false, self.extension_wait_window(&st, any_paired, FIRST_CONNECTION_WAIT))
+                }
             }
         };
-        let Some(wait) = wait else { return self.link_for(None).await.map(BrowserRef::Extension) };
-        if !wait.is_zero() {
-            self.wait_until(wait, State::connected).await;
+        if has_direct {
+            if !wait.is_zero() {
+                self.wait_until(wait, State::connected).await;
+            }
+        } else if !wait.is_zero() {
+            self.wait_until(wait, State::any_connected).await;
         }
         let st = self.st();
-        st.default_browser().ok_or_else(|| anyhow!("No browser is connected. Open the browser with the browse extension."))
+        if let Some(browser) = st.default_browser() {
+            return Ok(browser);
+        }
+        drop(st);
+        Err(anyhow!("{}", self.not_connected_advice()))
     }
 
     /// Says a keepOpen tab still closes when idle: the connected extension runs its own idle cleanup and can't hold
@@ -389,7 +437,8 @@ impl Relay {
         let mismatch = if default.is_none() { st.handshake.mismatch.clone() } else { None };
         let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
         let any = st.any_connected();
-        let state = if st.connected() {
+        let ffext_connected = st.drivers.iter().any(|d| d.protocol == "firefox-webext" && d.connected());
+        let state = if st.connected() || ffext_connected {
             "connected"
         } else if mismatch.is_some() {
             "incompatible"

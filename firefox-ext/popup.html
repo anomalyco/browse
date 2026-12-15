@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>browse</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="popup">
+  <div class="stack">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-icon" src="icons/icon-48.png" width="20" height="20" alt="">
+        <h1 class="brand-name">browse</h1>
+      </div>
+      <div class="topbar-right">
+        <span id="status-pill" class="status-pill" data-status="offline">
+          <span id="dot" class="dot" aria-hidden="true"></span>
+          <span id="status-label">Checking…</span>
+        </span>
+        <button id="settings-btn" class="icon-btn" type="button" title="Settings" aria-label="Open Settings">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="2.1"/>
+            <path d="M13.2 8a5.2 5.2 0 0 0-.08-.9l1.36-1.06-1.3-2.25-1.64.55a5.3 5.3 0 0 0-1.56-.9L9.68 1.8h-2.6l-.3 1.64a5.3 5.3 0 0 0-1.56.9l-1.64-.55-1.3 2.25L3.64 7.1a5.4 5.4 0 0 0 0 1.8L2.28 9.96l1.3 2.25 1.64-.55a5.3 5.3 0 0 0 1.56.9l.3 1.64h2.6l.3-1.64a5.3 5.3 0 0 0 1.56-.9l1.64.55 1.3-2.25-1.36-1.06c.05-.3.08-.6.08-.9Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="status-error" class="banner error" hidden></div>
+
+    <section id="pair-card" class="zone" hidden>
+      <form id="pair-form" class="pair-form">
+        <div class="pair-intro">
+          <div id="pair-title" class="pair-intro-title">Pair with local relay</div>
+          <div class="pair-intro-sub">Run <code>browse firefox --webext</code> and paste the code below.</div>
+        </div>
+        <div class="field">
+          <div class="field-head">
+            <label for="code">Pairing code</label>
+          </div>
+          <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+            <input id="code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-head">
+            <label for="address">Relay address</label>
+            <span class="field-hint">loopback</span>
+          </div>
+          <div class="input-shell" data-component="text-input-v2" data-appearance="large">
+            <input id="address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <div class="actions">
+          <button id="connect-btn" class="btn-full" data-component="button-v2" data-variant="contrast" data-size="large" type="submit">Connect</button>
+          <button id="pair-reconnect-btn" class="btn-full" data-component="button-v2" data-variant="neutral" data-size="large" type="button" hidden>Reconnect</button>
+          <button id="pair-unpair-btn" class="btn-full" data-component="button-v2" data-variant="danger" data-size="normal" type="button" hidden>Unpair</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="connected-view" class="stack" hidden>
+      <section id="current-tab-card" class="zone hero-tab">
+        <div class="hero-tab-head">
+          <div class="hero-tab-meta">
+            <div id="current-tab-title" class="hero-tab-title">Current tab</div>
+            <div id="current-tab-host" class="hero-tab-host"></div>
+          </div>
+          <span id="current-tab-pill" class="hero-state-tag" hidden>Shared</span>
+        </div>
+        <button id="lend-btn" class="btn-full" data-component="button-v2" data-variant="contrast" data-size="large" type="button">Share this tab</button>
+        <p id="current-tab-hint" class="hero-hint" hidden>Internal browser pages cannot be shared.</p>
+      </section>
+
+      <section id="tabs-section" class="zone">
+        <div id="tabs-heading" class="section-heading" hidden>
+          <h2>Agent tabs</h2>
+          <span id="tab-count" class="section-count">0</span>
+        </div>
+        <ul id="tabs" class="tabs"></ul>
+        <div id="tabs-empty" class="tabs-empty">No active agent tabs</div>
+      </section>
+
+      <details id="connection-disclosure" class="disclosure">
+        <summary>
+          <span class="disclosure-label">
+            <span>Connection</span>
+            <span id="conn-summary" class="disclosure-addr">127.0.0.1:19988</span>
+          </span>
+          <svg class="disclosure-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 2.5 8 6 4.5 9.5"/>
+          </svg>
+        </summary>
+        <div class="disclosure-body">
+          <div id="conn-meta" class="disclosure-meta"></div>
+          <div class="actions">
+            <button id="reconnect-btn" data-component="button-v2" data-variant="neutral" data-size="small" type="button">Reconnect</button>
+            <button id="unpair-btn" data-component="button-v2" data-variant="ghost-danger" data-size="small" type="button">Unpair</button>
+          </div>
+          <div class="divider"></div>
+          <form id="repair-form" class="pair-form">
+            <div class="field">
+              <div class="field-head">
+                <label for="repair-address">Relay address</label>
+                <span class="field-hint">re-pair</span>
+              </div>
+              <div class="input-shell" data-component="text-input-v2" data-appearance="normal">
+                <input id="repair-address" type="text" placeholder="127.0.0.1:19988" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <label for="repair-code">New pairing code</label>
+              </div>
+              <div class="input-shell" data-component="text-input-v2" data-appearance="normal">
+                <input id="repair-code" class="code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <div class="actions">
+              <button id="repair-btn" data-component="button-v2" data-variant="contrast" data-size="small" type="submit">Update connection</button>
+            </div>
+          </form>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <script src="ui-bundle.js"></script>
+</body>
+</html>

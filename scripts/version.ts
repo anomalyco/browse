@@ -53,7 +53,7 @@ export function applyManifestVersion(manifest: Record<string, unknown>, version:
 }
 
 const root = path.resolve(import.meta.dir, "..")
-export const VERSION_FILES = ["cli/package.json", "package.json", "public/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"] as const
+export const VERSION_FILES = ["cli/package.json", "package.json", "public/manifest.json", "firefox-ext/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"] as const
 
 /** The line endings a checkout gave a file: CRLF on Windows (core.autocrlf), LF everywhere else. */
 function lineEnding(text: string) {
@@ -126,6 +126,7 @@ export async function setVersion(version: string, at = root) {
   await updateJson(at, "cli/package.json", (data) => void (data.version = version))
   await updateJson(at, "package.json", (data) => void (data.version = version))
   await updateJson(at, "public/manifest.json", (data) => void applyManifestVersion(data, version))
+  await updateJson(at, "firefox-ext/manifest.json", (data) => void applyManifestVersion(data, version))
   await setCargoVersion(at, version)
 }
 

@@ -264,7 +264,7 @@ impl FakeBrowser {
     fn popup(&self, opener: &str) -> String {
         let window = self.window_of(opener);
         let target = self.add_in(Some(&window));
-        let _ = self.events.send(BrowserEvent::TabOpened { target: TargetId::from(target.as_str()), opener: Some(TargetId::from(opener)), url: String::new() });
+        let _ = self.events.send(BrowserEvent::TabOpened { target: TargetId::from(target.as_str()), opener: Some(TargetId::from(opener)), url: String::new(), lent: false });
         target
     }
 }
