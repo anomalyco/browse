@@ -237,7 +237,9 @@ mod tests {
 
     #[test]
     fn ffprobe_reads_the_file() {
-        let Ok(version) = std::process::Command::new("ffprobe").arg("-version").output() else {
+        let mut version_cmd = std::process::Command::new("ffprobe");
+        version_cmd.arg("-version");
+        let Ok(version) = browse_core::sys::no_window(&mut version_cmd).output() else {
             eprintln!("skipping: no ffprobe");
             return;
         };
@@ -258,11 +260,11 @@ mod tests {
             writer.write_frame(frame, index as u64 * 500, 500).unwrap();
         }
         writer.finish().unwrap();
-        let output = std::process::Command::new("ffprobe")
+        let mut probe_cmd = std::process::Command::new("ffprobe");
+        probe_cmd
             .args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames:format=duration", "-of", "compact"])
-            .arg(&path)
-            .output()
-            .unwrap();
+            .arg(&path);
+        let output = browse_core::sys::no_window(&mut probe_cmd).output().unwrap();
         std::fs::remove_file(&path).unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));

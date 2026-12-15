@@ -313,18 +313,20 @@ pub async fn evaluate(cdp: &WsCdp, expression: &str) -> Value {
 }
 
 pub fn ffprobe(path: &std::path::Path) -> Option<String> {
-    let output = std::process::Command::new("ffprobe")
+    let mut command = std::process::Command::new("ffprobe");
+    command
         .args(["-v", "error", "-show_entries", "stream=codec_name,width,height,pix_fmt:format=duration", "-of", "compact"])
-        .arg(path)
-        .output()
-        .ok()?;
+        .arg(path);
+    let output = browse_core::sys::no_window(&mut command).output().ok()?;
     assert!(output.status.success(), "ffprobe rejected {}: {}", path.display(), String::from_utf8_lossy(&output.stderr));
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 
 pub fn which(binary: &str) -> bool {
-    std::process::Command::new(binary).arg("-version").output().is_ok_and(|output| output.status.success())
+    let mut command = std::process::Command::new(binary);
+    command.arg("-version");
+    browse_core::sys::no_window(&mut command).output().is_ok_and(|output| output.status.success())
 }
 
 /// A tool context over the live tab, writing files into a fresh private root.

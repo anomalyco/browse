@@ -82,7 +82,9 @@ fn interfaces() -> Vec<Ipv4Addr> {
 fn magic_dns() -> Option<String> {
     let mac = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
     let cli = browsers::on_path("tailscale").or_else(|| (cfg!(target_os = "macos") && mac.is_file()).then_some(mac))?;
-    let output = Command::new(cli).args(["status", "--json"]).output().ok()?;
+    let mut command = Command::new(cli);
+    command.args(["status", "--json"]);
+    let output = browse_core::sys::no_window(&mut command).output().ok()?;
     let status: Value = serde_json::from_slice(&output.stdout).ok()?;
     status.pointer("/Self/DNSName").and_then(Value::as_str).map(|n| n.trim_end_matches('.').to_owned()).filter(|n| !n.is_empty())
 }

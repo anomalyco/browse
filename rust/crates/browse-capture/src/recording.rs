@@ -486,12 +486,12 @@ mod tests {
 
     /// ffprobe's (width, height, frames, duration in ms) of a video file.
     fn probe(path: &std::path::Path) -> (u32, u32, u64, u64) {
-        let output = std::process::Command::new("ffprobe")
+        let mut command = std::process::Command::new("ffprobe");
+        command
             .args(["-v", "error", "-select_streams", "v:0", "-count_frames"])
             .args(["-show_entries", "stream=width,height,nb_read_frames:format=duration", "-of", "default=noprint_wrappers=1"])
-            .arg(path)
-            .output()
-            .unwrap();
+            .arg(path);
+        let output = browse_core::sys::no_window(&mut command).output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(&format!("{name}="))).unwrap_or_else(|| panic!("{text}")).to_string();
         let duration = (field("duration").parse::<f64>().unwrap() * 1_000.0).round() as u64;
@@ -500,7 +500,11 @@ mod tests {
 
     #[tokio::test]
     async fn stop_reports_what_the_file_holds() {
-        let has = |tool: &str| std::process::Command::new(tool).arg("-version").output().is_ok_and(|out| out.status.success());
+        let has = |tool: &str| {
+            let mut command = std::process::Command::new(tool);
+            command.arg("-version");
+            browse_core::sys::no_window(&mut command).output().is_ok_and(|out| out.status.success())
+        };
         if !has("ffmpeg") || !has("ffprobe") {
             eprintln!("skipping: no ffmpeg/ffprobe");
             return;

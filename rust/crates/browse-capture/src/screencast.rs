@@ -161,13 +161,9 @@ pub(crate) async fn check_encoder(container: Container) -> anyhow::Result<()> {
     if container == Container::Mkv {
         return Ok(());
     }
-    let found = tokio::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|status| status.success());
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command.arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let found = browse_core::sys::no_window_tokio(&mut command).status().await.is_ok_and(|status| status.success());
     if !found {
         bail_user!("ffmpeg is needed for .{} output and wasn't found; record to .mkv instead", container.name());
     }
@@ -244,7 +240,8 @@ pub(crate) async fn finalize_output(
     };
     let partial = crate::files::partial_path(output, container.name());
     let _permit = FFMPEG.acquire().await?;
-    let result = tokio::process::Command::new("ffmpeg")
+    let mut command = tokio::process::Command::new("ffmpeg");
+    command
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(mkv)
         .args(["-an", "-r", &frame_rate.to_string(), "-fps_mode", "cfr", "-vf", &filter])
@@ -253,9 +250,8 @@ pub(crate) async fn finalize_output(
         .args(["-f", container.name()])
         .arg(&partial)
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await;
+        .kill_on_drop(true);
+    let result = browse_core::sys::no_window_tokio(&mut command).output().await;
     let _ = std::fs::remove_file(mkv);
     match result {
         Ok(out) if out.status.success() => {
