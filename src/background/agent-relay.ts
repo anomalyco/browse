@@ -367,6 +367,10 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   // Listeners live as long as the worker, not a connection, so reconnects never add more.
   chrome.debugger.onEvent.addListener((source, method, params) => {
     if (source.tabId === undefined || !ctx.relayTabs.has(source.tabId)) return
+    // Chromium's chrome.debugger.onDetach never fires for flattened child OOPIF sessions; reject their in-flight
+    // commands on Target.detachedFromTarget so they fail immediately instead of hanging until timeout.
+    if (method === "Target.detachedFromTarget" && isJsonObject(params) && typeof params.sessionId === "string")
+      debuggerOps.onDetached(source.tabId, params.sessionId)
     ctx.send({
       method: "debugger.event",
       params: {

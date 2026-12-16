@@ -2,12 +2,21 @@
 
 use std::time::Duration;
 
-use browse_core::{Arg, CallOptions, DocumentId, DriverError, DriverResult, Eval, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
+use browse_core::{Arg, CallOptions, CloseReason, DocumentId, DriverError, DriverResult, Eval, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
 use serde_json::{Value, json};
 
 use crate::CdpError;
 use crate::wire::map_cdp_error;
 use crate::{CdpTabDriver, Shared, str_of};
+
+/// Translates a CDP error for an eval/call command. When `session` is a child OOPIF session (not the root tab),
+/// a target detach means the iframe swapped processes or was removed — stale context, not a closed tab.
+fn map_eval_error(error: CdpError, session: Option<&str>) -> DriverError {
+    match map_cdp_error(error) {
+        DriverError::Closed(CloseReason::Detached(_)) if session.is_some() => DriverError::Stale,
+        other => other,
+    }
+}
 
 pub(crate) fn world_name() -> String {
     let nanos = std::time::SystemTime::now()
@@ -56,7 +65,7 @@ impl Shared {
                 let _ = self.reconcile_frame_tree().await;
                 return Err(DriverError::Stale);
             }
-            Err(error) => return Err(map_cdp_error(error)),
+            Err(error) => return Err(map_eval_error(error, session.as_deref())),
         };
         let context_id = created["executionContextId"]
             .as_i64()
@@ -78,6 +87,17 @@ impl Shared {
             .retain(|(f, _), _| f != frame);
     }
 
+    fn release_object_in_background(&self, object_id: String, session: Option<String>) {
+        let cdp = self.cdp.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(400),
+                cdp.send("Runtime.releaseObject", json!({ "objectId": object_id }), session.as_deref()),
+            )
+            .await;
+        });
+    }
+
     pub(crate) async fn main_world_document_object(&self, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {
         let (ctx, doc, session) = self.isolated_context(frame).await?;
         let doc_res = self
@@ -88,7 +108,7 @@ impl Shared {
                 session.as_deref(),
             )
             .await
-            .map_err(map_cdp_error)?;
+            .map_err(|e| map_eval_error(e, session.as_deref()))?;
         let iso_id = str_of(&doc_res["result"], "objectId");
         if iso_id.is_empty() {
             return Err(DriverError::Stale);
@@ -97,11 +117,8 @@ impl Shared {
             .cdp
             .send("DOM.describeNode", json!({ "objectId": iso_id }), session.as_deref())
             .await
-            .map_err(map_cdp_error);
-        let _ = self
-            .cdp
-            .send("Runtime.releaseObject", json!({ "objectId": iso_id }), session.as_deref())
-            .await;
+            .map_err(|e| map_eval_error(e, session.as_deref()));
+        self.release_object_in_background(iso_id, session.clone());
         let described = described?;
         let backend = described["node"]["backendNodeId"]
             .as_i64()
@@ -110,7 +127,7 @@ impl Shared {
             .cdp
             .send("DOM.resolveNode", json!({ "backendNodeId": backend }), session.as_deref())
             .await
-            .map_err(map_cdp_error)?;
+            .map_err(|e| map_eval_error(e, session.as_deref()))?;
         let object_id = str_of(&resolved["object"], "objectId");
         if object_id.is_empty() {
             return Err(DriverError::Protocol("Chrome could not resolve the frame document in main world".into()));
@@ -143,7 +160,7 @@ impl CdpTabDriver {
                     .send("Runtime.evaluate", params, session.as_deref())
                     .await
                     .map_err(|e| {
-                        let mapped = map_cdp_error(e);
+                        let mapped = map_eval_error(e, session.as_deref());
                         if matches!(mapped, DriverError::Stale) {
                             self.shared.invalidate_isolated(&realm.frame);
                         }
@@ -170,12 +187,8 @@ impl CdpTabDriver {
                     .cdp
                     .send("Runtime.callFunctionOn", params, session.as_deref())
                     .await
-                    .map_err(map_cdp_error);
-                let _ = self
-                    .shared
-                    .cdp
-                    .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                    .await;
+                    .map_err(|e| map_eval_error(e, session.as_deref()));
+                self.shared.release_object_in_background(doc_obj, session);
                 let result = result?;
                 Ok(parse_eval_result(&result, &realm.frame, World::Main, doc, return_by_value))
             }
@@ -231,18 +244,14 @@ impl CdpTabDriver {
             .send("Runtime.callFunctionOn", params, session.as_deref())
             .await
             .map_err(|e| {
-                let mapped = map_cdp_error(e);
+                let mapped = map_eval_error(e, session.as_deref());
                 if matches!(mapped, DriverError::Stale) && world == World::Isolated {
                     self.shared.invalidate_isolated(&frame);
                 }
                 mapped
             });
         if let Some(doc_obj) = temp_doc_obj {
-            let _ = self
-                .shared
-                .cdp
-                .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                .await;
+            self.shared.release_object_in_background(doc_obj, session);
         }
         let result = result?;
         Ok(parse_eval_result(&result, &frame, world, doc, return_by_value))
@@ -490,5 +499,136 @@ mod tests {
         for (_, params) in evals {
             assert_eq!(params.get("generatePreview"), Some(&json!(false)), "Runtime.evaluate must set generatePreview: false: {params}");
         }
+    }
+
+    struct DetachCdp {
+        events: broadcast::Sender<CdpEvent>,
+    }
+
+    #[async_trait]
+    impl Cdp for DetachCdp {
+        async fn send(&self, method: &str, params: Value, _session: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.com/", "loaderId": "l1" } } })),
+                "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 7 })),
+                "DOM.describeNode" => Ok(json!({ "node": { "backendNodeId": 99 } })),
+                "DOM.resolveNode" => Ok(json!({ "object": { "objectId": "main-doc" } })),
+                "Runtime.evaluate" if params["expression"] == "document" => {
+                    Ok(json!({ "result": { "type": "object", "objectId": "iso-doc" } }))
+                }
+                "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                    Err(CdpError::Protocol("Detached while handling command.".into()))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn child_session_detach_maps_to_stale_while_root_detach_stays_closed() {
+        use browse_core::{CloseReason, DriverError, Receiver};
+
+        let events = broadcast::channel(16).0;
+        let cdp = Arc::new(DetachCdp { events: events.clone() });
+        let driver = CdpTabDriver::new(cdp);
+        // Seed the main frame and attach a child OOPIF frame on a child session.
+        let _ = driver.frames().await.unwrap();
+        events
+            .send(CdpEvent {
+                method: "Page.frameAttached".into(),
+                params: json!({ "frameId": "child", "parentFrameId": "main" }),
+                session_id: Some("oopif-1".into()),
+            })
+            .unwrap();
+        for _ in 0..50 {
+            if driver.frames().await.unwrap().iter().any(|f| f.id.as_str() == "child") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(driver.frames().await.unwrap().iter().any(|f| f.id.as_str() == "child"));
+
+        let opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
+        let child_iso = Realm { frame: FrameId::from("child"), world: World::Isolated };
+        let child_main = Realm { frame: FrameId::from("child"), world: World::Main };
+        let root_iso = Realm { frame: FrameId::from("main"), world: World::Isolated };
+        let root_main = Realm { frame: FrameId::from("main"), world: World::Main };
+
+        assert!(matches!(driver.evaluate(&child_iso, "1", opts).await, Err(DriverError::Stale)));
+        assert!(matches!(driver.evaluate(&child_main, "1", opts).await, Err(DriverError::Stale)));
+        assert!(matches!(driver.call(&Receiver::Global(child_iso), "() => 1", &[], opts).await, Err(DriverError::Stale)));
+        assert!(matches!(driver.call(&Receiver::Global(child_main), "() => 1", &[], opts).await, Err(DriverError::Stale)));
+
+        assert!(matches!(driver.evaluate(&root_iso, "1", opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
+        assert!(matches!(driver.evaluate(&root_main, "1", opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
+        assert!(matches!(driver.call(&Receiver::Global(root_iso), "() => 1", &[], opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
+        assert!(matches!(driver.call(&Receiver::Global(root_main), "() => 1", &[], opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
+    }
+
+    struct SlowReleaseCdp {
+        events: broadcast::Sender<CdpEvent>,
+        released: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Cdp for SlowReleaseCdp {
+        async fn send(&self, method: &str, params: Value, _session: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.com/", "loaderId": "l1" } } })),
+                "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 7 })),
+                "DOM.describeNode" => Ok(json!({ "node": { "backendNodeId": 99 } })),
+                "DOM.resolveNode" => Ok(json!({ "object": { "objectId": "main-doc" } })),
+                "Runtime.evaluate" if params["expression"] == "document" => {
+                    Ok(json!({ "result": { "type": "object", "objectId": "iso-doc" } }))
+                }
+                "Runtime.callFunctionOn" => Ok(json!({ "result": { "type": "string", "value": "sync-ok" } })),
+                "Runtime.releaseObject" => {
+                    if let Some(id) = params["objectId"].as_str() {
+                        self.released.lock().unwrap().push(id.to_string());
+                    }
+                    std::future::pending().await
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn main_world_eval_returns_result_without_waiting_on_release_object() {
+        use std::time::Duration;
+        use browse_core::{Evaluated, Receiver};
+
+        let events = broadcast::channel(16).0;
+        let cdp = Arc::new(SlowReleaseCdp { events, released: Mutex::new(Vec::new()) });
+        let driver = CdpTabDriver::new(cdp.clone());
+        let opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
+        let realm = Realm { frame: FrameId::from("main"), world: World::Main };
+
+        let started = std::time::Instant::now();
+        let eval_res = driver.evaluate(&realm, "'sync-ok'", opts).await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100), "evaluate waited on releaseObject: {:?}", started.elapsed());
+        assert!(matches!(eval_res, Evaluated::Json(v) if v == json!("sync-ok")));
+
+        let started = std::time::Instant::now();
+        let call_res = driver.call(&Receiver::Global(realm), "() => 'sync-ok'", &[], opts).await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100), "call waited on releaseObject: {:?}", started.elapsed());
+        assert!(matches!(call_res, Evaluated::Json(v) if v == json!("sync-ok")));
+
+        for _ in 0..20 {
+            if cdp.released.lock().unwrap().iter().filter(|id| id.as_str() == "main-doc").count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            cdp.released.lock().unwrap().iter().filter(|id| id.as_str() == "main-doc").count() >= 2,
+            "expected Runtime.releaseObject to still be dispatched in the background"
+        );
     }
 }

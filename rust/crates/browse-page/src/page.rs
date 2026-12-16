@@ -606,6 +606,45 @@ impl TabPage {
         }
     }
 
+    /// Calls a helper method once without retrying across document generations. Returns `StaleContext` if the frame's
+    /// generation no longer matches `expected_generation` or if the driver call goes stale.
+    pub(crate) async fn call_value_for_generation(
+        &self,
+        frame: &str,
+        expected_generation: Option<u64>,
+        method: &str,
+        args: Vec<Arg>,
+    ) -> Result<Value> {
+        if self.frame(frame).map(|f| f.generation) != expected_generation {
+            return Err(anyhow::Error::new(StaleContext));
+        }
+        let helpers = self.helpers(frame).await?;
+        if expected_generation.is_some_and(|expected| helpers.document.0 != expected)
+            || self.frame(frame).map(|f| f.generation) != expected_generation
+        {
+            return Err(anyhow::Error::new(StaleContext));
+        }
+        let (encoded_args, declaration) = encode_call(method, &args);
+        let result = self
+            .guard_dialog(self.shared.driver.call(
+                &Receiver::Ref(helpers.clone()),
+                &declaration,
+                &encoded_args,
+                CallOptions { returns: Returns::Json, await_promise: true, user_activation: false },
+            ))
+            .await;
+        match result {
+            Err(error) if is_stale(&error) => {
+                self.forget_world(frame, helpers.document);
+                Err(anyhow::Error::new(StaleContext))
+            }
+            Err(error) => Err(error),
+            Ok(Err(err)) => bail!("{}", err.message),
+            Ok(Ok(Evaluated::Json(value))) => Ok(value),
+            Ok(Ok(_)) => Ok(Value::Null),
+        }
+    }
+
     pub async fn call_element(
         &self,
         element: &Element,
