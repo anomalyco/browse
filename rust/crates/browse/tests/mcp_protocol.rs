@@ -47,7 +47,7 @@ impl Drop for Guard {
 /// A `browse mcp` client over its stdin and stdout.
 struct Mcp {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
@@ -65,32 +65,61 @@ impl Mcp {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("browse mcp starts");
-        let stdin = child.stdin.take().unwrap();
+        let stdin = Some(child.stdin.take().unwrap());
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self { child, stdin, stdout, next_id: 1 }
     }
 
     fn send(&mut self, message: Value) {
-        writeln!(self.stdin, "{message}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn close_stdin_and_wait(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        self.stdin.take();
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(started.elapsed() < timeout, "browse mcp hung on stdin EOF");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// One request; answers for other ids (a notification, an earlier call) are skipped.
+    fn read_message(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "browse mcp closed stdout unexpectedly");
+        serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
+    }
+
+    fn send_request(&mut self, method: &str, params: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        id
+    }
+
+    fn request_raw(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < deadline, "no answer to {method}");
+            let message = self.read_message();
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                return message;
+            }
+        }
     }
 
     /// One request; answers for other ids (a notification, an earlier call) are skipped.
     fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            assert!(Instant::now() < deadline, "no answer to {method}");
-            let mut line = String::new();
-            self.stdout.read_line(&mut line).unwrap();
-            let message: Value = serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("not JSON: {line:?}"));
-            if message.get("id").and_then(Value::as_u64) == Some(id) {
-                assert!(message.get("error").is_none(), "{method} failed: {message}");
-                return message["result"].clone();
-            }
-        }
+        let message = self.request_raw(method, params);
+        assert!(message.get("error").is_none(), "{method} failed: {message}");
+        message["result"].clone()
     }
 }
 
@@ -112,7 +141,7 @@ fn modern_meta() -> Value {
 
 /// Answers the relay's extension commands like the browser extension does, so tabs can be opened and used. `lends`
 /// names tabs the user lends with the toolbar button; every command the relay sends is kept in `seen`.
-async fn fake_extension(port: u16, paths: Paths, profile: &str, seen: Arc<Mutex<Vec<Value>>>, mut lends: mpsc::UnboundedReceiver<i64>) {
+async fn fake_extension(port: u16, paths: Paths, profile: &str, seen: Arc<Mutex<Vec<Value>>>, mut outgoing: mpsc::UnboundedReceiver<Value>) {
     let token = browse_relay::pairing::issue_browser_token(&paths, profile, None, None).unwrap();
     let mut request = format!("ws://127.0.0.1:{port}/extension").into_client_request().unwrap();
     request.headers_mut().insert("Origin", stable_unpacked_origin().parse().unwrap());
@@ -170,10 +199,10 @@ async fn fake_extension(port: u16, paths: Paths, profile: &str, seen: Arc<Mutex<
                 let response = json!({ "id": id, "result": result });
                 socket.send(Message::Text(response.to_string().into())).await.unwrap();
             }
-            lend = lends.recv() => {
-                let Some(tab) = lend else { break };
+            event = outgoing.recv() => {
+                let Some(event) = event else { break };
                 socket
-                    .send(Message::Text(json!({ "method": "toolbar.clicked", "params": { "tabId": tab } }).to_string().into()))
+                    .send(Message::Text(event.to_string().into()))
                     .await
                     .unwrap();
             }
@@ -283,7 +312,7 @@ fn mcp_speaks_both_eras_and_shares_tabs_across_connections() {
 
     // A lent tab is listed for both connections, and closing it gives it back instead of closing the user's tab.
     let lent_tab = 700;
-    lend.send(lent_tab).unwrap();
+    lend.send(json!({ "method": "toolbar.clicked", "params": { "tabId": lent_tab } })).unwrap();
     wait_for("the lent tab", Duration::from_secs(15), || {
         list_tabs(&mut beta)["tabs"].as_array().unwrap().iter().any(|t| t["tab"] == lent_tab && t["lent"] == true)
     });
@@ -370,5 +399,318 @@ fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     let init = legacy.request("initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": skills, "clientInfo": { "name": "opencode", "version": "test" } }));
     assert!(init.get("instructions").is_none(), "{init}");
     assert_eq!(legacy.request("skills/list", json!({}))["skills"][0]["uri"], "skill://browse/SKILL.md");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// End-to-end SEP-3415 MCP Events (`2026-07-28`): capability negotiation, `events/list`, `events/stream`,
+/// non-blocking `handoff(wait: false)`, live push + completion, post-finish replay, cancellation, error codes,
+/// and prompt exit when stdin closes.
+#[test]
+fn mcp_events_streams_non_blocking_handoff_end_to_end() {
+    let home: PathBuf = std::env::temp_dir().join(format!("browse-mcp-events-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths::rooted(home.clone());
+    let port = free_port();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+
+    let relay = Guard(
+        Command::new(env!("CARGO_BIN_EXE_browse"))
+            .arg("serve")
+            .env("OPENCODE_BROWSER_HOME", &home)
+            .env("OPENCODE_BROWSER_PORT", port.to_string())
+            .env("OPENCODE_BROWSER_UPDATE_CHECK", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("browse serve starts"),
+    );
+    wait_for("the relay", Duration::from_secs(15), || {
+        runtime.block_on(async { browse_relay::client::request(port, "GET", "/version", &[], None, Duration::from_secs(1)).await.is_ok() })
+    });
+    let relay_token = format!("Bearer {}", std::fs::read_to_string(paths.relay_token()).unwrap().trim());
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let (ext_tx, ext_rx) = mpsc::unbounded_channel();
+    runtime.spawn(fake_extension(port, paths, "events-test", seen, ext_rx));
+    wait_for("the extension to connect", Duration::from_secs(15), || {
+        let body = serde_json::to_vec(&json!({ "name": "status", "arguments": {} })).unwrap();
+        runtime.block_on(async {
+            let output = browse_relay::client::request(
+                port,
+                "POST",
+                "/tools/call",
+                &[("Authorization", relay_token.as_str())],
+                Some(&body),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            output.json().is_some_and(|v| v["content"][0]["text"].as_str().is_some_and(|t| t.contains("\"connected\":true")))
+        })
+    });
+
+    // Legacy initialize connections never advertise or expose MCP Events or handoff's wait option.
+    let mut legacy = Mcp::start(&home, port);
+    let init = legacy.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "extensions": { "io.modelcontextprotocol/events": {} } },
+            "clientInfo": { "name": "opencode", "version": "test" },
+        }),
+    );
+    assert!(init["capabilities"].get("extensions").is_none(), "{init}");
+    let legacy_tools = legacy.request("tools/list", json!({}));
+    let legacy_handoff = legacy_tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff")
+        .expect("handoff tool listed for legacy client");
+    assert!(legacy_handoff["inputSchema"]["properties"].get("wait").is_none(), "{legacy_handoff}");
+    assert!(legacy_handoff["outputSchema"]["properties"].get("tab").is_some(), "{legacy_handoff}");
+    assert!(legacy_handoff["outputSchema"]["properties"].get("handoffId").is_none(), "{legacy_handoff}");
+    assert!(legacy_handoff["outputSchema"]["properties"].get("cursor").is_none(), "{legacy_handoff}");
+    assert_eq!(
+        legacy_handoff["outputSchema"]["properties"]["outcome"]["description"],
+        "continued, timeout, closed or cancelled",
+        "{legacy_handoff}"
+    );
+    let legacy_wait_false = legacy.request(
+        "tools/call",
+        json!({ "name": "handoff", "arguments": { "tab": 1, "message": "Sign in", "wait": false } }),
+    );
+    assert_eq!(legacy_wait_false["isError"], true, "{legacy_wait_false}");
+    let legacy_list = legacy.request_raw("events/list", json!({}));
+    assert_eq!(legacy_list["error"]["code"], -32601, "{legacy_list}");
+    drop(legacy);
+
+    // Modern client WITHOUT io.modelcontextprotocol/events also keeps handoff without wait and rejects events/list.
+    let mut modern_no_events = Mcp::start(&home, port);
+    let plain_meta = modern_meta();
+    let plain_tools = modern_no_events.request("tools/list", json!({ "_meta": plain_meta }));
+    let plain_handoff = plain_tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff")
+        .expect("handoff tool listed");
+    assert!(plain_handoff["inputSchema"]["properties"].get("wait").is_none(), "{plain_handoff}");
+    assert!(plain_handoff["outputSchema"]["properties"].get("tab").is_some(), "{plain_handoff}");
+    assert!(plain_handoff["outputSchema"]["properties"].get("handoffId").is_none(), "{plain_handoff}");
+    assert!(plain_handoff["outputSchema"]["properties"].get("cursor").is_none(), "{plain_handoff}");
+    let plain_events = modern_no_events.request_raw("events/list", json!({ "_meta": plain_meta }));
+    assert_eq!(plain_events["error"]["code"], -32601, "{plain_events}");
+    drop(modern_no_events);
+
+    // Modern 2026-07-28 client declaring io.modelcontextprotocol/events.
+    let mut mcp = Mcp::start(&home, port);
+    let mut meta = modern_meta();
+    meta["io.modelcontextprotocol/clientCapabilities"] = json!({
+        "extensions": { "io.modelcontextprotocol/events": {} }
+    });
+    let discover = mcp.request("server/discover", json!({ "_meta": meta }));
+    assert_eq!(
+        discover["capabilities"]["extensions"]["io.modelcontextprotocol/events"],
+        json!({ "listChanged": false }),
+        "{discover}"
+    );
+
+    // Modern client WITH io.modelcontextprotocol/events gets handoff's wait option.
+    let events_tools = mcp.request("tools/list", json!({ "_meta": meta }));
+    let events_handoff = events_tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff")
+        .expect("handoff tool listed");
+    assert!(events_handoff["inputSchema"]["properties"].get("wait").is_some(), "{events_handoff}");
+    assert!(events_handoff["outputSchema"]["properties"].get("tab").is_some(), "{events_handoff}");
+    assert!(events_handoff["outputSchema"]["properties"].get("handoffId").is_some(), "{events_handoff}");
+    assert!(events_handoff["outputSchema"]["properties"].get("cursor").is_some(), "{events_handoff}");
+
+    // events/list advertises handoff.finished with push delivery and strict schemas.
+    let listed = mcp.request("events/list", json!({ "_meta": meta }));
+    assert_eq!(listed["resultType"], "complete", "{listed}");
+    let events = listed["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 1, "{listed}");
+    assert_eq!(events[0]["name"], "handoff.finished");
+    assert_eq!(events[0]["delivery"], json!(["push"]));
+    assert_eq!(events[0]["inputSchema"]["properties"]["handoffId"]["minLength"], 1, "{listed}");
+    assert_eq!(events[0]["inputSchema"]["additionalProperties"], false);
+    assert_eq!(events[0]["payloadSchema"]["additionalProperties"], false);
+
+    // Unknown event name -> -32023; invalid arguments/cursor -> -32602.
+    let unknown = mcp.request_raw("events/stream", json!({ "name": "nope.event", "_meta": meta }));
+    assert_eq!(unknown["error"]["code"], -32023, "{unknown}");
+    let bad_arg = mcp.request_raw("events/stream", json!({ "name": "handoff.finished", "arguments": { "bogus": 1 }, "_meta": meta }));
+    assert_eq!(bad_arg["error"]["code"], -32602, "{bad_arg}");
+    let bad_tab = mcp.request_raw("events/stream", json!({ "name": "handoff.finished", "arguments": { "tab": "nope" }, "_meta": meta }));
+    assert_eq!(bad_tab["error"]["code"], -32602, "{bad_tab}");
+    let bad_cursor = mcp.request_raw("events/stream", json!({ "name": "handoff.finished", "cursor": "not-a-seq", "_meta": meta }));
+    assert_eq!(bad_cursor["error"]["code"], -32602, "{bad_cursor}");
+
+    // Open a tab and start a non-blocking handoff (wait: false).
+    let opened = text(&mcp.request(
+        "tools/call",
+        json!({ "name": "tabs", "arguments": { "action": "new" }, "_meta": meta }),
+    ));
+    let tab = opened["tab"].as_i64().unwrap();
+    let started = text(&mcp.request(
+        "tools/call",
+        json!({
+            "name": "handoff",
+            "arguments": { "tab": tab, "message": "Sign in", "wait": false, "timeoutSeconds": 30 },
+            "_meta": meta,
+        }),
+    ));
+    assert_eq!(started["outcome"], "waiting", "{started}");
+    let handoff_id = started["handoffId"].as_str().unwrap().to_string();
+    let cursor = started["cursor"].as_str().unwrap().to_string();
+
+    // Subscribe to handoff.finished scoped to this handoffId.
+    let stream_id = mcp.send_request(
+        "events/stream",
+        json!({
+            "name": "handoff.finished",
+            "arguments": { "handoffId": handoff_id },
+            "cursor": cursor,
+            "_meta": meta,
+        }),
+    );
+    let active = mcp.read_message();
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    assert_eq!(active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], stream_id, "{active}");
+    assert_eq!(active["params"]["truncated"], false, "{active}");
+    assert_eq!(active["params"]["heartbeatMs"], 20_000, "{active}");
+
+    // Complete the handoff from the extension -> receives notifications/events/event + complete response.
+    ext_tx
+        .send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } }))
+        .unwrap();
+    let event = mcp.read_message();
+    assert_eq!(event["method"], "notifications/events/event", "{event}");
+    assert_eq!(event["params"]["name"], "handoff.finished", "{event}");
+    assert_eq!(event["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], stream_id, "{event}");
+    assert_eq!(event["params"]["data"], json!({ "handoffId": handoff_id, "tab": tab, "outcome": "continued" }), "{event}");
+    assert!(event["params"]["eventId"].as_str().is_some_and(|s| s.starts_with("handoff-")), "{event}");
+    assert!(event["params"]["timestamp"].as_str().is_some_and(|ts| ts.ends_with('Z') && ts.contains('T')), "{event}");
+    let done = mcp.read_message();
+    assert_eq!(done["id"], stream_id, "{done}");
+    assert_eq!(done["result"]["resultType"], "complete", "{done}");
+
+    // Replay: subscribing to the already-completed handoffId without a cursor advertises a pre-event active.cursor
+    // so disconnecting after active never skips the event, then delivers and completes.
+    let replay_id = mcp.send_request(
+        "events/stream",
+        json!({
+            "name": "handoff.finished",
+            "arguments": { "handoffId": handoff_id },
+            "_meta": meta,
+        }),
+    );
+    let replay_active = mcp.read_message();
+    assert_eq!(replay_active["method"], "notifications/events/active", "{replay_active}");
+    assert_eq!(replay_active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], replay_id);
+    let replay_event = mcp.read_message();
+    assert_eq!(replay_event["method"], "notifications/events/event", "{replay_event}");
+    assert_eq!(replay_event["params"]["data"]["handoffId"], handoff_id);
+    let replay_active_cursor = replay_active["params"]["cursor"].as_str().unwrap().to_string();
+    let replay_event_cursor = replay_event["params"]["cursor"].as_str().unwrap().to_string();
+    assert_ne!(replay_active_cursor, replay_event_cursor, "active.cursor must precede first replayed event");
+    let replay_done = mcp.read_message();
+    assert_eq!(replay_done["id"], replay_id);
+    assert_eq!(replay_done["result"]["resultType"], "complete");
+
+    // Reconnecting with the pre-event active.cursor still replays the event (disconnect-after-active safety).
+    let resume_id = mcp.send_request(
+        "events/stream",
+        json!({
+            "name": "handoff.finished",
+            "arguments": { "handoffId": handoff_id },
+            "cursor": replay_active_cursor,
+            "_meta": meta,
+        }),
+    );
+    let resume_active = mcp.read_message();
+    assert_eq!(resume_active["method"], "notifications/events/active", "{resume_active}");
+    let resume_event = mcp.read_message();
+    assert_eq!(resume_event["method"], "notifications/events/event", "{resume_event}");
+    assert_eq!(resume_event["params"]["cursor"], replay_event_cursor);
+    let resume_done = mcp.read_message();
+    assert_eq!(resume_done["id"], resume_id);
+    assert_eq!(resume_done["result"]["resultType"], "complete");
+
+    // maxAgeMs: 0 suppresses stale replay (no event delivered before ping answers) and marks truncated on cursor resume.
+    let aged_id = mcp.send_request(
+        "events/stream",
+        json!({
+            "name": "handoff.finished",
+            "arguments": { "handoffId": handoff_id },
+            "cursor": replay_active_cursor,
+            "maxAgeMs": 0,
+            "_meta": meta,
+        }),
+    );
+    let aged_active = mcp.read_message();
+    assert_eq!(aged_active["method"], "notifications/events/active", "{aged_active}");
+    assert_eq!(aged_active["params"]["truncated"], true, "{aged_active}");
+    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": aged_id } }));
+
+    // notifications/cancelled stops an open stream silently.
+    let cancel_stream = mcp.send_request(
+        "events/stream",
+        json!({ "name": "handoff.finished", "arguments": { "tab": tab }, "_meta": meta }),
+    );
+    let cancel_active = mcp.read_message();
+    assert_eq!(cancel_active["method"], "notifications/events/active", "{cancel_active}");
+    assert_eq!(cancel_active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], cancel_stream);
+    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": cancel_stream } }));
+    // Trigger another handoff on the same tab; the cancelled stream must emit nothing before ping answers.
+    let second = text(&mcp.request(
+        "tools/call",
+        json!({ "name": "handoff", "arguments": { "tab": tab, "message": "Again", "wait": false }, "_meta": meta }),
+    ));
+    let second_id = second["handoffId"].as_str().unwrap().to_string();
+    ext_tx
+        .send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": second_id } }))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let ping_id = mcp.send_request("ping", json!({ "_meta": meta }));
+    let ping = mcp.read_message();
+    assert_eq!(ping["id"], ping_id, "cancelled stream must stay silent before ping: {ping}");
+
+    // Closing stdin while an event stream is open exits browse mcp promptly (well under 3 s, not 20 s).
+    let open_stream = mcp.send_request(
+        "events/stream",
+        json!({ "name": "handoff.finished", "_meta": meta }),
+    );
+    let open_active = mcp.read_message();
+    assert_eq!(open_active["method"], "notifications/events/active", "{open_active}");
+    assert_eq!(open_active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], open_stream);
+    let status = mcp.close_stdin_and_wait(Duration::from_secs(3));
+    assert!(status.success(), "browse mcp exited cleanly on stdin EOF: {status}");
+
+    // Transient relay loss fails an event stream with JSON-RPC -32603 (recoverable) rather than
+    // notifications/events/terminated (permanent), both mid-stream and on initial subscribe.
+    let mut err_mcp = Mcp::start(&home, port);
+    let mid_stream = err_mcp.send_request(
+        "events/stream",
+        json!({ "name": "handoff.finished", "_meta": meta }),
+    );
+    let mid_active = err_mcp.read_message();
+    assert_eq!(mid_active["method"], "notifications/events/active", "{mid_active}");
+    assert_eq!(mid_active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], mid_stream);
+    drop(relay);
+    let mid_err = err_mcp.read_message();
+    assert_eq!(mid_err["id"], mid_stream, "mid-stream relay failure must reply to stream id: {mid_err}");
+    assert_eq!(mid_err["error"]["code"], -32603, "mid-stream relay failure must use -32603: {mid_err}");
+    assert!(mid_err.get("method").is_none(), "must not emit notifications/events/terminated: {mid_err}");
+
+    let init_err = err_mcp.request_raw("events/stream", json!({ "name": "handoff.finished", "_meta": meta }));
+    assert_eq!(init_err["error"]["code"], -32603, "initial relay failure must use -32603: {init_err}");
+    assert!(init_err.get("method").is_none(), "must not emit notifications/events/terminated: {init_err}");
+
+    drop(err_mcp);
     let _ = std::fs::remove_dir_all(&home);
 }

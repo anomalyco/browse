@@ -339,16 +339,22 @@ fn send(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, t
 }
 
 /// An authorized request to the relay. A relay that is gone (restarted for an update, crashed) is started again and
-/// the request retried once; a request that may have reached the relay is never repeated. A relay still starting or
+/// the request retried once; a non-GET request that may have reached the relay is never repeated, while an idempotent
+/// GET also retries once on a dropped connection (e.g. a relay restart mid-long-poll). A relay still starting or
 /// stopping for an update answers 503 before running anything, so that answer is retried until the new one is up.
 fn authorized(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> anyhow::Result<Value> {
     ensure()?;
-    let mut unreachable = false;
+    let mut retried = false;
     let mut restarting = 0;
     loop {
         let response = match send(method, path, extra, body, timeout) {
-            Err(http::Error::Unreachable(_)) if !unreachable => {
-                unreachable = true;
+            Err(http::Error::Unreachable(_)) if !retried => {
+                retried = true;
+                ensure()?;
+                continue;
+            }
+            Err(http::Error::Io(_)) if !retried && method == "GET" => {
+                retried = true;
                 ensure()?;
                 continue;
             }
@@ -408,6 +414,46 @@ pub fn cancel(key: &str) -> anyhow::Result<()> {
     let body = serde_json::to_vec(&serde_json::json!({ "call": key }))?;
     authorized("POST", "/tools/cancel", &[], Some(&body), Some(Duration::from_secs(10)))?;
     Ok(())
+}
+
+/// Polls `GET /events/handoff` on the running relay for finished handoff events.
+pub fn poll_handoff_events(
+    cursor: Option<&str>,
+    handoff_id: Option<&str>,
+    tab: Option<i64>,
+    max_age_ms: Option<u64>,
+    wait_ms: u64,
+) -> anyhow::Result<Value> {
+    let mut query = Vec::new();
+    if let Some(cursor) = cursor {
+        query.push(format!("cursor={}", percent_encode(cursor)));
+    }
+    if let Some(handoff_id) = handoff_id {
+        query.push(format!("handoffId={}", percent_encode(handoff_id)));
+    }
+    if let Some(tab) = tab {
+        query.push(format!("tab={tab}"));
+    }
+    if let Some(max_age_ms) = max_age_ms {
+        query.push(format!("maxAgeMs={max_age_ms}"));
+    }
+    query.push(format!("waitMs={wait_ms}"));
+    let path = format!("/events/handoff?{}", query.join("&"));
+    let timeout = Duration::from_millis(wait_ms.saturating_add(10_000));
+    authorized("GET", &path, &[], None, Some(timeout))
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// The MCP instructions for `client` (with the tools it asked for): the running relay's, else this build's, without

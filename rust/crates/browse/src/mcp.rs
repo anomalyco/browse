@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browse_core::{Content, ToolCallRequest, ToolOutput};
 use serde_json::{Value, json};
@@ -34,6 +34,13 @@ const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://browse/SKILL.md";
 const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse's tools: tabs, snapshot refs, verifying each step, when to hand a login to the user and closing tabs. Read it before using browse's tools.";
+/// MCP Events (SEP-3415, 2026-07-28): push notifications when a non-blocking handoff finishes.
+const EVENTS: &str = "io.modelcontextprotocol/events";
+const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
+const HANDOFF_EVENT: &str = "handoff.finished";
+const HEARTBEAT_MS: u64 = 20_000;
+/// Individual long-poll slice so `notifications/cancelled` reclaims the worker promptly while events still wake immediately.
+const POLL_STEP_MS: u64 = 1_000;
 
 #[derive(Default)]
 struct Running {
@@ -41,6 +48,8 @@ struct Running {
     idle: Condvar,
     /// Tool calls in flight, by their JSON-RPC id (as JSON text).
     calls: Mutex<HashMap<String, Pending>>,
+    /// Active `events/stream` subscriptions, by their JSON-RPC id (as JSON text).
+    streams: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 struct Pending {
@@ -81,6 +90,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut client = String::new();
     let mut modern = false;
     let mut skills = false;
+    let mut events = false;
     // The skill file this connection was given, so the entry and every read of it agree for as long as the client
     // keeps the entry (it lists skills once). The relay can change in between: an update, or a slow answer that
     // falls back to this build's instructions.
@@ -120,6 +130,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
             if let Some(capabilities) = meta.get(META_CAPABILITIES) {
                 skills = declares_skills(capabilities);
+                events = declares_events(capabilities);
             }
         }
         match method {
@@ -127,6 +138,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 // The handshake is the older era's: whatever probe came before, this connection's results keep the
                 // initialize shape from here on.
                 modern = false;
+                events = false;
                 skill = None;
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
                 let version = PROTOCOLS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOLS[0]);
@@ -134,7 +146,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 skills = params.get("capabilities").is_some_and(declares_skills);
                 let mut result = json!({
                     "protocolVersion": version,
-                    "capabilities": capabilities(json!({"listChanged": false}), skills),
+                    "capabilities": capabilities(json!({"listChanged": false}), skills, false),
                     "serverInfo": {"name": "browse", "version": VERSION},
                 });
                 if !skills {
@@ -149,7 +161,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 let mut result = json!({
                     "resultType": "complete",
                     "supportedVersions": [MODERN, PROTOCOLS[0], PROTOCOLS[1], PROTOCOLS[2], PROTOCOLS[3]],
-                    "capabilities": capabilities(json!({}), skills),
+                    "capabilities": capabilities(json!({}), skills, events),
                     "ttlMs": 0,
                     "cacheScope": "private",
                     "_meta": { META_SERVER: {"name": "browse", "version": VERSION} },
@@ -161,16 +173,20 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
             "ping" => reply(&out, id, if modern { json!({ "resultType": "complete" }) } else { json!({}) }),
             "tools/list" => {
-                let tools = relay::specs(Some(&client), tools);
+                let mut tools = relay::specs(Some(&client), tools);
+                if !(modern && events) {
+                    strip_async_handoff(&mut tools);
+                }
                 reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
             "tools/call" => {
                 let (out, running, noted, client) = (out.clone(), running.clone(), noted.clone(), client.clone());
+                let events_enabled = modern && events;
                 *running.count.lock().unwrap() += 1;
                 let key = format!("{:016x}{:016x}", crate::session::random_u64(), crate::session::random_u64());
                 running.calls.lock().unwrap().insert(id.to_string(), Pending { key: key.clone(), cancelled: false });
                 std::thread::spawn(move || {
-                    let mut result = call(&params, &client, &key);
+                    let mut result = call(&params, &client, &key, events_enabled);
                     let cancelled = running.calls.lock().unwrap().remove(&id.to_string()).is_some_and(|p| p.cancelled);
                     // Once per process: a notify-only install tells the agent about an update to pass on.
                     if let Some((summary, command)) = update::pending_notice()
@@ -217,12 +233,18 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 }
                 uri => unknown(&out, id, uri),
             },
+            "events/list" if modern && events => reply(&out, id, listed(events_list())),
+            "events/stream" if modern && events => match parse_stream_params(&params) {
+                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request),
+                Err((code, message)) => write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
+            },
             "prompts/list" => reply(&out, id, if modern { listed(json!({ "prompts": [] })) } else { json!({ "prompts": [] }) }),
             _ => write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Method not found: {method}")}})),
         }
     }
-    // stdin closed: nobody reads the answers anymore, so give quick calls a moment and exit. The relay stops the calls
-    // of a client process that is gone.
+    // stdin closed: cancel active event streams immediately so browse mcp exits promptly instead of waiting on long-polls,
+    // and give quick tool calls a moment. The relay stops the calls of a client process that is gone.
+    cancel_all_streams(&running);
     let count = running.count.lock().unwrap();
     let _ = running.idle.wait_timeout_while(count, Duration::from_secs(2), |n| *n > 0);
     Ok(())
@@ -233,10 +255,305 @@ fn declares_skills(capabilities: &Value) -> bool {
     capabilities.get("extensions").and_then(|extensions| extensions.get(SKILLS)).is_some_and(|skills| !skills.is_null())
 }
 
-/// browse's capabilities: tools, plus for a client that loads skills, the resources its skill is read through and the
-/// extension.
-fn capabilities(tools: Value, skills: bool) -> Value {
-    if skills { json!({ "tools": tools, "resources": {}, "extensions": { SKILLS: {} } }) } else { json!({ "tools": tools }) }
+/// Whether a client's capabilities declare the Events extension (SEP-3415).
+fn declares_events(capabilities: &Value) -> bool {
+    capabilities.get("extensions").and_then(|extensions| extensions.get(EVENTS)).is_some_and(|events| !events.is_null())
+}
+
+/// browse's capabilities: tools, plus skills and/or MCP events extensions when declared.
+fn capabilities(tools: Value, skills: bool, events: bool) -> Value {
+    let mut caps = serde_json::Map::new();
+    caps.insert("tools".into(), tools);
+    let mut extensions = serde_json::Map::new();
+    if skills {
+        caps.insert("resources".into(), json!({}));
+        extensions.insert(SKILLS.into(), json!({}));
+    }
+    if events {
+        extensions.insert(EVENTS.into(), json!({ "listChanged": false }));
+    }
+    if !extensions.is_empty() {
+        caps.insert("extensions".into(), Value::Object(extensions));
+    }
+    Value::Object(caps)
+}
+
+fn events_list() -> Value {
+    json!({
+        "events": [{
+            "name": HANDOFF_EVENT,
+            "description": "Emitted when a browse handoff finishes (continued, timeout, closed, or cancelled).",
+            "delivery": ["push"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": { "type": "integer" },
+                    "handoffId": { "type": "string", "minLength": 1 },
+                },
+                "additionalProperties": false,
+            },
+            "payloadSchema": {
+                "type": "object",
+                "properties": {
+                    "handoffId": { "type": "string" },
+                    "tab": { "type": "integer" },
+                    "outcome": { "type": "string", "enum": ["continued", "timeout", "closed", "cancelled"] },
+                },
+                "required": ["handoffId", "tab", "outcome"],
+                "additionalProperties": false,
+            },
+        }],
+    })
+}
+
+struct StreamRequest {
+    tab: Option<i64>,
+    handoff_id: Option<String>,
+    cursor: Option<String>,
+    max_age_ms: Option<u64>,
+}
+
+fn strip_async_handoff(specs: &mut [browse_core::ToolSpec]) {
+    for spec in specs.iter_mut().filter(|s| s.name == "handoff") {
+        if let Some(properties) = spec.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.remove("wait");
+        }
+        if let Some(properties) = spec
+            .output_schema
+            .as_mut()
+            .and_then(|schema| schema.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            properties.remove("handoffId");
+            properties.remove("cursor");
+            if let Some(outcome) = properties.get_mut("outcome").and_then(Value::as_object_mut) {
+                outcome.insert("description".into(), json!("continued, timeout, closed or cancelled"));
+            }
+        }
+    }
+}
+
+/// Cursor advertised in `notifications/events/active`: immediately before the first replayed event so disconnecting
+/// after `active` never skips undelivered backlog, or `fallback` when no events are queued to replay.
+fn active_cursor_for(events: &[Value], fallback: &str) -> String {
+    events
+        .first()
+        .and_then(|event| event["cursor"].as_str())
+        .and_then(browse_relay::parse_handoff_cursor)
+        .map(|(instance, seq)| browse_relay::format_handoff_cursor(instance, seq.saturating_sub(1)))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Err((-32602, "name is required".into()));
+    };
+    if name != HANDOFF_EVENT {
+        return Err((-32023, format!("Unknown event type: {name}")));
+    }
+    let mut tab = None;
+    let mut handoff_id = None;
+    match params.get("arguments") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    "tab" => match value.as_i64() {
+                        Some(id) => tab = Some(id),
+                        None => return Err((-32602, format!("tab must be an integer; got {value}"))),
+                    },
+                    "handoffId" => match value.as_str().filter(|s| !s.is_empty()) {
+                        Some(id) => handoff_id = Some(id.to_string()),
+                        None => return Err((-32602, "handoffId must be a non-empty string".into())),
+                    },
+                    other => return Err((-32602, format!("Unknown argument: {other}"))),
+                }
+            }
+        }
+        Some(_) => return Err((-32602, "arguments must be an object".into())),
+    }
+    let cursor = match params.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match browse_relay::parse_handoff_cursor(s) {
+            Some(_) => Some(s.clone()),
+            None => return Err((-32602, format!("Invalid cursor: {s}"))),
+        },
+        Some(_) => return Err((-32602, "cursor must be a string or null".into())),
+    };
+    let max_age_ms = match params.get("maxAgeMs") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(ms) => Some(ms),
+            None => return Err((-32602, format!("maxAgeMs must be a non-negative integer; got {value}"))),
+        },
+    };
+    Ok(StreamRequest { tab, handoff_id, cursor, max_age_ms })
+}
+
+fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, id: Value, req: StreamRequest) {
+    let key = id.to_string();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Some(previous) = running.streams.lock().unwrap().insert(key.clone(), cancelled.clone()) {
+        previous.store(true, Ordering::SeqCst);
+    }
+    std::thread::spawn(move || {
+        run_event_stream(&out, &cancelled, &id, req);
+        let mut streams = running.streams.lock().unwrap();
+        if streams.get(&key).is_some_and(|current| Arc::ptr_eq(current, &cancelled)) {
+            streams.remove(&key);
+        }
+    });
+}
+
+fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &Value, req: StreamRequest) {
+    let send_error = |error: anyhow::Error| {
+        if !cancelled.load(Ordering::SeqCst) {
+            write_stream(
+                out,
+                cancelled,
+                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": error.to_string() } }),
+            );
+        }
+    };
+    let emit_events = |events: &[Value]| -> Option<bool> {
+        for event in events {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/events/event",
+                "params": {
+                    "eventId": event["eventId"],
+                    "name": event["name"],
+                    "timestamp": event["timestamp"],
+                    "data": event["data"],
+                    "cursor": event["cursor"],
+                    "_meta": { SUBSCRIPTION_ID: id },
+                },
+            });
+            if !write_stream(out, cancelled, &msg) {
+                return None;
+            }
+            if req.handoff_id.is_some() {
+                write_stream(out, cancelled, &json!({ "jsonrpc": "2.0", "id": id, "result": { "resultType": "complete" } }));
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+
+    // 1. Immediate non-waiting snapshot for initial cursor, truncated flag, and any already-buffered matching events.
+    let initial = match relay::poll_handoff_events(
+        req.cursor.as_deref(),
+        req.handoff_id.as_deref(),
+        req.tab,
+        req.max_age_ms,
+        0,
+    ) {
+        Ok(poll) => poll,
+        Err(error) => {
+            send_error(error);
+            return;
+        }
+    };
+    let mut cursor = initial["cursor"].as_str().unwrap_or_default().to_string();
+    let truncated = initial["truncated"].as_bool().unwrap_or(false);
+    let initial_events = initial["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let active_cursor = active_cursor_for(initial_events, &cursor);
+    let active = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/events/active",
+        "params": {
+            "cursor": active_cursor,
+            "truncated": truncated,
+            "heartbeatMs": HEARTBEAT_MS,
+            "_meta": { SUBSCRIPTION_ID: id },
+        },
+    });
+    if !write_stream(out, cancelled, &active) {
+        return;
+    }
+    let mut last_sent = Instant::now();
+    if !initial_events.is_empty() {
+        match emit_events(initial_events) {
+            None | Some(true) => return,
+            Some(false) => last_sent = Instant::now(),
+        }
+    }
+
+    // 2. Long-poll loop: emit events immediately as they arrive, heartbeat every HEARTBEAT_MS when quiet.
+    let heartbeat = Duration::from_millis(HEARTBEAT_MS);
+    while !cancelled.load(Ordering::SeqCst) {
+        let wait_ms = (heartbeat.saturating_sub(last_sent.elapsed()).as_millis() as u64).clamp(1, POLL_STEP_MS);
+        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
+            Ok(poll) => poll,
+            Err(error) => {
+                send_error(error);
+                return;
+            }
+        };
+        if cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(next) = poll["cursor"].as_str() {
+            cursor = next.to_string();
+        }
+        let poll_events = poll["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if poll["truncated"].as_bool().unwrap_or(false) {
+            let active_cursor = active_cursor_for(poll_events, &cursor);
+            let resumed = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/events/active",
+                "params": {
+                    "cursor": active_cursor,
+                    "truncated": true,
+                    "heartbeatMs": HEARTBEAT_MS,
+                    "_meta": { SUBSCRIPTION_ID: id },
+                },
+            });
+            if !write_stream(out, cancelled, &resumed) {
+                return;
+            }
+            last_sent = Instant::now();
+        }
+        if !poll_events.is_empty() {
+            match emit_events(poll_events) {
+                None | Some(true) => return,
+                Some(false) => {
+                    last_sent = Instant::now();
+                    continue;
+                }
+            }
+        }
+        if last_sent.elapsed() >= heartbeat {
+            let beat = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/events/heartbeat",
+                "params": {
+                    "cursor": cursor,
+                    "_meta": { SUBSCRIPTION_ID: id },
+                },
+            });
+            if !write_stream(out, cancelled, &beat) {
+                return;
+            }
+            last_sent = Instant::now();
+        }
+    }
+}
+
+fn cancel_all_streams(running: &Running) {
+    for (_, cancelled) in running.streams.lock().unwrap().drain() {
+        cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+fn write_stream<W: Write>(out: &Mutex<W>, cancelled: &AtomicBool, message: &Value) -> bool {
+    let mut text = message.to_string();
+    text.push('\n');
+    let mut out = out.lock().unwrap();
+    if cancelled.load(Ordering::SeqCst) {
+        return false;
+    }
+    out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
 }
 
 /// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
@@ -291,12 +608,17 @@ fn listed(mut value: Value) -> Value {
     value
 }
 
-/// Stops the call the client cancelled, in the background: the relay ends it (and a handoff it waits on), and its
-/// answer is dropped.
+/// Stops the call or event stream the client cancelled: a stream stops silently at once, and a tool call is ended in
+/// the relay in the background (along with any handoff it waits on) with its answer dropped.
 fn cancel(running: &Running, request: &Value) {
+    let id = request.to_string();
+    if let Some(stream) = running.streams.lock().unwrap().remove(&id) {
+        stream.store(true, Ordering::SeqCst);
+        return;
+    }
     let key = {
         let mut calls = running.calls.lock().unwrap();
-        let Some(pending) = calls.get_mut(&request.to_string()) else { return };
+        let Some(pending) = calls.get_mut(&id) else { return };
         pending.cancelled = true;
         pending.key.clone()
     };
@@ -305,9 +627,12 @@ fn cancel(running: &Running, request: &Value) {
     });
 }
 
-fn call(params: &Value, client: &str, key: &str) -> ToolOutput {
+fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> ToolOutput {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
     let arguments = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if !events_enabled && name == "handoff" && arguments.get("wait") == Some(&Value::Bool(false)) {
+        return ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support");
+    }
     relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key))
         .unwrap_or_else(|error| ToolOutput::error(format!("{name} failed: {error:#}")))
 }
@@ -355,5 +680,83 @@ mod tests {
         assert_eq!(read, "listed");
         assert_eq!(listed["resources"][0]["size"], read.len());
         assert_eq!(frozen(&mut kept, "cursor", || "other client".into()), "other client");
+    }
+
+    #[test]
+    fn capabilities_combine_skills_and_events_cleanly() {
+        assert_eq!(capabilities(json!({}), false, false), json!({ "tools": {} }));
+        assert_eq!(
+            capabilities(json!({}), false, true),
+            json!({ "tools": {}, "extensions": { EVENTS: { "listChanged": false } } })
+        );
+        assert_eq!(
+            capabilities(json!({}), true, true),
+            json!({ "tools": {}, "resources": {}, "extensions": { SKILLS: {}, EVENTS: { "listChanged": false } } })
+        );
+    }
+
+    #[test]
+    fn stream_param_validation_checks_name_arguments_cursor_and_max_age() {
+        assert!(parse_stream_params(&json!({ "name": HANDOFF_EVENT })).is_ok());
+        let parsed = parse_stream_params(&json!({
+            "name": HANDOFF_EVENT,
+            "arguments": { "tab": 501, "handoffId": "abc" },
+            "cursor": "inst1:12",
+            "maxAgeMs": 3_600_000,
+        }))
+        .unwrap();
+        assert_eq!(parsed.tab, Some(501));
+        assert_eq!(parsed.handoff_id.as_deref(), Some("abc"));
+        assert_eq!(parsed.cursor.as_deref(), Some("inst1:12"));
+        assert_eq!(parsed.max_age_ms, Some(3_600_000));
+
+        assert_eq!(parse_stream_params(&json!({ "name": "other.event" })).err().map(|e| e.0), Some(-32023));
+        assert_eq!(parse_stream_params(&json!({})).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "arguments": { "extra": 1 } })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "arguments": { "tab": "501" } })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "arguments": { "handoffId": "" } })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "cursor": "12" })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "cursor": "bad" })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "cursor": 42 })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "maxAgeMs": -1 })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "maxAgeMs": "100" })).err().map(|e| e.0), Some(-32602));
+    }
+
+    #[test]
+    fn active_cursor_points_before_first_replayed_event() {
+        assert_eq!(active_cursor_for(&[], "inst:20"), "inst:20");
+        assert_eq!(
+            active_cursor_for(&[json!({ "cursor": "inst:15" }), json!({ "cursor": "inst:16" })], "inst:20"),
+            "inst:14"
+        );
+        assert_eq!(active_cursor_for(&[json!({ "cursor": "inst:1" })], "inst:5"), "inst:0");
+    }
+
+    #[test]
+    fn write_stream_returns_false_on_write_or_flush_error() {
+        struct FailWriter {
+            fail_write: bool,
+            fail_flush: bool,
+        }
+        impl Write for FailWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken flush"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        assert!(!write_stream(&Mutex::new(FailWriter { fail_write: true, fail_flush: false }), &cancelled, &json!({})));
+        assert!(!write_stream(&Mutex::new(FailWriter { fail_write: false, fail_flush: true }), &cancelled, &json!({})));
+        assert!(write_stream(&Mutex::new(FailWriter { fail_write: false, fail_flush: false }), &cancelled, &json!({})));
     }
 }

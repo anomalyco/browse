@@ -332,6 +332,37 @@ pub struct GoneTab {
 /// How many gone tabs are remembered.
 const GONE_KEPT: usize = 64;
 
+/// How many finished-handoff events are retained for cursor/replay queries.
+pub(crate) const HANDOFF_EVENT_CAP: usize = 256;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffEvent {
+    pub seq: u64,
+    pub cursor: String,
+    pub event_id: String,
+    pub handoff_id: String,
+    pub tab: i64,
+    pub outcome: String,
+    pub recorded_at_ms: u64,
+    pub timestamp: String,
+}
+
+impl HandoffEvent {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "eventId": self.event_id,
+            "name": "handoff.finished",
+            "timestamp": self.timestamp,
+            "cursor": self.cursor,
+            "data": {
+                "handoffId": self.handoff_id,
+                "tab": self.tab,
+                "outcome": self.outcome,
+            },
+        })
+    }
+}
+
 pub struct Handoff {
     pub id: String,
     pub tab: i64,
@@ -341,6 +372,8 @@ pub struct Handoff {
     /// The process whose call waits for it.
     pub pid: Option<u32>,
     pub done: Option<oneshot::Sender<&'static str>>,
+    /// Single-winner terminal outcome so at most one `handoff.finished` event is ever published per handoff.
+    pub terminal: Arc<std::sync::OnceLock<&'static str>>,
 }
 
 impl Handoff {
@@ -516,6 +549,10 @@ pub struct State {
     pub calls: CallTracker,
     /// One handoff per tab.
     pub handoffs: HashMap<i64, Handoff>,
+    /// Monotonic sequence number for finished handoff events (0 = none emitted yet).
+    pub handoff_event_seq: u64,
+    /// Bounded ring buffer of finished handoff events (cap HANDOFF_EVENT_CAP).
+    pub handoff_events: VecDeque<HandoffEvent>,
     /// Tabs of a browser that disconnected, by target id, until it reconnects.
     pub reconnect_owners: HashMap<String, KnownOwner>,
     /// Agent tabs from the registry of the relay before this one, by target id, until their browser announces them.
@@ -948,6 +985,8 @@ pub struct Relay {
     pub(crate) ffext_transports: Mutex<HashMap<u64, Weak<browse_ffext::FfExtTransport>>>,
     /// Per-profile async lock serializing Firefox WebExtension replacement and revocation.
     pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Wakes long-polling `GET /events/handoff` readers to inspect the ordered ring buffer.
+    pub handoff_events_notify: Notify,
 }
 
 pub struct RelayConfig {
@@ -1020,6 +1059,8 @@ impl Relay {
                 tabs: HashMap::new(),
                 calls: CallTracker::default(),
                 handoffs: HashMap::new(),
+                handoff_event_seq: 0,
+                handoff_events: VecDeque::new(),
                 reconnect_owners: HashMap::new(),
                 restorable: HashMap::new(),
                 gone: VecDeque::new(),
@@ -1052,6 +1093,7 @@ impl Relay {
             firefox_busy: Mutex::new(Vec::new()),
             ffext_transports: Mutex::new(HashMap::new()),
             ffext_profile_locks: Mutex::new(HashMap::new()),
+            handoff_events_notify: Notify::new(),
         }))
     }
 
