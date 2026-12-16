@@ -316,16 +316,28 @@ async function main(): Promise<number> {
           if (probeServer) {
             probeServer.resetHeaders()
             await execInTab(tab, `await page.goto(${JSON.stringify(probeServer.url)}, { waitUntil: "load" }); await page.locator('#ready[data-ready="1"]').waitFor()`)
+            const isFirefoxWebExt = browser.protocol === "firefox-webext"
             // Isolated-world evaluate BEFORE any user input to test userActivation leak.
-            await execInTab(tab, `return await page.evaluate(() => 1 + 1)`)
+            // Firefox WebExtension intentionally refuses arbitrary isolated-world eval for security.
+            if (!isFirefoxWebExt) {
+              await execInTab(tab, `return await page.evaluate(() => 1 + 1)`)
+            }
             // Realistic interaction across mouse, typing, fill, select, drag, and wheel.
-            await execInTab(tab, `
-              const box = async (selector) => (await page.locator(selector).boundingBox())
+            // On firefox-webext, avoid locator.boundingBox() (delegates to isolated eval); page.hover()
+            // resolves targets via packaged helpers and drives the same human-like mouse movement.
+            const sweepPads = isFirefoxWebExt
+              ? `for (const selector of ['#pad-a', '#pad-c', '#pad-b', '#target']) {
+                await page.hover(selector)
+                await page.waitForTimeout(150)
+              }`
+              : `const box = async (selector) => (await page.locator(selector).boundingBox())
               for (const selector of ['#pad-a', '#pad-c', '#pad-b', '#target']) {
                 const b = await box(selector)
                 await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
                 await page.waitForTimeout(150)
-              }
+              }`
+            await execInTab(tab, `
+              ${sweepPads}
               await page.hover('#pad-a')
               await page.click('#target')
               await page.click('#text')
@@ -342,12 +354,15 @@ async function main(): Promise<number> {
               return await page.evaluate(() => window.__stealthProbeStack ? window.__stealthProbeStack() : null, undefined, false)
             `).then((r) => r.data, (error) => ({ error: oneLine(error) }))
 
+            const readReport = isFirefoxWebExt
+              ? `await page.evaluate(() => document.getElementById('report')?.textContent ?? '', undefined, false)`
+              : `await page.locator('#report').textContent()`
             const finished = await execJson<{ report: any; screenshot: string }>(tab, `stealth-probe-${key}.json`, `
               await page.click('#finish')
               await page.locator('#report[data-done="1"]').waitFor({ timeout: 20000 })
               const shot = files.path(${JSON.stringify(`stealth-probe-${key}.png`)})
               await page.screenshot({ path: shot, fullPage: true })
-              return { report: JSON.parse(await page.locator('#report').textContent()), screenshot: shot }
+              return { report: JSON.parse(${readReport}), screenshot: shot }
             `)
 
             const kind = detectBrowserKind(finished.data.report, `${browser.name} ${browser.id} ${browser.protocol}`)
@@ -427,10 +442,10 @@ async function main(): Promise<number> {
                   let navigationError = null
                   const response = await page.goto(${JSON.stringify(site.url)}, { waitUntil: "domcontentloaded", timeout: 30000 }).catch((error) => { navigationError = error.message; return null })
                   await page.waitForTimeout(${waitMs})
-                  const verdict = await page.evaluate(async () => { ${site.extract} }).catch((error) => ({ extractError: error.message }))
+                  const verdict = await page.evaluate(async () => { ${site.extract} }${browser.protocol === "firefox-webext" ? ", undefined, false" : ""}).catch((error) => ({ extractError: error.message }))
                   const shot = files.path(${JSON.stringify(`stealth-${key}-${site.id}.png`)})
                   await page.screenshot({ path: shot, fullPage: false }).catch(() => {})
-                  return { status: response ? response.status() : null, finalUrl: page.url(), title: await page.title().catch(() => ""), navigationError, verdict, screenshot: shot }
+                  return { status: response ? response.status() : null, finalUrl: page.url(), title: await ${browser.protocol === "firefox-webext" ? "page.evaluate(() => document.title, undefined, false)" : "page.title()"}.catch(() => ""), navigationError, verdict, screenshot: shot }
                 `, waitMs + 60_000)
                 const screenshot = copyArtifact(data.screenshot, browserOut, `${site.id}.png`)
                 siteResults.push({ id: site.id, url: site.url, ms: Date.now() - started, ...data, screenshot, challenge: parsed.challenge })

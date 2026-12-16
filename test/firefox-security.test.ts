@@ -691,7 +691,7 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
       selectionEnd: number | null
       #value: string
       sanitize: ((v: string) => string) | null = null
-      setRangeText?: (replacement: string, start: number, end: number, mode?: string) => void
+      setSelectionRange?: (start: number, end: number) => void
 
       constructor(type: string, value: string, withSelection = true) {
         this.type = type
@@ -699,10 +699,9 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
         this.selectionStart = withSelection ? value.length : null
         this.selectionEnd = withSelection ? value.length : null
         if (withSelection) {
-          this.setRangeText = (rep, s, e) => {
-            this.value = this.#value.slice(0, s) + rep + this.#value.slice(e)
-            this.selectionStart = s + rep.length
-            this.selectionEnd = s + rep.length
+          this.setSelectionRange = (s, e) => {
+            this.selectionStart = s
+            this.selectionEnd = e
           }
         }
       }
@@ -724,8 +723,8 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
     g.InputEvent = FakeEvent
 
     try {
-      // 1. email / number / date are rejected without mutating value
-      for (const type of ["email", "number", "date"]) {
+      // 1. non-text input types (date / range / file) are rejected without mutating value
+      for (const type of ["date", "range", "file"]) {
         const el = new FakeInput(type, "42", false)
         g.document = { activeElement: el, body: null, documentElement: null }
         expect(insertIntoEditable(el as unknown as Element, "abc").ok).toBe(false)
@@ -738,7 +737,7 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
       // 2. Text input without selection semantics NEVER clears value on Delete
       const noSel = new FakeInput("text", "keep-me", false)
       g.document = { activeElement: noSel, body: null, documentElement: null }
-      expect(handleKey({ down: true, key: "Delete" })).toMatchObject({ ok: false, code: "unsupported" })
+      expect(handleKey({ down: true, key: "Delete" })).toEqual({ ok: true })
       expect(noSel.value).toBe("keep-me")
 
       // 3. Browser-sanitized / truncated assignment reverts and reports failure instead of false success
