@@ -891,3 +891,67 @@ async fn fission_binding_aborted_does_not_clear_pending_navigation() {
     }
     let _peer = peer_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn iframe_pointer_forwards_distinct_screen_coords_from_top_origin() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport,
+        HelloInfo { browser: "Firefox".into(), version: "163.0".into() },
+    );
+
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": attach["id"],
+            "result": { "tabId": 97, "windowId": 1, "url": "https://top.example", "helpersVersion": EXPECTED_HELPERS_VERSION }
+        })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [
+                { "frameId": 0, "parentFrameId": -1, "url": "https://top.example", "name": "", "docToken": "t0" },
+                { "frameId": 11, "parentFrameId": 0, "url": "https://a.example", "name": "a", "docToken": "t11" },
+                { "frameId": 12, "parentFrameId": 0, "url": "https://b.example", "name": "b", "docToken": "t12" }
+            ]
+        })).await;
+
+        // Frame A at (50, 40) with top viewport screen origin (108, 135): top (60, 60) -> local (10, 20), screen (168, 195)
+        let hit_a0 = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": hit_a0["id"],
+            "result": { "docToken": "t0", "result": { "isIframe": true, "frameId": 11, "left": 50.0, "top": 40.0, "transformed": false, "screenOriginX": 108.0, "screenOriginY": 135.0 } }
+        })).await;
+        let hit_a1 = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": hit_a1["id"], "result": { "docToken": "t11", "result": { "isIframe": false } } })).await;
+        let ptr_a = recv_json(&mut peer).await;
+        assert_eq!(ptr_a["params"]["frameId"], 11);
+        assert_eq!(ptr_a["params"]["payload"]["x"], json!(10.0));
+        assert_eq!(ptr_a["params"]["payload"]["y"], json!(20.0));
+        assert_eq!(ptr_a["params"]["payload"]["screenX"], json!(168.0));
+        assert_eq!(ptr_a["params"]["payload"]["screenY"], json!(195.0));
+        send_json(&mut peer, json!({ "id": ptr_a["id"], "result": { "docToken": "t11", "result": { "ok": true } } })).await;
+
+        // Frame B at (400, 300) with same local (10, 20): top (410, 320) -> screen (518, 455)
+        let hit_b0 = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": hit_b0["id"],
+            "result": { "docToken": "t0", "result": { "isIframe": true, "frameId": 12, "left": 400.0, "top": 300.0, "transformed": false, "screenOriginX": 108.0, "screenOriginY": 135.0 } }
+        })).await;
+        let hit_b1 = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": hit_b1["id"], "result": { "docToken": "t12", "result": { "isIframe": false } } })).await;
+        let ptr_b = recv_json(&mut peer).await;
+        assert_eq!(ptr_b["params"]["frameId"], 12);
+        assert_eq!(ptr_b["params"]["payload"]["x"], json!(10.0));
+        assert_eq!(ptr_b["params"]["payload"]["y"], json!(20.0));
+        assert_eq!(ptr_b["params"]["payload"]["screenX"], json!(518.0));
+        assert_eq!(ptr_b["params"]["payload"]["screenY"], json!(455.0));
+        send_json(&mut peer, json!({ "id": ptr_b["id"], "result": { "docToken": "t12", "result": { "ok": true } } })).await;
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("97")).await.unwrap();
+    tab.pointer(PointerEvent::Move { x: 60.0, y: 60.0, modifiers: Modifiers::NONE }).await.unwrap();
+    tab.pointer(PointerEvent::Move { x: 410.0, y: 320.0, modifiers: Modifiers::NONE }).await.unwrap();
+    let _peer = peer_task.await.unwrap();
+}

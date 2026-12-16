@@ -76,12 +76,14 @@ impl FfExtTabDriver {
         Ok(current)
     }
 
-    /// Resolves a page coordinate `(x, y)` through any nested iframes, returning `(frame_id, local_x, local_y)`.
+    /// Resolves a page coordinate `(x, y)` through any nested iframes, returning
+    /// `(frame_id, local_x, local_y, top_screen_origin)`.
     /// Rejects transformed/scaled iframes and ambiguous child frames instead of guessing coordinates.
-    async fn resolve_point_frame(&self, mut x: f64, mut y: f64) -> DriverResult<(i64, f64, f64)> {
+    async fn resolve_point_frame(&self, mut x: f64, mut y: f64) -> DriverResult<(i64, f64, f64, Option<(f64, f64)>)> {
         let mut target_frame_id = 0i64;
+        let mut top_screen_origin: Option<(f64, f64)> = None;
         if !self.has_child_frames() {
-            return Ok((target_frame_id, x, y));
+            return Ok((target_frame_id, x, y, None));
         }
         let mut visited = HashSet::new();
         visited.insert(target_frame_id);
@@ -89,6 +91,14 @@ impl FfExtTabDriver {
             let hit = self.send_frame_rpc(target_frame_id, "iframeHit", json!({ "x": x, "y": y })).await?;
             if !hit.get("isIframe").and_then(Value::as_bool).unwrap_or(false) {
                 break;
+            }
+            if target_frame_id == 0
+                && let (Some(ox), Some(oy)) = (
+                    hit.get("screenOriginX").and_then(Value::as_f64),
+                    hit.get("screenOriginY").and_then(Value::as_f64),
+                )
+            {
+                top_screen_origin = Some((ox, oy));
             }
             if hit.get("transformed").and_then(Value::as_bool).unwrap_or(false) {
                 return Err(DriverError::Unsupported("transformed or scaled iframe input"));
@@ -109,7 +119,7 @@ impl FfExtTabDriver {
             y -= hit.get("top").and_then(Value::as_f64).unwrap_or(0.0);
             target_frame_id = child_raw;
         }
-        Ok((target_frame_id, x, y))
+        Ok((target_frame_id, x, y, top_screen_origin))
     }
 
     pub(crate) async fn do_pointer(&self, event: PointerEvent) -> DriverResult<()> {
@@ -120,8 +130,12 @@ impl FfExtTabDriver {
             | PointerEvent::Up { x, y, .. }
             | PointerEvent::Wheel { x, y, .. } => (*x, *y),
         };
-        let (target_frame_id, local_x, local_y) = self.resolve_point_frame(x, y).await?;
-        self.send_frame_rpc(target_frame_id, "pointer", pointer_payload(&event, local_x, local_y)).await?;
+        let (target_frame_id, local_x, local_y, top_screen_origin) = self.resolve_point_frame(x, y).await?;
+        let screen = (target_frame_id != 0)
+            .then_some(top_screen_origin)
+            .flatten()
+            .map(|(ox, oy)| ((ox + x).round(), (oy + y).round()));
+        self.send_frame_rpc(target_frame_id, "pointer", pointer_payload(&event, local_x, local_y, screen)).await?;
         Ok(())
     }
 
@@ -165,28 +179,30 @@ impl FfExtTabDriver {
         modifiers: Modifiers,
     ) -> DriverResult<DragOutcome> {
         self.shared.ensure_open()?;
-        let (from_frame, from_x, from_y) = self.resolve_point_frame(from.0, from.1).await?;
-        let (to_frame, to_x, to_y) = self.resolve_point_frame(to.0, to.1).await?;
+        let (from_frame, from_x, from_y, top_screen_origin) = self.resolve_point_frame(from.0, from.1).await?;
+        let (to_frame, to_x, to_y, _) = self.resolve_point_frame(to.0, to.1).await?;
         if from_frame != to_frame {
             return Err(DriverError::Unsupported("cross-frame drag"));
         }
         let dx = from.0 - from_x;
         let dy = from.1 - from_y;
         let step_json: Vec<Value> = steps.iter().map(|s| json!({ "x": s.x - dx, "y": s.y - dy })).collect();
-        let res = self
-            .send_frame_rpc(
-                from_frame,
-                "drag",
-                json!({
-                    "fromX": from_x,
-                    "fromY": from_y,
-                    "toX": to_x,
-                    "toY": to_y,
-                    "steps": step_json,
-                    "modifiers": modifiers.bits(),
-                }),
-            )
-            .await?;
+        let mut payload = json!({
+            "fromX": from_x,
+            "fromY": from_y,
+            "toX": to_x,
+            "toY": to_y,
+            "steps": step_json,
+            "modifiers": modifiers.bits(),
+        });
+        if from_frame != 0
+            && let Some((ox, oy)) = top_screen_origin
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("frameScreenX".into(), json!((ox + dx).round()));
+            obj.insert("frameScreenY".into(), json!((oy + dy).round()));
+        }
+        let res = self.send_frame_rpc(from_frame, "drag", payload).await?;
         match res.get("outcome").and_then(Value::as_str) {
             Some("dropped") => Ok(DragOutcome::Dropped),
             Some("not_draggable") => Ok(DragOutcome::NotDraggable),
@@ -264,8 +280,8 @@ impl FfExtTabDriver {
     }
 }
 
-fn pointer_payload(event: &PointerEvent, x: f64, y: f64) -> Value {
-    match event {
+fn pointer_payload(event: &PointerEvent, x: f64, y: f64, screen: Option<(f64, f64)>) -> Value {
+    let mut payload = match event {
         PointerEvent::Move { modifiers, .. } => {
             json!({ "kind": "move", "x": x, "y": y, "modifiers": modifiers.bits() })
         }
@@ -293,5 +309,10 @@ fn pointer_payload(event: &PointerEvent, x: f64, y: f64) -> Value {
             "deltaY": delta_y,
             "modifiers": modifiers.bits(),
         }),
+    };
+    if let (Some((sx, sy)), Some(obj)) = (screen, payload.as_object_mut()) {
+        obj.insert("screenX".into(), json!(sx));
+        obj.insert("screenY".into(), json!(sy));
     }
+    payload
 }

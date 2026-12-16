@@ -21,6 +21,8 @@ import {
   pairingProof,
 } from "../src/shared/pairing"
 import { createBackgroundController } from "../firefox-ext/src/background"
+import { deepActiveElement, handleKey, handlePointer, insertIntoEditable, resetInputState } from "../firefox-ext/src/content/input"
+import { createContentDispatcher } from "../firefox-ext/src/content/main"
 import { createNetworkManager } from "../firefox-ext/src/network"
 import { computeBadge } from "../firefox-ext/src/relay-client"
 import {
@@ -706,6 +708,271 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
       expect(net.isAuthorized(902)).toBe(false)
     } finally {
       g.browser = prevBrowser
+    }
+  })
+})
+
+describe("Firefox WebExtension value-input editing, Shadow DOM focus, and pointer stealth fidelity", () => {
+  test("email/number value editing, no-op edit suppression, Shadow DOM activeElement, and pointer chrome/movement fidelity", async () => {
+    const g = globalThis as Record<string, unknown>
+    const prevDoc = g.document
+    const prevWin = g.window
+    const prevInputCtor = g.HTMLInputElement
+    const prevTextareaCtor = g.HTMLTextAreaElement
+    const prevMouse = g.MouseEvent
+    const prevPointer = g.PointerEvent
+    const prevKey = g.KeyboardEvent
+    const prevInputEv = g.InputEvent
+
+    class FakeEvent {
+      type: string
+      defaultPrevented = false
+      constructor(public eventType: string, public init?: Record<string, unknown>) {
+        this.type = eventType
+      }
+      preventDefault() {
+        this.defaultPrevented = true
+      }
+    }
+
+    let nativeSetterCalls = 0
+    class FakeInput {
+      nodeType = 1
+      tagName = "INPUT"
+      type: string
+      disabled = false
+      readOnly = false
+      selectionStart: number | null
+      selectionEnd: number | null
+      #value: string
+      sanitize: ((v: string) => string) | null = null
+      cancelBeforeInput = false
+      events: FakeEvent[] = []
+      setSelectionRange?: (start: number, end: number) => void
+
+      constructor(type: string, value = "", withSelection = false) {
+        this.type = type
+        this.#value = value
+        this.selectionStart = withSelection ? value.length : null
+        this.selectionEnd = withSelection ? value.length : null
+        if (withSelection) {
+          this.setSelectionRange = (s, e) => {
+            this.selectionStart = s
+            this.selectionEnd = e
+          }
+        }
+      }
+      get value() {
+        return this.#value
+      }
+      set value(v: string) {
+        nativeSetterCalls++
+        this.#value = this.sanitize ? this.sanitize(v) : v
+      }
+      select() {}
+      dispatchEvent(ev: FakeEvent) {
+        this.events.push(ev)
+        if (ev.type === "beforeinput" && this.cancelBeforeInput) ev.preventDefault()
+        return !ev.defaultPrevented
+      }
+    }
+
+    g.HTMLInputElement = FakeInput
+    g.HTMLTextAreaElement = class FakeTextarea {}
+    g.MouseEvent = FakeEvent
+    g.PointerEvent = FakeEvent
+    g.KeyboardEvent = FakeEvent
+    g.InputEvent = FakeEvent
+
+    try {
+      resetInputState()
+
+      // 1. <input type="email">: insertIntoEditable, native setter, per-char typing, Ctrl+A + replace, Backspace/Delete, beforeinput cancel
+      const email = new FakeInput("email", "", false)
+      // Shadow instance setter (like React's value tracker) to prove native HTMLInputElement.prototype setter is invoked.
+      let instanceSetterCalls = 0
+      Object.defineProperty(email, "value", {
+        get: () => Object.getOwnPropertyDescriptor(FakeInput.prototype, "value")!.get!.call(email),
+        set: (v: string) => {
+          instanceSetterCalls++
+          Object.getOwnPropertyDescriptor(FakeInput.prototype, "value")!.set!.call(email, v)
+        },
+        configurable: true,
+      })
+      g.window = { screenX: 100, screenY: 50, outerWidth: 1280, innerWidth: 1280, outerHeight: 885, innerHeight: 800, scrollBy: () => {} }
+      g.document = { activeElement: email, body: null, documentElement: null, elementFromPoint: () => email }
+
+      expect(insertIntoEditable(email as unknown as Element, "hi")).toEqual({ ok: true })
+      expect(email.value).toBe("hi")
+      expect(nativeSetterCalls).toBeGreaterThan(0)
+      expect(instanceSetterCalls).toBe(0)
+      expect(email.events.map((e) => e.type)).toEqual(["beforeinput", "input"])
+
+      // Per-char handleKey typing appends cleanly
+      for (const ch of "@a.co") {
+        expect(handleKey({ down: true, key: ch, text: ch })).toEqual({ ok: true })
+      }
+      expect(email.value).toBe("hi@a.co")
+
+      // Normal Backspace deletes last char; Delete at end is a no-op without firing spurious `input`
+      expect(handleKey({ down: true, key: "Backspace" })).toEqual({ ok: true })
+      expect(email.value).toBe("hi@a.c")
+      email.events.length = 0
+      expect(handleKey({ down: true, key: "Delete" })).toEqual({ ok: true })
+      expect(email.value).toBe("hi@a.c")
+      expect(email.events.map((e) => e.type)).toEqual(["keydown", "beforeinput"])
+
+      // Ctrl+A + Shift + uppercase char replaces entire value
+      expect(handleKey({ down: true, key: "a", modifiers: 2 })).toEqual({ ok: true })
+      expect(handleKey({ down: false, key: "a", modifiers: 2 })).toEqual({ ok: true })
+      expect(handleKey({ down: true, key: "Shift", modifiers: 8 })).toEqual({ ok: true })
+      expect(handleKey({ down: true, key: "X", text: "X", modifiers: 8 })).toEqual({ ok: true })
+      expect(email.value).toBe("X")
+
+      // Ctrl+A + Delete clears to ""
+      expect(handleKey({ down: true, key: "a", modifiers: 2 })).toEqual({ ok: true })
+      expect(handleKey({ down: true, key: "Delete" })).toEqual({ ok: true })
+      expect(email.value).toBe("")
+
+      // Backspace on empty value does NOT fire spurious `input`
+      email.events.length = 0
+      expect(handleKey({ down: true, key: "Backspace" })).toEqual({ ok: true })
+      expect(email.events.map((e) => e.type)).toEqual(["keydown", "beforeinput"])
+
+      // Ctrl+A + Backspace clears, and pointer down clears selectAllTarget
+      expect(insertIntoEditable(email as unknown as Element, "keep")).toEqual({ ok: true })
+      expect(handleKey({ down: true, key: "a", modifiers: 2 })).toEqual({ ok: true })
+      handlePointer({ kind: "down", x: 10, y: 10, button: "left" })
+      expect(insertIntoEditable(email as unknown as Element, "!")).toEqual({ ok: true })
+      expect(email.value).toBe("keep!")
+      expect(handleKey({ down: true, key: "a", modifiers: 2 })).toEqual({ ok: true })
+      expect(handleKey({ down: true, key: "Backspace" })).toEqual({ ok: true })
+      expect(email.value).toBe("")
+
+      // beforeinput cancellation refuses edit cleanly
+      expect(insertIntoEditable(email as unknown as Element, "stay")).toEqual({ ok: true })
+      email.cancelBeforeInput = true
+      email.events.length = 0
+      expect(insertIntoEditable(email as unknown as Element, "nope")).toMatchObject({ ok: false, code: "refused" })
+      expect(email.value).toBe("stay")
+      expect(email.events.map((e) => e.type)).toEqual(["beforeinput"])
+
+      // 2. <input type="number">: valid edits succeed; sanitized/invalid ("abc", trailing ".", leading "-") revert
+      const num = new FakeInput("number", "42", false)
+      num.sanitize = (v) => (v === "" || /^-?\d+(\.\d+)?$/.test(v) ? v : "")
+      g.document = { activeElement: num, body: null, documentElement: null, elementFromPoint: () => num }
+      expect(insertIntoEditable(num as unknown as Element, "5")).toEqual({ ok: true })
+      expect(num.value).toBe("425")
+      num.events.length = 0
+      expect(insertIntoEditable(num as unknown as Element, "abc")).toMatchObject({ ok: false, code: "unsupported" })
+      expect(num.value).toBe("425")
+      expect(num.events.map((e) => e.type)).toEqual(["beforeinput"])
+      expect(insertIntoEditable(num as unknown as Element, ".")).toMatchObject({ ok: false, code: "unsupported" })
+      expect(num.value).toBe("425")
+      expect(handleKey({ down: true, key: "a", modifiers: 2 })).toEqual({ ok: true })
+      expect(insertIntoEditable(num as unknown as Element, "-")).toMatchObject({ ok: false, code: "unsupported" })
+      expect(num.value).toBe("425")
+      expect(handleKey({ down: true, key: "a", modifiers: 2 })).toEqual({ ok: true })
+      expect(insertIntoEditable(num as unknown as Element, "-12.5")).toEqual({ ok: true })
+      expect(num.value).toBe("-12.5")
+
+      // 3. Selection text input: no-op Backspace at 0 and Delete at end do NOT fire spurious `input`
+      const textInput = new FakeInput("text", "abc", true)
+      textInput.selectionStart = 0
+      textInput.selectionEnd = 0
+      g.document = { activeElement: textInput, body: null, documentElement: null, elementFromPoint: () => textInput }
+      textInput.events.length = 0
+      expect(handleKey({ down: true, key: "Backspace" })).toEqual({ ok: true })
+      expect(textInput.value).toBe("abc")
+      expect(textInput.events.map((e) => e.type)).toEqual(["keydown", "beforeinput"])
+      textInput.selectionStart = 3
+      textInput.selectionEnd = 3
+      textInput.events.length = 0
+      expect(handleKey({ down: true, key: "Delete" })).toEqual({ ok: true })
+      expect(textInput.events.map((e) => e.type)).toEqual(["keydown", "beforeinput"])
+
+      // 4. Shadow DOM deepActiveElement() routes keystrokes & main.ts insertText into open shadow root (and avoids cycles)
+      const shadowInput = new FakeInput("email", "", false)
+      const innerHost = { nodeType: 1, tagName: "INNER-HOST", shadowRoot: { activeElement: shadowInput }, dispatchEvent: () => true }
+      const outerHost = { nodeType: 1, tagName: "OUTER-HOST", shadowRoot: { activeElement: innerHost }, dispatchEvent: () => true }
+      g.document = { activeElement: outerHost, body: null, documentElement: null, elementFromPoint: () => outerHost }
+      expect(deepActiveElement()).toBe(shadowInput as unknown as Element)
+      expect(handleKey({ down: true, key: "z", text: "z" })).toEqual({ ok: true })
+      expect(shadowInput.value).toBe("z")
+      const dispatcher = createContentDispatcher()
+      await expect(dispatcher.dispatch("insertText", { text: "@x.io" })).resolves.toEqual({ ok: true })
+      expect(shadowInput.value).toBe("z@x.io")
+      const cyclic: { shadowRoot?: { activeElement: unknown } } = {}
+      cyclic.shadowRoot = { activeElement: cyclic }
+      g.document = { activeElement: cyclic, body: null, documentElement: null }
+      expect(deepActiveElement()).toBe(cyclic as unknown as Element)
+
+      // 5. handlePointer: chrome screenOffset, movementX/Y deltas, isPrimary=true, button=-1, boundary pressure
+      resetInputState()
+      const makeTarget = () => {
+        const events: FakeEvent[] = []
+        return {
+          nodeType: 1,
+          tagName: "DIV",
+          tabIndex: -1,
+          parentElement: null,
+          events,
+          dispatchEvent(ev: FakeEvent) {
+            events.push(ev)
+            return true
+          },
+        }
+      }
+      const elA = makeTarget()
+      const elB = makeTarget()
+      let hovered = elA
+      // Bordered window (chromeX = (1296 - 1280) / 2 = 8, chromeY = 893 - 800 - 8 = 85)
+      g.window = { screenX: 100, screenY: 50, outerWidth: 1296, innerWidth: 1280, outerHeight: 893, innerHeight: 800, scrollBy: () => {} }
+      g.document = { activeElement: elA, body: elA, documentElement: elA, elementFromPoint: () => hovered }
+
+      handlePointer({ kind: "move", x: 20, y: 30 })
+      const pm1 = elA.events.find((e) => e.type === "pointermove")!
+      const mm1 = elA.events.find((e) => e.type === "mousemove")!
+      expect(pm1.init).toMatchObject({ screenX: 128, screenY: 165, movementX: 0, movementY: 0, isPrimary: true, button: -1, pressure: 0 })
+      expect(mm1.init).toMatchObject({ screenX: 128, screenY: 165, movementX: 0, movementY: 0 })
+      for (const bEv of elA.events.filter((e) => e.type === "pointerover" || e.type === "pointerenter")) {
+        expect(bEv.init).toMatchObject({ isPrimary: true, button: -1, pressure: 0 })
+      }
+
+      // Press left button, then move onto elB: boundary events carry pressure=0.5, isPrimary=true, button=-1, deltas=(15, -10)
+      elA.events.length = 0
+      handlePointer({ kind: "down", x: 20, y: 30, button: "left" })
+      expect(elA.events.find((e) => e.type === "pointerdown")!.init).toMatchObject({ isPrimary: true, button: 0, pressure: 0.5 })
+      hovered = elB
+      handlePointer({ kind: "move", x: 35, y: 20 })
+      for (const bEv of [
+        ...elA.events.filter((e) => e.type === "pointerout" || e.type === "pointerleave"),
+        ...elB.events.filter((e) => e.type === "pointerover" || e.type === "pointerenter"),
+      ]) {
+        expect(bEv.init).toMatchObject({ isPrimary: true, button: -1, pressure: 0.5 })
+      }
+      expect(elB.events.find((e) => e.type === "pointermove")!.init).toMatchObject({
+        screenX: 143,
+        screenY: 155,
+        movementX: 15,
+        movementY: -10,
+        isPrimary: true,
+        button: -1,
+        pressure: 0.5,
+      })
+      expect(elB.events.find((e) => e.type === "mousemove")!.init).toMatchObject({ movementX: 15, movementY: -10 })
+      handlePointer({ kind: "up", x: 35, y: 20, button: "left" })
+      expect(elB.events.find((e) => e.type === "pointerup")!.init).toMatchObject({ isPrimary: true, button: 0, pressure: 0 })
+    } finally {
+      resetInputState()
+      g.document = prevDoc
+      g.window = prevWin
+      g.HTMLInputElement = prevInputCtor
+      g.HTMLTextAreaElement = prevTextareaCtor
+      g.MouseEvent = prevMouse
+      g.PointerEvent = prevPointer
+      g.KeyboardEvent = prevKey
+      g.InputEvent = prevInputEv
     }
   })
 })
