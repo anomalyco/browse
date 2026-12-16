@@ -89,7 +89,7 @@ impl Tool for PdfTool {
                 "type": "object",
                 "properties": {
                     "tab": tab_schema(),
-                    "path": { "type": "string", "description": "Where to save it: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder), or relative (saved in a private folder in the first root). Replaces an existing file." },
+                    "path": { "type": "string", "description": "Where to save it: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder; no group/world-writable folders on the way, and a group/world-writable root needs the sticky bit), or relative (saved in a private folder in the first root). Replaces an existing file." },
                     "format": { "type": "string", "enum": PAPER.iter().map(|(name, _)| *name).collect::<Vec<_>>(), "description": "Paper size (default Letter)." },
                     "width": inches("Paper width, with height, instead of format."),
                     "height": inches("Paper height, with width, instead of format."),

@@ -248,7 +248,7 @@ impl Tool for ScreenshotTool {
                     "scale": { "type": "string", "enum": ["css", "device"], "description": "css (default): one image pixel per CSS pixel. device: full device resolution (e.g. 2x on Retina)." },
                     "labels": { "type": "boolean", "description": "Number visible interactive elements on a viewport PNG and list them." },
                     "maxLabels": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Most elements to label (default 80)." },
-                    "path": { "type": "string", "description": "Save here instead of returning the image: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder), or relative (saved in a private folder in the first root). Replaces an existing file." }
+                    "path": { "type": "string", "description": "Save here instead of returning the image: absolute inside the file roots (in a private folder you own, not directly in a shared temp folder; no group/world-writable folders on the way, and a group/world-writable root needs the sticky bit), or relative (saved in a private folder in the first root). Replaces an existing file." }
                 },
                 "required": ["tab"],
                 "additionalProperties": false
