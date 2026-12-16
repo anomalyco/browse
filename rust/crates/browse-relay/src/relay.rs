@@ -71,9 +71,6 @@ pub struct ExtensionTab {
     pub reattach_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bumped every time `setup_tab` publishes a fresh attachment for the same target.
     pub reattach_epoch: u64,
-    /// Active explicit eviction scopes (`Browser::allow_protected_ui_eviction`), keyed by the originating tool
-    /// call id (`serve::CALL`) so concurrent calls on the same tab cannot inherit another call's authorization.
-    pub evict_scopes: HashMap<Option<u64>, u32>,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
     /// The one CDP handle tools get for this attachment.
@@ -97,15 +94,10 @@ impl ExtensionTab {
             reattaching: false,
             reattach_lock: Arc::new(tokio::sync::Mutex::new(())),
             reattach_epoch: 0,
-            evict_scopes: HashMap::new(),
             child_frames: HashSet::new(),
             cdp,
             idle_epoch: 0,
         }
-    }
-
-    pub fn evict_authorized(&self, call: Option<u64>) -> bool {
-        self.evict_scopes.get(&call).copied().unwrap_or(0) > 0
     }
 
     pub fn cdp(&mut self, relay: &Arc<Relay>, tab: i64) -> Arc<crate::cdp::TabCdp> {
@@ -1206,6 +1198,9 @@ impl Relay {
                         detail.is_some_and(protected_ui_error)
                     }
                 };
+                if crate::tabs::real_url(&url) && !self.me().check_committed_url(tab, &url) {
+                    return Err(RpcError::Remote(crate::tabs::allowlist_blocked_message(tab, &url)));
+                }
                 if protected {
                     return Err(RpcError::protected_ui_interrupted(self.protected_ui_message_for(tab)));
                 }
@@ -1348,14 +1343,13 @@ impl Relay {
         self.st().last_activity = Instant::now();
     }
 
-    pub(crate) fn evict_authorized(&self, tab: i64, call: Option<u64>) -> bool {
+    pub(crate) fn evict_authorized(&self, tab: i64) -> bool {
+        if !browse_core::protected_ui_eviction_allowed(tab) {
+            return false;
+        }
         let st = self.st();
         !st.handoffs.contains_key(&tab)
-            && st.tabs.get(&tab).is_some_and(|entry| {
-                !entry.closing
-                    && !entry.options.read_only
-                    && entry.extension().is_some_and(|ext| ext.evict_authorized(call))
-            })
+            && st.tabs.get(&tab).is_some_and(|entry| !entry.closing && !entry.options.read_only && entry.extension().is_some())
     }
 
     pub fn protected_ui_message_for(&self, tab: i64) -> String {

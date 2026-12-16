@@ -114,34 +114,32 @@ enum LifecycleWait {
     TimedOut,
 }
 
-async fn wait_lifecycle_status(
+fn is_right_document(page: &TabPage, navigation: Option<&NavigationId>) -> bool {
+    let Some(frame) = page.frame(&page.main_frame()) else { return false };
+    navigation.map(|id| frame.navigation.as_ref() == Some(id)).unwrap_or(true)
+}
+
+/// Polls `page` until `ready` holds, `deadline` expires, or a periodic `frameInfo` probe either satisfies
+/// `probe_ready` or reports a foreign extension popup blocking CDP (so 302 redirects and pre-commit detaches
+/// exit promptly instead of waiting out the full navigation timeout).
+async fn wait_or_probe_protected_ui(
     page: &Arc<TabPage>,
-    target: LoadState,
-    navigation: Option<&NavigationId>,
     deadline: Instant,
+    ready: impl Fn(&TabPage) -> bool,
+    probe_ready: impl Fn(&TabPage, &serde_json::Value) -> bool,
 ) -> LifecycleWait {
     let mut last_probe = Instant::now();
     loop {
-        if page.blocking_dialog().is_some() {
+        if page.blocking_dialog().is_some() || ready(page) {
             return LifecycleWait::Ready;
         }
-        let main = page.main_frame();
-        if let Some(frame) = page.frame(&main) {
-            let right_document = navigation.map(|id| frame.navigation.as_ref() == Some(id)).unwrap_or(true);
-            if right_document && frame.lifecycle.contains(&target) {
-                return LifecycleWait::Ready;
-            }
-            if right_document && last_probe.elapsed() >= Duration::from_millis(400) {
-                last_probe = Instant::now();
-                match tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await {
-                    Ok(Ok(info)) if ready_state_matches(info["readyState"].as_str().unwrap_or(""), target) => {
-                        return LifecycleWait::Ready;
-                    }
-                    Ok(Err(error)) if is_protected_ui_error(&error) => {
-                        return LifecycleWait::Blocked;
-                    }
-                    _ => {}
-                }
+        if last_probe.elapsed() >= Duration::from_millis(400) {
+            last_probe = Instant::now();
+            let main = page.main_frame();
+            match tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await {
+                Ok(Ok(info)) if probe_ready(page, &info) => return LifecycleWait::Ready,
+                Ok(Err(error)) if is_protected_ui_error(&error) => return LifecycleWait::Blocked,
+                _ => {}
             }
         }
         if Instant::now() >= deadline {
@@ -150,6 +148,27 @@ async fn wait_lifecycle_status(
         let mut rx = page.subscribe();
         let _ = tokio::time::timeout(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())), rx.changed()).await;
     }
+}
+
+async fn wait_lifecycle_status(
+    page: &Arc<TabPage>,
+    target: LoadState,
+    navigation: Option<&NavigationId>,
+    deadline: Instant,
+) -> LifecycleWait {
+    wait_or_probe_protected_ui(
+        page,
+        deadline,
+        |page| {
+            is_right_document(page, navigation)
+                && page.frame(&page.main_frame()).is_some_and(|f| f.lifecycle.contains(&target))
+        },
+        |page, info| {
+            is_right_document(page, navigation)
+                && ready_state_matches(info["readyState"].as_str().unwrap_or(""), target)
+        },
+    )
+    .await
 }
 
 /// Waits for a lifecycle state of the main frame's current document (`navigation` when known), falling back to
@@ -167,24 +186,17 @@ pub async fn wait_lifecycle(
 pub async fn settle(page: &Arc<TabPage>, deadline: Instant) {
     let cap = deadline.min(Instant::now() + Duration::from_secs(5));
     let main = page.main_frame();
-    let mut last_probe = Instant::now();
-    loop {
-        if page.lifecycle_has(&main, LoadState::NetworkIdle) || page.blocking_dialog().is_some() {
-            break;
-        }
-        if last_probe.elapsed() >= Duration::from_millis(400) {
-            last_probe = Instant::now();
-            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await
-                && is_protected_ui_error(&error)
-            {
-                return;
-            }
-        }
-        if Instant::now() >= cap {
-            break;
-        }
-        let mut rx = page.subscribe();
-        let _ = tokio::time::timeout(Duration::from_millis(100).min(cap.saturating_duration_since(Instant::now())), rx.changed()).await;
+    if matches!(
+        wait_or_probe_protected_ui(
+            page,
+            cap,
+            |page| page.lifecycle_has(&main, LoadState::NetworkIdle),
+            |_, _| false,
+        )
+        .await,
+        LifecycleWait::Blocked
+    ) {
+        return;
     }
     if page.dialog().is_none() {
         let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));

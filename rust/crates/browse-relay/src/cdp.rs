@@ -120,7 +120,7 @@ impl Cdp for TabCdp {
         if let Some(tab) = self.relay.st().tabs.get_mut(&self.tab) {
             tab.touch();
         }
-        let call = crate::serve::CALL.try_with(|id| *id).ok();
+        let task_evict = browse_core::protected_ui_eviction_allowed(self.tab);
         let (protected, detached, evict_allowed, epoch) = {
             let st = self.relay.st();
             let handoff = st.handoffs.contains_key(&self.tab);
@@ -129,7 +129,7 @@ impl Cdp for TabCdp {
                     Some(ext) => (
                         ext.protected_ui,
                         ext.debugger_detached,
-                        !handoff && !entry.closing && !entry.options.read_only && ext.evict_authorized(call),
+                        task_evict && !handoff && !entry.closing && !entry.options.read_only,
                         ext.reattach_epoch,
                     ),
                     None => (false, false, false, 0),
@@ -144,7 +144,7 @@ impl Cdp for TabCdp {
             }
         } else if detached || protected {
             // Explicit eviction authorized for this call (`press Escape` or mid-`fill`/`type` autofill): clear foreign UI up front.
-            self.relay.evict_and_reattach(self.tab, epoch, call).await.map_err(evict_error)?;
+            self.relay.evict_and_reattach(self.tab, epoch).await.map_err(evict_error)?;
             if session_id.is_some() {
                 return Err(CdpError::Protocol(format!("{method} {INTERRUPTED_COMMAND}")));
             }
@@ -172,10 +172,10 @@ impl Cdp for TabCdp {
             Ok(result) => result,
             Err(error)
                 if (matches!(error, RpcError::ProtectedUi { .. }) || is_autofill_detach(&error))
-                    && self.relay.evict_authorized(self.tab, call) =>
+                    && self.relay.evict_authorized(self.tab) =>
             {
                 let refused_before_exec = matches!(error, RpcError::ProtectedUi { interrupted: false, .. });
-                self.relay.evict_and_reattach(self.tab, send_epoch, call).await.map_err(evict_error)?;
+                self.relay.evict_and_reattach(self.tab, send_epoch).await.map_err(evict_error)?;
                 if session_id.is_none() && (refused_before_exec || is_replayable_cdp(method)) {
                     self.relay.debugger(self.tab, None, method, params, None).await.map_err(cdp_error)?
                 } else {

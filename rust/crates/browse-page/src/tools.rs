@@ -277,19 +277,25 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         Ok(output) => Ok(output),
         Err(error) if navigation::is_protected_ui_error(&error) => {
             // Another extension's UI (e.g. a passkey prompt) detached Chrome during Page.navigate: keep the live tab
-            // alive and return its id with the protected-UI guidance so the agent can hand off to the user.
-            let current_url = ctx
+            // alive and return its id with the protected-UI guidance so the agent can hand off to the user. If the
+            // tab is gone or was blanked back to about:blank (e.g. by an allowlist violation), do not return a fake
+            // success on the disallowed URL.
+            let Some(live) = ctx
                 .browser
                 .tabs()
                 .await
                 .ok()
                 .and_then(|tabs| tabs.into_iter().find(|t| t.tab == info.tab))
-                .map(|t| t.url)
-                .filter(|u| !u.is_empty() && u != "about:blank")
-                .unwrap_or(url);
+            else {
+                return Err(error);
+            };
+            if live.url.is_empty() || live.url == "about:blank" {
+                let _ = ctx.browser.close_tab(info.tab).await;
+                return Err(error);
+            }
             let mut out = Map::new();
             out.insert("tab".into(), json!(info.tab));
-            out.insert("url".into(), json!(current_url));
+            out.insert("url".into(), json!(live.url));
             out.insert("warning".into(), json!(error.to_string()));
             Ok(json_output(Value::Object(out)))
         }
@@ -497,32 +503,23 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
             let mut filled: Vec<Value> = Vec::new();
-            {
-                // Armed only after initial unblocked resolution succeeds inside `fill_one`, and dropped before
-                // `submit` presses Enter so a passkey prompt opened by form submission is preserved.
-                let mut evict: Option<Box<dyn Send>> = None;
-                for field in &fields {
-                    let result = match fill_one(c, input, field, timeout, force, &mut evict).await {
-                        // Another extension's autofill menu can take the field's focus and the debugger with it; once
-                        // browse is back, find the field again.
-                        Err(error)
-                            if crate::page::is_stale(&error)
-                                || error.to_string().contains("navigated or re-rendered")
-                                || error.to_string().contains(snapshot::INTERRUPTED_COMMAND) =>
-                        {
-                            fill_one(c, input, field, timeout, force, &mut evict).await
-                        }
-                        result => result,
-                    };
-                    match result {
-                        Ok(done) => filled.push(done),
-                        Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
-                            let done: Vec<String> = filled.iter().map(|f| f["target"].as_str().map(str::to_string).unwrap_or_else(|| f["target"].to_string())).collect();
-                            let before = if done.is_empty() { "No field was filled".to_string() } else { format!("Filled {}", done.join(", ")) };
-                            bail!("{before}; then {} failed: {error}", field.spec.label());
-                        }
-                        Err(error) => return Err(error),
+            // Armed only after initial unblocked resolution succeeds inside `fill_one`, and never covers `submit`
+            // pressing Enter so a passkey prompt opened by form submission is preserved.
+            let mut armed = false;
+            for field in &fields {
+                let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
+                if let Err(error) = &result && is_retryable_input_interrupt(error) {
+                    // Another extension's autofill menu can take focus and the debugger; once browse is back, retry.
+                    result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
+                }
+                match result {
+                    Ok(done) => filled.push(done),
+                    Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
+                        let done: Vec<String> = filled.iter().map(|f| f["target"].as_str().map(str::to_string).unwrap_or_else(|| f["target"].to_string())).collect();
+                        let before = if done.is_empty() { "No field was filled".to_string() } else { format!("Filled {}", done.join(", ")) };
+                        bail!("{before}; then {} failed: {error}", field.spec.label());
                     }
+                    Err(error) => return Err(error),
                 }
             }
             if submit {
@@ -538,13 +535,27 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     .await
 }
 
+fn is_retryable_input_interrupt(error: &anyhow::Error) -> bool {
+    crate::page::is_stale(error)
+        || error.to_string().contains("navigated or re-rendered")
+        || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)
+}
+
+async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool) -> Result<Value> {
+    if *armed {
+        browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed)).await
+    } else {
+        fill_one(c, input, field, timeout, force, armed).await
+    }
+}
+
 async fn fill_one(
     c: &Ctx,
     input: &mut Input<'_>,
     field: &Field,
     timeout: Duration,
     force: bool,
-    evict: &mut Option<Box<dyn Send>>,
+    armed: &mut bool,
 ) -> Result<Value> {
     let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&field.spec, &resolved.label);
@@ -586,44 +597,47 @@ async fn fill_one(
             let (resolved, point) = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
             // Initial unblocked target resolution + reachability succeeded: any foreign extension UI that opens now
             // during field focus/typing is an autofill popup and may be evicted.
-            evict.get_or_insert_with(|| c.ctx.browser.allow_protected_ui_eviction(c.page.tab()));
-            let label = target_label(&field.spec, &resolved.label);
-            let text = field.value.clone().unwrap_or_default();
-            // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
-            // keeping ordinary text fills fast (Input.insertText) and falling back for long/non-ASCII/control values.
-            let typed_fill = input.human()
-                && kind == "input"
-                && is_typable_fill_text(&text)
-                && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
-            if typed_fill
-                && let Some(at) = point
-                && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
-            {
-                input.click(at, "left", 1).await?;
-            }
-            let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
-            match state.as_str() {
-                Some("needsinput") => {
-                    // Input goes to whatever has focus: make sure that is the field.
-                    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-                        bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
-                    }
-                    if text.is_empty() {
-                        input.press("Delete").await?;
-                    } else if typed_fill {
-                        input.type_text(&text, 0.0).await?;
-                    } else {
-                        input.insert_text(&text).await?;
-                    }
+            *armed = true;
+            browse_core::with_protected_ui_eviction(c.page.tab(), async {
+                let label = target_label(&field.spec, &resolved.label);
+                let text = field.value.clone().unwrap_or_default();
+                // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
+                // keeping ordinary text fills fast (Input.insertText) and falling back for long/non-ASCII/control values.
+                let typed_fill = input.human()
+                    && kind == "input"
+                    && is_typable_fill_text(&text)
+                    && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                if typed_fill
+                    && let Some(at) = point
+                    && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
+                {
+                    input.click(at, "left", 1).await?;
                 }
-                Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
-                _ => {}
-            }
-            let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
-            if secret {
-                return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
-            }
-            Ok(json!({ "target": label, "value": truncate(&text, 80) }))
+                let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+                match state.as_str() {
+                    Some("needsinput") => {
+                        // Input goes to whatever has focus: make sure that is the field.
+                        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                            bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
+                        }
+                        if text.is_empty() {
+                            input.press("Delete").await?;
+                        } else if typed_fill {
+                            input.type_text(&text, 0.0).await?;
+                        } else {
+                            input.insert_text(&text).await?;
+                        }
+                    }
+                    Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
+                    _ => {}
+                }
+                let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                if secret {
+                    return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
+                }
+                Ok(json!({ "target": label, "value": truncate(&text, 80) }))
+            })
+            .await
         }
     }
 }
@@ -634,47 +648,75 @@ async fn focus_target(
     c: &Ctx,
     input: &mut Input<'_>,
     args: &Value,
-    evict: Option<&mut Option<Box<dyn Send>>>,
+    arm_after_resolve: bool,
+    armed: Option<&mut bool>,
 ) -> Result<Option<Value>> {
     let Some(spec) = Spec::from_args(args) else { return Ok(None) };
     let timeout = timeout_arg(args, ACTION_TIMEOUT_MS);
     // A person clicks into a text field before typing, unless it already has focus. A click on a button, link,
     // checkbox or select would activate it before the key does, so those only take focus.
     let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
-    if let Some(slot) = evict {
-        slot.get_or_insert_with(|| c.ctx.browser.allow_protected_ui_eviction(c.page.tab()));
+    if let Some(flag) = armed {
+        *flag = true;
     }
-    if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
-        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
-            return Ok(Some(target_label(&spec, &resolved.label)));
-        }
-        let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
-        let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
-        input.click(at, "left", 1).await?;
-        let label = target_label(&spec, &resolved.label);
-        // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
-        if !was_focused && args.get("position").is_none() {
-            c.page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
-        }
-        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-            // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.
-            c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+    let finish = async {
+        if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
+            if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
+                return Ok(Some(target_label(&spec, &resolved.label)));
+            }
+            let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
+            let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
+            input.click(at, "left", 1).await?;
+            let label = target_label(&spec, &resolved.label);
+            // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
+            if !was_focused && args.get("position").is_none() {
+                c.page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
+            }
             if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-                bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
+                // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.
+                c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+                if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                    bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
+                }
+            }
+            return Ok(Some(label));
+        }
+        let label = target_label(&spec, &resolved.label);
+        let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+        if focused.as_str() == Some("error:notconnected") {
+            bail!("{} was removed from the page", label);
+        }
+        // Keys go to whatever has focus: make sure that is the target.
+        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+            bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
+        }
+        Ok(Some(label))
+    };
+    if arm_after_resolve {
+        browse_core::with_protected_ui_eviction(c.page.tab(), finish).await
+    } else {
+        finish.await
+    }
+}
+
+async fn focus_target_with_retry(
+    c: &Ctx,
+    input: &mut Input<'_>,
+    args: &Value,
+    allow_retry: bool,
+    arm_after_resolve: bool,
+) -> Result<Option<Value>> {
+    let mut armed = false;
+    match focus_target(c, input, args, arm_after_resolve, Some(&mut armed)).await {
+        Err(error) if allow_retry && (!arm_after_resolve || armed) && is_retryable_input_interrupt(&error) => {
+            if arm_after_resolve {
+                browse_core::with_protected_ui_eviction(c.page.tab(), focus_target(c, input, args, false, None)).await
+            } else {
+                focus_target(c, input, args, false, None).await
             }
         }
-        return Ok(Some(label));
+        result => result,
     }
-    let label = target_label(&spec, &resolved.label);
-    let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
-    if focused.as_str() == Some("error:notconnected") {
-        bail!("{} was removed from the page", label);
-    }
-    // Keys go to whatever has focus: make sure that is the target.
-    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-        bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
-    }
-    Ok(Some(label))
 }
 
 async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
@@ -684,37 +726,17 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let submit = bool_arg(&args, "submit");
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            {
-                let mut evict: Option<Box<dyn Send>> = None;
-                if Spec::from_args(&args).is_some() {
-                    let target = match focus_target(c, input, &args, Some(&mut evict)).await {
-                        Err(error)
-                            if evict.is_some()
-                                && (crate::page::is_stale(&error)
-                                    || error.to_string().contains("navigated or re-rendered")
-                                    || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)) =>
-                        {
-                            focus_target(c, input, &args, Some(&mut evict)).await?
-                        }
-                        result => result?,
-                    };
-                    if let Some(target) = target {
-                        out.insert("target".into(), target);
-                    }
-                } else {
-                    // Require a live non-evicting probe before arming eviction so a bare `type` on a cached page
-                    // cannot evict a pre-existing prompt whose detach event hasn't arrived yet.
-                    let realm = browse_core::Realm {
-                        frame: browse_core::FrameId::from(c.page.main_frame()),
-                        world: browse_core::World::Isolated,
-                    };
-                    let opts = browse_core::CallOptions { returns: browse_core::Returns::Json, await_promise: false, user_activation: false };
-                    let _ = c.page.driver().evaluate(&realm, "0", opts).await.map_err(crate::page::driver_error)?;
-                    evict = Some(c.ctx.browser.allow_protected_ui_eviction(c.page.tab()));
+            if Spec::from_args(&args).is_some() {
+                if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
+                    out.insert("target".into(), target);
                 }
-                input.type_text(&text, delay).await?;
-                drop(evict);
+            } else {
+                // Require a live non-evicting probe before arming eviction so a bare `type` on a cached page
+                // cannot evict a pre-existing prompt whose detach event hasn't arrived yet; `call_value`
+                // automatically refreshes a stale isolated world after on-demand recovery.
+                let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
+            browse_core::with_protected_ui_eviction(c.page.tab(), input.type_text(&text, delay)).await?;
             if submit {
                 input.press("Enter").await?;
             }
@@ -733,29 +755,33 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     };
     let tab = browse_core::require_tab(&args)?;
     ctx.check_input(tab, "press", false).await?;
+    let is_escape = keys.iter().any(|k| matches!(k.as_str(), "Escape" | "Esc"));
+    let body = async move {
+        let c = open_input(&ctx, &args, "press").await?;
+        let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+        run_action(&c, AfterOptions::default(), move |c, input, out| {
+            Box::pin(async move {
+                if let Some(target) = focus_target_with_retry(c, input, &args, is_escape, false).await? {
+                    out.insert("target".into(), target);
+                }
+                for _ in 0..count {
+                    for key in &keys {
+                        input.press(key).await?;
+                    }
+                }
+                out.insert("pressed".into(), json!(keys));
+                Ok(())
+            })
+        })
+        .await
+    };
     // Escape / Esc is the explicit agent gesture to dismiss an unwanted extension popup; arm before `open_input`
     // so initial page attachment can also evict if the popup was already open.
-    let _evict = keys
-        .iter()
-        .any(|k| matches!(k.as_str(), "Escape" | "Esc"))
-        .then(|| ctx.browser.allow_protected_ui_eviction(tab));
-    let c = open_input(&ctx, &args, "press").await?;
-    let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
-    run_action(&c, AfterOptions::default(), move |c, input, out| {
-        Box::pin(async move {
-            if let Some(target) = focus_target(c, input, &args, None).await? {
-                out.insert("target".into(), target);
-            }
-            for _ in 0..count {
-                for key in &keys {
-                    input.press(key).await?;
-                }
-            }
-            out.insert("pressed".into(), json!(keys));
-            Ok(())
-        })
-    })
-    .await
+    if is_escape {
+        browse_core::with_protected_ui_eviction(tab, body).await
+    } else {
+        body.await
+    }
 }
 
 // select
@@ -1872,14 +1898,6 @@ mod tests {
     struct TrackingEvictBrowser {
         driver: Arc<dyn TabDriver>,
         state: Arc<TabState>,
-        evict_depth: Arc<AtomicUsize>,
-    }
-
-    struct DepthGuard(Arc<AtomicUsize>);
-    impl Drop for DepthGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
     }
 
     #[async_trait]
@@ -1908,18 +1926,15 @@ mod tests {
         async fn read_only(&self, _tab: TabId) -> bool {
             false
         }
-        fn allow_protected_ui_eviction(&self, _tab: TabId) -> Box<dyn Send> {
-            self.evict_depth.fetch_add(1, Ordering::SeqCst);
-            Box::new(DepthGuard(self.evict_depth.clone()))
-        }
     }
 
     struct ProtectedFlowDriver {
         events: tokio::sync::broadcast::Sender<browse_core::PageEvent>,
-        evict_depth: Arc<AtomicUsize>,
-        log: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        log: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
         interrupt_first_fill: std::sync::atomic::AtomicBool,
+        interrupt_first_focus: std::sync::atomic::AtomicBool,
         protected_nav: bool,
+        redirect_mismatch: bool,
     }
 
     #[async_trait]
@@ -1951,16 +1966,21 @@ mod tests {
         }
         async fn navigate(&self, url: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
             let nav = browse_core::NavigationId::from("nav-passkey");
+            let committed_nav = if self.redirect_mismatch {
+                browse_core::NavigationId::from("nav-302-redirect")
+            } else {
+                nav.clone()
+            };
             let _ = self.events.send(browse_core::PageEvent::NavigationStarted {
                 frame: browse_core::FrameId::from("main"),
                 url: url.into(),
-                navigation: Some(nav.clone()),
+                navigation: Some(committed_nav.clone()),
             });
             let _ = self.events.send(browse_core::PageEvent::Committed {
                 frame: browse_core::FrameId::from("main"),
                 url: url.into(),
                 document: browse_core::DocumentId(2),
-                navigation: Some(nav.clone()),
+                navigation: Some(committed_nav),
                 name: String::new(),
             });
             Ok(Some(nav))
@@ -1988,13 +2008,13 @@ mod tests {
             _: &[browse_core::Arg],
             _: browse_core::CallOptions,
         ) -> browse_core::Eval {
-            let depth = self.evict_depth.load(Ordering::SeqCst);
+            let allowed = browse_core::protected_ui_eviction_allowed(1);
             let op = decl
                 .split("this.")
                 .nth(1)
                 .and_then(|s| s.split('(').next())
                 .unwrap_or("call");
-            self.log.lock().unwrap().push((op.to_string(), depth));
+            self.log.lock().unwrap().push((op.to_string(), allowed));
             if self.protected_nav && op == "frameInfo" {
                 return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
             }
@@ -2013,7 +2033,12 @@ mod tests {
                 "checkStates" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
                 "point" | "scrollAndPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true, "x": 10.0, "y": 10.0 })))),
                 "isLoginField" | "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
-                "focusForTyping" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
+                "focusForTyping" => {
+                    if self.interrupt_first_focus.swap(false, Ordering::SeqCst) {
+                        return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+                    }
+                    Ok(Ok(browse_core::Evaluated::Json(json!("ok"))))
+                }
                 "isFocused" => Ok(Ok(browse_core::Evaluated::Json(json!(true)))),
                 "fill" => {
                     if self.interrupt_first_fill.swap(false, Ordering::SeqCst) {
@@ -2039,11 +2064,11 @@ mod tests {
         }
         async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
         async fn key(&self, event: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
-            self.log.lock().unwrap().push((format!("key:{}", event.key), self.evict_depth.load(Ordering::SeqCst)));
+            self.log.lock().unwrap().push((format!("key:{}", event.key), browse_core::protected_ui_eviction_allowed(1)));
             Ok(())
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
-            self.log.lock().unwrap().push((format!("insert:{text}"), self.evict_depth.load(Ordering::SeqCst)));
+            self.log.lock().unwrap().push((format!("insert:{text}"), browse_core::protected_ui_eviction_allowed(1)));
             Ok(())
         }
         async fn drag(
@@ -2069,16 +2094,16 @@ mod tests {
     /// `INTERRUPTED_COMMAND`, and drop eviction BEFORE `submit: true` presses Enter.
     #[tokio::test]
     async fn fill_and_type_arm_eviction_only_during_input_and_disarm_before_submit() {
-        let evict_depth = Arc::new(AtomicUsize::new(0));
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let driver = Arc::new(ProtectedFlowDriver {
             events: tokio::sync::broadcast::channel(16).0,
-            evict_depth: evict_depth.clone(),
             log: log.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
             protected_nav: false,
+            redirect_mismatch: false,
         });
-        let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()), evict_depth: evict_depth.clone() });
+        let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
 
         // 1. fill with submit: true — first fill interrupted by autofill, retried with eviction armed, Enter disarmed.
@@ -2086,64 +2111,87 @@ mod tests {
         let out = fill_tool.call(ctx.clone(), json!({ "tab": 1, "selector": "#email", "value": "u@e.com", "submit": true })).await.unwrap();
         assert!(!out.is_error, "{}", text_of(&out));
         let entries = log.lock().unwrap().clone();
-        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, d)| *d), Some(0), "initial resolve must run with evict_depth == 0: {entries:?}");
-        assert_eq!(entries.iter().find(|(op, _)| op == "clickPoint" || op == "hitTest").map(|(_, d)| *d), Some(0), "ensure_reachable must run with evict_depth == 0: {entries:?}");
-        let fills: Vec<usize> = entries.iter().filter(|(op, _)| op == "fill").map(|(_, d)| *d).collect();
-        assert_eq!(fills, vec![1, 1], "both initial fill and INTERRUPTED_COMMAND retry run with evict_depth == 1: {entries:?}");
-        let enters: Vec<usize> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, d)| *d).collect();
-        assert!(!enters.is_empty() && enters.iter().all(|&d| d == 0), "submit Enter must run with evict_depth == 0: {entries:?}");
-        assert_eq!(evict_depth.load(Ordering::SeqCst), 0);
+        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, a)| *a), Some(false), "initial resolve must run without eviction: {entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "clickPoint" || op == "hitTest").map(|(_, a)| *a), Some(false), "ensure_reachable must run without eviction: {entries:?}");
+        let fills: Vec<bool> = entries.iter().filter(|(op, _)| op == "fill").map(|(_, a)| *a).collect();
+        assert_eq!(fills, vec![true, true], "both initial fill and INTERRUPTED_COMMAND retry run with eviction: {entries:?}");
+        let enters: Vec<bool> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, a)| *a).collect();
+        assert!(!enters.is_empty() && enters.iter().all(|&a| !a), "submit Enter must run without eviction: {entries:?}");
+        assert!(!browse_core::protected_ui_eviction_allowed(1));
 
-        // 2. type with selector + submit: true — resolve at 0, focus/type at 1, Enter at 0.
+        // 2. type with selector + submit: true — resolve off, focus/retry/type on, Enter off.
         log.lock().unwrap().clear();
         let type_tool = tools().into_iter().find(|t| t.spec().name == "type").unwrap();
-        let out = type_tool.call(ctx, json!({ "tab": 1, "selector": "#email", "text": "a", "submit": true })).await.unwrap();
+        let out = type_tool.call(ctx.clone(), json!({ "tab": 1, "selector": "#email", "text": "a", "submit": true })).await.unwrap();
         assert!(!out.is_error, "{}", text_of(&out));
         let entries = log.lock().unwrap().clone();
-        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, d)| *d), Some(0), "{entries:?}");
-        assert_eq!(entries.iter().find(|(op, _)| op == "focusForTyping").map(|(_, d)| *d), Some(1), "{entries:?}");
-        assert_eq!(entries.iter().find(|(op, _)| op == "key:a").map(|(_, d)| *d), Some(1), "{entries:?}");
-        let enters: Vec<usize> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, d)| *d).collect();
-        assert!(!enters.is_empty() && enters.iter().all(|&d| d == 0), "submit Enter must run with evict_depth == 0: {entries:?}");
-        assert_eq!(evict_depth.load(Ordering::SeqCst), 0);
+        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, a)| *a), Some(false), "{entries:?}");
+        let focuses: Vec<bool> = entries.iter().filter(|(op, _)| op == "focusForTyping").map(|(_, a)| *a).collect();
+        assert_eq!(focuses, vec![true, true], "focus retry runs with eviction: {entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "key:a").map(|(_, a)| *a), Some(true), "{entries:?}");
+        let enters: Vec<bool> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, a)| *a).collect();
+        assert!(!enters.is_empty() && enters.iter().all(|&a| !a), "submit Enter must run without eviction: {entries:?}");
 
-        // 3. Bare `type` on an already-cached page must probe CDP without eviction first and fail without typing
+        // 3. press({ selector, key: "Escape" }) retries focus_target once on INTERRUPTED_COMMAND while eviction is armed.
+        log.lock().unwrap().clear();
+        let driver_esc = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
+            protected_nav: false,
+            redirect_mismatch: false,
+        });
+        let ctx_esc = ToolContext {
+            browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
+            file_roots: Vec::new(),
+        };
+        let press_tool = tools().into_iter().find(|t| t.spec().name == "press").unwrap();
+        let out = press_tool.call(ctx_esc, json!({ "tab": 1, "selector": "#email", "key": "Escape" })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        let focuses: Vec<bool> = entries.iter().filter(|(op, _)| op == "focusForTyping").map(|(_, a)| *a).collect();
+        assert_eq!(focuses, vec![true, true], "Escape with target must retry focusForTyping: {entries:?}");
+        assert!(entries.iter().any(|(op, a)| op == "key:Escape" && *a), "{entries:?}");
+
+        // 4. Bare `type` on an already-cached page must probe frameInfo without eviction first and fail without typing
         //    if a pre-existing prompt blocks the page.
-        let evict_depth_blocked = Arc::new(AtomicUsize::new(0));
         let log_blocked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let driver_blocked = Arc::new(ProtectedFlowDriver {
             events: tokio::sync::broadcast::channel(16).0,
-            evict_depth: evict_depth_blocked.clone(),
             log: log_blocked.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
             protected_nav: true,
+            redirect_mismatch: false,
         });
         let state = Arc::new(TabState::default());
-        let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state, evict_depth: evict_depth_blocked.clone() });
+        let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
         let ctx_blocked = ToolContext { browser: browser_blocked, file_roots: Vec::new() };
         // Seed cached TabPage (so `type` does not run TabPage::attach), then call bare `type`.
         let _ = open_tab(&ctx_blocked, 1).await.unwrap();
         let out = type_tool.call(ctx_blocked, json!({ "tab": 1, "text": "secret" })).await.unwrap();
         assert!(out.is_error, "bare type must fail when probe hits protected UI: {}", text_of(&out));
         assert!(text_of(&out).contains("Another extension's popup"), "{}", text_of(&out));
-        assert!(log_blocked.lock().unwrap().is_empty(), "must send zero keystrokes when probe fails: {:?}", log_blocked.lock().unwrap());
-        assert_eq!(evict_depth_blocked.load(Ordering::SeqCst), 0, "must never arm eviction before probe succeeds");
+        let blocked_entries = log_blocked.lock().unwrap().clone();
+        assert!(blocked_entries.iter().all(|(op, a)| !op.starts_with("key:") && !*a), "must send zero keystrokes and never arm eviction: {blocked_entries:?}");
     }
 
     /// Issue #586: `navigate` / `wait_lifecycle` returns early with a `warning` instead of stalling 30 s when a
-    /// passkey prompt detaches the debugger before `Page.loadEventFired`.
+    /// passkey prompt detaches the debugger before `Page.loadEventFired` — including after a 302 redirect whose
+    /// `loaderId` no longer matches `Page.navigate`'s initial navigation id.
     #[tokio::test]
     async fn navigate_returns_early_with_warning_when_passkey_prompt_blocks_mid_load() {
-        for wait_until in ["load", "settle"] {
-            let evict_depth = Arc::new(AtomicUsize::new(0));
+        for (wait_until, redirect_mismatch) in [("load", false), ("settle", false), ("load", true), ("settle", true)] {
             let driver = Arc::new(ProtectedFlowDriver {
                 events: tokio::sync::broadcast::channel(16).0,
-                evict_depth: evict_depth.clone(),
                 log: Arc::new(std::sync::Mutex::new(Vec::new())),
                 interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
                 protected_nav: true,
+                redirect_mismatch,
             });
-            let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()), evict_depth });
+            let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };
             let nav_tool = tools().into_iter().find(|t| t.spec().name == "navigate").unwrap();
             let started = std::time::Instant::now();
@@ -2151,12 +2199,12 @@ mod tests {
                 .call(ctx, json!({ "tab": 1, "url": "https://login.example/passkey", "waitUntil": wait_until, "timeout": 30000 }))
                 .await
                 .unwrap();
-            assert!(!out.is_error, "{wait_until}: {}", text_of(&out));
-            assert!(started.elapsed() < Duration::from_secs(3), "{wait_until} stalled for {:?}", started.elapsed());
+            assert!(!out.is_error, "{wait_until} (redirect={redirect_mismatch}): {}", text_of(&out));
+            assert!(started.elapsed() < Duration::from_secs(3), "{wait_until} (redirect={redirect_mismatch}) stalled for {:?}", started.elapsed());
             let parsed: Value = serde_json::from_str(&text_of(&out)).unwrap();
             assert!(
                 parsed["warning"].as_str().is_some_and(|w| w.contains("Another extension's popup")),
-                "{wait_until}: expected protected-ui warning, got {parsed}"
+                "{wait_until} (redirect={redirect_mismatch}): expected protected-ui warning, got {parsed}"
             );
         }
     }

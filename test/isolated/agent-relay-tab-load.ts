@@ -724,3 +724,52 @@ test("recover and sendCommand leave password-manager UI alone while the tab is w
     tabsApi.sendMessage = realTabsSend
   }
 })
+
+test("tabs.focus activates tab and focuses window only while waiting on a handoff", async () => {
+  const { createRelayCommands } = await import("../../src/background/agent-relay/commands")
+  const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
+  const tab = await stub.chrome.tabs.create({ url: "https://login.example/passkey", active: false })
+  const tabId = tab.id!
+  const pageStatuses = new Map<number, { state: "attached" | "running" | "waiting"; owner: "session" | "user"; message?: string; handoffId?: string }>()
+  const replies: Record<string, unknown>[] = []
+  const socket = {
+    readyState: WebSocket.OPEN,
+    send: (data: string) => {
+      replies.push(JSON.parse(data) as Record<string, unknown>)
+    },
+  } as unknown as WebSocket
+  const ctx = {
+    socket,
+    log: createAgentRelayLog(),
+    relayTabs: new Set<number>([tabId]),
+    badges: new Map(),
+    pageStatuses,
+    cdp: { count: 0, errors: 0 },
+    notify: () => {},
+    badgesChanged: () => {},
+    forget: () => {},
+    send: () => {},
+    reload: () => {},
+  }
+  const commands = createRelayCommands(ctx as never, {
+    sendCommand: async () => ({}),
+    evictForeignFrames: async () => {},
+    group: async () => 1,
+    ungroup: async () => {},
+    consumeCanceledUngroup: () => false,
+    netQuiet: { query: async () => ({ armed: false }) } as never,
+  })
+
+  // Not waiting -> refused without touching focus.
+  const activationsBefore = stub.state.activations.length
+  await commands.handle(socket, JSON.stringify({ id: 1, method: "tabs.focus", params: { tabId } }))
+  expect(String(replies[0]?.error ?? "")).toContain("waiting on a handoff")
+  expect(stub.state.activations.length).toBe(activationsBefore)
+
+  // Waiting -> activates tab and focuses its window.
+  pageStatuses.set(tabId, { state: "waiting", owner: "session", message: "Approve passkey", handoffId: "h1" })
+  await commands.handle(socket, JSON.stringify({ id: 2, method: "tabs.focus", params: { tabId } }))
+  expect(replies[1]).toEqual({ id: 2, result: {} })
+  expect((await stub.chrome.tabs.get(tabId)).active).toBe(true)
+  expect(stub.state.activations.slice(activationsBefore)).toEqual([{ tabId }, { windowId: tab.windowId }])
+})

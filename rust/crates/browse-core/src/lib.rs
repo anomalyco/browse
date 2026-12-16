@@ -46,6 +46,22 @@ use tokio::sync::Mutex;
 
 pub type TabId = i64;
 
+tokio::task_local! {
+    static PROTECTED_UI_EVICTION_TAB: TabId;
+}
+
+/// Runs `fut` with explicit authorization to evict another extension's UI in `tab` (used only for
+/// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`). Scoped lexically to
+/// the polled future so concurrent operations on the same tab cannot inherit it.
+pub async fn with_protected_ui_eviction<F: std::future::Future>(tab: TabId, fut: F) -> F::Output {
+    PROTECTED_UI_EVICTION_TAB.scope(tab, fut).await
+}
+
+/// Whether the currently polled async operation is authorized to evict foreign extension UI in `tab`.
+pub fn protected_ui_eviction_allowed(tab: TabId) -> bool {
+    PROTECTED_UI_EVICTION_TAB.try_with(|allowed| *allowed == tab).unwrap_or(false)
+}
+
 /// How an agent tab is opened, kept with it for its life (and across relay restarts). Popups a tab opens inherit
 /// these.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,11 +306,6 @@ pub trait Browser: Send + Sync {
         Ok(())
     }
     fn set_busy(&self, _tab: TabId, _key: &str, _busy: bool) {}
-    /// Authorizes evicting another extension's UI in `tab` for the lifetime of the returned guard (used only for
-    /// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`).
-    fn allow_protected_ui_eviction(&self, _tab: TabId) -> Box<dyn Send> {
-        Box::new(())
-    }
     fn resolve_tab(&self, value: &Value) -> anyhow::Result<TabId> {
         tab_arg(value)
     }

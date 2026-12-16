@@ -601,28 +601,6 @@ impl TabPolicy for RelayTabPolicy {
     }
 }
 
-/// RAII guard for `Browser::allow_protected_ui_eviction`: decrements this call's entry in `ext.evict_scopes`
-/// on drop (including panics or cancelled futures).
-struct EvictionGuard {
-    relay: Arc<Relay>,
-    tab: TabId,
-    call: Option<u64>,
-}
-
-impl Drop for EvictionGuard {
-    fn drop(&mut self) {
-        let mut st = self.relay.st();
-        if let Some(ext) = st.tabs.get_mut(&self.tab).and_then(crate::relay::Tab::extension_mut)
-            && let Some(count) = ext.evict_scopes.get_mut(&self.call)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                ext.evict_scopes.remove(&self.call);
-            }
-        }
-    }
-}
-
 /// The relay as `browse_core::Browser`, handed to every tool.
 #[derive(Clone)]
 pub struct RelayBrowser(pub Arc<Relay>);
@@ -765,18 +743,6 @@ impl Browser for RelayBrowser {
             return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
         }
         Ok(())
-    }
-
-    fn allow_protected_ui_eviction(&self, tab: TabId) -> Box<dyn Send> {
-        let call = crate::serve::CALL.try_with(|id| *id).ok();
-        {
-            let mut st = self.0.st();
-            if let Some(ext) = st.tabs.get_mut(&tab).and_then(crate::relay::Tab::extension_mut) {
-                let count = ext.evict_scopes.entry(call).or_insert(0);
-                *count = count.saturating_add(1);
-            }
-        }
-        Box::new(EvictionGuard { relay: self.0.clone(), tab, call })
     }
 
     /// A numeric tab id, or a caller-chosen id like `work-mail`.

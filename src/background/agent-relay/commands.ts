@@ -276,6 +276,18 @@ export function createRelayCommands(
               : [],
           ),
         }
+      case "tabs.focus": {
+        const tabId = number(params, "tabId")
+        if (ctx.pageStatuses.get(tabId)?.state !== "waiting") {
+          throw new Error("Only a tab waiting on a handoff can be focused")
+        }
+        const tab = await chrome.tabs.update(tabId, { active: true })
+        const windowId = tab?.windowId ?? (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
+        if (windowId !== undefined) {
+          await chrome.windows.update(windowId, { focused: true })
+        }
+        return {}
+      }
       case "net.quiet": {
         // Whether a young document's network went quiet; `{armed: false}` when the tab isn't being watched.
         const disarm = params?.disarm === "always" ? "always" : params?.disarm === true || params?.disarm === "idle" ? "idle" : false

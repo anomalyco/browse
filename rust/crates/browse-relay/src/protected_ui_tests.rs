@@ -16,8 +16,10 @@ struct ProtectedMock {
     detach_on_next_key: Option<String>,
     /// If set, `Page.navigate` fails once with this error (e.g. `NAVIGATE_DETACHED` + protected UI detail).
     navigate_error: Option<String>,
-    /// Optional URL returned by `Target.getTargetInfo` instead of the default `signin.example/passkey/{tab}`.
+    /// Optional URL returned by `Target.getTargetInfo` and `tabs.pages` instead of the default `signin.example/passkey/{tab}`.
     target_url: Option<String>,
+    /// If true, `Page.bringToFront` fails with protected UI (to test `show_handoff_tab` fallback).
+    bring_to_front_refuse: Option<String>,
     /// Optional one-shot gate that pauses `debugger.attach` until released (to test cancellation/concurrency).
     attach_gate: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     /// Optional one-shot gate that pauses `Runtime.evaluate` until released (to test mid-flight guard drop).
@@ -69,9 +71,13 @@ async fn connected_protected(
                     json!({ "tabId": tab, "windowId": 500 + tab, "rule": "last-focused" })
                 }
                 "tabs.pages" => {
+                    let custom = mock.lock().unwrap().target_url.clone();
                     let tabs = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64);
                     let pages: serde_json::Map<String, Value> = tabs
-                        .map(|tab| (tab.to_string(), json!({ "url": format!("https://signin.example/passkey/{tab}"), "title": "Sign in" })))
+                        .map(|tab| {
+                            let url = custom.clone().unwrap_or_else(|| format!("https://signin.example/passkey/{tab}"));
+                            (tab.to_string(), json!({ "url": url, "title": "Sign in" }))
+                        })
                         .collect();
                     json!({ "pages": pages })
                 }
@@ -145,6 +151,13 @@ async fn connected_protected(
                                     "frame": { "id": format!("T{tab}"), "url": url, "loaderId": "L1" }
                                 }
                             })
+                        }
+                        "Page.bringToFront" => {
+                            if let Some(err) = mock.lock().unwrap().bring_to_front_refuse.clone() {
+                                let _ = replies.send(json!({ "id": id, "error": err }));
+                                continue;
+                            }
+                            json!({})
                         }
                         "Page.navigate" => {
                             if let Some(err) = mock.lock().unwrap().navigate_error.take() {
@@ -448,8 +461,9 @@ async fn press_escape_explicitly_evicts_while_other_keys_readonly_and_handoff_do
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| !e.debugger_detached && !e.protected_ui && e.evict_scopes.is_empty())
+            .is_some_and(|e| !e.debugger_detached && !e.protected_ui)
     );
+    assert!(!browse_core::protected_ui_eviction_allowed(tab));
 }
 
 /// Issue #586: pre-existing passkey prompt blocks `fill` and `type` WITHOUT evicting; an active
@@ -497,12 +511,11 @@ async fn preexisting_prompt_blocks_fill_and_type_while_scoped_eviction_handles_m
     let cdp = browser.cdp(tab).await.unwrap();
     cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
 
-    // Simulate mid-fill autofill detach while an explicit eviction scope is held:
+    // Simulate mid-fill autofill detach while an explicit task-local eviction scope is held:
     // 1. Non-replayable Runtime.callFunctionOn triggers evict_and_reattach and returns INTERRUPTED_COMMAND (so fill retries).
-    // 2. evict_depth stays 1 across setup_tab so subsequent fields remain covered until the guard drops.
-    // 3. After guard drops (before submit: true presses Enter), a passkey prompt on Enter is NOT evicted.
-    {
-        let _scope = browser.allow_protected_ui_eviction(tab);
+    // 2. Task-local eviction stays active across setup_tab until the future exits.
+    // 3. After the scope exits (before submit: true presses Enter), a passkey prompt on Enter is NOT evicted.
+    browse_core::with_protected_ui_eviction(tab, async {
         mock.lock().unwrap().detach_on_next_call = true;
         let err = cdp.send("Runtime.callFunctionOn", json!({}), None).await.unwrap_err();
         assert!(
@@ -510,63 +523,62 @@ async fn preexisting_prompt_blocks_fill_and_type_while_scoped_eviction_handles_m
             "mid-fill detach should return INTERRUPTED_COMMAND after evict_and_reattach: {err}"
         );
         assert_eq!(mock.lock().unwrap().evictions, 1, "autofill popup was explicitly evicted");
-        assert_eq!(
-            relay.st().tabs.get(&tab).and_then(|t| t.extension()).map(|e| e.evict_authorized(None)),
-            Some(true),
-            "evict_scopes must be preserved across setup_tab"
-        );
+        assert!(browse_core::protected_ui_eviction_allowed(tab));
         // Retried call succeeds immediately.
         cdp.send("Runtime.callFunctionOn", json!({}), None).await.unwrap();
-    }
-    assert_eq!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).map(|e| e.evict_scopes.is_empty()), Some(true));
+    })
+    .await;
+    assert!(!browse_core::protected_ui_eviction_allowed(tab));
 
-    // Scope dropped (as before `submit: true` presses Enter): a passkey prompt now is NOT evicted!
+    // Scope exited (as before `submit: true` presses Enter): a passkey prompt now is NOT evicted!
     mock.lock().unwrap().command_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
     let enter_err = cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "Enter" }), None).await.unwrap_err();
     assert!(enter_err.to_string().contains("Another extension's popup"), "{enter_err}");
     assert_eq!(mock.lock().unwrap().evictions, 1, "post-scope Enter must not evict passkey prompt");
 }
 
-/// Blocker 1: eviction authorization is scoped to the originating CALL and revalidated before eviction.
+/// Eviction authorization is lexically scoped via `tokio::task_local!`, isolating concurrent futures on the same
+/// tab even without `serve::CALL` (e.g. `Promise.all` inside `execute`).
 #[tokio::test]
-async fn eviction_scope_does_not_leak_across_concurrent_calls_or_after_guard_drops() {
+async fn task_local_eviction_isolates_concurrent_execute_futures_on_same_tab() {
     let mock = SharedMock::default();
     let (h, _seen, _events) = connected_protected("profile-586-scope", 850, mock.clone()).await;
     let browser = h.handle.browser();
     let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let other_tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let cdp = browser.cdp(tab).await.unwrap();
+    let other_cdp = browser.cdp(other_tab).await.unwrap();
 
-    // Call 1 holds eviction authorization; concurrent Call 2 on the same numeric tab must NOT inherit it.
-    mock.lock().unwrap().command_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
-    let _scope_call_1 = crate::serve::CALL.scope(1, async { browser.allow_protected_ui_eviction(tab) }).await;
-    let err = crate::serve::CALL
-        .scope(2, async { cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await })
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("Another extension's popup"), "{err}");
-    assert_eq!(mock.lock().unwrap().evictions, 0, "concurrent call must never inherit another call's eviction scope");
-
-    // Clear the prompt so Call 1 enters `debugger()` cleanly without up-front eviction, then drop Call 1's
-    // guard while its own command is in flight and fail that command with a prompt: error recovery must NOT evict.
-    mock.lock().unwrap().command_refuse = None;
-    crate::serve::CALL
-        .scope(2, async { cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await })
-        .await
-        .unwrap();
+    // Pause a command inside an eviction scope while a concurrent sibling future (no serve::CALL, like `execute`'s
+    // Promise.all) runs on the SAME tab and another runs on a DIFFERENT tab: neither inherits eviction authorization.
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     mock.lock().unwrap().eval_gate = Some((entered_tx, release_rx));
-    let cdp_for_call1 = cdp.clone();
-    let inflight = tokio::spawn(crate::serve::CALL.scope(1, async move {
-        cdp_for_call1.send("Runtime.evaluate", json!({ "expression": "1" }), None).await
-    }));
-    entered_rx.await.unwrap();
-    drop(_scope_call_1);
-    mock.lock().unwrap().command_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
-    let _ = release_tx.send(());
-    let err = inflight.await.unwrap().unwrap_err();
-    assert!(err.to_string().contains("Another extension's popup"), "{err}");
-    assert_eq!(mock.lock().unwrap().evictions, 0, "dropped guard must not authorize post-await eviction");
+    let cdp_evict = cdp.clone();
+    let cdp_sibling = cdp.clone();
+    let mock_sibling = mock.clone();
+    let (evict_res, sibling_res) = tokio::join!(
+        browse_core::with_protected_ui_eviction(tab, async move {
+            cdp_evict.send("Runtime.evaluate", json!({ "expression": "1" }), None).await
+        }),
+        async move {
+            entered_rx.await.unwrap();
+            mock_sibling.lock().unwrap().command_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+            let sibling_err = cdp_sibling.send("Runtime.evaluate", json!({ "expression": "2" }), None).await.unwrap_err();
+            let other_err = browse_core::with_protected_ui_eviction(tab, async {
+                other_cdp.send("Runtime.evaluate", json!({ "expression": "3" }), None).await
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(mock_sibling.lock().unwrap().evictions, 0, "neither sibling nor other tab may evict");
+            let _ = release_tx.send(());
+            (sibling_err, other_err)
+        },
+    );
+    assert!(sibling_res.0.to_string().contains("Another extension's popup"), "{}", sibling_res.0);
+    assert!(sibling_res.1.to_string().contains("Another extension's popup"), "{}", sibling_res.1);
+    assert!(evict_res.is_ok(), "scoped future recovered after eviction: {evict_res:?}");
+    assert_eq!(mock.lock().unwrap().evictions, 1, "only the authorized future evicted");
 }
 
 /// Blocker 2: a mid-flight detach converted with the attach refusal must NOT replay non-idempotent keystrokes.
@@ -578,13 +590,13 @@ async fn mid_input_detach_with_attach_refusal_does_not_duplicate_keystroke() {
     let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let cdp = browser.cdp(tab).await.unwrap();
 
-    let _scope = browser.allow_protected_ui_eviction(tab);
     mock.lock().unwrap().detach_on_next_key =
         Some("Detached while handling command. (Cannot access a chrome-extension:// URL of different extension)".into());
-    let err = cdp
-        .send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a" }), None)
-        .await
-        .unwrap_err();
+    let err = browse_core::with_protected_ui_eviction(tab, async {
+        cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a" }), None).await
+    })
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("was cut off when another extension's UI took the debugger"), "{err}");
     assert_eq!(mock.lock().unwrap().evictions, 1, "autofill popup was evicted");
     assert_eq!(mock.lock().unwrap().key_dispatches, 1, "interrupted keystroke must never be replayed");
@@ -725,4 +737,171 @@ async fn navigate_new_tab_preserves_tab_when_prompt_detaches_during_page_navigat
     assert!(relay.st().tabs.contains_key(&tab), "tab must remain open and registered");
     assert!(seen.commands("tabs.remove").is_empty(), "must never close tab when prompt detached Page.navigate");
     assert_eq!(mock.lock().unwrap().evictions, 0, "must never evict prompt");
+}
+
+/// Fix 3: `allowedOrigins` is enforced on `NAVIGATE_DETACHED` (both returning an allowlist error and closing a
+/// newly opened tab instead of returning a fake success) and on detached `try_reattach_now` via `tabs.pages`.
+#[tokio::test]
+async fn allowed_origins_enforced_on_navigate_detached_and_detached_reattach() {
+    let mock = SharedMock::default();
+    mock.lock().unwrap().navigate_error = Some(format!(
+        "{}https://evil.example/phish\nCannot access a chrome-extension:// URL of different extension",
+        crate::relay::NAVIGATE_DETACHED
+    ));
+    let (h, seen, events) = connected_protected("profile-586-allow-nav", 910, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+
+    // 1. navigate (without tab) with allowedOrigins 302-redirects to disallowed origin + passkey detach:
+    //    must fail with Domain allowlist and close the newly opened tab.
+    let out = call_page_tool(
+        &relay,
+        "navigate",
+        json!({ "url": "https://allowed.example/start", "allowedOrigins": ["https://allowed.example"] }),
+    )
+    .await;
+    assert!(out.is_error, "disallowed NAVIGATE_DETACHED must error: {}", output_text(&out));
+    assert!(output_text(&out).contains("Domain allowlist"), "{}", output_text(&out));
+    assert!(!seen.commands("tabs.remove").is_empty(), "newly opened tab must be closed on allowlist violation");
+
+    // 2. Detached tab whose URL drifted off-allowlist while blocked: try_reattach_now checks tabs.pages URL and
+    //    returns Domain allowlist (not ProtectedUi) + blanks the tab.
+    mock.lock().unwrap().target_url = Some("https://allowed.example/home".into());
+    let options = TabOptions { allowed_origins: Some(vec!["https://allowed.example".into()]), ..TabOptions::default() };
+    let tab = browser.open_tab(None, &options).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+    mock.lock().unwrap().attach_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+    events
+        .send(json!({
+            "method": "debugger.detached",
+            "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
+        }))
+        .unwrap();
+    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)).await;
+    mock.lock().unwrap().target_url = Some("https://evil.example/redirected".into());
+    let err = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap_err();
+    assert!(err.to_string().contains("Domain allowlist"), "expected allowlist error, got: {err}");
+    eventually("blanked to about:blank", || {
+        seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")
+    })
+    .await;
+}
+
+/// Fix 2 (Bug #3): `debugger.detached { reattached: true }` racing with `handoff` marks `debugger_detached = true`
+/// and defers setup until `Continue`, so `reattach_after_handoff` re-enables `Page.enable` and `Target.setAutoAttach`.
+#[tokio::test]
+async fn renewed_debugger_during_handoff_reenables_cdp_domains_after_continue() {
+    let mock = SharedMock::default();
+    let (h, seen, events) = connected_protected("profile-586-renew-handoff", 920, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+
+    let hr = relay.clone();
+    let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Approve passkey", Duration::from_secs(30)).await });
+    eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
+    let hid = relay.st().handoffs[&tab].id.clone();
+
+    let page_enables_before = seen.cdp("Page.enable").len();
+    let auto_attaches_before = seen.cdp("Target.setAutoAttach").len();
+    events
+        .send(json!({
+            "method": "debugger.detached",
+            "params": { "tabId": tab, "reason": "target_closed", "reattached": true }
+        }))
+        .unwrap();
+    eventually("marked detached during handoff", || {
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+    })
+    .await;
+    assert_eq!(seen.cdp("Page.enable").len(), page_enables_before, "must not run setup while handoff waits");
+
+    relay.complete_handoff(tab, &hid);
+    assert_eq!(handoff.await.unwrap().unwrap().outcome, "continued");
+    assert!(seen.cdp("Page.enable").len() > page_enables_before, "Page.enable must run after Continue");
+    assert!(seen.cdp("Target.setAutoAttach").len() > auto_attaches_before, "Target.setAutoAttach must run after Continue");
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
+}
+
+/// Fix 2 (Bug #2): background `reattach` serializes on `reattach_lock` with `evict_and_reattach` so a failing
+/// non-evicting attempt can never stamp `debugger_detached`/`protected_ui` onto a freshly evicted healthy tab.
+#[tokio::test]
+async fn background_reattach_serializes_with_evict_and_reattach() {
+    let mock = SharedMock::default();
+    let (h, _seen, events) = connected_protected("profile-586-race", 930, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+
+    // Pause background `reattach`'s non-evicting attach on `attach_gate`, then fire concurrent `evict_and_reattach`.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    {
+        let mut m = mock.lock().unwrap();
+        m.attach_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+        m.attach_gate = Some((entered_tx, release_rx));
+    }
+    events
+        .send(json!({
+            "method": "debugger.detached",
+            "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
+        }))
+        .unwrap();
+    entered_rx.await.unwrap();
+
+    // Start evicting command while background reattach holds reattach_lock: must wait, then evict cleanly.
+    let cdp_evict = cdp.clone();
+    let evict_task = tokio::spawn(browse_core::with_protected_ui_eviction(tab, async move {
+        cdp_evict.send("Runtime.evaluate", json!({ "expression": "1" }), None).await
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(mock.lock().unwrap().evictions, 0, "evict must wait behind reattach_lock");
+
+    // Release background reattach (it fails + marks blocked under lock, then sleeps 2 s); evict then runs and wins.
+    let _ = release_tx.send(());
+    evict_task.await.unwrap().unwrap();
+    assert_eq!(mock.lock().unwrap().evictions, 1);
+    assert!(
+        relay
+            .st()
+            .tabs
+            .get(&tab)
+            .and_then(|t| t.extension())
+            .is_some_and(|e| !e.debugger_detached && !e.protected_ui),
+        "healthy attachment after eviction must not be clobbered"
+    );
+}
+
+/// Fix 6: `show_handoff_tab` (`browse show`) succeeds on a detached passkey handoff by falling back to `tabs.focus`.
+#[tokio::test]
+async fn show_handoff_tab_focuses_detached_passkey_handoff() {
+    let mock = SharedMock::default();
+    let (h, seen, events) = connected_protected("profile-586-show", 940, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+
+    mock.lock().unwrap().attach_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+    events
+        .send(json!({
+            "method": "debugger.detached",
+            "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
+        }))
+        .unwrap();
+    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)).await;
+
+    let hr = relay.clone();
+    let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Approve passkey", Duration::from_secs(30)).await });
+    eventually("handoff waiting", || relay.st().handoffs.contains_key(&tab)).await;
+    let hid = relay.st().handoffs[&tab].id.clone();
+
+    let shown = relay.show_handoff_tab(Some(tab)).await.expect("show_handoff_tab must succeed while detached");
+    assert_eq!(shown["tab"], tab);
+    assert!(seen.commands("tabs.focus").iter().any(|c| c["params"]["tabId"] == tab), "expected tabs.focus command");
+    assert!(seen.cdp("Page.bringToFront").is_empty(), "detached tab should skip CDP Page.bringToFront");
+
+    mock.lock().unwrap().attach_refuse = None;
+    relay.complete_handoff(tab, &hid);
+    let _ = handoff.await.unwrap().unwrap();
 }
