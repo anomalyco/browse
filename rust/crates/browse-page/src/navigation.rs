@@ -383,6 +383,25 @@ async fn element_state(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, st
     Ok(if state == "hidden" { !visible } else { visible })
 }
 
+/// Whether the text is in the page or any of its frames (same- or cross-origin): a document's innerText never includes
+/// its iframes, while snapshot shows them. `None` when the main frame could not be read; a child frame that can't be read
+/// (detached, mid-navigation) counts as not having the text.
+async fn any_frame_has_text(page: &Arc<TabPage>, main: &str, text: &str, exact: bool) -> Option<bool> {
+    let has = |frame: String| async move {
+        let call = page.call_value(&frame, "hasText", vec![v(text), v(exact)], false);
+        tokio::time::timeout(Duration::from_millis(1000), call).await.ok().and_then(Result::ok).map(|v| v.as_bool() == Some(true))
+    };
+    if has(main.to_string()).await? {
+        return Some(true);
+    }
+    for frame in page.frames() {
+        if frame.id != main && has(frame.id).await == Some(true) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Waits until every given condition holds. Returns a description of what was waited for.
 pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &WaitFor, timeout: Duration) -> Result<String> {
     if let Some(ms) = conditions.ms {
@@ -436,11 +455,11 @@ pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &Wai
             }
         if ok
             && let Some(text) = &conditions.text {
-                ok = page.call_value(&main, "hasText", vec![v(text), v(conditions.exact)], false).await.map(|v| v.as_bool() == Some(true)).unwrap_or(false);
+                ok = any_frame_has_text(page, &main, text, conditions.exact).await == Some(true);
             }
         if ok
             && let Some(text) = &conditions.text_gone {
-                ok = page.call_value(&main, "hasText", vec![v(text), v(conditions.exact)], false).await.map(|v| v.as_bool() == Some(false)).unwrap_or(false);
+                ok = any_frame_has_text(page, &main, text, conditions.exact).await == Some(false);
             }
         if ok
             && let Some(spec) = &conditions.spec {

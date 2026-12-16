@@ -280,7 +280,7 @@ pub(crate) fn eval_schema() -> Value {
     )
 }
 
-pub(crate) const WAIT_FOR: &str = "Wait until conditions hold (all of them): text appears (or textGone disappears) in the page (case-insensitive and whitespace-normalized like Playwright's text=, unless exact), the url matches (url: a substring, a glob with * and **, or /regex/flags when the body uses regex syntax; urlRegex: a regular expression), ref/selector reaches state (visible by default, hidden, attached, detached), or the page reaches load (load, domcontentloaded, settle, or commit; a navigation in flight is waited for first). ms just sleeps first. Fails with what it was waiting for on timeout.";
+pub(crate) const WAIT_FOR: &str = "Wait until conditions hold (all of them): text appears (or textGone disappears) in the page or any of its iframes (case-insensitive and whitespace-normalized like Playwright's text=, unless exact), the url matches (url: a substring, a glob with * and **, or /regex/flags when the body uses regex syntax; urlRegex: a regular expression), ref/selector reaches state (visible by default, hidden, attached, detached), or the page reaches load (load, domcontentloaded, settle, or commit; a navigation in flight is waited for first). ms just sleeps first. Fails with what it was waiting for on timeout.";
 
 pub(crate) fn wait_for_schema() -> Value {
     object(
