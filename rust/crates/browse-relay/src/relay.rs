@@ -61,9 +61,19 @@ pub struct ExtensionTab {
     pub protected_frames: HashSet<String>,
     /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
     pub unattachable: bool,
-    /// Chrome detached the debugger while the tab was waiting on a handoff (e.g. a password manager passkey prompt);
-    /// reattach is deferred until the handoff finishes so the user's UI isn't evicted.
-    pub detached_during_handoff: bool,
+    /// Chrome detached the top-level debugger and `setup_tab` has not completed yet (whether detached before or
+    /// during a handoff). Cleared when `setup_tab` publishes a fresh `ExtensionTab`.
+    pub debugger_detached: bool,
+    /// A background `reattach` loop is already running for this tab (deduplicates concurrent retries).
+    pub reattaching: bool,
+    /// Serializes on-demand reattach / explicit eviction attempts so concurrent CDP commands (such as `TabPage::attach`)
+    /// only evict and reattach once.
+    pub reattach_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bumped every time `setup_tab` publishes a fresh attachment for the same target.
+    pub reattach_epoch: u64,
+    /// Active explicit eviction scopes (`Browser::allow_protected_ui_eviction`). Only while > 0 (and neither
+    /// read-only nor waiting on a handoff) may CDP recovery send `debugger.attach { evict: true }`.
+    pub evict_depth: u32,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
     /// The one CDP handle tools get for this attachment.
@@ -83,7 +93,11 @@ impl ExtensionTab {
             protected_ui: false,
             protected_frames: HashSet::new(),
             unattachable: false,
-            detached_during_handoff: false,
+            debugger_detached: false,
+            reattaching: false,
+            reattach_lock: Arc::new(tokio::sync::Mutex::new(())),
+            reattach_epoch: 0,
+            evict_depth: 0,
             child_frames: HashSet::new(),
             cdp,
             idle_epoch: 0,
@@ -1156,7 +1170,7 @@ impl Relay {
         match &result {
             // Behind another extension's popup Chrome can stop answering at all; say why rather than time out.
             Err(RpcError::Timeout(_)) if self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui) => {
-                return Err(RpcError::ProtectedUi(protected_ui_message(tab)));
+                return Err(RpcError::ProtectedUi(self.protected_ui_message_for(tab)));
             }
             Err(RpcError::Remote(message)) if missing_tab(message) => self.me().forget_missing_tab(tab, method),
             Err(RpcError::Remote(message)) if message.starts_with(NAVIGATE_DETACHED) => {
@@ -1176,7 +1190,7 @@ impl Relay {
                 {
                     crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
                 }
-                return Err(RpcError::ProtectedUi(protected_ui_message(tab)));
+                return Err(RpcError::ProtectedUi(self.protected_ui_message_for(tab)));
             }
             Err(RpcError::Remote(message))
                 if unattachable_error(message)
@@ -1302,6 +1316,11 @@ impl Relay {
     pub fn note_activity(&self) {
         self.st().last_activity = Instant::now();
     }
+
+    pub fn protected_ui_message_for(&self, tab: i64) -> String {
+        let url = self.st().tabs.get(&tab).map(|entry| entry.url.clone()).unwrap_or_default();
+        protected_ui_message(tab, &url)
+    }
 }
 
 /// "No tab with given id 7." from chrome.debugger, "No tab with id: 7." from chrome.tabs.
@@ -1314,9 +1333,10 @@ pub fn protected_ui_error(message: &str) -> bool {
     message.to_lowercase().contains("cannot access a chrome-extension:// url of different extension")
 }
 
-pub fn protected_ui_message(tab: i64) -> String {
+pub fn protected_ui_message(tab: i64, url: &str) -> String {
+    let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
     format!(
-        "Another extension's popup (a password manager, maybe) is covering the page in tab {tab}, and Chrome blocks browse from the tab while it's open. Ask the user to finish or dismiss it in the browser (or use the handoff tool), then retry. The tab is still yours."
+        "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab {tab}{page}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape to dismiss an unwanted autofill popup, then retry. The tab is still yours."
     )
 }
 

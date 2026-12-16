@@ -287,7 +287,7 @@ impl Relay {
     /// Whether `tab` should currently hold `Emulation.setFocusEmulationEnabled(true)` on this `focus_lock` instance.
     fn focus_desired(st: &State, tab: i64, lock: &Arc<tokio::sync::Mutex<()>>) -> Option<bool> {
         let ext = st.tabs.get(&tab)?.extension()?;
-        if !Arc::ptr_eq(&ext.focus_lock, lock) {
+        if !Arc::ptr_eq(&ext.focus_lock, lock) || ext.debugger_detached {
             return None;
         }
         Some(ext.focused && !st.handoffs.contains_key(&tab))
@@ -299,9 +299,9 @@ impl Relay {
             Some(t) if all || !(t.options.keep_visible && t.owner == Owner::Relay) => {
                 let ext = t.extension_mut().filter(|e| e.focused)?;
                 ext.focused = false;
-                let lock = ext.focus_lock.clone();
+                let lock = (!ext.debugger_detached).then(|| ext.focus_lock.clone());
                 t.touch();
-                Some(lock)
+                lock
             }
             _ => None,
         }
@@ -328,7 +328,7 @@ impl Relay {
             let busy = st.tab_busy(tab);
             let waiting = st.handoffs.contains_key(&tab);
             match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-                Some(ext) if busy && !waiting && !ext.focused => {
+                Some(ext) if busy && !waiting && !ext.focused && !ext.debugger_detached => {
                     ext.focused = true;
                     Some(ext.focus_lock.clone())
                 }

@@ -218,6 +218,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   })
   const commands = createRelayCommands(ctx, {
     sendCommand: debuggerOps.sendCommand,
+    evictForeignFrames: debuggerOps.evictForeignFrames,
     group: grouping.group,
     ungroup: grouping.ungroup,
     consumeCanceledUngroup: (tabId) => canceledAgentTabs.delete(tabId),

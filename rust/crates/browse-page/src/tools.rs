@@ -255,8 +255,14 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         out.insert("tab".into(), json!(info.tab));
         out.insert("url".into(), json!(c.page.main_url()));
         let main = c.page.main_frame();
-        if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            out.insert("title".into(), info["title"].clone());
+        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
+            Ok(Ok(info)) => {
+                out.insert("title".into(), info["title"].clone());
+            }
+            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
+                out.insert("warning".into(), json!(error.to_string()));
+            }
+            _ => {}
         }
         c.page.release().await;
         return Ok(json_output(Value::Object(out)));
@@ -321,10 +327,16 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
     let extra = aftermath::describe(&c.ctx, &c.page, &before, AfterOptions::default()).await;
     let mut extra = extra;
     // While a navigation is pending Chrome holds commands for the page until it commits; don't wait on it.
-    if c.page.dialog().is_none() && !extra.contains_key("title") && c.page.pending_navigation().is_none() {
+    if c.page.dialog().is_none() && !extra.contains_key("title") && !extra.contains_key("warning") && c.page.pending_navigation().is_none() {
         let main = c.page.main_frame();
-        if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            extra.insert("title".into(), info["title"].clone());
+        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
+            Ok(Ok(info)) => {
+                extra.insert("title".into(), info["title"].clone());
+            }
+            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
+                extra.insert("warning".into(), json!(error.to_string()));
+            }
+            _ => {}
         }
     }
     if let Some(warning) = out.remove("warning") {
@@ -467,23 +479,32 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
             let mut filled: Vec<Value> = Vec::new();
-            for field in &fields {
-                let result = match fill_one(c, input, field, timeout, force).await {
-                    // Another extension's autofill menu can take the field's focus and the debugger with it; once browse
-                    // is back, find the field again.
-                    Err(error) if crate::page::is_stale(&error) || error.to_string().contains("navigated or re-rendered") => {
-                        fill_one(c, input, field, timeout, force).await
+            {
+                // Armed only after initial unblocked resolution succeeds inside `fill_one`, and dropped before
+                // `submit` presses Enter so a passkey prompt opened by form submission is preserved.
+                let mut evict: Option<Box<dyn Send>> = None;
+                for field in &fields {
+                    let result = match fill_one(c, input, field, timeout, force, &mut evict).await {
+                        // Another extension's autofill menu can take the field's focus and the debugger with it; once
+                        // browse is back, find the field again.
+                        Err(error)
+                            if crate::page::is_stale(&error)
+                                || error.to_string().contains("navigated or re-rendered")
+                                || error.to_string().contains(snapshot::INTERRUPTED_COMMAND) =>
+                        {
+                            fill_one(c, input, field, timeout, force, &mut evict).await
+                        }
+                        result => result,
+                    };
+                    match result {
+                        Ok(done) => filled.push(done),
+                        Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
+                            let done: Vec<String> = filled.iter().map(|f| f["target"].as_str().map(str::to_string).unwrap_or_else(|| f["target"].to_string())).collect();
+                            let before = if done.is_empty() { "No field was filled".to_string() } else { format!("Filled {}", done.join(", ")) };
+                            bail!("{before}; then {} failed: {error}", field.spec.label());
+                        }
+                        Err(error) => return Err(error),
                     }
-                    result => result,
-                };
-                match result {
-                    Ok(done) => filled.push(done),
-                    Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
-                        let done: Vec<String> = filled.iter().map(|f| f["target"].as_str().map(str::to_string).unwrap_or_else(|| f["target"].to_string())).collect();
-                        let before = if done.is_empty() { "No field was filled".to_string() } else { format!("Filled {}", done.join(", ")) };
-                        bail!("{before}; then {} failed: {error}", field.spec.label());
-                    }
-                    Err(error) => return Err(error),
                 }
             }
             if submit {
@@ -499,7 +520,14 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     .await
 }
 
-async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool) -> Result<Value> {
+async fn fill_one(
+    c: &Ctx,
+    input: &mut Input<'_>,
+    field: &Field,
+    timeout: Duration,
+    force: bool,
+    evict: &mut Option<Box<dyn Send>>,
+) -> Result<Value> {
     let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&field.spec, &resolved.label);
     let kind = c.page.call_element(&resolved.element, "kind", vec![], false).await?;
@@ -538,6 +566,9 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
             let deadline = Instant::now() + timeout;
             actions::wait_editable(&c.page, &resolved, deadline, force).await?;
             let (resolved, point) = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
+            // Initial unblocked target resolution + reachability succeeded: any foreign extension UI that opens now
+            // during field focus/typing is an autofill popup and may be evicted.
+            evict.get_or_insert_with(|| c.ctx.browser.allow_protected_ui_eviction(c.page.tab()));
             let label = target_label(&field.spec, &resolved.label);
             let text = field.value.clone().unwrap_or_default();
             // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
@@ -581,12 +612,20 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
 
 // type / press
 
-async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Option<Value>> {
+async fn focus_target(
+    c: &Ctx,
+    input: &mut Input<'_>,
+    args: &Value,
+    evict: Option<&mut Option<Box<dyn Send>>>,
+) -> Result<Option<Value>> {
     let Some(spec) = Spec::from_args(args) else { return Ok(None) };
     let timeout = timeout_arg(args, ACTION_TIMEOUT_MS);
     // A person clicks into a text field before typing, unless it already has focus. A click on a button, link,
     // checkbox or select would activate it before the key does, so those only take focus.
     let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
+    if let Some(slot) = evict {
+        slot.get_or_insert_with(|| c.ctx.browser.allow_protected_ui_eviction(c.page.tab()));
+    }
     if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
         if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
             return Ok(Some(target_label(&spec, &resolved.label)));
@@ -627,10 +666,29 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let submit = bool_arg(&args, "submit");
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            if let Some(target) = focus_target(c, input, &args).await? {
-                out.insert("target".into(), target);
+            {
+                let mut evict: Option<Box<dyn Send>> = None;
+                if Spec::from_args(&args).is_some() {
+                    let target = match focus_target(c, input, &args, Some(&mut evict)).await {
+                        Err(error)
+                            if evict.is_some()
+                                && (crate::page::is_stale(&error)
+                                    || error.to_string().contains("navigated or re-rendered")
+                                    || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)) =>
+                        {
+                            focus_target(c, input, &args, Some(&mut evict)).await?
+                        }
+                        result => result?,
+                    };
+                    if let Some(target) = target {
+                        out.insert("target".into(), target);
+                    }
+                } else if !c.ctx.browser.is_protected_ui(c.page.tab()) {
+                    evict = Some(c.ctx.browser.allow_protected_ui_eviction(c.page.tab()));
+                }
+                input.type_text(&text, delay).await?;
+                drop(evict);
             }
-            input.type_text(&text, delay).await?;
             if submit {
                 input.press("Enter").await?;
             }
@@ -642,16 +700,24 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
 }
 
 async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
-    let c = open_input(&ctx, &args, "press").await?;
     let keys: Vec<String> = match args.get("key") {
         Some(Value::String(key)) => vec![key.clone()],
         Some(Value::Array(keys)) => keys.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
         _ => bail!("press needs a key, like \"Enter\", \"Control+A\" or [\"Tab\", \"Tab\", \"Enter\"]"),
     };
+    let tab = browse_core::require_tab(&args)?;
+    ctx.check_input(tab, "press", false).await?;
+    // Escape / Esc is the explicit agent gesture to dismiss an unwanted extension popup; arm before `open_input`
+    // so initial page attachment can also evict if the popup was already open.
+    let _evict = keys
+        .iter()
+        .any(|k| matches!(k.as_str(), "Escape" | "Esc"))
+        .then(|| ctx.browser.allow_protected_ui_eviction(tab));
+    let c = open_input(&ctx, &args, "press").await?;
     let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            if let Some(target) = focus_target(c, input, &args).await? {
+            if let Some(target) = focus_target(c, input, &args, None).await? {
                 out.insert("target".into(), target);
             }
             for _ in 0..count {
@@ -1776,5 +1842,274 @@ mod tests {
         let text = text_of(&output);
         assert!(text.contains("iframe"), "{text}");
         assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1, "must never replay an already-dispatched iframe eval");
+    }
+    struct TrackingEvictBrowser {
+        driver: Arc<dyn TabDriver>,
+        state: Arc<TabState>,
+        evict_depth: Arc<AtomicUsize>,
+    }
+
+    struct DepthGuard(Arc<AtomicUsize>);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl Browser for TrackingEvictBrowser {
+        async fn open_tab(&self, _url: Option<&str>, _options: &TabOptions) -> anyhow::Result<TabInfo> {
+            Ok(TabInfo::simple(1))
+        }
+        async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
+            Ok(vec![TabInfo::simple(1)])
+        }
+        async fn close_tab(&self, _tab: TabId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn tab_driver(&self, _tab: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
+            Ok(self.driver.clone())
+        }
+        async fn state(&self, _tab: TabId) -> anyhow::Result<Arc<TabState>> {
+            Ok(self.state.clone())
+        }
+        async fn handoff(&self, _tab: TabId, _message: &str) -> anyhow::Result<HandoffResult> {
+            unreachable!()
+        }
+        async fn human_input(&self, _tab: TabId) -> bool {
+            false
+        }
+        async fn read_only(&self, _tab: TabId) -> bool {
+            false
+        }
+        fn allow_protected_ui_eviction(&self, _tab: TabId) -> Box<dyn Send> {
+            self.evict_depth.fetch_add(1, Ordering::SeqCst);
+            Box::new(DepthGuard(self.evict_depth.clone()))
+        }
+    }
+
+    struct ProtectedFlowDriver {
+        events: tokio::sync::broadcast::Sender<browse_core::PageEvent>,
+        evict_depth: Arc<AtomicUsize>,
+        log: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        interrupt_first_fill: std::sync::atomic::AtomicBool,
+        protected_nav: bool,
+    }
+
+    #[async_trait]
+    impl browse_core::CaptureDriver for ProtectedFlowDriver {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+            Err(browse_core::DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+            Err(browse_core::DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl TabDriver for ProtectedFlowDriver {
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            Ok(vec![browse_core::Frame {
+                id: browse_core::FrameId::from("main"),
+                parent: None,
+                url: "https://login.example/".into(),
+                name: String::new(),
+                document: browse_core::DocumentId(1),
+            }])
+        }
+        async fn navigate(&self, url: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+            let nav = browse_core::NavigationId::from("nav-passkey");
+            let _ = self.events.send(browse_core::PageEvent::NavigationStarted {
+                frame: browse_core::FrameId::from("main"),
+                url: url.into(),
+                navigation: Some(nav.clone()),
+            });
+            let _ = self.events.send(browse_core::PageEvent::Committed {
+                frame: browse_core::FrameId::from("main"),
+                url: url.into(),
+                document: browse_core::DocumentId(2),
+                navigation: Some(nav.clone()),
+                name: String::new(),
+            });
+            Ok(Some(nav))
+        }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> { Ok(false) }
+        async fn evaluate(&self, realm: &browse_core::Realm, expr: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            if expr == "navigator.platform" {
+                return Ok(Ok(browse_core::Evaluated::Json(json!("MacIntel"))));
+            }
+            if self.protected_nav {
+                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+            }
+            Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                realm.frame.clone(),
+                browse_core::World::Isolated,
+                browse_core::DocumentId(1),
+                "helpers",
+            ))))
+        }
+        async fn call(
+            &self,
+            _: &browse_core::Receiver,
+            decl: &str,
+            _: &[browse_core::Arg],
+            _: browse_core::CallOptions,
+        ) -> browse_core::Eval {
+            let depth = self.evict_depth.load(Ordering::SeqCst);
+            let op = decl
+                .split("this.")
+                .nth(1)
+                .and_then(|s| s.split('(').next())
+                .unwrap_or("call");
+            self.log.lock().unwrap().push((op.to_string(), depth));
+            if self.protected_nav && op == "frameInfo" {
+                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+            }
+            let el = || {
+                browse_core::Evaluated::Node(browse_core::RemoteRef::new(
+                    browse_core::FrameId::from("main"),
+                    browse_core::World::Isolated,
+                    browse_core::DocumentId(1),
+                    "el",
+                ))
+            };
+            match op {
+                "query" => Ok(Ok(el())),
+                "describe" => Ok(Ok(browse_core::Evaluated::Json(json!({ "role": "textbox", "name": "Email" })))),
+                "kind" => Ok(Ok(browse_core::Evaluated::Json(json!("input")))),
+                "checkStates" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
+                "point" | "scrollAndPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true, "x": 10.0, "y": 10.0 })))),
+                "isLoginField" | "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
+                "focusForTyping" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
+                "isFocused" => Ok(Ok(browse_core::Evaluated::Json(json!(true)))),
+                "fill" => {
+                    if self.interrupt_first_fill.swap(false, Ordering::SeqCst) {
+                        return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+                    }
+                    Ok(Ok(browse_core::Evaluated::Json(json!("ok"))))
+                }
+                _ => Ok(Ok(browse_core::Evaluated::Json(json!({})))),
+            }
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("set_files"))
+        }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn key(&self, event: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+            self.log.lock().unwrap().push((format!("key:{}", event.key), self.evict_depth.load(Ordering::SeqCst)));
+            Ok(())
+        }
+        async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
+            self.log.lock().unwrap().push((format!("insert:{text}"), self.evict_depth.load(Ordering::SeqCst)));
+            Ok(())
+        }
+        async fn drag(
+            &self,
+            _: (f64, f64),
+            _: (f64, f64),
+            _: &[browse_core::PointerStep],
+            _: browse_core::Modifiers,
+        ) -> browse_core::DriverResult<DragOutcome> {
+            Ok(DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+            Err(browse_core::DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+            Err(browse_core::DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+    }
+
+    /// Issue #586: `fill` and `type` arm eviction only AFTER initial resolve/reachability, retry on
+    /// `INTERRUPTED_COMMAND`, and drop eviction BEFORE `submit: true` presses Enter.
+    #[tokio::test]
+    async fn fill_and_type_arm_eviction_only_during_input_and_disarm_before_submit() {
+        let evict_depth = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            evict_depth: evict_depth.clone(),
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(true),
+            protected_nav: false,
+        });
+        let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()), evict_depth: evict_depth.clone() });
+        let ctx = ToolContext { browser, file_roots: Vec::new() };
+
+        // 1. fill with submit: true — first fill interrupted by autofill, retried with eviction armed, Enter disarmed.
+        let fill_tool = tools().into_iter().find(|t| t.spec().name == "fill").unwrap();
+        let out = fill_tool.call(ctx.clone(), json!({ "tab": 1, "selector": "#email", "value": "u@e.com", "submit": true })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, d)| *d), Some(0), "initial resolve must run with evict_depth == 0: {entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "clickPoint" || op == "hitTest").map(|(_, d)| *d), Some(0), "ensure_reachable must run with evict_depth == 0: {entries:?}");
+        let fills: Vec<usize> = entries.iter().filter(|(op, _)| op == "fill").map(|(_, d)| *d).collect();
+        assert_eq!(fills, vec![1, 1], "both initial fill and INTERRUPTED_COMMAND retry run with evict_depth == 1: {entries:?}");
+        let enters: Vec<usize> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, d)| *d).collect();
+        assert!(!enters.is_empty() && enters.iter().all(|&d| d == 0), "submit Enter must run with evict_depth == 0: {entries:?}");
+        assert_eq!(evict_depth.load(Ordering::SeqCst), 0);
+
+        // 2. type with selector + submit: true — resolve at 0, focus/type at 1, Enter at 0.
+        log.lock().unwrap().clear();
+        let type_tool = tools().into_iter().find(|t| t.spec().name == "type").unwrap();
+        let out = type_tool.call(ctx, json!({ "tab": 1, "selector": "#email", "text": "a", "submit": true })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, d)| *d), Some(0), "{entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "focusForTyping").map(|(_, d)| *d), Some(1), "{entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "key:a").map(|(_, d)| *d), Some(1), "{entries:?}");
+        let enters: Vec<usize> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, d)| *d).collect();
+        assert!(!enters.is_empty() && enters.iter().all(|&d| d == 0), "submit Enter must run with evict_depth == 0: {entries:?}");
+        assert_eq!(evict_depth.load(Ordering::SeqCst), 0);
+    }
+
+    /// Issue #586: `navigate` / `wait_lifecycle` returns early with a `warning` instead of stalling 30 s when a
+    /// passkey prompt detaches the debugger before `Page.loadEventFired`.
+    #[tokio::test]
+    async fn navigate_returns_early_with_warning_when_passkey_prompt_blocks_mid_load() {
+        for wait_until in ["load", "settle"] {
+            let evict_depth = Arc::new(AtomicUsize::new(0));
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                evict_depth: evict_depth.clone(),
+                log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: true,
+            });
+            let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()), evict_depth });
+            let ctx = ToolContext { browser, file_roots: Vec::new() };
+            let nav_tool = tools().into_iter().find(|t| t.spec().name == "navigate").unwrap();
+            let started = std::time::Instant::now();
+            let out = nav_tool
+                .call(ctx, json!({ "tab": 1, "url": "https://login.example/passkey", "waitUntil": wait_until, "timeout": 30000 }))
+                .await
+                .unwrap();
+            assert!(!out.is_error, "{wait_until}: {}", text_of(&out));
+            assert!(started.elapsed() < Duration::from_secs(3), "{wait_until} stalled for {:?}", started.elapsed());
+            let parsed: Value = serde_json::from_str(&text_of(&out)).unwrap();
+            assert!(
+                parsed["warning"].as_str().is_some_and(|w| w.contains("Another extension's popup")),
+                "{wait_until}: expected protected-ui warning, got {parsed}"
+            );
+        }
     }
 }

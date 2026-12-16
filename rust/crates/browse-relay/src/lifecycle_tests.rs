@@ -488,7 +488,7 @@ async fn target_closed_during_handoff_stays_detached_until_user_continues() {
     // 1Password opens its passkey prompt and Chrome detaches with target_closed.
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
     })
     .await;
 
@@ -504,7 +504,7 @@ async fn target_closed_during_handoff_stays_detached_until_user_continues() {
     assert_eq!(result.outcome, "continued");
     assert!(seen.commands("debugger.attach").len() > attaches_before, "relay reattached after Continue");
     assert!(seen.cdp("Page.enable").len() > enables_before, "relay re-enabled Page after Continue");
-    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.detached_during_handoff));
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
 }
 
 /// Issue #502: while the debugger stays detached for a handoff, the tab list still follows the page (from the
@@ -521,7 +521,7 @@ async fn tabs_list_follows_a_tab_detached_during_handoff() {
     eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
     })
     .await;
     let attaches_before = seen.commands("debugger.attach").len();
@@ -555,7 +555,7 @@ async fn handoff_reattach_retries_in_background_if_protected_ui_still_active() {
 
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
     })
     .await;
 
@@ -597,7 +597,7 @@ async fn handoff_reattach_enforces_domain_allowlist() {
 
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.detached_during_handoff)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
     })
     .await;
 
@@ -730,7 +730,7 @@ async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
         let mut st = relay.st();
         let target_id = st.tabs.get(&tab).unwrap().target_id.clone();
         if let Some(ext) = st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-            ext.detached_during_handoff = true;
+            ext.debugger_detached = true;
         }
         let (done, waiting) = tokio::sync::oneshot::channel();
         drop(waiting);
@@ -742,7 +742,7 @@ async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
     let enables = seen.cdp("Page.enable").len();
     relay.finish_client_handoffs(1);
     eventually_within("the tab to be attached again", Duration::from_secs(5), || {
-        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.detached_during_handoff)
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached)
     })
     .await;
 }

@@ -103,6 +103,55 @@ fn ready_state_matches(state: &str, target: LoadState) -> bool {
     }
 }
 
+pub(crate) fn is_protected_ui_error(error: &anyhow::Error) -> bool {
+    error.to_string().contains("Another extension's popup")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LifecycleWait {
+    Ready,
+    Blocked,
+    TimedOut,
+}
+
+async fn wait_lifecycle_status(
+    page: &Arc<TabPage>,
+    target: LoadState,
+    navigation: Option<&NavigationId>,
+    deadline: Instant,
+) -> LifecycleWait {
+    let mut last_probe = Instant::now();
+    loop {
+        if page.blocking_dialog().is_some() {
+            return LifecycleWait::Ready;
+        }
+        let main = page.main_frame();
+        if let Some(frame) = page.frame(&main) {
+            let right_document = navigation.map(|id| frame.navigation.as_ref() == Some(id)).unwrap_or(true);
+            if right_document && frame.lifecycle.contains(&target) {
+                return LifecycleWait::Ready;
+            }
+            if right_document && last_probe.elapsed() >= Duration::from_millis(400) {
+                last_probe = Instant::now();
+                match tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await {
+                    Ok(Ok(info)) if ready_state_matches(info["readyState"].as_str().unwrap_or(""), target) => {
+                        return LifecycleWait::Ready;
+                    }
+                    Ok(Err(error)) if is_protected_ui_error(&error) => {
+                        return LifecycleWait::Blocked;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return LifecycleWait::TimedOut;
+        }
+        let mut rx = page.subscribe();
+        let _ = tokio::time::timeout(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())), rx.changed()).await;
+    }
+}
+
 /// Waits for a lifecycle state of the main frame's current document (`navigation` when known), falling back to
 /// document.readyState for documents restored from the back/forward cache, which fire no lifecycle events.
 pub async fn wait_lifecycle(
@@ -111,41 +160,32 @@ pub async fn wait_lifecycle(
     navigation: Option<&NavigationId>,
     deadline: Instant,
 ) -> bool {
-    let mut last_probe = Instant::now();
-    loop {
-        if page.blocking_dialog().is_some() {
-            return true;
-        }
-        let main = page.main_frame();
-        if let Some(frame) = page.frame(&main) {
-            let right_document = navigation.map(|id| frame.navigation.as_ref() == Some(id)).unwrap_or(true);
-            if right_document && frame.lifecycle.contains(&target) {
-                return true;
-            }
-            if right_document && last_probe.elapsed() >= Duration::from_millis(400) {
-                last_probe = Instant::now();
-                if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await
-                    && ready_state_matches(info["readyState"].as_str().unwrap_or(""), target) {
-                        return true;
-                    }
-            }
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        let mut rx = page.subscribe();
-        let _ = tokio::time::timeout(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())), rx.changed()).await;
-    }
+    !matches!(wait_lifecycle_status(page, target, navigation, deadline).await, LifecycleWait::TimedOut)
 }
 
 /// After load: the network goes quiet and the DOM stops changing, within a cap.
 pub async fn settle(page: &Arc<TabPage>, deadline: Instant) {
     let cap = deadline.min(Instant::now() + Duration::from_secs(5));
     let main = page.main_frame();
-    page.wait_until(cap.saturating_duration_since(Instant::now()), Duration::from_millis(100), |page| {
-        page.lifecycle_has(&main, LoadState::NetworkIdle) || page.blocking_dialog().is_some()
-    })
-    .await;
+    let mut last_probe = Instant::now();
+    loop {
+        if page.lifecycle_has(&main, LoadState::NetworkIdle) || page.blocking_dialog().is_some() {
+            break;
+        }
+        if last_probe.elapsed() >= Duration::from_millis(400) {
+            last_probe = Instant::now();
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await
+                && is_protected_ui_error(&error)
+            {
+                return;
+            }
+        }
+        if Instant::now() >= cap {
+            break;
+        }
+        let mut rx = page.subscribe();
+        let _ = tokio::time::timeout(Duration::from_millis(100).min(cap.saturating_duration_since(Instant::now())), rx.changed()).await;
+    }
     if page.dialog().is_none() {
         let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));
         if left > Duration::from_millis(50) {
@@ -166,13 +206,14 @@ async fn wait_for_state(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option
         }
         WaitUntil::DomContentLoaded => wait_lifecycle(page, LoadState::DomContentLoaded, navigation, deadline).await,
         WaitUntil::Load => wait_lifecycle(page, LoadState::Load, navigation, deadline).await,
-        WaitUntil::Settle => {
-            let loaded = wait_lifecycle(page, LoadState::Load, navigation, deadline).await;
-            if loaded {
+        WaitUntil::Settle => match wait_lifecycle_status(page, LoadState::Load, navigation, deadline).await {
+            LifecycleWait::Ready => {
                 settle(page, deadline).await;
+                true
             }
-            loaded
-        }
+            LifecycleWait::Blocked => true,
+            LifecycleWait::TimedOut => false,
+        },
     }
 }
 

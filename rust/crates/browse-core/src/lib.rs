@@ -290,6 +290,15 @@ pub trait Browser: Send + Sync {
         Ok(())
     }
     fn set_busy(&self, _tab: TabId, _key: &str, _busy: bool) {}
+    /// Whether another extension's UI (such as a password manager or passkey prompt) is currently blocking `tab`.
+    fn is_protected_ui(&self, _tab: TabId) -> bool {
+        false
+    }
+    /// Authorizes evicting another extension's UI in `tab` for the lifetime of the returned guard (used only for
+    /// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`).
+    fn allow_protected_ui_eviction(&self, _tab: TabId) -> Box<dyn Send> {
+        Box::new(())
+    }
     fn resolve_tab(&self, value: &Value) -> anyhow::Result<TabId> {
         tab_arg(value)
     }

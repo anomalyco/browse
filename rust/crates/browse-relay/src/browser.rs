@@ -601,6 +601,22 @@ impl TabPolicy for RelayTabPolicy {
     }
 }
 
+/// RAII guard for `Browser::allow_protected_ui_eviction`: decrements `ext.evict_depth` on drop (including panics
+/// or cancelled futures).
+struct EvictionGuard {
+    relay: Arc<Relay>,
+    tab: TabId,
+}
+
+impl Drop for EvictionGuard {
+    fn drop(&mut self) {
+        let mut st = self.relay.st();
+        if let Some(ext) = st.tabs.get_mut(&self.tab).and_then(crate::relay::Tab::extension_mut) {
+            ext.evict_depth = ext.evict_depth.saturating_sub(1);
+        }
+    }
+}
+
 /// The relay as `browse_core::Browser`, handed to every tool.
 #[derive(Clone)]
 pub struct RelayBrowser(pub Arc<Relay>);
@@ -743,6 +759,25 @@ impl Browser for RelayBrowser {
             return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
         }
         Ok(())
+    }
+
+    fn is_protected_ui(&self, tab: TabId) -> bool {
+        self.0
+            .st()
+            .tabs
+            .get(&tab)
+            .and_then(crate::relay::Tab::extension)
+            .is_some_and(|e| e.protected_ui || e.debugger_detached)
+    }
+
+    fn allow_protected_ui_eviction(&self, tab: TabId) -> Box<dyn Send> {
+        {
+            let mut st = self.0.st();
+            if let Some(ext) = st.tabs.get_mut(&tab).and_then(crate::relay::Tab::extension_mut) {
+                ext.evict_depth = ext.evict_depth.saturating_add(1);
+            }
+        }
+        Box::new(EvictionGuard { relay: self.0.clone(), tab })
     }
 
     /// A numeric tab id, or a caller-chosen id like `work-mail`.

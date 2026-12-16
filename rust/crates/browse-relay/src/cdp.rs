@@ -16,6 +16,8 @@ use crate::relay::{Relay, Tab};
 /// How long a command waits on a tab another extension's popup blocks: well under a tool's own deadline (snapshot's
 /// 10 s), so the caller hears about the popup instead of a timeout.
 const PROTECTED_UI_TIMEOUT: Duration = Duration::from_secs(3);
+/// Matches `INTERRUPTED_COMMAND` in the extension's `wire.ts` and `browse-page`'s `snapshot.rs`.
+const INTERRUPTED_COMMAND: &str = "was cut off when another extension's UI took the debugger; browse is attached again but didn't send it twice, since it may already have run. Check the page before retrying.";
 
 pub struct TabCdp {
     pub relay: Arc<Relay>,
@@ -37,6 +39,32 @@ fn cdp_error(error: RpcError) -> CdpError {
         RpcError::Remote(message) | RpcError::ProtectedUi(message) | RpcError::Unattachable(message) => CdpError::Protocol(message),
         RpcError::Closed(message) if message.contains("Target closed") || message.contains("crashed") => CdpError::TargetClosed,
         RpcError::Closed(_) => CdpError::Disconnected,
+    }
+}
+
+fn evict_error(error: anyhow::Error) -> CdpError {
+    match error.downcast::<RpcError>() {
+        Ok(rpc) => cdp_error(rpc),
+        Err(other) => CdpError::Protocol(other.to_string()),
+    }
+}
+
+/// Read-only / idempotent CDP methods that are safe to replay once after a mid-flight detach.
+fn is_replayable_cdp(method: &str) -> bool {
+    let Some((_, name)) = method.split_once('.') else { return false };
+    matches!(
+        name,
+        "enable" | "disable" | "describeNode" | "captureScreenshot" | "createIsolatedWorld" | "setLifecycleEventsEnabled" | "setAutoAttach"
+    ) || name.strip_prefix("get").is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+}
+
+/// Whether `error` looks like Chrome detaching the debugger mid-command (e.g. an autofill popup taking focus).
+fn is_autofill_detach(error: &RpcError) -> bool {
+    match error {
+        RpcError::Remote(message) => {
+            message.contains("Detached while handling command") || message.contains("Debugger is not attached")
+        }
+        _ => false,
     }
 }
 
@@ -92,6 +120,34 @@ impl Cdp for TabCdp {
         if let Some(tab) = self.relay.st().tabs.get_mut(&self.tab) {
             tab.touch();
         }
+        let (protected, detached, evict_allowed, epoch) = {
+            let st = self.relay.st();
+            let handoff = st.handoffs.contains_key(&self.tab);
+            match st.tabs.get(&self.tab) {
+                Some(entry) => match entry.extension() {
+                    Some(ext) => (
+                        ext.protected_ui,
+                        ext.debugger_detached,
+                        ext.evict_depth > 0 && !handoff && !entry.options.read_only,
+                        ext.reattach_epoch,
+                    ),
+                    None => (false, false, false, 0),
+                },
+                None => return Err(CdpError::TargetClosed),
+            }
+        };
+        if !evict_allowed {
+            // Preserve foreign extension UI: try one plain non-evicting reattach if detached, failing fast if blocked.
+            if detached && method != "Page.navigate" {
+                self.relay.try_reattach_now(self.tab).await.map_err(cdp_error)?;
+            }
+        } else if detached || protected {
+            // Explicit eviction authorized (`press Escape` or mid-`fill`/`type` autofill): clear foreign UI up front.
+            self.relay.evict_and_reattach(self.tab, epoch).await.map_err(evict_error)?;
+            if session_id.is_some() {
+                return Err(CdpError::Protocol(format!("{method} {INTERRUPTED_COMMAND}")));
+            }
+        }
         if session_id.is_none() {
             self.relay.focus_for_call(self.tab).await;
         }
@@ -102,9 +158,36 @@ impl Cdp for TabCdp {
         };
         let auto_attach = method == "Target.setAutoAttach" && session_id.is_none() && params["autoAttach"] == true;
         // A tab another extension's popup blocks may never answer: fail fast so the caller hears why.
-        let protected = self.relay.st().tabs.get(&self.tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui);
+        let (protected, send_epoch) = self
+            .relay
+            .st()
+            .tabs
+            .get(&self.tab)
+            .and_then(Tab::extension)
+            .map(|e| (e.protected_ui, e.reattach_epoch))
+            .unwrap_or((false, 0));
         let timeout = protected.then_some(PROTECTED_UI_TIMEOUT);
-        let result = self.relay.debugger(self.tab, session_id, method, params, timeout).await.map_err(cdp_error)?;
+        let result = match self.relay.debugger(self.tab, session_id, method, params.clone(), timeout).await {
+            Ok(result) => result,
+            Err(error)
+                if evict_allowed
+                    && (matches!(error, RpcError::ProtectedUi(_)) || is_autofill_detach(&error))
+                    && {
+                        let st = self.relay.st();
+                        st.tabs.get(&self.tab).is_some_and(|t| !t.closing && !t.options.read_only)
+                            && !st.handoffs.contains_key(&self.tab)
+                    } =>
+            {
+                let refused_before_exec = matches!(error, RpcError::ProtectedUi(_)) && timeout.is_none();
+                self.relay.evict_and_reattach(self.tab, send_epoch).await.map_err(evict_error)?;
+                if session_id.is_none() && (refused_before_exec || is_replayable_cdp(method)) {
+                    self.relay.debugger(self.tab, None, method, params, None).await.map_err(cdp_error)?
+                } else {
+                    return Err(CdpError::Protocol(format!("{method} {INTERRUPTED_COMMAND}")));
+                }
+            }
+            Err(error) => return Err(cdp_error(error)),
+        };
         if auto_attach {
             self.replay_children();
         }

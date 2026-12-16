@@ -33,7 +33,7 @@ const MAX_FIND_CANDIDATES: i64 = 20_000;
 const MAX_FIND_CANDIDATES_CHILD: i64 = 5_000;
 /// In the error of a command the debugger detached under, which the extension didn't send again because it may have
 /// run (INTERRUPTED_COMMAND in the extension's wire.ts). A capture only reads the page, so it can go again.
-const INTERRUPTED_COMMAND: &str = "was cut off when another extension's UI took the debugger";
+pub(crate) const INTERRUPTED_COMMAND: &str = "was cut off when another extension's UI took the debugger";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

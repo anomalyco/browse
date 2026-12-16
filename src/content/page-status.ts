@@ -1,7 +1,7 @@
 // In-page status for tabs agents use through the browse relay: a "your turn" card when an agent hands
 // the page to the user (logins, 2FA, passkeys, payments). Other extensions' injected frames, which make Chrome
-// drop the debugger, are removed only when the background asks after a command actually failed on one: doing it
-// preemptively would delete a page's own decoys and give agents away. The background injects it (a classic
+// drop the debugger, are removed only on explicit relay eviction (press Escape or an autofill menu mid-fill/type):
+// doing it preemptively would abort passkey prompts or delete a page's own decoys. The background injects it (a classic
 // script: content scripts cannot import modules) only into the top frame of tabs agents use, again after
 // each navigation (src/background/page-scripts.ts).
 //
@@ -31,8 +31,8 @@ if (!(globalThis as Loaded).__opencodeBrowserPageStatus) {
   ;(globalThis as Loaded).__opencodeBrowserPageStatus = true
   chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
     if (typeof message !== "object" || message === null || !("action" in message)) return
-    // Reactive only: the background asks after a debugger command failed on a foreign frame. The page is never
-    // changed just because an agent is using it, so a site's decoy frames stay exactly where the site put them.
+    // Explicit relay eviction only (press Escape or autofill mid-fill/type): never run autonomously on detach or
+    // passive commands, so passkey prompts and a site's decoy frames stay untouched.
     if (message.action === "evict-extension-frames") {
       sendResponse({ removed: evictForeignFrames(document) })
       return
@@ -330,8 +330,9 @@ function isOverlayHost(shadowHost: Element, shadow: ShadowRoot, isForeignFrame: 
  * Removes other extensions' frames and password-manager hosts (1Password's custom elements, Dashlane's webcard and
  * Bitwarden's inline menu and notification bar keep their UI in closed shadow roots, so the host itself goes) from
  * `root`, the open and closed shadow roots inside it, and its same-origin frames. A frame from another extension
- * makes Chrome refuse debugger commands or detach the debugger. Runs only on the background's request, after such a
- * failure, so a normal page (or its own decoy frames) is never touched. Returns how many elements it removed.
+ * makes Chrome refuse debugger commands or detach the debugger. Runs only on explicit relay eviction (`press Escape`
+ * or an autofill menu mid-`fill`/`type`), so passkey prompts and normal pages stay untouched. Returns how many
+ * elements it removed.
  */
 function evictForeignFrames(root: Node): number {
   const own = `chrome-extension://${chrome.runtime.id}`
