@@ -671,8 +671,11 @@ impl TabPage {
         while frame != main {
             let owner = self.frame_owner(&frame).await?;
             let offset = self.call_element(&owner, "frameOffset", vec![], false).await?;
-            point.x += offset["x"].as_f64().unwrap_or(0.0);
-            point.y += offset["y"].as_f64().unwrap_or(0.0);
+            // A transformed iframe (a checkout overlay scaling in) draws its content scaled.
+            let scale_x = offset["scaleX"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+            let scale_y = offset["scaleY"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+            point.x = offset["x"].as_f64().unwrap_or(0.0) + point.x * scale_x;
+            point.y = offset["y"].as_f64().unwrap_or(0.0) + point.y * scale_y;
             frame = owner.frame.clone();
             chain.push((owner, point));
             if chain.len() > 16 {
@@ -704,7 +707,8 @@ impl TabPage {
             browse_core::bail_user!("the element has no visible size");
         }
         let (origin, _) = self.offset_to_page(element, crate::human::Point { x, y }).await?;
-        Ok((origin.x, origin.y, width, height))
+        let (corner, _) = self.offset_to_page(element, crate::human::Point { x: x + width, y: y + height }).await?;
+        Ok((origin.x, origin.y, corner.x - origin.x, corner.y - origin.y))
     }
 
     pub async fn adopt_main_world(&self, element: &Element) -> Result<RemoteRef> {

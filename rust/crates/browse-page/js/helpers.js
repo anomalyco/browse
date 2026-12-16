@@ -587,13 +587,18 @@
       if (label && label.control && (label.control === target || label.control === element)) return "done"
       return result.hitTargetDescription
     },
-    // Where an iframe's document starts, in its parent's viewport.
+    // Where the iframe's content box starts in this document's viewport, and how much a CSS transform on the iframe
+    // (or its ancestors) scales its content: a point at (x, y) in the frame is at (x * scaleX, y * scaleY) from there.
     frameOffset(element) {
       const rect = element.getBoundingClientRect()
       const style = getComputedStyle(element)
+      const scaleX = element.offsetWidth > 0 && rect.width > 0 ? rect.width / element.offsetWidth : 1
+      const scaleY = element.offsetHeight > 0 && rect.height > 0 ? rect.height / element.offsetHeight : 1
       return {
-        x: rect.left + element.clientLeft + parseFloat(style.paddingLeft || "0"),
-        y: rect.top + element.clientTop + parseFloat(style.paddingTop || "0"),
+        x: rect.left + (element.clientLeft + parseFloat(style.paddingLeft || "0")) * scaleX,
+        y: rect.top + (element.clientTop + parseFloat(style.paddingTop || "0")) * scaleY,
+        scaleX,
+        scaleY,
       }
     },
     viewport() {
