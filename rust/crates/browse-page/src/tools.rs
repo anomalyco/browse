@@ -1056,6 +1056,41 @@ where
 
 const MAX_EVAL_CHARS: usize = 100_000;
 
+async fn finish_eval_timeout(page: &Arc<TabPage>, frame_used: &str, timeout: Duration) -> anyhow::Error {
+    let stopped = eval::stop(page, frame_used).await;
+    page.release().await;
+    match stopped {
+        eval::Stop::Stopped => anyhow!("eval timed out after {} ms; the script was still running, so browse stopped it", timeout.as_millis()),
+        eval::Stop::Idle => anyhow!("eval timed out after {} ms waiting for its result (the code may still finish in the page)", timeout.as_millis()),
+        eval::Stop::Stuck => anyhow!("eval timed out after {} ms and browse could not stop the script: the tab is not responding. Close or reload the tab", timeout.as_millis()),
+    }
+}
+
+async fn finish_eval_lost<F>(
+    page: &Arc<TabPage>,
+    frame_used: &str,
+    started_main_gen: Option<u64>,
+    frame_changed_for: F,
+    wait_for_reattach: bool,
+) -> anyhow::Error
+where
+    F: Fn(&TabPage) -> bool,
+{
+    let main_gen = |page: &TabPage| page.frame(&page.main_frame()).map(|f| f.generation);
+    if wait_for_reattach && frame_used != page.main_frame() && page.frame(frame_used).is_none() {
+        page.wait_until(Duration::from_millis(150), Duration::from_millis(25), |page| {
+            page.frame(frame_used).is_some()
+                || main_gen(page) != started_main_gen
+                || page.pending_navigation().is_some()
+        })
+        .await;
+    }
+    page.release().await;
+    let main_navigated = main_gen(page) != started_main_gen || page.pending_navigation().is_some();
+    let frame_changed = frame_changed_for(page);
+    eval::lost_context(page, frame_used, main_navigated, frame_changed)
+}
+
 async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let c = open(&ctx, &args).await?;
     let expression = str_arg(&args, "expression").ok_or_else(|| anyhow!("eval needs an expression"))?.to_string();
@@ -1086,6 +1121,7 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let main_gen = |page: &TabPage| frame_gen(page, &page.main_frame());
     let started_main_gen = main_gen(&page);
     let initial_frame_gen = frame_gen(&page, &frame);
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut attempt = 0;
     let outcome = loop {
         attempt += 1;
@@ -1103,6 +1139,7 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 if eval::is_lost(&error)
                     && attempt < 2
                     && element.is_none()
+                    && frame == page.main_frame()
                     && main_gen(&page) == started_main_gen
                     && frame_gen(&page, &frame) == initial_frame_gen =>
             {
@@ -1110,7 +1147,8 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
             Err(error) if eval::is_lost(&error) => {
                 c.page.release().await;
-                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| {
+                let wait = if frame == page.main_frame() { Duration::from_millis(1_000) } else { Duration::from_millis(250) };
+                page.wait_until(wait, Duration::from_millis(50), |page| {
                     main_gen(page) != started_main_gen
                         || page.pending_navigation().is_some()
                         || frame_gen(page, &frame) != initial_frame_gen
@@ -1126,16 +1164,73 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
         };
         let frame_used = target.frame_id().to_string();
+        let is_iframe = frame_used != page.main_frame();
         let started_frame_gen = frame_gen(&page, &frame_used);
         let frame_changed_for = |page: &TabPage| {
             frame_gen(page, &frame_used) != started_frame_gen || frame_gen(page, &frame) != initial_frame_gen
         };
-        let eval_fut = eval::run(&page, &target, compile, &expression, arg.as_ref(), callable);
+        let generation_intact = |page: &TabPage| {
+            main_gen(page) == started_main_gen && !frame_changed_for(page)
+        };
+
+        // Phase 1: Compile/parse for the original document generation without any grace period, so a navigation
+        // interrupting compilation cancels immediately and never dispatches user code into a replacement document.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let prepared = {
+            let prep_fut = eval::prepare(&page, compile, initial_frame_gen, &expression);
+            let mut rx = page.subscribe();
+            let frame_waiter = async {
+                loop {
+                    if !generation_intact(&page) {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            tokio::select! {
+                res = tokio::time::timeout(remaining, prep_fut) => match res {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(error)) if eval::is_lost(&error) => {
+                        let wait = if is_iframe { Duration::from_millis(250) } else { Duration::from_millis(1_000) };
+                        page.wait_until(wait, Duration::from_millis(50), |page| {
+                            !generation_intact(page) || page.pending_navigation().is_some()
+                        })
+                        .await;
+                        let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                        let frame_changed = frame_changed_for(&page);
+                        if !is_iframe && !main_navigated && !frame_changed && attempt < 2 && element.is_none() {
+                            continue;
+                        }
+                        return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, !main_navigated).await);
+                    }
+                    Ok(Err(error)) => {
+                        c.page.release().await;
+                        return Err(error);
+                    }
+                    Err(_) => return Err(finish_eval_timeout(&page, &frame_used, timeout).await),
+                },
+                _ = frame_waiter => {
+                    return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await);
+                }
+            }
+        };
+
+        if !generation_intact(&page) {
+            return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await);
+        }
+
+        // Phase 2: Dispatch user code guarded against the original document generation. Only an already-dispatched
+        // execution gets the 100 ms grace period to finish delivering a synchronous return value.
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let eval_fut = eval::execute(&page, &target, prepared, arg.as_ref(), callable, generation_intact, &dispatched);
         tokio::pin!(eval_fut);
         let mut rx = page.subscribe();
         let frame_waiter = async {
             loop {
-                if frame_changed_for(&page) || main_gen(&page) != started_main_gen {
+                if !generation_intact(&page) {
                     return;
                 }
                 if rx.changed().await.is_err() {
@@ -1144,66 +1239,39 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
         };
         let raced = tokio::select! {
-            res = tokio::time::timeout(timeout, &mut eval_fut) => Some(res),
+            res = tokio::time::timeout(remaining, &mut eval_fut) => Some(res),
             _ = frame_waiter => None,
         };
         let result = match raced {
             Some(res) => res,
-            None => match tokio::time::timeout(Duration::from_millis(100), &mut eval_fut).await {
-                Ok(Ok(outcome)) => Ok(Ok(outcome)),
-                Ok(Err(error)) if !eval::is_lost(&error) => Ok(Err(error)),
-                _ => {
-                    if frame_used != page.main_frame() && page.frame(&frame_used).is_none() {
-                        page.wait_until(Duration::from_millis(150), Duration::from_millis(25), |page| {
-                            page.frame(&frame_used).is_some()
-                                || main_gen(page) != started_main_gen
-                                || page.pending_navigation().is_some()
-                        })
-                        .await;
+            None => {
+                if dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                    match tokio::time::timeout(Duration::from_millis(100), &mut eval_fut).await {
+                        Ok(Ok(outcome)) => Ok(Ok(outcome)),
+                        Ok(Err(error)) if !eval::is_lost(&error) => Ok(Err(error)),
+                        _ => return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await),
                     }
-                    c.page.release().await;
-                    let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
-                    let frame_changed = frame_changed_for(&page);
-                    return Err(eval::lost_context(&page, &frame_used, main_navigated, frame_changed));
-                }
-            },
-        };
-        match result {
-            Err(_) => {
-                let stopped = eval::stop(&page, &frame_used).await;
-                c.page.release().await;
-                match stopped {
-                    eval::Stop::Stopped => bail!("eval timed out after {} ms; the script was still running, so browse stopped it", timeout.as_millis()),
-                    eval::Stop::Idle => bail!("eval timed out after {} ms waiting for its result (the code may still finish in the page)", timeout.as_millis()),
-                    eval::Stop::Stuck => bail!("eval timed out after {} ms and browse could not stop the script: the tab is not responding. Close or reload the tab", timeout.as_millis()),
+                } else {
+                    return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await);
                 }
             }
+        };
+        match result {
+            Err(_) => return Err(finish_eval_timeout(&page, &frame_used, timeout).await),
             Ok(Err(error)) if eval::is_lost(&error) => {
                 // The navigation's events can trail the error: give them a moment.
-                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| {
-                    main_gen(page) != started_main_gen
-                        || page.pending_navigation().is_some()
-                        || frame_changed_for(page)
+                let wait = if is_iframe { Duration::from_millis(250) } else { Duration::from_millis(1_000) };
+                page.wait_until(wait, Duration::from_millis(50), |page| {
+                    !generation_intact(page) || page.pending_navigation().is_some()
                 })
                 .await;
                 let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
                 let frame_changed = frame_changed_for(&page);
-                // A stale context that ran nothing: run it once more in a fresh one.
-                if !main_navigated && !frame_changed && attempt < 2 && element.is_none() {
+                // Never replay an already-dispatched iframe eval (even when navigation events trail by > 1 s).
+                if !is_iframe && !main_navigated && !frame_changed && attempt < 2 && element.is_none() {
                     continue;
                 }
-                if !main_navigated && frame_used != page.main_frame() && page.frame(&frame_used).is_none() {
-                    page.wait_until(Duration::from_millis(150), Duration::from_millis(25), |page| {
-                        page.frame(&frame_used).is_some()
-                            || main_gen(page) != started_main_gen
-                            || page.pending_navigation().is_some()
-                    })
-                    .await;
-                }
-                c.page.release().await;
-                let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
-                let frame_changed = frame_changed_for(&page);
-                return Err(eval::lost_context(&page, &frame_used, main_navigated, frame_changed));
+                return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, !main_navigated).await);
             }
             Ok(other) => break other,
         }
@@ -1399,6 +1467,8 @@ mod tests {
     enum SubframeBehavior {
         Hang,
         StaleAfterCommit,
+        StaleWithoutEvent,
+        StaleDuringParses,
         ReturnAfterCommit,
     }
 
@@ -1473,6 +1543,16 @@ mod tests {
             match on {
                 browse_core::Receiver::Ref(_) => {
                     if declaration.contains("this.parses(") {
+                        if matches!(self.behavior, SubframeBehavior::StaleDuringParses) {
+                            let _ = self.events.send(browse_core::PageEvent::Committed {
+                                frame: browse_core::FrameId::from("sub"),
+                                document: browse_core::DocumentId(3),
+                                navigation: None,
+                                url: "https://pay.example/step2".into(),
+                                name: String::new(),
+                            });
+                            return Err(browse_core::DriverError::Stale);
+                        }
                         return Ok(Ok(browse_core::Evaluated::Json(json!(true))));
                     }
                     if declaration.contains("this.query(") {
@@ -1498,6 +1578,10 @@ mod tests {
                                 name: String::new(),
                             });
                             Err(browse_core::DriverError::Stale)
+                        }
+                        SubframeBehavior::StaleWithoutEvent => Err(browse_core::DriverError::Stale),
+                        SubframeBehavior::StaleDuringParses => {
+                            Ok(Ok(browse_core::Evaluated::Json(json!({ "value": "replayed-into-new-doc" }))))
                         }
                         SubframeBehavior::ReturnAfterCommit => {
                             let _ = self.events.send(browse_core::PageEvent::Committed {
@@ -1656,5 +1740,41 @@ mod tests {
         assert!(!output.is_error, "{}", text_of(&output));
         assert_eq!(text_of(&output), "\"ok\"");
         assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1);
+
+        // 3. Navigation interrupting compilation (parses) must abort immediately and NEVER dispatch user code into
+        // the replacement document.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::StaleDuringParses,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "1 + 1", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error, "expected navigation error during compilation, got: {}", text_of(&output));
+        let text = text_of(&output);
+        assert!(text.contains("iframe navigated to https://pay.example/step2"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 0, "must never dispatch user code into replacement document");
+
+        // 4. Stale response on an already-dispatched iframe eval with NO navigation event arriving must fail in < 1 s
+        // and must NEVER replay the eval.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::StaleWithoutEvent,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let started = std::time::Instant::now();
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "sideEffect()", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        let text = text_of(&output);
+        assert!(text.contains("iframe"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1, "must never replay an already-dispatched iframe eval");
     }
 }

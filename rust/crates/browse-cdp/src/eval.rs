@@ -87,6 +87,17 @@ impl Shared {
             .retain(|(f, _), _| f != frame);
     }
 
+    fn release_object_in_background(&self, object_id: String, session: Option<String>) {
+        let cdp = self.cdp.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(400),
+                cdp.send("Runtime.releaseObject", json!({ "objectId": object_id }), session.as_deref()),
+            )
+            .await;
+        });
+    }
+
     pub(crate) async fn main_world_document_object(&self, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {
         let (ctx, doc, session) = self.isolated_context(frame).await?;
         let doc_res = self
@@ -107,10 +118,7 @@ impl Shared {
             .send("DOM.describeNode", json!({ "objectId": iso_id }), session.as_deref())
             .await
             .map_err(|e| map_eval_error(e, session.as_deref()));
-        let _ = self
-            .cdp
-            .send("Runtime.releaseObject", json!({ "objectId": iso_id }), session.as_deref())
-            .await;
+        self.release_object_in_background(iso_id, session.clone());
         let described = described?;
         let backend = described["node"]["backendNodeId"]
             .as_i64()
@@ -180,11 +188,7 @@ impl CdpTabDriver {
                     .send("Runtime.callFunctionOn", params, session.as_deref())
                     .await
                     .map_err(|e| map_eval_error(e, session.as_deref()));
-                let _ = self
-                    .shared
-                    .cdp
-                    .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                    .await;
+                self.shared.release_object_in_background(doc_obj, session);
                 let result = result?;
                 Ok(parse_eval_result(&result, &realm.frame, World::Main, doc, return_by_value))
             }
@@ -247,11 +251,7 @@ impl CdpTabDriver {
                 mapped
             });
         if let Some(doc_obj) = temp_doc_obj {
-            let _ = self
-                .shared
-                .cdp
-                .send("Runtime.releaseObject", json!({ "objectId": doc_obj }), session.as_deref())
-                .await;
+            self.shared.release_object_in_background(doc_obj, session);
         }
         let result = result?;
         Ok(parse_eval_result(&result, &frame, world, doc, return_by_value))
@@ -566,5 +566,69 @@ mod tests {
         assert!(matches!(driver.evaluate(&root_main, "1", opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
         assert!(matches!(driver.call(&Receiver::Global(root_iso), "() => 1", &[], opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
         assert!(matches!(driver.call(&Receiver::Global(root_main), "() => 1", &[], opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
+    }
+
+    struct SlowReleaseCdp {
+        events: broadcast::Sender<CdpEvent>,
+        released: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Cdp for SlowReleaseCdp {
+        async fn send(&self, method: &str, params: Value, _session: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.com/", "loaderId": "l1" } } })),
+                "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 7 })),
+                "DOM.describeNode" => Ok(json!({ "node": { "backendNodeId": 99 } })),
+                "DOM.resolveNode" => Ok(json!({ "object": { "objectId": "main-doc" } })),
+                "Runtime.evaluate" if params["expression"] == "document" => {
+                    Ok(json!({ "result": { "type": "object", "objectId": "iso-doc" } }))
+                }
+                "Runtime.callFunctionOn" => Ok(json!({ "result": { "type": "string", "value": "sync-ok" } })),
+                "Runtime.releaseObject" => {
+                    if let Some(id) = params["objectId"].as_str() {
+                        self.released.lock().unwrap().push(id.to_string());
+                    }
+                    std::future::pending().await
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn main_world_eval_returns_result_without_waiting_on_release_object() {
+        use std::time::Duration;
+        use browse_core::{Evaluated, Receiver};
+
+        let events = broadcast::channel(16).0;
+        let cdp = Arc::new(SlowReleaseCdp { events, released: Mutex::new(Vec::new()) });
+        let driver = CdpTabDriver::new(cdp.clone());
+        let opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
+        let realm = Realm { frame: FrameId::from("main"), world: World::Main };
+
+        let started = std::time::Instant::now();
+        let eval_res = driver.evaluate(&realm, "'sync-ok'", opts).await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100), "evaluate waited on releaseObject: {:?}", started.elapsed());
+        assert!(matches!(eval_res, Evaluated::Json(v) if v == json!("sync-ok")));
+
+        let started = std::time::Instant::now();
+        let call_res = driver.call(&Receiver::Global(realm), "() => 'sync-ok'", &[], opts).await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100), "call waited on releaseObject: {:?}", started.elapsed());
+        assert!(matches!(call_res, Evaluated::Json(v) if v == json!("sync-ok")));
+
+        for _ in 0..20 {
+            if cdp.released.lock().unwrap().iter().filter(|id| id.as_str() == "main-doc").count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            cdp.released.lock().unwrap().iter().filter(|id| id.as_str() == "main-doc").count() >= 2,
+            "expected Runtime.releaseObject to still be dispatched in the background"
+        );
     }
 }
