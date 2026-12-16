@@ -70,9 +70,20 @@ pub enum RpcError {
     Remote(String),
     Closed(String),
     /// Chrome refuses commands while another extension's frame (e.g. password manager popup) is open in the tab.
-    ProtectedUi(String),
+    /// `interrupted` is true when the command detached mid-flight or timed out (so it may already have executed).
+    ProtectedUi { message: String, interrupted: bool },
     /// Chrome refuses to attach the debugger to this target (e.g. a Chrome error page).
     Unattachable(String),
+}
+
+impl RpcError {
+    pub fn protected_ui(message: String) -> Self {
+        Self::ProtectedUi { message, interrupted: false }
+    }
+
+    pub fn protected_ui_interrupted(message: String) -> Self {
+        Self::ProtectedUi { message, interrupted: true }
+    }
 }
 
 impl std::fmt::Display for RpcError {
@@ -82,7 +93,7 @@ impl std::fmt::Display for RpcError {
             | RpcError::Timeout(m)
             | RpcError::Remote(m)
             | RpcError::Closed(m)
-            | RpcError::ProtectedUi(m)
+            | RpcError::ProtectedUi { message: m, .. }
             | RpcError::Unattachable(m) => f.write_str(m),
         }
     }

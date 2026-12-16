@@ -36,7 +36,7 @@ fn cdp_error(error: RpcError) -> CdpError {
             }
         }
         RpcError::Remote(message) if crate::relay::missing_tab(&message) || message.contains("Debugger is not attached") => CdpError::TargetClosed,
-        RpcError::Remote(message) | RpcError::ProtectedUi(message) | RpcError::Unattachable(message) => CdpError::Protocol(message),
+        RpcError::Remote(message) | RpcError::ProtectedUi { message, .. } | RpcError::Unattachable(message) => CdpError::Protocol(message),
         RpcError::Closed(message) if message.contains("Target closed") || message.contains("crashed") => CdpError::TargetClosed,
         RpcError::Closed(_) => CdpError::Disconnected,
     }
@@ -120,6 +120,7 @@ impl Cdp for TabCdp {
         if let Some(tab) = self.relay.st().tabs.get_mut(&self.tab) {
             tab.touch();
         }
+        let call = crate::serve::CALL.try_with(|id| *id).ok();
         let (protected, detached, evict_allowed, epoch) = {
             let st = self.relay.st();
             let handoff = st.handoffs.contains_key(&self.tab);
@@ -128,7 +129,7 @@ impl Cdp for TabCdp {
                     Some(ext) => (
                         ext.protected_ui,
                         ext.debugger_detached,
-                        ext.evict_depth > 0 && !handoff && !entry.options.read_only,
+                        !handoff && !entry.closing && !entry.options.read_only && ext.evict_authorized(call),
                         ext.reattach_epoch,
                     ),
                     None => (false, false, false, 0),
@@ -142,8 +143,8 @@ impl Cdp for TabCdp {
                 self.relay.try_reattach_now(self.tab).await.map_err(cdp_error)?;
             }
         } else if detached || protected {
-            // Explicit eviction authorized (`press Escape` or mid-`fill`/`type` autofill): clear foreign UI up front.
-            self.relay.evict_and_reattach(self.tab, epoch).await.map_err(evict_error)?;
+            // Explicit eviction authorized for this call (`press Escape` or mid-`fill`/`type` autofill): clear foreign UI up front.
+            self.relay.evict_and_reattach(self.tab, epoch, call).await.map_err(evict_error)?;
             if session_id.is_some() {
                 return Err(CdpError::Protocol(format!("{method} {INTERRUPTED_COMMAND}")));
             }
@@ -170,16 +171,11 @@ impl Cdp for TabCdp {
         let result = match self.relay.debugger(self.tab, session_id, method, params.clone(), timeout).await {
             Ok(result) => result,
             Err(error)
-                if evict_allowed
-                    && (matches!(error, RpcError::ProtectedUi(_)) || is_autofill_detach(&error))
-                    && {
-                        let st = self.relay.st();
-                        st.tabs.get(&self.tab).is_some_and(|t| !t.closing && !t.options.read_only)
-                            && !st.handoffs.contains_key(&self.tab)
-                    } =>
+                if (matches!(error, RpcError::ProtectedUi { .. }) || is_autofill_detach(&error))
+                    && self.relay.evict_authorized(self.tab, call) =>
             {
-                let refused_before_exec = matches!(error, RpcError::ProtectedUi(_)) && timeout.is_none();
-                self.relay.evict_and_reattach(self.tab, send_epoch).await.map_err(evict_error)?;
+                let refused_before_exec = matches!(error, RpcError::ProtectedUi { interrupted: false, .. });
+                self.relay.evict_and_reattach(self.tab, send_epoch, call).await.map_err(evict_error)?;
                 if session_id.is_none() && (refused_before_exec || is_replayable_cdp(method)) {
                     self.relay.debugger(self.tab, None, method, params, None).await.map_err(cdp_error)?
                 } else {

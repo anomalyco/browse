@@ -71,9 +71,9 @@ pub struct ExtensionTab {
     pub reattach_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bumped every time `setup_tab` publishes a fresh attachment for the same target.
     pub reattach_epoch: u64,
-    /// Active explicit eviction scopes (`Browser::allow_protected_ui_eviction`). Only while > 0 (and neither
-    /// read-only nor waiting on a handoff) may CDP recovery send `debugger.attach { evict: true }`.
-    pub evict_depth: u32,
+    /// Active explicit eviction scopes (`Browser::allow_protected_ui_eviction`), keyed by the originating tool
+    /// call id (`serve::CALL`) so concurrent calls on the same tab cannot inherit another call's authorization.
+    pub evict_scopes: HashMap<Option<u64>, u32>,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
     /// The one CDP handle tools get for this attachment.
@@ -97,11 +97,15 @@ impl ExtensionTab {
             reattaching: false,
             reattach_lock: Arc::new(tokio::sync::Mutex::new(())),
             reattach_epoch: 0,
-            evict_depth: 0,
+            evict_scopes: HashMap::new(),
             child_frames: HashSet::new(),
             cdp,
             idle_epoch: 0,
         }
+    }
+
+    pub fn evict_authorized(&self, call: Option<u64>) -> bool {
+        self.evict_scopes.get(&call).copied().unwrap_or(0) > 0
     }
 
     pub fn cdp(&mut self, relay: &Arc<Relay>, tab: i64) -> Arc<crate::cdp::TabCdp> {
@@ -1170,27 +1174,54 @@ impl Relay {
         match &result {
             // Behind another extension's popup Chrome can stop answering at all; say why rather than time out.
             Err(RpcError::Timeout(_)) if self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui) => {
-                return Err(RpcError::ProtectedUi(self.protected_ui_message_for(tab)));
+                return Err(RpcError::protected_ui_interrupted(self.protected_ui_message_for(tab)));
             }
             Err(RpcError::Remote(message)) if missing_tab(message) => self.me().forget_missing_tab(tab, method),
             Err(RpcError::Remote(message)) if message.starts_with(NAVIGATE_DETACHED) => {
-                let url = message[NAVIGATE_DETACHED.len()..].to_string();
-                if !url.is_empty()
-                    && let Some(entry) = self.st().tabs.get_mut(&tab) {
-                        entry.url = url.clone();
+                let rest = &message[NAVIGATE_DETACHED.len()..];
+                let (url, detail) = match rest.split_once('\n') {
+                    Some((url, detail)) => (url.to_string(), Some(detail)),
+                    None => (rest.to_string(), None),
+                };
+                let protected = {
+                    let mut st = self.st();
+                    if let Some(entry) = st.tabs.get_mut(&tab) {
+                        if !url.is_empty() {
+                            entry.url = url.clone();
+                        }
+                        if let Some(ext) = entry.extension_mut() {
+                            if detail.is_some_and(protected_ui_error) {
+                                ext.debugger_detached = true;
+                                if !std::mem::replace(&mut ext.protected_ui, true) {
+                                    crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
+                                }
+                                true
+                            } else {
+                                ext.protected_ui
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        detail.is_some_and(protected_ui_error)
                     }
+                };
+                if protected {
+                    return Err(RpcError::protected_ui_interrupted(self.protected_ui_message_for(tab)));
+                }
                 return Err(RpcError::Remote(navigate_detached_message(&url)));
             }
             Err(RpcError::Remote(message))
                 if protected_ui_error(message)
                     || (message.contains("not attached") && self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui)) =>
             {
+                let interrupted = message.contains("Detached while handling command");
                 if let Some(ext) = self.st().tabs.get_mut(&tab).and_then(Tab::extension_mut)
                     && !std::mem::replace(&mut ext.protected_ui, true)
                 {
                     crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
                 }
-                return Err(RpcError::ProtectedUi(self.protected_ui_message_for(tab)));
+                return Err(RpcError::ProtectedUi { message: self.protected_ui_message_for(tab), interrupted });
             }
             Err(RpcError::Remote(message))
                 if unattachable_error(message)
@@ -1315,6 +1346,16 @@ impl Relay {
 
     pub fn note_activity(&self) {
         self.st().last_activity = Instant::now();
+    }
+
+    pub(crate) fn evict_authorized(&self, tab: i64, call: Option<u64>) -> bool {
+        let st = self.st();
+        !st.handoffs.contains_key(&tab)
+            && st.tabs.get(&tab).is_some_and(|entry| {
+                !entry.closing
+                    && !entry.options.read_only
+                    && entry.extension().is_some_and(|ext| ext.evict_authorized(call))
+            })
     }
 
     pub fn protected_ui_message_for(&self, tab: i64) -> String {

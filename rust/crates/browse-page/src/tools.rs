@@ -275,6 +275,24 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     .await;
     match opened {
         Ok(output) => Ok(output),
+        Err(error) if navigation::is_protected_ui_error(&error) => {
+            // Another extension's UI (e.g. a passkey prompt) detached Chrome during Page.navigate: keep the live tab
+            // alive and return its id with the protected-UI guidance so the agent can hand off to the user.
+            let current_url = ctx
+                .browser
+                .tabs()
+                .await
+                .ok()
+                .and_then(|tabs| tabs.into_iter().find(|t| t.tab == info.tab))
+                .map(|t| t.url)
+                .filter(|u| !u.is_empty() && u != "about:blank")
+                .unwrap_or(url);
+            let mut out = Map::new();
+            out.insert("tab".into(), json!(info.tab));
+            out.insert("url".into(), json!(current_url));
+            out.insert("warning".into(), json!(error.to_string()));
+            Ok(json_output(Value::Object(out)))
+        }
         Err(error) => {
             // Nothing to keep: the tab only ever showed about:blank.
             let _ = ctx.browser.close_tab(info.tab).await;
@@ -683,7 +701,15 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     if let Some(target) = target {
                         out.insert("target".into(), target);
                     }
-                } else if !c.ctx.browser.is_protected_ui(c.page.tab()) {
+                } else {
+                    // Require a live non-evicting probe before arming eviction so a bare `type` on a cached page
+                    // cannot evict a pre-existing prompt whose detach event hasn't arrived yet.
+                    let realm = browse_core::Realm {
+                        frame: browse_core::FrameId::from(c.page.main_frame()),
+                        world: browse_core::World::Isolated,
+                    };
+                    let opts = browse_core::CallOptions { returns: browse_core::Returns::Json, await_promise: false, user_activation: false };
+                    let _ = c.page.driver().evaluate(&realm, "0", opts).await.map_err(crate::page::driver_error)?;
                     evict = Some(c.ctx.browser.allow_protected_ui_eviction(c.page.tab()));
                 }
                 input.type_text(&text, delay).await?;
@@ -2080,6 +2106,28 @@ mod tests {
         let enters: Vec<usize> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, d)| *d).collect();
         assert!(!enters.is_empty() && enters.iter().all(|&d| d == 0), "submit Enter must run with evict_depth == 0: {entries:?}");
         assert_eq!(evict_depth.load(Ordering::SeqCst), 0);
+
+        // 3. Bare `type` on an already-cached page must probe CDP without eviction first and fail without typing
+        //    if a pre-existing prompt blocks the page.
+        let evict_depth_blocked = Arc::new(AtomicUsize::new(0));
+        let log_blocked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver_blocked = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            evict_depth: evict_depth_blocked.clone(),
+            log: log_blocked.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            protected_nav: true,
+        });
+        let state = Arc::new(TabState::default());
+        let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state, evict_depth: evict_depth_blocked.clone() });
+        let ctx_blocked = ToolContext { browser: browser_blocked, file_roots: Vec::new() };
+        // Seed cached TabPage (so `type` does not run TabPage::attach), then call bare `type`.
+        let _ = open_tab(&ctx_blocked, 1).await.unwrap();
+        let out = type_tool.call(ctx_blocked, json!({ "tab": 1, "text": "secret" })).await.unwrap();
+        assert!(out.is_error, "bare type must fail when probe hits protected UI: {}", text_of(&out));
+        assert!(text_of(&out).contains("Another extension's popup"), "{}", text_of(&out));
+        assert!(log_blocked.lock().unwrap().is_empty(), "must send zero keystrokes when probe fails: {:?}", log_blocked.lock().unwrap());
+        assert_eq!(evict_depth_blocked.load(Ordering::SeqCst), 0, "must never arm eviction before probe succeeds");
     }
 
     /// Issue #586: `navigate` / `wait_lifecycle` returns early with a `warning` instead of stalling 30 s when a

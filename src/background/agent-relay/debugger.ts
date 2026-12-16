@@ -79,11 +79,15 @@ export function createRelayDebugger(
   /** The tab outlived the detach: attach again and say where it ended up, instead of reporting it closed. */
   const navigateDetached = async (tabId: number, error: unknown): Promise<never> => {
     if (!(await chrome.tabs.get(tabId).catch(() => undefined))) throw error
-    const reattached = await reattach(tabId)
+    const recovery = await recoverTab(tabId)
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     if (!tab) throw error
-    deps.log.add("cdp.navigateDetached", { tabId, reattached, status: tab.status ?? "" })
-    throw new Error(`${NAVIGATE_DETACHED}${tab.pendingUrl ?? tab.url ?? ""}`)
+    const url = tab.pendingUrl ?? tab.url ?? ""
+    deps.log.add("cdp.navigateDetached", { tabId, reattached: recovery.ok, status: tab.status ?? "" })
+    if (!recovery.ok && PROTECTED_UI_ERROR.test(text(recovery.error))) {
+      throw new Error(`${NAVIGATE_DETACHED}${url}\n${text(recovery.error)}`)
+    }
+    throw new Error(`${NAVIGATE_DETACHED}${url}`)
   }
 
   /**
@@ -169,7 +173,11 @@ export function createRelayDebugger(
       const replay = REPLAYABLE.test(method)
       deps.log.add("cdp.recover", { tabId, cdp: method, attempt: 0, error: text(error), replay })
       const recovery = await recoverTab(tabId)
-      if (!recovery.ok) throw ATTACH_REFUSED.test(text(recovery.error)) ? recovery.error : error
+      if (!recovery.ok) {
+        // Keep the original mid-flight detach text alongside the attach refusal so the relay knows the command may
+        // already have executed and must not replay non-idempotent input.
+        throw ATTACH_REFUSED.test(text(recovery.error)) ? new Error(`${text(error)} (${text(recovery.error)})`) : error
+      }
       if (!replay) throw new Error(`${method} ${INTERRUPTED_COMMAND}`)
       return await call()
     }

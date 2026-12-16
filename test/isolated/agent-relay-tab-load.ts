@@ -546,12 +546,23 @@ test("a command the debugger detaches under reattaches transiently without evict
     await expect(debuggerOps.sendCommand({ tabId, sessionId: "child", method: "Runtime.evaluate", params: {} })).rejects.toThrow("Detached while handling command.")
     expect(calls).toBe(1)
 
-    // sendCommand hitting DETACHED_COMMAND when Chrome refuses attach reports the refusal without evicting.
+    // sendCommand hitting DETACHED_COMMAND when Chrome refuses attach keeps the mid-flight detach text alongside
+    // the refusal so the relay does not mistake an interrupted command for one refused before execution.
     await DebuggerHub.detach(tabId)
     refuseMessage = "Cannot access a chrome-extension:// URL of different extension"
     calls = 0
-    await expect(fill()).rejects.toThrow("Cannot access a chrome-extension:// URL of different extension")
+    const interrupted = await fill().catch((err: Error) => err.message)
+    expect(interrupted).toContain("Detached while handling command.")
+    expect(interrupted).toContain("Cannot access a chrome-extension:// URL of different extension")
     expect(messages).toEqual([])
+
+    // Page.navigate detaching because a foreign extension UI opened includes the chrome-extension refusal so the
+    // relay preserves the live tab with protected-UI guidance instead of closing it as a block page.
+    const navBlocked = await debuggerOps
+      .sendCommand({ tabId, method: "Page.navigate", params: { url: "https://shop.example/checkout" } })
+      .catch((err: Error) => err.message)
+    expect(navBlocked).toContain("Navigation detached the debugger; the tab is at https://shop.example/checkout\n")
+    expect(navBlocked).toContain("Cannot access a chrome-extension:// URL of different extension")
   } finally {
     debuggerApi.attach = realAttach
     debuggerApi.sendCommand = realSend
