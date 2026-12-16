@@ -320,7 +320,7 @@ impl Tool for HandoffTool {
                 "wait".into(),
                 json!({
                     "type": "boolean",
-                    "description": "Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event.",
+                    "description": "Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event (default timeout 900s).",
                 }),
             );
         }
@@ -328,7 +328,15 @@ impl Tool for HandoffTool {
             name: "handoff".into(),
             description: "Ask the user to do something in a tab only a person can do (a login or 2FA you have no credentials or codes for, a passkey, a payment confirmation, or a captcha you couldn't clear) and wait until they finish. The tab shows a card with your message and a Continue button (the browse toolbar button also continues). Returns `outcome`: continued, timeout, closed (the tab went away) or cancelled. For a captcha, try solving it first before handing off. Re-read the page afterwards: it has probably changed.".into(),
             input_schema: schema,
-            output_schema: Some(browse_core::output_schema(json!({ "outcome": { "type": "string", "description": "continued, timeout, closed or cancelled" } }), &["outcome"])),
+            output_schema: Some(browse_core::output_schema(
+                json!({
+                    "outcome": { "type": "string", "description": "continued, timeout, closed, cancelled, or waiting (when wait is false)" },
+                    "tab": { "type": "integer", "description": "The tab id the handoff ran in" },
+                    "handoffId": { "type": "string", "description": "Set when wait is false; pass to the handoff.finished event stream" },
+                    "cursor": { "type": "string", "description": "Set when wait is false; starting cursor for the handoff.finished event stream" },
+                }),
+                &["outcome"],
+            )),
         }
     }
 

@@ -339,16 +339,22 @@ fn send(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, t
 }
 
 /// An authorized request to the relay. A relay that is gone (restarted for an update, crashed) is started again and
-/// the request retried once; a request that may have reached the relay is never repeated. A relay still starting or
+/// the request retried once; a non-GET request that may have reached the relay is never repeated, while an idempotent
+/// GET also retries once on a dropped connection (e.g. a relay restart mid-long-poll). A relay still starting or
 /// stopping for an update answers 503 before running anything, so that answer is retried until the new one is up.
 fn authorized(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> anyhow::Result<Value> {
     ensure()?;
-    let mut unreachable = false;
+    let mut retried = false;
     let mut restarting = 0;
     loop {
         let response = match send(method, path, extra, body, timeout) {
-            Err(http::Error::Unreachable(_)) if !unreachable => {
-                unreachable = true;
+            Err(http::Error::Unreachable(_)) if !retried => {
+                retried = true;
+                ensure()?;
+                continue;
+            }
+            Err(http::Error::Io(_)) if !retried && method == "GET" => {
+                retried = true;
                 ensure()?;
                 continue;
             }

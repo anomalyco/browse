@@ -102,15 +102,9 @@ impl Drop for PendingHandoff {
         if !self.armed {
             return;
         }
-        if self.relay.st().handoffs.get(&self.tab).is_some_and(|h| h.id == self.id) {
-            rlog!("handoff.finished", tabId = self.tab, outcome = "cancelled", reason = "call stopped");
-        }
-        let orphaned = self.relay.finish_handoff_id(self.tab, &self.id, "cancelled");
-        if orphaned && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(terminal) = self.relay.finish_handoff_id(self.tab, &self.id, "cancelled") {
             self.relay.refresh_presentation(self.tab, false);
-            let relay = self.relay.clone();
-            let tab = self.tab;
-            handle.spawn(async move { relay.reattach_after_handoff(tab).await });
+            self.relay.finish_orphaned_handoff(self.tab, self.id.clone(), terminal, "cancelled");
         }
     }
 }
@@ -456,20 +450,36 @@ impl Relay {
         event
     }
 
-    /// Publishes the single terminal `handoff.finished` event for a handoff, returning the atomic winning outcome so
-    /// racing completion/timeout/cancellation paths never emit duplicate or conflicting outcomes.
-    fn publish_handoff_once(
-        &self,
-        terminal: &std::sync::OnceLock<&'static str>,
-        handoff_id: String,
-        tab: i64,
-        outcome: &'static str,
-    ) -> &'static str {
+    /// Claims the single winning terminal outcome for a handoff so racing completion/timeout/cancellation paths never
+    /// emit duplicate or conflicting events. Returns `(won, winning_outcome)`.
+    fn claim_handoff_outcome(terminal: &std::sync::OnceLock<&'static str>, outcome: &'static str) -> (bool, &'static str) {
         if terminal.set(outcome).is_ok() {
-            self.record_handoff_event(handoff_id, tab, outcome);
-            outcome
+            (true, outcome)
         } else {
-            terminal.get().copied().expect("terminal outcome is set when OnceLock::set fails")
+            (false, terminal.get().copied().expect("terminal outcome is set when OnceLock::set fails"))
+        }
+    }
+
+    /// Locks in the terminal outcome for a handoff whose lifecycle task is already gone, reattaches the tab (and
+    /// enforces `allowedOrigins`) if needed, and publishes `handoff.finished` only afterwards.
+    fn finish_orphaned_handoff(
+        self: &Arc<Self>,
+        tab: i64,
+        handoff_id: String,
+        terminal: Arc<std::sync::OnceLock<&'static str>>,
+        outcome: &'static str,
+    ) {
+        if terminal.set(outcome).is_err() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let relay = self.clone();
+            handle.spawn(async move {
+                relay.reattach_after_handoff(tab).await;
+                relay.record_handoff_event(handoff_id, tab, outcome);
+            });
+        } else {
+            self.record_handoff_event(handoff_id, tab, outcome);
         }
     }
 
@@ -493,8 +503,27 @@ impl Relay {
             Some(0) => false,
             Some(limit) => now_ms.saturating_sub(event.recorded_at_ms) <= limit,
         };
-        let mut scan_after: Option<u64> = None;
-        let mut first_pass = true;
+        let reply = |latest: u64, truncated: bool, events: Vec<crate::relay::HandoffEvent>| {
+            let events: Vec<Value> = events.iter().map(crate::relay::HandoffEvent::to_json).collect();
+            json!({
+                "cursor": format_handoff_cursor(&self.instance_id, latest),
+                "truncated": truncated,
+                "events": events,
+            })
+        };
+
+        // A cursor from another relay instance is always stale: reply immediately with truncated: true and retained matches.
+        if let Some((inst, _)) = cursor
+            && inst != self.instance_id
+        {
+            let st = self.st();
+            let now_ms = browse_core::time::now_ms();
+            let matched = st.handoff_events.iter().filter(|e| matches(e) && within_age(e, now_ms)).cloned().collect();
+            return reply(st.handoff_event_seq, true, matched);
+        }
+
+        let mut after = cursor.map(|(_, seq)| seq);
+        let mut apply_age = true;
         loop {
             // Register wake interest before locking `st` so concurrent insertions always wake an ordered buffer read.
             let woken = self.handoff_events_notify.notified();
@@ -506,100 +535,40 @@ impl Relay {
                 let now_ms = browse_core::time::now_ms();
                 let latest = st.handoff_event_seq;
                 let oldest = st.handoff_events.front().map(|e| e.seq);
-                if first_pass {
-                    match cursor {
-                        Some((inst, _)) if inst != self.instance_id => {
-                            let matched = st
-                                .handoff_events
-                                .iter()
-                                .filter(|e| matches(e) && within_age(e, now_ms))
-                                .cloned()
-                                .collect();
-                            (latest, true, matched)
+                let (min_seq, mut truncated) = match after {
+                    Some(c) => (c, c > latest || oldest.is_some_and(|first| c.saturating_add(1) < first)),
+                    None => (0, false),
+                };
+                let mut matched = Vec::new();
+                // Without a cursor, only replay an explicit handoffId so a 0 ms race after handoff(wait: false) never misses.
+                if after.is_some_and(|c| c <= latest) || (after.is_none() && handoff_id.is_some()) {
+                    for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && matches(e)) {
+                        if !apply_age || within_age(event, now_ms) {
+                            matched.push(event.clone());
+                        } else if after.is_some() {
+                            truncated = true;
                         }
-                        Some((_, c)) => {
-                            let mut truncated = c > latest || oldest.is_some_and(|first| c.saturating_add(1) < first);
-                            let mut matched = Vec::new();
-                            if c <= latest {
-                                for event in st.handoff_events.iter().filter(|e| e.seq > c && matches(e)) {
-                                    if within_age(event, now_ms) {
-                                        matched.push(event.clone());
-                                    } else {
-                                        truncated = true;
-                                    }
-                                }
-                            }
-                            (latest, truncated, matched)
-                        }
-                        // Without a cursor, still replay a matching handoffId so a 0 ms race after handoff(wait: false) never misses.
-                        None if handoff_id.is_some() => {
-                            let matched = st
-                                .handoff_events
-                                .iter()
-                                .filter(|e| matches(e) && within_age(e, now_ms))
-                                .cloned()
-                                .collect();
-                            (latest, false, matched)
-                        }
-                        None => (latest, false, Vec::new()),
                     }
-                } else {
-                    let after = scan_after.unwrap_or(latest);
-                    let truncated = oldest.is_some_and(|first| after.saturating_add(1) < first);
-                    let matched = st
-                        .handoff_events
-                        .iter()
-                        .filter(|e| e.seq > after && matches(e))
-                        .cloned()
-                        .collect();
-                    (latest, truncated, matched)
                 }
+                (latest, truncated, matched)
             };
-            first_pass = false;
-            scan_after = Some(latest);
+            after = Some(latest);
+            apply_age = false;
 
-            if !matched.is_empty() || truncated || wait_ms == 0 {
-                let events: Vec<Value> = matched.iter().map(crate::relay::HandoffEvent::to_json).collect();
-                return json!({
-                    "cursor": format_handoff_cursor(&self.instance_id, latest),
-                    "truncated": truncated,
-                    "events": events,
-                });
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return json!({
-                    "cursor": format_handoff_cursor(&self.instance_id, latest),
-                    "truncated": false,
-                    "events": [],
-                });
+            if !matched.is_empty() || truncated || wait_ms == 0 || tokio::time::Instant::now() >= deadline {
+                return reply(latest, truncated, matched);
             }
             let stopped = self.stopped.notified();
             tokio::pin!(stopped);
             stopped.as_mut().enable();
-            if self.is_stopping() {
-                return json!({
-                    "cursor": format_handoff_cursor(&self.instance_id, latest),
-                    "truncated": false,
-                    "events": [],
-                });
-            }
-            tokio::select! {
-                _ = &mut woken => continue,
-                _ = tokio::time::sleep_until(deadline) => {
-                    return json!({
-                        "cursor": format_handoff_cursor(&self.instance_id, latest),
-                        "truncated": false,
-                        "events": [],
-                    });
-                }
-                _ = &mut stopped => {
-                    return json!({
-                        "cursor": format_handoff_cursor(&self.instance_id, latest),
-                        "truncated": false,
-                        "events": [],
-                    });
+            if !self.is_stopping() {
+                tokio::select! {
+                    _ = &mut woken => continue,
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = &mut stopped => {}
                 }
             }
+            return reply(latest, false, Vec::new());
         }
     }
 
@@ -661,12 +630,14 @@ impl Relay {
             };
             (ui, cursor, replaced_orphan)
         };
-        if let Some((prev_id, prev_terminal)) = replaced_orphan {
-            self.publish_handoff_once(&prev_terminal, prev_id, tab, "cancelled");
+        if let Some((prev_id, prev_terminal)) = replaced_orphan
+            && prev_terminal.set("cancelled").is_ok()
+        {
+            self.record_handoff_event(prev_id, tab, "cancelled");
         }
         let mut start_guard = StartGuard { relay: self.clone(), id: id.clone(), tab, armed: true };
         let (finished_tx, finished_rx) = oneshot::channel();
-        match ui {
+        let direct = match ui {
             HandoffUi::Extension(status, release_focus) => {
                 // Release any focus emulation already held by a prior call or keepVisible tab so the user controls real focus.
                 if let Some(lock) = release_focus {
@@ -677,53 +648,55 @@ impl Relay {
                     drop(start_guard);
                     bail!("Couldn't show the handoff in tab {tab}: {error}");
                 }
-                start_guard.disarm();
-                let relay = self.clone();
-                let task_id = id.clone();
-                tokio::spawn(async move {
-                    let outcome = match tokio::time::timeout(timeout, outcome_rx).await {
-                        Ok(Ok(outcome)) => outcome,
-                        Ok(Err(_)) => "cancelled",
-                        Err(_) => "timeout",
-                    };
-                    relay.remove_handoff_id(tab, &task_id);
-                    let outcome = relay.publish_handoff_once(&terminal, task_id, tab, outcome);
-                    rlog!("handoff.finished", tabId = tab, outcome = outcome);
-                    relay.refresh_presentation(tab, false);
-                    relay.reattach_after_handoff(tab).await;
-                    let _ = finished_tx.send(Ok(HandoffResult { outcome: outcome.to_string(), note: None }));
-                });
+                None
             }
             HandoffUi::Direct(raw) => {
                 rlog!("handoff.started", tabId = tab, direct = true);
-                start_guard.disarm();
-                let relay = self.clone();
-                let task_id = id.clone();
-                let message = message.to_string();
-                tokio::spawn(async move {
+                Some(raw)
+            }
+        };
+        start_guard.disarm();
+        let relay = self.clone();
+        let task_id = id.clone();
+        let message = message.to_string();
+        tokio::spawn(async move {
+            let shown = match direct {
+                None => Ok(match tokio::time::timeout(timeout, outcome_rx).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(_)) => "cancelled",
+                    Err(_) => "timeout",
+                }),
+                Some(raw) => {
                     let _card = CardGuard { driver: raw.clone(), id: task_id.clone() };
                     let deadline = browse_core::time::now_ms() + timeout.as_millis() as u64;
-                    let shown = tokio::select! {
+                    tokio::select! {
                         outcome = outcome_rx => Ok(outcome.unwrap_or("cancelled")),
                         clicked = crate::handoff_card::run(raw.clone(), &task_id, &message, deadline) => clicked,
                         _ = tokio::time::sleep(timeout) => Ok("timeout"),
-                    };
-                    relay.remove_handoff_id(tab, &task_id);
-                    match shown {
-                        Ok(outcome) => {
-                            let outcome = relay.publish_handoff_once(&terminal, task_id, tab, outcome);
-                            rlog!("handoff.finished", tabId = tab, outcome = outcome);
-                            let _ = finished_tx.send(Ok(HandoffResult { outcome: outcome.to_string(), note: None }));
-                        }
-                        Err(error) => {
-                            let outcome = relay.publish_handoff_once(&terminal, task_id, tab, "cancelled");
-                            rlog!("handoff.finished", tabId = tab, outcome = outcome, error = error.to_string());
-                            let _ = finished_tx.send(Err(anyhow::anyhow!("Couldn't show the handoff in tab {tab}: {error}")));
-                        }
                     }
-                });
+                }
+            };
+            relay.remove_handoff_id(tab, &task_id);
+            let (candidate, show_err) = match shown {
+                Ok(outcome) => (outcome, None),
+                Err(error) => ("cancelled", Some(error)),
+            };
+            let (won, outcome) = Self::claim_handoff_outcome(&terminal, candidate);
+            match &show_err {
+                Some(error) => rlog!("handoff.finished", tabId = tab, outcome = outcome, error = error.to_string()),
+                None => rlog!("handoff.finished", tabId = tab, outcome = outcome),
             }
-        }
+            relay.refresh_presentation(tab, false);
+            relay.reattach_after_handoff(tab).await;
+            if won {
+                relay.record_handoff_event(task_id, tab, outcome);
+            }
+            let result = match show_err {
+                Some(error) => Err(anyhow::anyhow!("Couldn't show the handoff in tab {tab}: {error}")),
+                None => Ok(HandoffResult { outcome: outcome.to_string(), note: None }),
+            };
+            let _ = finished_tx.send(result);
+        });
         Ok(StartedHandoff { id, tab, cursor, relay: self.clone(), finished: finished_rx })
     }
 
@@ -742,24 +715,15 @@ impl Relay {
         }
     }
 
-    /// Removes a handoff matching `id` and signals its lifecycle task. Returns true if no lifecycle task was listening.
-    fn finish_handoff_id(&self, tab: i64, id: &str, outcome: &'static str) -> bool {
-        let orphaned = {
-            let mut st = self.st();
-            if st.handoffs.get(&tab).is_some_and(|h| h.id == id)
-                && let Some(mut handoff) = st.handoffs.remove(&tab)
-            {
-                handoff.done.take().is_none_or(|d| d.send(outcome).is_err()).then_some(handoff.terminal)
-            } else {
-                return false;
-            }
-        };
-        if let Some(terminal) = orphaned {
-            self.publish_handoff_once(&terminal, id.to_string(), tab, outcome);
-            true
-        } else {
-            false
+    /// Removes a handoff matching `id` and signals its lifecycle task. Returns its terminal cell if no task was listening.
+    fn finish_handoff_id(&self, tab: i64, id: &str, outcome: &'static str) -> Option<Arc<std::sync::OnceLock<&'static str>>> {
+        let mut st = self.st();
+        if st.handoffs.get(&tab).is_some_and(|h| h.id == id)
+            && let Some(mut handoff) = st.handoffs.remove(&tab)
+        {
+            return handoff.done.take().is_none_or(|d| d.send(outcome).is_err()).then_some(handoff.terminal);
         }
+        None
     }
 
     /// Cancels the handoffs process `pid` waits for (it exited).
@@ -781,9 +745,7 @@ impl Relay {
         self.refresh_presentation(tab, false);
         // Nobody waits on this handoff any more to record its event or reattach a tab Chrome detached during it.
         if let Some((handoff_id, terminal)) = orphaned {
-            self.publish_handoff_once(&terminal, handoff_id, tab, outcome);
-            let relay = self.clone();
-            tokio::spawn(async move { relay.reattach_after_handoff(tab).await });
+            self.finish_orphaned_handoff(tab, handoff_id, terminal, outcome);
         }
     }
 

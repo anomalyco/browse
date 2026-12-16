@@ -221,3 +221,77 @@ async fn handoff_emits_at_most_one_terminal_event_under_concurrent_finish_and_ti
         assert_eq!(matching.len(), 1, "expected exactly 1 terminal event for {}, got {matching:?}", started.id);
     }
 }
+
+#[tokio::test]
+async fn handoff_finished_event_waits_for_reattach_after_handoff() {
+    let urls = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-handoff-reattach-order", 612, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    let port = h.handle.port();
+    let token = h.handle.token().to_string();
+    let browser = h.handle.browser();
+
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+    let started = relay.start_handoff(tab, "Passkey sign-in", Duration::from_secs(30), None).await.unwrap();
+
+    // Simulate Chrome detaching the debugger while a passkey prompt is open during the handoff.
+    events
+        .send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } }))
+        .unwrap();
+    eventually("tab records deferred reattach", || {
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+    })
+    .await;
+
+    // Hold Target.getTargetInfo inside reattach_after_handoff's setup_tab so we can observe ordering deterministically.
+    let release = Arc::new(Notify::new());
+    {
+        let mut answers = urls.lock().unwrap();
+        answers.queued.insert(tab, VecDeque::from(["!hold:https://example.com/after-handoff".to_string()]));
+        answers.held.insert(tab, release.clone());
+    }
+    let attaches_before = seen.commands("debugger.attach").len();
+    let auto_attaches_before = seen.cdp("Target.setAutoAttach").len();
+
+    events
+        .send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": started.id } }))
+        .unwrap();
+
+    // Wait until reattach_after_handoff has started attaching and is blocked inside setup_tab on Target.getTargetInfo.
+    eventually("reattach starts", || seen.commands("debugger.attach").len() > attaches_before).await;
+
+    // While reattach_after_handoff is still in flight, handoff.finished must NOT be published yet.
+    let (status, early) = http(
+        port,
+        "GET",
+        &format!("/events/handoff?cursor={}&handoffId={}&waitMs=150", started.cursor, started.id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{early}");
+    assert!(
+        early["events"].as_array().is_some_and(Vec::is_empty),
+        "handoff.finished must not fire before reattach_after_handoff completes: {early}"
+    );
+    assert_eq!(seen.cdp("Target.setAutoAttach").len(), auto_attaches_before, "reattach is still blocked before Target.setAutoAttach");
+
+    // Unblock setup_tab: reattach finishes (including Target.setAutoAttach & tab URL update), then handoff.finished fires.
+    release.notify_one();
+    let (status, finished) = http(
+        port,
+        "GET",
+        &format!("/events/handoff?cursor={}&handoffId={}&waitMs=3000", started.cursor, started.id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{finished}");
+    let list = finished["events"].as_array().expect("events array");
+    assert_eq!(list.len(), 1, "{finished}");
+    assert_eq!(list[0]["data"]["handoffId"], started.id);
+    assert_eq!(list[0]["data"]["outcome"], "continued");
+    assert!(seen.cdp("Target.setAutoAttach").len() > auto_attaches_before, "reattach finished setup_tab before emitting handoff.finished");
+    assert_eq!(relay.st().tabs.get(&tab).map(|t| t.url.as_str()), Some("https://example.com/after-handoff"));
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
+}

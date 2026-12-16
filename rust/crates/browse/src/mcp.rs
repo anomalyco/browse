@@ -288,7 +288,7 @@ fn events_list() -> Value {
                 "type": "object",
                 "properties": {
                     "tab": { "type": "integer" },
-                    "handoffId": { "type": "string" },
+                    "handoffId": { "type": "string", "minLength": 1 },
                 },
                 "additionalProperties": false,
             },
@@ -317,6 +317,18 @@ fn strip_async_handoff(specs: &mut [browse_core::ToolSpec]) {
     for spec in specs.iter_mut().filter(|s| s.name == "handoff") {
         if let Some(properties) = spec.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
             properties.remove("wait");
+        }
+        if let Some(properties) = spec
+            .output_schema
+            .as_mut()
+            .and_then(|schema| schema.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            properties.remove("handoffId");
+            properties.remove("cursor");
+            if let Some(outcome) = properties.get_mut("outcome").and_then(Value::as_object_mut) {
+                outcome.insert("description".into(), json!("continued, timeout, closed or cancelled"));
+            }
         }
     }
 }
@@ -394,19 +406,14 @@ fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, i
 }
 
 fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &Value, req: StreamRequest) {
-    let send_terminated = |message: String| {
-        write_stream(
-            out,
-            cancelled,
-            &json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/events/terminated",
-                "params": {
-                    "error": { "code": -32000, "message": message },
-                    "_meta": { SUBSCRIPTION_ID: id },
-                },
-            }),
-        );
+    let send_error = |error: anyhow::Error| {
+        if !cancelled.load(Ordering::SeqCst) {
+            write_stream(
+                out,
+                cancelled,
+                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": error.to_string() } }),
+            );
+        }
     };
     let emit_events = |events: &[Value]| -> Option<bool> {
         for event in events {
@@ -443,9 +450,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     ) {
         Ok(poll) => poll,
         Err(error) => {
-            if !cancelled.load(Ordering::SeqCst) {
-                send_terminated(error.to_string());
-            }
+            send_error(error);
             return;
         }
     };
@@ -481,9 +486,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
         let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
             Ok(poll) => poll,
             Err(error) => {
-                if !cancelled.load(Ordering::SeqCst) {
-                    send_terminated(error.to_string());
-                }
+                send_error(error);
                 return;
             }
         };
@@ -543,7 +546,7 @@ fn cancel_all_streams(running: &Running) {
     }
 }
 
-fn write_stream_to<W: Write>(out: &Mutex<W>, cancelled: &AtomicBool, message: &Value) -> bool {
+fn write_stream<W: Write>(out: &Mutex<W>, cancelled: &AtomicBool, message: &Value) -> bool {
     let mut text = message.to_string();
     text.push('\n');
     let mut out = out.lock().unwrap();
@@ -551,10 +554,6 @@ fn write_stream_to<W: Write>(out: &Mutex<W>, cancelled: &AtomicBool, message: &V
         return false;
     }
     out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
-}
-
-fn write_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, message: &Value) -> bool {
-    write_stream_to(out, cancelled, message)
 }
 
 /// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
@@ -756,8 +755,8 @@ mod tests {
             }
         }
         let cancelled = AtomicBool::new(false);
-        assert!(!write_stream_to(&Mutex::new(FailWriter { fail_write: true, fail_flush: false }), &cancelled, &json!({})));
-        assert!(!write_stream_to(&Mutex::new(FailWriter { fail_write: false, fail_flush: true }), &cancelled, &json!({})));
-        assert!(write_stream_to(&Mutex::new(FailWriter { fail_write: false, fail_flush: false }), &cancelled, &json!({})));
+        assert!(!write_stream(&Mutex::new(FailWriter { fail_write: true, fail_flush: false }), &cancelled, &json!({})));
+        assert!(!write_stream(&Mutex::new(FailWriter { fail_write: false, fail_flush: true }), &cancelled, &json!({})));
+        assert!(write_stream(&Mutex::new(FailWriter { fail_write: false, fail_flush: false }), &cancelled, &json!({})));
     }
 }

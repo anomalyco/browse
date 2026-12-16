@@ -468,6 +468,14 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         .find(|t| t["name"] == "handoff")
         .expect("handoff tool listed for legacy client");
     assert!(legacy_handoff["inputSchema"]["properties"].get("wait").is_none(), "{legacy_handoff}");
+    assert!(legacy_handoff["outputSchema"]["properties"].get("tab").is_some(), "{legacy_handoff}");
+    assert!(legacy_handoff["outputSchema"]["properties"].get("handoffId").is_none(), "{legacy_handoff}");
+    assert!(legacy_handoff["outputSchema"]["properties"].get("cursor").is_none(), "{legacy_handoff}");
+    assert_eq!(
+        legacy_handoff["outputSchema"]["properties"]["outcome"]["description"],
+        "continued, timeout, closed or cancelled",
+        "{legacy_handoff}"
+    );
     let legacy_wait_false = legacy.request(
         "tools/call",
         json!({ "name": "handoff", "arguments": { "tab": 1, "message": "Sign in", "wait": false } }),
@@ -488,6 +496,9 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         .find(|t| t["name"] == "handoff")
         .expect("handoff tool listed");
     assert!(plain_handoff["inputSchema"]["properties"].get("wait").is_none(), "{plain_handoff}");
+    assert!(plain_handoff["outputSchema"]["properties"].get("tab").is_some(), "{plain_handoff}");
+    assert!(plain_handoff["outputSchema"]["properties"].get("handoffId").is_none(), "{plain_handoff}");
+    assert!(plain_handoff["outputSchema"]["properties"].get("cursor").is_none(), "{plain_handoff}");
     let plain_events = modern_no_events.request_raw("events/list", json!({ "_meta": plain_meta }));
     assert_eq!(plain_events["error"]["code"], -32601, "{plain_events}");
     drop(modern_no_events);
@@ -514,6 +525,9 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         .find(|t| t["name"] == "handoff")
         .expect("handoff tool listed");
     assert!(events_handoff["inputSchema"]["properties"].get("wait").is_some(), "{events_handoff}");
+    assert!(events_handoff["outputSchema"]["properties"].get("tab").is_some(), "{events_handoff}");
+    assert!(events_handoff["outputSchema"]["properties"].get("handoffId").is_some(), "{events_handoff}");
+    assert!(events_handoff["outputSchema"]["properties"].get("cursor").is_some(), "{events_handoff}");
 
     // events/list advertises handoff.finished with push delivery and strict schemas.
     let listed = mcp.request("events/list", json!({ "_meta": meta }));
@@ -522,6 +536,7 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
     assert_eq!(events.len(), 1, "{listed}");
     assert_eq!(events[0]["name"], "handoff.finished");
     assert_eq!(events[0]["delivery"], json!(["push"]));
+    assert_eq!(events[0]["inputSchema"]["properties"]["handoffId"]["minLength"], 1, "{listed}");
     assert_eq!(events[0]["inputSchema"]["additionalProperties"], false);
     assert_eq!(events[0]["payloadSchema"]["additionalProperties"], false);
 
@@ -676,6 +691,26 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
     let status = mcp.close_stdin_and_wait(Duration::from_secs(3));
     assert!(status.success(), "browse mcp exited cleanly on stdin EOF: {status}");
 
+    // Transient relay loss fails an event stream with JSON-RPC -32603 (recoverable) rather than
+    // notifications/events/terminated (permanent), both mid-stream and on initial subscribe.
+    let mut err_mcp = Mcp::start(&home, port);
+    let mid_stream = err_mcp.send_request(
+        "events/stream",
+        json!({ "name": "handoff.finished", "_meta": meta }),
+    );
+    let mid_active = err_mcp.read_message();
+    assert_eq!(mid_active["method"], "notifications/events/active", "{mid_active}");
+    assert_eq!(mid_active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], mid_stream);
     drop(relay);
+    let mid_err = err_mcp.read_message();
+    assert_eq!(mid_err["id"], mid_stream, "mid-stream relay failure must reply to stream id: {mid_err}");
+    assert_eq!(mid_err["error"]["code"], -32603, "mid-stream relay failure must use -32603: {mid_err}");
+    assert!(mid_err.get("method").is_none(), "must not emit notifications/events/terminated: {mid_err}");
+
+    let init_err = err_mcp.request_raw("events/stream", json!({ "name": "handoff.finished", "_meta": meta }));
+    assert_eq!(init_err["error"]["code"], -32603, "initial relay failure must use -32603: {init_err}");
+    assert!(init_err.get("method").is_none(), "must not emit notifications/events/terminated: {init_err}");
+
+    drop(err_mcp);
     let _ = std::fs::remove_dir_all(&home);
 }
