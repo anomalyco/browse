@@ -117,24 +117,32 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
     } else if before.url != url {
         out.insert("urlChanged".into(), json!({ "from": before.url }));
     }
+    let mut protected_ui = false;
     if navigated && page.dialog().is_none() {
         let main = page.main_frame();
-        if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
-            if let Some(title) = info["title"].as_str() {
-                out.insert("title".into(), json!(title));
+        match tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
+            Ok(Ok(info)) => {
+                if let Some(title) = info["title"].as_str() {
+                    out.insert("title".into(), json!(title));
+                }
+                if let Some(status) = info["status"].as_u64() {
+                    out.insert("status".into(), json!(status));
+                }
+                // Server redirects the navigation timing entry saw (same-origin ones) plus client-side ones.
+                let redirects = navigations.len() - 1 + info["redirects"].as_u64().unwrap_or(0) as usize;
+                if redirects > 0 {
+                    out.insert("redirects".into(), json!(redirects));
+                }
+                if info["errorPage"].as_bool() == Some(true) && info["status"].as_u64().is_none() {
+                    let error = info["netError"].as_str().unwrap_or("a network error");
+                    out.insert("warning".into(), json!(format!("The browser could not load {url} ({error}) and shows its error page instead.")));
+                }
             }
-            if let Some(status) = info["status"].as_u64() {
-                out.insert("status".into(), json!(status));
+            Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => {
+                protected_ui = true;
+                out.insert("warning".into(), json!(error.to_string()));
             }
-            // Server redirects the navigation timing entry saw (same-origin ones) plus client-side ones.
-            let redirects = navigations.len() - 1 + info["redirects"].as_u64().unwrap_or(0) as usize;
-            if redirects > 0 {
-                out.insert("redirects".into(), json!(redirects));
-            }
-            if info["errorPage"].as_bool() == Some(true) && info["status"].as_u64().is_none() {
-                let error = info["netError"].as_str().unwrap_or("a network error");
-                out.insert("warning".into(), json!(format!("The browser could not load {url} ({error}) and shows its error page instead.")));
-            }
+            _ => {}
         }
     }
     let handled: Vec<Value> = events.iter().filter_map(|e| match e { TabEvent::DialogClosed { accepted, auto: true } => Some(json!(if *accepted { "accepted" } else { "dismissed" })), _ => None }).collect();
@@ -170,7 +178,7 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             out.insert("newTabs".into(), json!(popups));
         }
     }
-    if navigated && options.detect_challenge && page.dialog().is_none()
+    if navigated && options.detect_challenge && !protected_ui && page.dialog().is_none()
         && let Some(outcome) = challenge::detect(page, Duration::from_millis(challenge::wait_ms())).await {
             let warning = challenge::warning(&outcome);
             out.insert("challenge".into(), serde_json::to_value(&outcome).unwrap_or(Value::Null));

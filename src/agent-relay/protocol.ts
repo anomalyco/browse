@@ -55,6 +55,7 @@ const commandMethods = [
   "tabs.keepOpen",
   "tabs.windows",
   "tabs.pages",
+  "tabs.focus",
   "net.quiet",
   "tabs.group",
   "tabs.ungroup",

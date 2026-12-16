@@ -287,7 +287,7 @@ impl Relay {
     /// Whether `tab` should currently hold `Emulation.setFocusEmulationEnabled(true)` on this `focus_lock` instance.
     fn focus_desired(st: &State, tab: i64, lock: &Arc<tokio::sync::Mutex<()>>) -> Option<bool> {
         let ext = st.tabs.get(&tab)?.extension()?;
-        if !Arc::ptr_eq(&ext.focus_lock, lock) {
+        if !Arc::ptr_eq(&ext.focus_lock, lock) || ext.debugger_detached {
             return None;
         }
         Some(ext.focused && !st.handoffs.contains_key(&tab))
@@ -299,9 +299,9 @@ impl Relay {
             Some(t) if all || !(t.options.keep_visible && t.owner == Owner::Relay) => {
                 let ext = t.extension_mut().filter(|e| e.focused)?;
                 ext.focused = false;
-                let lock = ext.focus_lock.clone();
+                let lock = (!ext.debugger_detached).then(|| ext.focus_lock.clone());
                 t.touch();
-                Some(lock)
+                lock
             }
             _ => None,
         }
@@ -328,7 +328,7 @@ impl Relay {
             let busy = st.tab_busy(tab);
             let waiting = st.handoffs.contains_key(&tab);
             match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-                Some(ext) if busy && !waiting && !ext.focused => {
+                Some(ext) if busy && !waiting && !ext.focused && !ext.debugger_detached => {
                     ext.focused = true;
                     Some(ext.focus_lock.clone())
                 }
@@ -491,7 +491,7 @@ impl Relay {
     /// Errors are for the user, with an HTTP status (404 nothing waiting there, 409 more than one waiting, 422 a
     /// tab browse can't raise).
     pub async fn show_handoff_tab(self: &Arc<Self>, tab: Option<i64>) -> Result<Value, (u16, String)> {
-        let (tab, url, handoff) = {
+        let (tab, url, handoff, detached) = {
             let st = self.st();
             let tab = match tab {
                 Some(tab) if st.handoffs.contains_key(&tab) => tab,
@@ -510,13 +510,31 @@ impl Relay {
                 }
             };
             let handoff = st.handoffs.get(&tab).map(Handoff::info);
-            (tab, st.tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_default(), handoff)
+            let entry = st.tabs.get(&tab);
+            let url = entry.map(|t| t.url.clone()).unwrap_or_default();
+            let detached = entry.and_then(crate::relay::Tab::extension).is_some_and(|e| e.debugger_detached);
+            (tab, url, handoff, detached)
         };
         if self.is_direct_tab(tab) {
             return Err((422, format!("Tab {tab} is in a browser browse drives directly, which can't be brought to the front from here; switch to it in that browser")));
         }
         // The relay's own command, not an agent's: the guardrail on agents' Page.bringToFront doesn't apply.
-        if let Err(error) = self.debugger(tab, None, "Page.bringToFront", json!({}), Some(Duration::from_secs(5))).await {
+        // A detached passkey handoff can't answer CDP, so fall back to the extension's waiting-gated `tabs.focus`.
+        let brought = if detached {
+            self.ext_tab(tab, "tabs.focus", json!({})).await.map(|_| ())
+        } else {
+            match self.debugger(tab, None, "Page.bringToFront", json!({}), Some(Duration::from_secs(5))).await {
+                Ok(_) => Ok(()),
+                Err(crate::link::RpcError::ProtectedUi { .. }) => self.ext_tab(tab, "tabs.focus", json!({})).await.map(|_| ()),
+                Err(crate::link::RpcError::Remote(ref m))
+                    if m.contains("not attached") || m.contains("Detached while handling command") =>
+                {
+                    self.ext_tab(tab, "tabs.focus", json!({})).await.map(|_| ())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = brought {
             return Err((502, format!("Couldn't bring tab {tab} to the front: {error}")));
         }
         rlog!("handoff.shown", tabId = tab);

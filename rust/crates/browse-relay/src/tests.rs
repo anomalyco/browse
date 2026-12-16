@@ -33,6 +33,8 @@ mod ffext_tests;
 mod lifecycle_tests;
 #[path = "preferred_tests.rs"]
 mod preferred_tests;
+#[path = "protected_ui_tests.rs"]
+mod protected_ui_tests;
 #[path = "surface_tests.rs"]
 mod surface_tests;
 

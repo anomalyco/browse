@@ -23,6 +23,7 @@ import {
   relayAutoUpdate,
   serialize,
   sessionName,
+  sleep,
   SLOW_CDP,
   text,
   TIMED_OUT,
@@ -118,6 +119,7 @@ export function createRelayCommands(
   ctx: RelayContext,
   ops: {
     readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
+    readonly evictForeignFrames: (tabId: number) => Promise<void>
     readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
     readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
@@ -174,6 +176,10 @@ export function createRelayCommands(
         // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
         const clicked = ToolbarNotice.take(tabId)
         try {
+          if (params?.evict === true && ctx.pageStatuses.get(tabId)?.state !== "waiting") {
+            await ops.evictForeignFrames(tabId)
+            await sleep(45)
+          }
           await DebuggerHub.attach(tabId)
         } catch (error) {
           if (clicked) void ToolbarNotice.failed(tabId, error)
@@ -270,6 +276,18 @@ export function createRelayCommands(
               : [],
           ),
         }
+      case "tabs.focus": {
+        const tabId = number(params, "tabId")
+        if (ctx.pageStatuses.get(tabId)?.state !== "waiting") {
+          throw new Error("Only a tab waiting on a handoff can be focused")
+        }
+        const tab = await chrome.tabs.update(tabId, { active: true })
+        const windowId = tab?.windowId ?? (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
+        if (windowId !== undefined) {
+          await chrome.windows.update(windowId, { focused: true })
+        }
+        return {}
+      }
       case "net.quiet": {
         // Whether a young document's network went quiet; `{armed: false}` when the tab isn't being watched.
         const disarm = params?.disarm === "always" ? "always" : params?.disarm === true || params?.disarm === "idle" ? "idle" : false
