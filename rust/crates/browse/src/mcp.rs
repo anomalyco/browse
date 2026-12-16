@@ -173,16 +173,20 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
             "ping" => reply(&out, id, if modern { json!({ "resultType": "complete" }) } else { json!({}) }),
             "tools/list" => {
-                let tools = relay::specs(Some(&client), tools);
+                let mut tools = relay::specs(Some(&client), tools);
+                if !(modern && events) {
+                    strip_async_handoff(&mut tools);
+                }
                 reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
             "tools/call" => {
                 let (out, running, noted, client) = (out.clone(), running.clone(), noted.clone(), client.clone());
+                let events_enabled = modern && events;
                 *running.count.lock().unwrap() += 1;
                 let key = format!("{:016x}{:016x}", crate::session::random_u64(), crate::session::random_u64());
                 running.calls.lock().unwrap().insert(id.to_string(), Pending { key: key.clone(), cancelled: false });
                 std::thread::spawn(move || {
-                    let mut result = call(&params, &client, &key);
+                    let mut result = call(&params, &client, &key, events_enabled);
                     let cancelled = running.calls.lock().unwrap().remove(&id.to_string()).is_some_and(|p| p.cancelled);
                     // Once per process: a notify-only install tells the agent about an update to pass on.
                     if let Some((summary, command)) = update::pending_notice()
@@ -229,8 +233,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 }
                 uri => unknown(&out, id, uri),
             },
-            "events/list" if modern => reply(&out, id, listed(events_list())),
-            "events/stream" if modern => match parse_stream_params(&params) {
+            "events/list" if modern && events => reply(&out, id, listed(events_list())),
+            "events/stream" if modern && events => match parse_stream_params(&params) {
                 Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request),
                 Err((code, message)) => write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
             },
@@ -306,6 +310,26 @@ struct StreamRequest {
     tab: Option<i64>,
     handoff_id: Option<String>,
     cursor: Option<String>,
+    max_age_ms: Option<u64>,
+}
+
+fn strip_async_handoff(specs: &mut [browse_core::ToolSpec]) {
+    for spec in specs.iter_mut().filter(|s| s.name == "handoff") {
+        if let Some(properties) = spec.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.remove("wait");
+        }
+    }
+}
+
+/// Cursor advertised in `notifications/events/active`: immediately before the first replayed event so disconnecting
+/// after `active` never skips undelivered backlog, or `fallback` when no events are queued to replay.
+fn active_cursor_for(events: &[Value], fallback: &str) -> String {
+    events
+        .first()
+        .and_then(|event| event["cursor"].as_str())
+        .and_then(browse_relay::parse_handoff_cursor)
+        .map(|(instance, seq)| browse_relay::format_handoff_cursor(instance, seq.saturating_sub(1)))
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
@@ -338,13 +362,20 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
     }
     let cursor = match params.get("cursor") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => match s.parse::<u64>() {
-            Ok(_) => Some(s.clone()),
-            Err(_) => return Err((-32602, format!("Invalid cursor: {s}"))),
+        Some(Value::String(s)) => match browse_relay::parse_handoff_cursor(s) {
+            Some(_) => Some(s.clone()),
+            None => return Err((-32602, format!("Invalid cursor: {s}"))),
         },
         Some(_) => return Err((-32602, "cursor must be a string or null".into())),
     };
-    Ok(StreamRequest { tab, handoff_id, cursor })
+    let max_age_ms = match params.get("maxAgeMs") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(ms) => Some(ms),
+            None => return Err((-32602, format!("maxAgeMs must be a non-negative integer; got {value}"))),
+        },
+    };
+    Ok(StreamRequest { tab, handoff_id, cursor, max_age_ms })
 }
 
 fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, id: Value, req: StreamRequest) {
@@ -403,7 +434,13 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     };
 
     // 1. Immediate non-waiting snapshot for initial cursor, truncated flag, and any already-buffered matching events.
-    let initial = match relay::poll_handoff_events(req.cursor.as_deref(), req.handoff_id.as_deref(), req.tab, 0) {
+    let initial = match relay::poll_handoff_events(
+        req.cursor.as_deref(),
+        req.handoff_id.as_deref(),
+        req.tab,
+        req.max_age_ms,
+        0,
+    ) {
         Ok(poll) => poll,
         Err(error) => {
             if !cancelled.load(Ordering::SeqCst) {
@@ -412,13 +449,15 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
             return;
         }
     };
-    let mut cursor = initial["cursor"].as_str().unwrap_or("0").to_string();
+    let mut cursor = initial["cursor"].as_str().unwrap_or_default().to_string();
     let truncated = initial["truncated"].as_bool().unwrap_or(false);
+    let initial_events = initial["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let active_cursor = active_cursor_for(initial_events, &cursor);
     let active = json!({
         "jsonrpc": "2.0",
         "method": "notifications/events/active",
         "params": {
-            "cursor": cursor,
+            "cursor": active_cursor,
             "truncated": truncated,
             "heartbeatMs": HEARTBEAT_MS,
             "_meta": { SUBSCRIPTION_ID: id },
@@ -428,10 +467,8 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
         return;
     }
     let mut last_sent = Instant::now();
-    if let Some(events) = initial["events"].as_array()
-        && !events.is_empty()
-    {
-        match emit_events(events) {
+    if !initial_events.is_empty() {
+        match emit_events(initial_events) {
             None | Some(true) => return,
             Some(false) => last_sent = Instant::now(),
         }
@@ -441,7 +478,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     let heartbeat = Duration::from_millis(HEARTBEAT_MS);
     while !cancelled.load(Ordering::SeqCst) {
         let wait_ms = (heartbeat.saturating_sub(last_sent.elapsed()).as_millis() as u64).clamp(1, POLL_STEP_MS);
-        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, wait_ms) {
+        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
             Ok(poll) => poll,
             Err(error) => {
                 if !cancelled.load(Ordering::SeqCst) {
@@ -456,12 +493,14 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
         if let Some(next) = poll["cursor"].as_str() {
             cursor = next.to_string();
         }
+        let poll_events = poll["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if poll["truncated"].as_bool().unwrap_or(false) {
+            let active_cursor = active_cursor_for(poll_events, &cursor);
             let resumed = json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/events/active",
                 "params": {
-                    "cursor": cursor,
+                    "cursor": active_cursor,
                     "truncated": true,
                     "heartbeatMs": HEARTBEAT_MS,
                     "_meta": { SUBSCRIPTION_ID: id },
@@ -472,10 +511,8 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
             }
             last_sent = Instant::now();
         }
-        if let Some(events) = poll["events"].as_array()
-            && !events.is_empty()
-        {
-            match emit_events(events) {
+        if !poll_events.is_empty() {
+            match emit_events(poll_events) {
                 None | Some(true) => return,
                 Some(false) => {
                     last_sent = Instant::now();
@@ -506,15 +543,18 @@ fn cancel_all_streams(running: &Running) {
     }
 }
 
-fn write_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, message: &Value) -> bool {
+fn write_stream_to<W: Write>(out: &Mutex<W>, cancelled: &AtomicBool, message: &Value) -> bool {
     let mut text = message.to_string();
     text.push('\n');
     let mut out = out.lock().unwrap();
     if cancelled.load(Ordering::SeqCst) {
         return false;
     }
-    let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
-    true
+    out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
+}
+
+fn write_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, message: &Value) -> bool {
+    write_stream_to(out, cancelled, message)
 }
 
 /// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
@@ -588,9 +628,12 @@ fn cancel(running: &Running, request: &Value) {
     });
 }
 
-fn call(params: &Value, client: &str, key: &str) -> ToolOutput {
+fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> ToolOutput {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
     let arguments = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if !events_enabled && name == "handoff" && arguments.get("wait") == Some(&Value::Bool(false)) {
+        return ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support");
+    }
     relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key))
         .unwrap_or_else(|error| ToolOutput::error(format!("{name} failed: {error:#}")))
 }
@@ -654,25 +697,67 @@ mod tests {
     }
 
     #[test]
-    fn stream_param_validation_checks_name_arguments_and_cursor() {
+    fn stream_param_validation_checks_name_arguments_cursor_and_max_age() {
         assert!(parse_stream_params(&json!({ "name": HANDOFF_EVENT })).is_ok());
         let parsed = parse_stream_params(&json!({
             "name": HANDOFF_EVENT,
             "arguments": { "tab": 501, "handoffId": "abc" },
-            "cursor": "12",
+            "cursor": "inst1:12",
             "maxAgeMs": 3_600_000,
         }))
         .unwrap();
         assert_eq!(parsed.tab, Some(501));
         assert_eq!(parsed.handoff_id.as_deref(), Some("abc"));
-        assert_eq!(parsed.cursor.as_deref(), Some("12"));
+        assert_eq!(parsed.cursor.as_deref(), Some("inst1:12"));
+        assert_eq!(parsed.max_age_ms, Some(3_600_000));
 
         assert_eq!(parse_stream_params(&json!({ "name": "other.event" })).err().map(|e| e.0), Some(-32023));
         assert_eq!(parse_stream_params(&json!({})).err().map(|e| e.0), Some(-32602));
         assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "arguments": { "extra": 1 } })).err().map(|e| e.0), Some(-32602));
         assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "arguments": { "tab": "501" } })).err().map(|e| e.0), Some(-32602));
         assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "arguments": { "handoffId": "" } })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "cursor": "12" })).err().map(|e| e.0), Some(-32602));
         assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "cursor": "bad" })).err().map(|e| e.0), Some(-32602));
         assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "cursor": 42 })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "maxAgeMs": -1 })).err().map(|e| e.0), Some(-32602));
+        assert_eq!(parse_stream_params(&json!({ "name": HANDOFF_EVENT, "maxAgeMs": "100" })).err().map(|e| e.0), Some(-32602));
+    }
+
+    #[test]
+    fn active_cursor_points_before_first_replayed_event() {
+        assert_eq!(active_cursor_for(&[], "inst:20"), "inst:20");
+        assert_eq!(
+            active_cursor_for(&[json!({ "cursor": "inst:15" }), json!({ "cursor": "inst:16" })], "inst:20"),
+            "inst:14"
+        );
+        assert_eq!(active_cursor_for(&[json!({ "cursor": "inst:1" })], "inst:5"), "inst:0");
+    }
+
+    #[test]
+    fn write_stream_returns_false_on_write_or_flush_error() {
+        struct FailWriter {
+            fail_write: bool,
+            fail_flush: bool,
+        }
+        impl Write for FailWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken flush"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        assert!(!write_stream_to(&Mutex::new(FailWriter { fail_write: true, fail_flush: false }), &cancelled, &json!({})));
+        assert!(!write_stream_to(&Mutex::new(FailWriter { fail_write: false, fail_flush: true }), &cancelled, &json!({})));
+        assert!(write_stream_to(&Mutex::new(FailWriter { fail_write: false, fail_flush: false }), &cancelled, &json!({})));
     }
 }

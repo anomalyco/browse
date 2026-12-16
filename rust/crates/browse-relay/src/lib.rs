@@ -38,6 +38,7 @@ mod tools;
 mod watchdog;
 
 pub use browser::RelayBrowser;
+pub use presentation::{format_handoff_cursor, parse_handoff_cursor};
 pub use relay::{AutoUpdateStatus, InstalledBrowsers, Relay};
 pub use serve::{RelayHandle, ServeOptions, call_tool, serve, serve_until, start};
 pub use tools::tools;

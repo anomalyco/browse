@@ -146,26 +146,78 @@ async fn handoff_events_endpoint_validates_auth_params_and_truncation() {
     let (status, _) = http(port, "GET", "/events/handoff?waitMs=0", None, None).await;
     assert_eq!(status, 401);
 
-    // Invalid query params return 400.
-    for bad in ["cursor=nope", "tab=abc", "waitMs=-1"] {
+    // Invalid query params return 400 (including unscoped numeric cursors and invalid maxAgeMs).
+    for bad in ["cursor=nope", "cursor=1", "tab=abc", "waitMs=-1", "maxAgeMs=-1"] {
         let (status, body) = http(port, "GET", &format!("/events/handoff?{bad}"), Some(&token), None).await;
         assert_eq!(status, 400, "{bad}: {body}");
     }
+
+    let inst = relay.instance_id.clone();
 
     // Ring buffer retains at most HANDOFF_EVENT_CAP (256) events and marks older cursors as truncated.
     for i in 0..270 {
         relay.record_handoff_event(format!("h-{i}"), 42, "continued");
     }
-    let (status, trunc) = http(port, "GET", "/events/handoff?cursor=1&waitMs=0", Some(&token), None).await;
+    let (status, trunc) = http(port, "GET", &format!("/events/handoff?cursor={inst}:1&waitMs=0"), Some(&token), None).await;
     assert_eq!(status, 200, "{trunc}");
     assert_eq!(trunc["truncated"], true, "{trunc}");
-    assert_eq!(trunc["cursor"], "270");
+    assert_eq!(trunc["cursor"], format!("{inst}:270"));
     assert_eq!(trunc["events"].as_array().unwrap().len(), 256);
+    assert_eq!(trunc["events"][0]["eventId"], format!("handoff-{inst}-15"));
 
     // Cursor right before the oldest retained seq (270 - 256 = 14) is NOT truncated.
-    let (status, exact) = http(port, "GET", "/events/handoff?cursor=14&waitMs=0", Some(&token), None).await;
+    let (status, exact) = http(port, "GET", &format!("/events/handoff?cursor={inst}:14&waitMs=0"), Some(&token), None).await;
     assert_eq!(status, 200, "{exact}");
     assert_eq!(exact["truncated"], false, "{exact}");
     assert_eq!(exact["events"].as_array().unwrap().len(), 256);
-    assert_eq!(exact["events"][0]["cursor"], "15");
+    assert_eq!(exact["events"][0]["cursor"], format!("{inst}:15"));
+
+    // Cursor from a previous relay instance is detected as stale (truncated: true) and replays retained events.
+    let (status, stale) = http(port, "GET", "/events/handoff?cursor=old-instance:5&waitMs=0", Some(&token), None).await;
+    assert_eq!(status, 200, "{stale}");
+    assert_eq!(stale["truncated"], true, "{stale}");
+    assert_eq!(stale["cursor"], format!("{inst}:270"));
+    assert_eq!(stale["events"].as_array().unwrap().len(), 256);
+
+    // maxAgeMs bounds replay: backdate seq 269 beyond 10 s while keeping seq 270 fresh.
+    {
+        let mut st = relay.st();
+        let len = st.handoff_events.len();
+        st.handoff_events[len - 2].recorded_at_ms = st.handoff_events[len - 2].recorded_at_ms.saturating_sub(60_000);
+    }
+    let (status, aged) = http(
+        port,
+        "GET",
+        &format!("/events/handoff?cursor={inst}:268&maxAgeMs=10000&waitMs=0"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{aged}");
+    assert_eq!(aged["truncated"], true, "{aged}");
+    let aged_events = aged["events"].as_array().unwrap();
+    assert_eq!(aged_events.len(), 1, "{aged}");
+    assert_eq!(aged_events[0]["cursor"], format!("{inst}:270"));
+}
+
+#[tokio::test]
+async fn handoff_emits_at_most_one_terminal_event_under_concurrent_finish_and_timeout() {
+    let (h, _seen, _events) = connected("profile-handoff-race", 611).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    for _ in 0..20 {
+        let started = relay.start_handoff(tab, "race", Duration::from_millis(2), None).await.unwrap();
+        let r = relay.clone();
+        let finisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            r.finish_handoff(tab, "continued");
+        });
+        let _ = finisher.await;
+        eventually("handoff settles", || !relay.st().handoffs.contains_key(&tab)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let matching: Vec<_> = relay.st().handoff_events.iter().filter(|e| e.handoff_id == started.id).cloned().collect();
+        assert_eq!(matching.len(), 1, "expected exactly 1 terminal event for {}, got {matching:?}", started.id);
+    }
 }

@@ -415,17 +415,21 @@ pub fn poll_handoff_events(
     cursor: Option<&str>,
     handoff_id: Option<&str>,
     tab: Option<i64>,
+    max_age_ms: Option<u64>,
     wait_ms: u64,
 ) -> anyhow::Result<Value> {
     let mut query = Vec::new();
     if let Some(cursor) = cursor {
-        query.push(format!("cursor={cursor}"));
+        query.push(format!("cursor={}", percent_encode(cursor)));
     }
     if let Some(handoff_id) = handoff_id {
         query.push(format!("handoffId={}", percent_encode(handoff_id)));
     }
     if let Some(tab) = tab {
         query.push(format!("tab={tab}"));
+    }
+    if let Some(max_age_ms) = max_age_ms {
+        query.push(format!("maxAgeMs={max_age_ms}"));
     }
     query.push(format!("waitMs={wait_ms}"));
     let path = format!("/events/handoff?{}", query.join("&"));

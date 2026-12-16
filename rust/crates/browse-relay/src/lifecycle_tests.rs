@@ -736,7 +736,7 @@ async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
         drop(waiting);
         st.handoffs.insert(
             tab,
-            crate::relay::Handoff { id: "orphan".into(), tab, target_id, message: "Sign in".into(), started_at: String::new(), pid: Some(1), done: Some(done) },
+            crate::relay::Handoff { id: "orphan".into(), tab, target_id, message: "Sign in".into(), started_at: String::new(), pid: Some(1), done: Some(done), terminal: Arc::default() },
         );
     }
     let enables = seen.cdp("Page.enable").len();

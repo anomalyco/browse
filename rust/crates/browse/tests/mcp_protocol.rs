@@ -449,7 +449,7 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         })
     });
 
-    // Legacy initialize connections never advertise or expose MCP Events.
+    // Legacy initialize connections never advertise or expose MCP Events or handoff's wait option.
     let mut legacy = Mcp::start(&home, port);
     let init = legacy.request(
         "initialize",
@@ -460,9 +460,37 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         }),
     );
     assert!(init["capabilities"].get("extensions").is_none(), "{init}");
+    let legacy_tools = legacy.request("tools/list", json!({}));
+    let legacy_handoff = legacy_tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff")
+        .expect("handoff tool listed for legacy client");
+    assert!(legacy_handoff["inputSchema"]["properties"].get("wait").is_none(), "{legacy_handoff}");
+    let legacy_wait_false = legacy.request(
+        "tools/call",
+        json!({ "name": "handoff", "arguments": { "tab": 1, "message": "Sign in", "wait": false } }),
+    );
+    assert_eq!(legacy_wait_false["isError"], true, "{legacy_wait_false}");
     let legacy_list = legacy.request_raw("events/list", json!({}));
     assert_eq!(legacy_list["error"]["code"], -32601, "{legacy_list}");
     drop(legacy);
+
+    // Modern client WITHOUT io.modelcontextprotocol/events also keeps handoff without wait and rejects events/list.
+    let mut modern_no_events = Mcp::start(&home, port);
+    let plain_meta = modern_meta();
+    let plain_tools = modern_no_events.request("tools/list", json!({ "_meta": plain_meta }));
+    let plain_handoff = plain_tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff")
+        .expect("handoff tool listed");
+    assert!(plain_handoff["inputSchema"]["properties"].get("wait").is_none(), "{plain_handoff}");
+    let plain_events = modern_no_events.request_raw("events/list", json!({ "_meta": plain_meta }));
+    assert_eq!(plain_events["error"]["code"], -32601, "{plain_events}");
+    drop(modern_no_events);
 
     // Modern 2026-07-28 client declaring io.modelcontextprotocol/events.
     let mut mcp = Mcp::start(&home, port);
@@ -476,6 +504,16 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         json!({ "listChanged": false }),
         "{discover}"
     );
+
+    // Modern client WITH io.modelcontextprotocol/events gets handoff's wait option.
+    let events_tools = mcp.request("tools/list", json!({ "_meta": meta }));
+    let events_handoff = events_tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "handoff")
+        .expect("handoff tool listed");
+    assert!(events_handoff["inputSchema"]["properties"].get("wait").is_some(), "{events_handoff}");
 
     // events/list advertises handoff.finished with push delivery and strict schemas.
     let listed = mcp.request("events/list", json!({ "_meta": meta }));
@@ -546,7 +584,8 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
     assert_eq!(done["id"], stream_id, "{done}");
     assert_eq!(done["result"]["resultType"], "complete", "{done}");
 
-    // Replay: subscribing to the already-completed handoffId without a cursor still delivers and completes.
+    // Replay: subscribing to the already-completed handoffId without a cursor advertises a pre-event active.cursor
+    // so disconnecting after active never skips the event, then delivers and completes.
     let replay_id = mcp.send_request(
         "events/stream",
         json!({
@@ -561,9 +600,47 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
     let replay_event = mcp.read_message();
     assert_eq!(replay_event["method"], "notifications/events/event", "{replay_event}");
     assert_eq!(replay_event["params"]["data"]["handoffId"], handoff_id);
+    let replay_active_cursor = replay_active["params"]["cursor"].as_str().unwrap().to_string();
+    let replay_event_cursor = replay_event["params"]["cursor"].as_str().unwrap().to_string();
+    assert_ne!(replay_active_cursor, replay_event_cursor, "active.cursor must precede first replayed event");
     let replay_done = mcp.read_message();
     assert_eq!(replay_done["id"], replay_id);
     assert_eq!(replay_done["result"]["resultType"], "complete");
+
+    // Reconnecting with the pre-event active.cursor still replays the event (disconnect-after-active safety).
+    let resume_id = mcp.send_request(
+        "events/stream",
+        json!({
+            "name": "handoff.finished",
+            "arguments": { "handoffId": handoff_id },
+            "cursor": replay_active_cursor,
+            "_meta": meta,
+        }),
+    );
+    let resume_active = mcp.read_message();
+    assert_eq!(resume_active["method"], "notifications/events/active", "{resume_active}");
+    let resume_event = mcp.read_message();
+    assert_eq!(resume_event["method"], "notifications/events/event", "{resume_event}");
+    assert_eq!(resume_event["params"]["cursor"], replay_event_cursor);
+    let resume_done = mcp.read_message();
+    assert_eq!(resume_done["id"], resume_id);
+    assert_eq!(resume_done["result"]["resultType"], "complete");
+
+    // maxAgeMs: 0 suppresses stale replay (no event delivered before ping answers) and marks truncated on cursor resume.
+    let aged_id = mcp.send_request(
+        "events/stream",
+        json!({
+            "name": "handoff.finished",
+            "arguments": { "handoffId": handoff_id },
+            "cursor": replay_active_cursor,
+            "maxAgeMs": 0,
+            "_meta": meta,
+        }),
+    );
+    let aged_active = mcp.read_message();
+    assert_eq!(aged_active["method"], "notifications/events/active", "{aged_active}");
+    assert_eq!(aged_active["params"]["truncated"], true, "{aged_active}");
+    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": aged_id } }));
 
     // notifications/cancelled stops an open stream silently.
     let cancel_stream = mcp.send_request(

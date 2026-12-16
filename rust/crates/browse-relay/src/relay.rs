@@ -338,10 +338,12 @@ pub(crate) const HANDOFF_EVENT_CAP: usize = 256;
 #[derive(Debug, Clone, Serialize)]
 pub struct HandoffEvent {
     pub seq: u64,
+    pub cursor: String,
     pub event_id: String,
     pub handoff_id: String,
     pub tab: i64,
     pub outcome: String,
+    pub recorded_at_ms: u64,
     pub timestamp: String,
 }
 
@@ -351,7 +353,7 @@ impl HandoffEvent {
             "eventId": self.event_id,
             "name": "handoff.finished",
             "timestamp": self.timestamp,
-            "cursor": self.seq.to_string(),
+            "cursor": self.cursor,
             "data": {
                 "handoffId": self.handoff_id,
                 "tab": self.tab,
@@ -370,6 +372,8 @@ pub struct Handoff {
     /// The process whose call waits for it.
     pub pid: Option<u32>,
     pub done: Option<oneshot::Sender<&'static str>>,
+    /// Single-winner terminal outcome so at most one `handoff.finished` event is ever published per handoff.
+    pub terminal: Arc<std::sync::OnceLock<&'static str>>,
 }
 
 impl Handoff {
@@ -981,8 +985,8 @@ pub struct Relay {
     pub(crate) ffext_transports: Mutex<HashMap<u64, Weak<browse_ffext::FfExtTransport>>>,
     /// Per-profile async lock serializing Firefox WebExtension replacement and revocation.
     pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Broadcast channel for finished handoff events (`GET /events/handoff`).
-    pub handoff_events_tx: broadcast::Sender<HandoffEvent>,
+    /// Wakes long-polling `GET /events/handoff` readers to inspect the ordered ring buffer.
+    pub handoff_events_notify: Notify,
 }
 
 pub struct RelayConfig {
@@ -1089,7 +1093,7 @@ impl Relay {
             firefox_busy: Mutex::new(Vec::new()),
             ffext_transports: Mutex::new(HashMap::new()),
             ffext_profile_locks: Mutex::new(HashMap::new()),
-            handoff_events_tx: broadcast::channel(HANDOFF_EVENT_CAP).0,
+            handoff_events_notify: Notify::new(),
         }))
     }
 

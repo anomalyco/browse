@@ -567,20 +567,25 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             json_response(StatusCode::OK, &json!({ "stopped": stopped }))
         }
         ("GET", "/events/handoff") => {
-            let mut cursor: Option<u64> = None;
+            let mut cursor: Option<(String, u64)> = None;
             let mut handoff_id: Option<String> = None;
             let mut tab: Option<i64> = None;
+            let mut max_age_ms: Option<u64> = None;
             let mut wait_ms: u64 = 0;
             for (k, v) in url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()) {
                 match k.as_ref() {
-                    "cursor" if !v.is_empty() => match v.parse::<u64>() {
-                        Ok(seq) => cursor = Some(seq),
-                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid cursor: {v}"), "code": "invalid-request" }))),
+                    "cursor" if !v.is_empty() => match crate::presentation::parse_handoff_cursor(&v) {
+                        Some((instance, seq)) => cursor = Some((instance.to_string(), seq)),
+                        None => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid cursor: {v}"), "code": "invalid-request" }))),
                     },
                     "handoffId" if !v.is_empty() => handoff_id = Some(v.into_owned()),
                     "tab" if !v.is_empty() => match v.parse::<i64>() {
                         Ok(id) => tab = Some(id),
                         Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid tab: {v}"), "code": "invalid-request" }))),
+                    },
+                    "maxAgeMs" if !v.is_empty() => match v.parse::<u64>() {
+                        Ok(ms) => max_age_ms = Some(ms),
+                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid maxAgeMs: {v}"), "code": "invalid-request" }))),
                     },
                     "waitMs" if !v.is_empty() => match v.parse::<u64>() {
                         Ok(ms) => wait_ms = ms.min(25_000),
@@ -589,7 +594,8 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                     _ => {}
                 }
             }
-            let payload = relay.poll_handoff_events(cursor, handoff_id.as_deref(), tab, wait_ms).await;
+            let cursor_ref = cursor.as_ref().map(|(inst, seq)| (inst.as_str(), *seq));
+            let payload = relay.poll_handoff_events(cursor_ref, handoff_id.as_deref(), tab, max_age_ms, wait_ms).await;
             json_response(StatusCode::OK, &payload)
         }
         // An old MCP server checks the extension before each browser call, and this relay's answer doesn't decode there.
