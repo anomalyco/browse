@@ -566,6 +566,32 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             rlog!("tool.cancel", stopped = stopped);
             json_response(StatusCode::OK, &json!({ "stopped": stopped }))
         }
+        ("GET", "/events/handoff") => {
+            let mut cursor: Option<u64> = None;
+            let mut handoff_id: Option<String> = None;
+            let mut tab: Option<i64> = None;
+            let mut wait_ms: u64 = 0;
+            for (k, v) in url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()) {
+                match k.as_ref() {
+                    "cursor" if !v.is_empty() => match v.parse::<u64>() {
+                        Ok(seq) => cursor = Some(seq),
+                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid cursor: {v}"), "code": "invalid-request" }))),
+                    },
+                    "handoffId" if !v.is_empty() => handoff_id = Some(v.into_owned()),
+                    "tab" if !v.is_empty() => match v.parse::<i64>() {
+                        Ok(id) => tab = Some(id),
+                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid tab: {v}"), "code": "invalid-request" }))),
+                    },
+                    "waitMs" if !v.is_empty() => match v.parse::<u64>() {
+                        Ok(ms) => wait_ms = ms.min(25_000),
+                        Err(_) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid waitMs: {v}"), "code": "invalid-request" }))),
+                    },
+                    _ => {}
+                }
+            }
+            let payload = relay.poll_handoff_events(cursor, handoff_id.as_deref(), tab, wait_ms).await;
+            json_response(StatusCode::OK, &payload)
+        }
         // An old MCP server checks the extension before each browser call, and this relay's answer doesn't decode there.
         ("GET", "/extension/status") if typescript_client => json_response(StatusCode::GONE, &json!({ "error": LEGACY_CLIENT })),
         ("GET", "/extension/status") => {

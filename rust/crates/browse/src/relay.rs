@@ -410,6 +410,42 @@ pub fn cancel(key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Polls `GET /events/handoff` on the running relay for finished handoff events.
+pub fn poll_handoff_events(
+    cursor: Option<&str>,
+    handoff_id: Option<&str>,
+    tab: Option<i64>,
+    wait_ms: u64,
+) -> anyhow::Result<Value> {
+    let mut query = Vec::new();
+    if let Some(cursor) = cursor {
+        query.push(format!("cursor={cursor}"));
+    }
+    if let Some(handoff_id) = handoff_id {
+        query.push(format!("handoffId={}", percent_encode(handoff_id)));
+    }
+    if let Some(tab) = tab {
+        query.push(format!("tab={tab}"));
+    }
+    query.push(format!("waitMs={wait_ms}"));
+    let path = format!("/events/handoff?{}", query.join("&"));
+    let timeout = Duration::from_millis(wait_ms.saturating_add(10_000));
+    authorized("GET", &path, &[], None, Some(timeout))
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// The MCP instructions for `client` (with the tools it asked for): the running relay's, else this build's, without
 /// starting a relay.
 pub fn instructions(client: &str, requested: Option<&str>) -> String {

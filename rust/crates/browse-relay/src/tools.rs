@@ -275,14 +275,18 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     Ok(ToolOutput { is_error: error, ..json_output(output) })
 }
 
-fn handoff_timeout(args: &Value) -> anyhow::Result<Duration> {
+fn handoff_timeout_with_default(args: &Value, default: Duration) -> anyhow::Result<Duration> {
     match args.get("timeoutSeconds") {
-        None | Some(Value::Null) => Ok(crate::presentation::DEFAULT_HANDOFF_TIMEOUT),
+        None | Some(Value::Null) => Ok(default),
         Some(value) => match value.as_u64().filter(|s| *s > 0) {
             Some(seconds) => Ok(Duration::from_secs(seconds)),
-            None => bail!("timeoutSeconds must be a whole number of seconds, at least 1 (it defaults to 600); got {value}"),
+            None => bail!("timeoutSeconds must be a whole number of seconds, at least 1 (it defaults to {}); got {value}", default.as_secs()),
         },
     }
+}
+
+fn handoff_timeout(args: &Value) -> anyhow::Result<Duration> {
+    handoff_timeout_with_default(args, crate::presentation::DEFAULT_HANDOFF_TIMEOUT)
 }
 
 fn handoff_schema(message: &str) -> Value {
@@ -310,10 +314,20 @@ struct HandoffTool;
 #[async_trait]
 impl Tool for HandoffTool {
     fn spec(&self) -> ToolSpec {
+        let mut schema = handoff_schema("What the user should do, in one or two plain sentences, e.g. \"Sign in to GitHub, then click Continue.\"");
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.insert(
+                "wait".into(),
+                json!({
+                    "type": "boolean",
+                    "description": "Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event.",
+                }),
+            );
+        }
         ToolSpec {
             name: "handoff".into(),
             description: "Ask the user to do something in a tab only a person can do (a login or 2FA you have no credentials or codes for, a passkey, a payment confirmation, or a captcha you couldn't clear) and wait until they finish. The tab shows a card with your message and a Continue button (the browse toolbar button also continues). Returns `outcome`: continued, timeout, closed (the tab went away) or cancelled. For a captcha, try solving it first before handing off. Re-read the page afterwards: it has probably changed.".into(),
-            input_schema: handoff_schema("What the user should do, in one or two plain sentences, e.g. \"Sign in to GitHub, then click Continue.\""),
+            input_schema: schema,
             output_schema: Some(browse_core::output_schema(json!({ "outcome": { "type": "string", "description": "continued, timeout, closed or cancelled" } }), &["outcome"])),
         }
     }
@@ -321,8 +335,27 @@ impl Tool for HandoffTool {
     async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let relay = relay()?;
         let message = string(&args, "message").context("message is required")?;
-        let timeout = handoff_timeout(&args)?;
+        let wait = match args.get("wait") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(value)) => *value,
+            Some(other) => bail!("wait must be a boolean; got {other}"),
+        };
+        let default_timeout = if wait {
+            crate::presentation::DEFAULT_HANDOFF_TIMEOUT
+        } else {
+            crate::presentation::DEFAULT_ASYNC_HANDOFF_TIMEOUT
+        };
+        let timeout = handoff_timeout_with_default(&args, default_timeout)?;
         let tab = handoff_tab(&relay, &args).await?;
+        if !wait {
+            let started = relay.start_handoff(tab, &message, timeout, None).await?;
+            return Ok(json_output(json!({
+                "outcome": "waiting",
+                "handoffId": started.id,
+                "tab": tab,
+                "cursor": started.cursor,
+            })));
+        }
         let result = relay.run_handoff(tab, &message, timeout).await?;
         let output = json!({ "outcome": result.outcome, "tab": tab });
         Ok(if result.outcome == "continued" { json_output(output) } else { ToolOutput { is_error: true, ..json_output(output) } })
