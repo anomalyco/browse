@@ -24,7 +24,12 @@ pub(super) fn is_root_owned(meta: &Metadata) -> bool {
 pub(super) fn check_root_sticky(root: &Path, operation: &str) -> anyhow::Result<()> {
     let meta = std::fs::metadata(root)?;
     if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
-        bail_user!("{operation}: shared writable roots must have the sticky bit set");
+        bail_user!(
+            "{operation}: the file root {} is group/world-writable (mode {:o}) without the sticky bit; run `chmod go-w {}` (or `chmod +t` for a shared folder) and try again",
+            root.display(),
+            meta.mode() & 0o7777,
+            root.display()
+        );
     }
     Ok(())
 }

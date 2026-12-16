@@ -205,7 +205,8 @@ fn check_canonical(roots: &[PathBuf], target: &Path, operation: &str, allow_shar
             }
             if current != root && !(allow_shared_leaf && current == resolved) && os::shared(&meta) {
                 bail_user!(
-                    "{operation}: file paths must use owned directories and files without group/world write access ({} is not); use a relative path for a file in the private files folder",
+                    "{operation}: file paths must use owned directories and files without group/world write access ({} is not; `chmod go-w {}` fixes that if it is yours); use a relative path for a file in the private files folder",
+                    current.display(),
                     current.display()
                 );
             }
@@ -592,6 +593,10 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
         let error = output_path(&roots, "x.png", "t").unwrap_err().to_string();
         assert!(error.contains("sticky bit"), "{error}");
+        assert!(error.contains(&root.display().to_string()) && error.contains("mode 777") && error.contains("chmod go-w"), "{error}");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let error = output_path(&roots, &root.join("evidence/x.png").to_string_lossy(), "t").unwrap_err().to_string();
+        assert!(error.contains(&root.display().to_string()) && error.contains("mode 775"), "{error}");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         FILES_DIRECTORIES.write().unwrap().remove(&root);
         std::fs::remove_dir_all(root).unwrap();

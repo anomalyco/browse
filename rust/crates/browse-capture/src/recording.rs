@@ -412,7 +412,7 @@ impl Tool for RecordingTool {
                 "properties": {
                     "action": { "type": "string", "enum": ["start", "status", "stop", "cancel"] },
                     "tab": tab_schema(),
-                    "path": { "type": "string", "description": "start: output file ending in .mkv, .webm or .mp4; absolute inside the file roots (in a private folder you own), or relative (saved in a private folder in the first root)." },
+                    "path": { "type": "string", "description": "start: output file ending in .mkv, .webm or .mp4; absolute inside the file roots (in a private folder you own; no group/world-writable folders on the way, and a group/world-writable root needs the sticky bit), or relative (saved in a private folder in the first root)." },
                     "frameRate": { "type": "integer", "minimum": 1, "maximum": 60, "description": "start: frames per second (default 30)." },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "start: JPEG quality of captured frames (default 90)." },
                     "maxDurationMs": { "type": "integer", "minimum": 1000, "maximum": 14_400_000, "description": "start: stop automatically after this long (default 900000)." }

@@ -254,7 +254,7 @@ export function assertExecuteFilePath(
   const root = roots.filter((root) => isInside(resolved, root)).sort((a, b) => b.length - a.length)[0]!
   const rootStat = fs.statSync(root)
   if (process.getuid && (rootStat.mode & 0o022) !== 0 && (rootStat.mode & 0o1000) === 0) {
-    throw new ExecuteFileAccessError(`${operation}: shared writable roots must have the sticky bit set`)
+    throw new ExecuteFileAccessError(`${operation}: the file root ${root} is group/world-writable (mode ${(rootStat.mode & 0o7777).toString(8)}) without the sticky bit; run \`chmod go-w ${root}\` (or \`chmod +t\` for a shared folder) and try again`)
   }
   let spelling = path.resolve(target)
   for (;;) {
