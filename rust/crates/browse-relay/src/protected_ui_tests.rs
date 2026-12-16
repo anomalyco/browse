@@ -28,6 +28,10 @@ struct ProtectedMock {
     evictions: usize,
     /// Number of `Input.dispatchKeyEvent` commands that reached Chrome.
     key_dispatches: usize,
+    /// When true, `Page.enable` fails with `Debugger is not attached to the tab` until `debugger.attach` runs.
+    detached_until_attach: bool,
+    /// One-shot error returned by the next `Page.enable` even while attached.
+    page_enable_once: Option<String>,
 }
 
 type SharedMock = Arc<Mutex<ProtectedMock>>;
@@ -110,11 +114,13 @@ async fn connected_protected(
                         m.evictions += 1;
                         m.attach_refuse = None;
                         m.command_refuse = None;
+                        m.detached_until_attach = false;
                         json!({})
                     } else if let Some(err) = m.attach_refuse.clone() {
                         let _ = replies.send(json!({ "id": id, "error": err }));
                         continue;
                     } else {
+                        m.detached_until_attach = false;
                         json!({})
                     }
                 }
@@ -151,6 +157,23 @@ async fn connected_protected(
                                     "frame": { "id": format!("T{tab}"), "url": url, "loaderId": "L1" }
                                 }
                             })
+                        }
+                        "Page.enable" => {
+                            let err = {
+                                let mut m = mock.lock().unwrap();
+                                if let Some(err) = m.page_enable_once.take() {
+                                    Some(err)
+                                } else if m.detached_until_attach {
+                                    Some(format!("Debugger is not attached to the tab with id: {tab}."))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(err) = err {
+                                let _ = replies.send(json!({ "id": id, "error": err }));
+                                continue;
+                            }
+                            json!({})
                         }
                         "Page.bringToFront" => {
                             if let Some(err) = mock.lock().unwrap().bring_to_front_refuse.clone() {
@@ -904,4 +927,71 @@ async fn show_handoff_tab_focuses_detached_passkey_handoff() {
     mock.lock().unwrap().attach_refuse = None;
     relay.complete_handoff(tab, &hid);
     let _ = handoff.await.unwrap().unwrap();
+}
+
+/// Regression: stale `already_attached = true` never drops a tab on back-to-back detach after `reattached: true`
+/// and never livelocks background `reattach` when Chrome detaches after attach during the 2 s retry sleep.
+#[tokio::test]
+async fn stale_already_attached_retries_debugger_attach_cleanly() {
+    let mock = SharedMock::default();
+    let (h, seen, events) = connected_protected("profile-586-stale-attach", 950, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+
+    // 1. Back-to-back detach after `reattached: true`: Page.enable sees "not attached" before protected_ui is set;
+    //    setup_reattach must fall back to debugger.attach instead of removing the tab.
+    let attaches_before = seen.commands("debugger.attach").len();
+    mock.lock().unwrap().detached_until_attach = true;
+    events
+        .send(json!({
+            "method": "debugger.detached",
+            "params": { "tabId": tab, "reason": "target_closed", "reattached": true }
+        }))
+        .unwrap();
+    eventually("reattached after back-to-back detach", || {
+        !mock.lock().unwrap().detached_until_attach
+            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached)
+    })
+    .await;
+    assert_eq!(seen.commands("debugger.attach").len(), attaches_before + 1);
+    assert!(seen.commands("tabs.remove").is_empty(), "tab must not be dropped on back-to-back detach");
+
+    // 2. Post-attach detach during the 2 s retry sleep: attach succeeds, Page.enable hits ProtectedUi, then Chrome
+    //    detaches while sleeping (and a duplicate debugger.detached is ignored while reattaching). Next retry must
+    //    reset already_attached = false and call debugger.attach cleanly instead of livelocking.
+    let attaches_before = seen.commands("debugger.attach").len();
+    mock.lock().unwrap().page_enable_once = Some("Cannot access a chrome-extension:// URL of different extension".into());
+    events
+        .send(json!({
+            "method": "debugger.detached",
+            "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
+        }))
+        .unwrap();
+    eventually("first retry attached then blocked on Page.enable", || {
+        seen.commands("debugger.attach").len() == attaches_before + 1
+            && mock.lock().unwrap().page_enable_once.is_none()
+            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui && e.reattaching)
+    })
+    .await;
+    mock.lock().unwrap().detached_until_attach = true;
+    events
+        .send(json!({
+            "method": "debugger.detached",
+            "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
+        }))
+        .unwrap();
+    eventually_within("2 s retry calls debugger.attach cleanly", Duration::from_secs(5), || {
+        !mock.lock().unwrap().detached_until_attach
+            && relay
+                .st()
+                .tabs
+                .get(&tab)
+                .and_then(|t| t.extension())
+                .is_some_and(|e| !e.debugger_detached && !e.protected_ui)
+    })
+    .await;
+    assert_eq!(seen.commands("debugger.attach").len(), attaches_before + 2);
+    cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
 }

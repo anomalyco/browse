@@ -1174,9 +1174,20 @@ impl Relay {
     async fn setup_reattach(self: &Arc<Self>, attach: &mut Attach) -> anyhow::Result<()> {
         match self.setup_tab(attach.clone()).await {
             Ok(_) => Ok(()),
-            Err(error) if matches!(classify_reattach_failure(&error), DebuggerFailure::AlreadyAttached) => {
+            Err(error) if !attach.already_attached && matches!(classify_reattach_failure(&error), DebuggerFailure::AlreadyAttached) => {
                 attach.already_attached = true;
                 self.setup_tab(attach.clone()).await.map(|_| ())
+            }
+            Err(error) if attach.already_attached && stale_already_attached(&error) => {
+                attach.already_attached = false;
+                match self.setup_tab(attach.clone()).await {
+                    Ok(_) => Ok(()),
+                    Err(retry_err) if matches!(classify_reattach_failure(&retry_err), DebuggerFailure::AlreadyAttached) => {
+                        attach.already_attached = true;
+                        Err(error)
+                    }
+                    Err(retry_err) => Err(retry_err),
+                }
             }
             Err(error) => Err(error),
         }
@@ -1271,7 +1282,7 @@ impl Relay {
                 let Some(url) = self.mark_attach_blocked(tab, unattachable, !still_attached) else {
                     return ReattachOutcome::Gone;
                 };
-                ReattachOutcome::Blocked { unattachable, already_attached: still_attached, url }
+                ReattachOutcome::Blocked { unattachable, url }
             }
             _ => ReattachOutcome::Failed(error.downcast::<RpcError>().unwrap_or_else(|e| RpcError::Remote(e.to_string()))),
         }
@@ -1335,8 +1346,8 @@ impl Relay {
                     return;
                 }
                 ReattachOutcome::InHandoff | ReattachOutcome::Gone => return,
-                ReattachOutcome::Blocked { already_attached: aa, .. } if Instant::now() < deadline => {
-                    already_attached = aa;
+                ReattachOutcome::Blocked { .. } if Instant::now() < deadline => {
+                    already_attached = false;
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 ReattachOutcome::Blocked { .. } | ReattachOutcome::Failed(_) => {
@@ -1353,12 +1364,12 @@ impl Relay {
         match self.try_reattach_locked(tab, ReattachMode::AfterHandoff).await {
             ReattachOutcome::Ready(reattached) if reattached => rlog!("debugger.reattached", tabId = tab, after = "handoff"),
             ReattachOutcome::Ready(_) | ReattachOutcome::InHandoff | ReattachOutcome::Gone => {}
-            ReattachOutcome::Blocked { already_attached, .. } => {
+            ReattachOutcome::Blocked { .. } => {
                 let relay = self.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if relay.st().tabs.contains_key(&tab) && !relay.st().handoffs.contains_key(&tab) {
-                        relay.reattach(tab, already_attached, true).await;
+                        relay.reattach(tab, false, true).await;
                     }
                 });
             }
@@ -1389,7 +1400,7 @@ enum ReattachOutcome {
     Ready(bool),
     InHandoff,
     Gone,
-    Blocked { unattachable: bool, already_attached: bool, url: String },
+    Blocked { unattachable: bool, url: String },
     Failed(RpcError),
 }
 
@@ -1398,6 +1409,14 @@ enum DebuggerFailure {
     Unattachable { already_attached: bool },
     AlreadyAttached,
     Fatal,
+}
+
+fn stale_already_attached(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<RpcError>() {
+        Some(RpcError::ProtectedUi { .. }) => true,
+        Some(RpcError::Remote(message)) => message.to_ascii_lowercase().contains("not attached"),
+        _ => false,
+    }
 }
 
 fn classify_reattach_failure(error: &anyhow::Error) -> DebuggerFailure {
