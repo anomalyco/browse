@@ -1082,8 +1082,10 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     };
     let page = c.page.clone();
     let callable = element.is_some() || arg.is_some();
-    let generation = |page: &TabPage| page.frame(&page.main_frame()).map(|f| f.generation);
-    let started_generation = generation(&page);
+    let frame_gen = |page: &TabPage, id: &str| page.frame(id).map(|f| f.generation);
+    let main_gen = |page: &TabPage| frame_gen(page, &page.main_frame());
+    let started_main_gen = main_gen(&page);
+    let initial_frame_gen = frame_gen(&page, &frame);
     let mut attempt = 0;
     let outcome = loop {
         attempt += 1;
@@ -1097,12 +1099,26 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         };
         let (target, compile) = match run.await {
             Ok(ready) => ready,
-            Err(error) if eval::is_lost(&error) && attempt < 2 && element.is_none() && generation(&page) == started_generation => continue,
+            Err(error)
+                if eval::is_lost(&error)
+                    && attempt < 2
+                    && element.is_none()
+                    && main_gen(&page) == started_main_gen
+                    && frame_gen(&page, &frame) == initial_frame_gen =>
+            {
+                continue;
+            }
             Err(error) if eval::is_lost(&error) => {
                 c.page.release().await;
-                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| generation(page) != started_generation || page.pending_navigation().is_some()).await;
-                let navigated = generation(&page) != started_generation || page.pending_navigation().is_some();
-                return Err(eval::lost_context(&page, navigated));
+                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| {
+                    main_gen(page) != started_main_gen
+                        || page.pending_navigation().is_some()
+                        || frame_gen(page, &frame) != initial_frame_gen
+                })
+                .await;
+                let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                let frame_changed = frame_gen(&page, &frame) != initial_frame_gen;
+                return Err(eval::lost_context(&page, &frame, main_navigated, frame_changed));
             }
             Err(error) => {
                 c.page.release().await;
@@ -1110,7 +1126,48 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
         };
         let frame_used = target.frame_id().to_string();
-        let result = tokio::time::timeout(timeout, eval::run(&page, &target, compile, &expression, arg.as_ref(), callable)).await;
+        let started_frame_gen = frame_gen(&page, &frame_used);
+        let frame_changed_for = |page: &TabPage| {
+            frame_gen(page, &frame_used) != started_frame_gen || frame_gen(page, &frame) != initial_frame_gen
+        };
+        let eval_fut = eval::run(&page, &target, compile, &expression, arg.as_ref(), callable);
+        tokio::pin!(eval_fut);
+        let mut rx = page.subscribe();
+        let frame_waiter = async {
+            loop {
+                if frame_changed_for(&page) || main_gen(&page) != started_main_gen {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let raced = tokio::select! {
+            res = tokio::time::timeout(timeout, &mut eval_fut) => Some(res),
+            _ = frame_waiter => None,
+        };
+        let result = match raced {
+            Some(res) => res,
+            None => match tokio::time::timeout(Duration::from_millis(100), &mut eval_fut).await {
+                Ok(Ok(outcome)) => Ok(Ok(outcome)),
+                Ok(Err(error)) if !eval::is_lost(&error) => Ok(Err(error)),
+                _ => {
+                    if frame_used != page.main_frame() && page.frame(&frame_used).is_none() {
+                        page.wait_until(Duration::from_millis(150), Duration::from_millis(25), |page| {
+                            page.frame(&frame_used).is_some()
+                                || main_gen(page) != started_main_gen
+                                || page.pending_navigation().is_some()
+                        })
+                        .await;
+                    }
+                    c.page.release().await;
+                    let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                    let frame_changed = frame_changed_for(&page);
+                    return Err(eval::lost_context(&page, &frame_used, main_navigated, frame_changed));
+                }
+            },
+        };
         match result {
             Err(_) => {
                 let stopped = eval::stop(&page, &frame_used).await;
@@ -1123,14 +1180,30 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
             Ok(Err(error)) if eval::is_lost(&error) => {
                 // The navigation's events can trail the error: give them a moment.
-                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| generation(page) != started_generation || page.pending_navigation().is_some()).await;
-                let navigated = generation(&page) != started_generation || page.pending_navigation().is_some();
+                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| {
+                    main_gen(page) != started_main_gen
+                        || page.pending_navigation().is_some()
+                        || frame_changed_for(page)
+                })
+                .await;
+                let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                let frame_changed = frame_changed_for(&page);
                 // A stale context that ran nothing: run it once more in a fresh one.
-                if !navigated && attempt < 2 && element.is_none() {
+                if !main_navigated && !frame_changed && attempt < 2 && element.is_none() {
                     continue;
                 }
+                if !main_navigated && frame_used != page.main_frame() && page.frame(&frame_used).is_none() {
+                    page.wait_until(Duration::from_millis(150), Duration::from_millis(25), |page| {
+                        page.frame(&frame_used).is_some()
+                            || main_gen(page) != started_main_gen
+                            || page.pending_navigation().is_some()
+                    })
+                    .await;
+                }
                 c.page.release().await;
-                return Err(eval::lost_context(&page, navigated));
+                let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                let frame_changed = frame_changed_for(&page);
+                return Err(eval::lost_context(&page, &frame_used, main_navigated, frame_changed));
             }
             Ok(other) => break other,
         }
@@ -1320,5 +1393,268 @@ mod tests {
         assert_eq!(option_index(&state, &json!({ "label": "United  States" })), Some(0));
         assert_eq!(option_index(&state, &json!({ "index": 1 })), Some(1));
         assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Atlantis" })), None);
+    }
+
+    #[derive(Clone, Copy)]
+    enum SubframeBehavior {
+        Hang,
+        StaleAfterCommit,
+        ReturnAfterCommit,
+    }
+
+    /// Minimal fake `TabDriver` with a main frame and one cross-origin subframe for testing `eval` navigation races.
+    struct FakeIframeDriver {
+        events: tokio::sync::broadcast::Sender<browse_core::PageEvent>,
+        behavior: SubframeBehavior,
+        subframe_evals: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl browse_core::CaptureDriver for FakeIframeDriver {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+            Err(browse_core::DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+            Err(browse_core::DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl TabDriver for FakeIframeDriver {
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            Ok(vec![
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("main"),
+                    parent: None,
+                    url: "https://shop.example/checkout".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(1),
+                },
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("sub"),
+                    parent: Some(browse_core::FrameId::from("main")),
+                    url: "https://pay.example/step1".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(2),
+                },
+            ])
+        }
+        async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+            Err(browse_core::DriverError::Unsupported("navigate"))
+        }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("reload"))
+        }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, realm: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            let doc = if realm.frame.as_str() == "sub" { browse_core::DocumentId(2) } else { browse_core::DocumentId(1) };
+            Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                realm.frame.clone(),
+                browse_core::World::Isolated,
+                doc,
+                format!("helpers-{}", realm.frame.as_str()),
+            ))))
+        }
+        async fn call(
+            &self,
+            on: &browse_core::Receiver,
+            declaration: &str,
+            _: &[browse_core::Arg],
+            _: browse_core::CallOptions,
+        ) -> browse_core::Eval {
+            match on {
+                browse_core::Receiver::Ref(_) => {
+                    if declaration.contains("this.parses(") {
+                        return Ok(Ok(browse_core::Evaluated::Json(json!(true))));
+                    }
+                    if declaration.contains("this.query(") {
+                        return Ok(Ok(browse_core::Evaluated::Node(browse_core::RemoteRef::new(
+                            browse_core::FrameId::from("main"),
+                            browse_core::World::Isolated,
+                            browse_core::DocumentId(1),
+                            "iframe-el",
+                        ))));
+                    }
+                    Ok(Ok(browse_core::Evaluated::Json(Value::Null)))
+                }
+                browse_core::Receiver::Global(realm) if realm.frame.as_str() == "sub" => {
+                    self.subframe_evals.fetch_add(1, Ordering::SeqCst);
+                    match self.behavior {
+                        SubframeBehavior::Hang => std::future::pending().await,
+                        SubframeBehavior::StaleAfterCommit => {
+                            let _ = self.events.send(browse_core::PageEvent::Committed {
+                                frame: browse_core::FrameId::from("sub"),
+                                document: browse_core::DocumentId(3),
+                                navigation: None,
+                                url: "https://pay.example/step2".into(),
+                                name: String::new(),
+                            });
+                            Err(browse_core::DriverError::Stale)
+                        }
+                        SubframeBehavior::ReturnAfterCommit => {
+                            let _ = self.events.send(browse_core::PageEvent::Committed {
+                                frame: browse_core::FrameId::from("sub"),
+                                document: browse_core::DocumentId(3),
+                                navigation: None,
+                                url: "https://pay.example/step2".into(),
+                                name: String::new(),
+                            });
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok(Ok(browse_core::Evaluated::Json(json!({ "value": "ok" }))))
+                        }
+                    }
+                }
+                browse_core::Receiver::Global(_) => Ok(Ok(browse_core::Evaluated::Json(json!({ "value": null })))),
+            }
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
+            Ok(Some(browse_core::FrameId::from("sub")))
+        }
+        async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("set_files"))
+        }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn drag(
+            &self,
+            _: (f64, f64),
+            _: (f64, f64),
+            _: &[browse_core::PointerStep],
+            _: browse_core::Modifiers,
+        ) -> browse_core::DriverResult<browse_core::DragOutcome> {
+            Ok(browse_core::DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+            Err(browse_core::DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+            Err(browse_core::DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver {
+            self
+        }
+    }
+
+    fn eval_ctx(driver: Arc<FakeIframeDriver>) -> (ToolContext, Arc<dyn Tool>) {
+        let browser = Arc::new(browse_core::testing::SingleTabBrowser::new(driver));
+        let ctx = ToolContext { browser, file_roots: Vec::new() };
+        let eval_tool = tools().into_iter().find(|t| t.spec().name == "eval").unwrap();
+        (ctx, eval_tool)
+    }
+
+    #[tokio::test]
+    async fn subframe_eval_aborts_promptly_on_subframe_commit_and_detach() {
+        // 1. Committed event for subframe aborts a pending promise well before the 15 s timeout.
+        let events = tokio::sync::broadcast::channel(16).0;
+        let driver = Arc::new(FakeIframeDriver {
+            events: events.clone(),
+            behavior: SubframeBehavior::Hang,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let tx = events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx.send(browse_core::PageEvent::Committed {
+                frame: browse_core::FrameId::from("sub"),
+                document: browse_core::DocumentId(3),
+                navigation: None,
+                url: "https://pay.example/step2".into(),
+                name: String::new(),
+            });
+        });
+        let started = std::time::Instant::now();
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "new Promise(() => {})", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error, "expected subframe navigation error");
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        let text = text_of(&output);
+        assert!(text.contains("iframe navigated to https://pay.example/step2"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1);
+
+        // 2. FrameDetached event for subframe aborts promptly with a removed/navigated error.
+        let events = tokio::sync::broadcast::channel(16).0;
+        let driver = Arc::new(FakeIframeDriver {
+            events: events.clone(),
+            behavior: SubframeBehavior::Hang,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let tx = events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx.send(browse_core::PageEvent::FrameDetached(browse_core::FrameId::from("sub")));
+        });
+        let started = std::time::Instant::now();
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "new Promise(() => {})", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error, "expected subframe detached error");
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        let text = text_of(&output);
+        assert!(text.contains("iframe was removed or navigated away"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn subframe_eval_never_retries_after_stale_and_keeps_raced_sync_value() {
+        // 1. Stale error accompanied by subframe commit must NOT silently re-run the eval in the new iframe document.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::StaleAfterCommit,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "new Promise(() => {})", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        let text = text_of(&output);
+        assert!(text.contains("iframe navigated to https://pay.example/step2"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1, "must never retry after subframe navigation");
+
+        // 2. A synchronous return value arriving right after commit still succeeds during the 100 ms grace period.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::ReturnAfterCommit,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "location.href = '/step2'; return 'ok'", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(!output.is_error, "{}", text_of(&output));
+        assert_eq!(text_of(&output), "\"ok\"");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1);
     }
 }

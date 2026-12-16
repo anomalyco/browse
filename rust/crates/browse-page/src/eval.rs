@@ -325,10 +325,23 @@ pub async fn frame_target(_page: &Arc<TabPage>, frame: &str, main_world: bool) -
     Ok(Target::Realm(Realm { frame: FrameId::from(frame), world }))
 }
 
-pub fn lost_context(page: &TabPage, navigated: bool) -> anyhow::Error {
-    if navigated {
+pub fn lost_context(page: &TabPage, frame_id: &str, main_navigated: bool, frame_changed: bool) -> anyhow::Error {
+    if main_navigated {
         let to = page.pending_navigation().unwrap_or_else(|| page.main_url());
         anyhow!("The page navigated to {to} while eval ran, so its result is lost (the code may have run partly). Run it again on the new page if needed.")
+    } else if frame_changed && frame_id != page.main_frame() {
+        match page.frame(frame_id) {
+            Some(info) if !info.url.is_empty() => anyhow!(
+                "The iframe navigated to {} while eval ran, so its result is lost (the code may have run partly). Run it again on the new frame if needed.",
+                info.url
+            ),
+            Some(_) => anyhow!(
+                "The iframe navigated while eval ran, so its result is lost (the code may have run partly). Run it again on the new frame if needed."
+            ),
+            None => anyhow!(
+                "The iframe was removed or navigated away while eval ran, so its result is lost (the code may have run partly)."
+            ),
+        }
     } else {
         anyhow!("The page's document changed while eval ran; run it again.")
     }
