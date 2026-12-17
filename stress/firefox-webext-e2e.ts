@@ -593,7 +593,7 @@ async function main() {
   try {
     await harness.startRelay()
     const code = harness.mintPairingCode()
-    const xpiPath = path.join(harness.profile, "extensions", "browse@opencode.ai.xpi")
+    const xpiPath = path.join(harness.profile, "extensions", "browse@anoma.ly.xpi")
     buildTestXpi(releaseZip, path.join(harness.runDir, "xpi-stage"), xpiPath, code, harness.port)
     fs.writeFileSync(path.join(harness.profile, "user.js"), FIREFOX_PREFS.join("\n") + "\n")
 

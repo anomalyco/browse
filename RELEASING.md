@@ -230,7 +230,7 @@ older installers: relative `url`s, flat target objects, and `release.version` be
 13. **Mozilla Add-ons (AMO).** Before the first listed release:
     - Confirm the account behind the stored API credentials has accepted the developer agreement and completed
       any account or two-factor authentication prompts in the [Developer Hub](https://addons.mozilla.org/developers/).
-      The first submission binds `browse@opencode.ai` to that account. Keep the ID fixed. No manual upload is needed.
+      The first submission binds `browse@anoma.ly` to that account. Keep the ID fixed. No manual upload is needed.
     - Set the GitHub Actions repository variable `AMO_PUBLISH=true` (`gh variable set AMO_PUBLISH --body true`).
       `AMO_CHANNEL` may be omitted or set to `listed`, the only supported channel. The ID is pinned in the release
       script. The existing `browse-release` role reads both JWT secrets via `with-secrets.sh` in the submit step.

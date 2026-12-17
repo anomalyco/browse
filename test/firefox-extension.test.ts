@@ -289,7 +289,7 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
           },
         },
         runtime: {
-          id: "browse@opencode.ai",
+          id: "browse@anoma.ly",
           getFrameId: (el: unknown) => frameIds.get(el) ?? -1,
           onMessage: {
             addListener: (fn: (msg: unknown, sender: unknown) => Promise<unknown> | undefined) => {
@@ -319,7 +319,7 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     vm.runInNewContext(bundleSrc, sandbox)
     vm.runInNewContext(contentBundleSrc, sandbox)
 
-    const own = { id: "browse@opencode.ai" }
+    const own = { id: "browse@anoma.ly" }
     expect(listener!({ __bfx: true, action: "ping", payload: {} }, { id: "evil@other.ext" })).toBeUndefined()
     expect(listener!({ __bfx: true, action: "ping", payload: {} }, undefined)).toBeUndefined()
 

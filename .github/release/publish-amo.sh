@@ -6,7 +6,7 @@
 build=${1:?Usage: publish-amo.sh <build dir>}
 stable_version "${BROWSE_VERSION:-}" || die "Not a stable version: ${BROWSE_VERSION:-<empty>}"
 [ "${AMO_CHANNEL:-listed}" = listed ] || die "AMO_CHANNEL must be listed"
-id=browse@opencode.ai
+id=browse@anoma.ly
 zip="$build/browse-firefox-$BROWSE_VERSION.zip"
 source_zip="$build/browse-firefox-source-$BROWSE_VERSION.zip"
 for file in "$zip" "$source_zip"; do
