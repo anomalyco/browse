@@ -296,7 +296,9 @@ function bootstrapUi() {
   const tabsHeading = document.getElementById("tabs-heading")
   const tabsList = document.getElementById("tabs")!
   const tabsEmpty = document.getElementById("tabs-empty")!
-  const tabCount = document.getElementById("tab-count")
+  const tabCount = document.getElementById("tab-count")!
+  const stopAllBtn = document.getElementById("stop-all-btn") as HTMLButtonElement
+  let stopError: string | undefined
 
   const connSummary = document.getElementById("conn-summary")
   const connMeta = document.getElementById("conn-meta")
@@ -336,8 +338,9 @@ function bootstrapUi() {
       pairedBannerText.textContent = vm.pairedBanner.text
     }
 
-    if (data.lastError) {
-      statusError.textContent = data.lastError
+    const error = stopError || data.lastError
+    if (error) {
+      statusError.textContent = error
       statusError.hidden = false
     } else {
       statusError.hidden = true
@@ -382,7 +385,10 @@ function bootstrapUi() {
     }
 
     const tabs = Array.isArray(data.tabs) ? data.tabs : []
-    if (tabCount) tabCount.textContent = String(tabs.length)
+    tabCount.textContent = String(tabs.length)
+    tabCount.hidden = tabs.length === 0
+    stopAllBtn.hidden = tabs.length === 0
+    if (!tabs.length) stopError = undefined
     if (tabsHeading) tabsHeading.hidden = !vm.showTabsHeading
     tabsEmpty.hidden = tabs.length > 0
     renderTabsList(tabsList, tabs, refresh)
@@ -445,6 +451,26 @@ function bootstrapUi() {
   pairReconnectBtn?.addEventListener("click", () => void doReconnect())
   unpairBtn?.addEventListener("click", () => void doUnpair())
   pairUnpairBtn?.addEventListener("click", () => void doUnpair())
+
+  stopAllBtn.addEventListener("click", async () => {
+    stopAllBtn.disabled = true
+    stopError = undefined
+    try {
+      const result = (await ffBrowser().runtime.sendMessage({ bfxUi: "revokeAll" })) as
+        | { ok: boolean; error?: string }
+        | undefined
+      if (!result?.ok) stopError = result?.error || "Couldn't stop sharing tabs"
+    } catch {
+      stopError = "Couldn't stop sharing tabs"
+    } finally {
+      if (stopError) {
+        statusError.textContent = stopError
+        statusError.hidden = false
+      }
+      await refresh()
+      stopAllBtn.disabled = false
+    }
+  })
 
   lendBtn?.addEventListener("click", async () => {
     const req = buildTabAuthorizationMessage(displayedActiveTab)

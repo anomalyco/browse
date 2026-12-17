@@ -17,6 +17,7 @@ import {
   type PendingPairLaunch,
 } from "./autopair"
 import { createNetworkManager, type NetworkManager, type TabGrant } from "./network"
+import { installBrowserAction } from "./toolbar"
 import { createFirefoxRelayClient, FIREFOX_STORAGE_KEYS } from "./relay-client"
 
 const CONTENT_SCRIPTS = ["helpers-bundle.js", "content-bundle.js"] as const
@@ -736,22 +737,30 @@ export async function setTabAuthorization(
   }
 }
 
+/** Same release and relay notification as Stop on an individual row. Leave the tabs open. */
+export async function revokeAll(net: NetworkManager) {
+  const ids = [...net.authorizedTabs.keys()]
+  let failure: string | undefined
+  for (const tabId of ids) {
+    try {
+      net.revokeTab(tabId, true)
+    } catch (error) {
+      failure ??= errorMessage(error)
+    }
+  }
+  return failure === undefined ? { ok: true, count: ids.length } : { ok: false, error: failure }
+}
+
 // Bootstrap only when running in a real WebExtension background environment (not during direct unit imports).
 if (hasFfBrowser() && ffBrowser().tabs) {
-  let relayRef: ReturnType<typeof createFirefoxRelayClient> | undefined
   let pendingPair: (PendingPairLaunch & { readonly expiresAt: number }) | null = null
-  const net = createNetworkManager(() => relayRef?.updateBadge())
+  const net = createNetworkManager(() => updateBrowserAction())
   const relay = createFirefoxRelayClient({
-    getAuthorizedTabCount: () => net.authorizedTabs.size,
-    isActiveTabAuthorized: async () => {
-      const activeTabs = await ffBrowser().tabs.query({ active: true, currentWindow: true })
-      const tab = activeTabs[0]
-      return typeof tab?.id === "number" && net.isAuthorized(tab.id)
-    },
     onConnectionReset: () => net.clearAll(),
+    onStatusChange: () => updateBrowserAction(),
   })
-  relayRef = relay
-  const controller = createBackgroundController(net, () => relay.updateBadge())
+  const updateBrowserAction = installBrowserAction(net, () => relay.getStatus().status)
+  const controller = createBackgroundController(net, updateBrowserAction)
   const autoPair = createAutoPairInterceptor({
     hasPersistedCredentials: () =>
       hasPersistedCredentials(ffBrowser().storage.local, FIREFOX_STORAGE_KEYS, relay.getStatus()),
@@ -823,6 +832,8 @@ if (hasFfBrowser() && ffBrowser().tabs) {
           { net, isConnected: () => relay.isConnected(), emit: relay.emit, getTab: (id) => ffBrowser().tabs.get(id) },
           { tabId: payload.tabId, authorized: payload.authorized },
         )
+      case "revokeAll":
+        return revokeAll(net)
       case "revokeTab":
         if (typeof payload.tabId !== "number") return Promise.resolve({ ok: false })
         net.revokeTab(payload.tabId, true)
@@ -841,8 +852,6 @@ if (hasFfBrowser() && ffBrowser().tabs) {
     }
   })
 
-  ffBrowser().tabs.onActivated?.addListener(() => relay.updateBadge())
-  ffBrowser().windows.onFocusChanged?.addListener(() => relay.updateBadge())
   autoPair.attach()
   net.attachListeners(relay.emit)
   relay.start(controller.handleRpc)

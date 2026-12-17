@@ -754,6 +754,8 @@ test("tabs.focus activates tab and focuses window only while waiting on a handof
   const commands = createRelayCommands(ctx as never, {
     sendCommand: async () => ({}),
     evictForeignFrames: async () => {},
+    onAttached: () => new AbortController().signal,
+    isCanceled: () => false,
     group: async () => 1,
     ungroup: async () => {},
     consumeCanceledUngroup: () => false,

@@ -264,6 +264,7 @@ export const STATUS_PORT = "opencode-browser.status"
 export type ToStatusPage =
   | { type: "agents"; state: AgentRelayState }
   | { type: "pairing.link.result"; ok: boolean }
+  | { type: "tabs.disconnectAll.result"; ok: boolean; count: number }
   /** The outcome of `relay.connect`: the status the new connection settled on, or why nothing was tried. */
   | { type: "relay.result"; status: AgentRelayStatus | "invalid-address" | "invalid-code"; address?: string }
 export type FromStatusPage =
@@ -271,6 +272,7 @@ export type FromStatusPage =
   | { type: "relay.connect"; address: string; code: string }
   | { type: "agents.reconnect" }
   | { type: "tabs.cleanup" }
+  | { type: "tabs.disconnectAll" }
   /** A one-time code from install's link (welcome.html#code=…), and the relay port when it isn't 19988. */
   | { type: "pairing.link"; code: string; port?: number }
   | { type: "autoUpdate.set"; mode: AutoUpdateMode }

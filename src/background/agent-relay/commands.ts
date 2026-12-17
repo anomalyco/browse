@@ -120,6 +120,8 @@ export function createRelayCommands(
   ops: {
     readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
     readonly evictForeignFrames: (tabId: number) => Promise<void>
+    readonly onAttached: (tabId: number) => AbortSignal
+    readonly isCanceled: (tabId: number) => boolean
     readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
     readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
@@ -151,7 +153,11 @@ export function createRelayCommands(
       await HandoffNotice.sync(tabId, page, sessionName)
       // A newer status arrived meanwhile; its own delivery, queued behind this one, sends it.
       if (ctx.pageStatuses.get(tabId) !== page) return
-      await PageScripts.send(tabId, { action: "page-status.set", status: HandoffNotice.forPage(tabId, page) })
+      await PageScripts.send(
+        tabId,
+        { action: "page-status.set", status: HandoffNotice.forPage(tabId, page) },
+        () => ctx.pageStatuses.get(tabId) === page,
+      )
     })
     const settled = run.catch(() => undefined)
     pageDeliveries.set(tabId, settled)
@@ -172,6 +178,7 @@ export function createRelayCommands(
         return {}
       case "debugger.attach": {
         const tabId = number(params, "tabId")
+        const signal = ops.onAttached(tabId)
         TabCleanup.touch(tabId)
         // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
         const clicked = ToolbarNotice.take(tabId)
@@ -179,8 +186,10 @@ export function createRelayCommands(
           if (params?.evict === true && ctx.pageStatuses.get(tabId)?.state !== "waiting") {
             await ops.evictForeignFrames(tabId)
             await sleep(45)
+            signal.throwIfAborted()
           }
           await DebuggerHub.attach(tabId)
+          signal.throwIfAborted()
         } catch (error) {
           if (clicked) void ToolbarNotice.failed(tabId, error)
           throw error
@@ -189,8 +198,10 @@ export function createRelayCommands(
         // Popups adopted while an agent worked in a lent tab weren't tracked by popups.ts; track them once attached.
         if (params?.agent === true) TabCleanup.track(tabId)
         else await TabCleanup.setReleased(tabId, false)
+        signal.throwIfAborted()
         ctx.relayTabs.add(tabId)
         ctx.notify()
+        ctx.badgesChanged()
         return {}
       }
       case "debugger.detach": {
@@ -321,6 +332,7 @@ export function createRelayCommands(
       }
       case "action.setAttached": {
         const tabId = number(params, "tabId")
+        if (ops.isCanceled(tabId)) return {}
         if (params?.attached === true) ctx.badges.set(tabId, { text: "ON", title: ATTACHED_TITLE })
         if (params?.attached !== true) ctx.badges.delete(tabId)
         ctx.badgesChanged()
@@ -328,6 +340,7 @@ export function createRelayCommands(
       }
       case "action.setBadge": {
         const tabId = number(params, "tabId")
+        if (ops.isCanceled(tabId)) return {}
         const value = typeof params?.text === "string" ? params.text : ""
         if (!value) ctx.badges.delete(tabId)
         // "ON" keeps our title, which says the toolbar button stops agents.
@@ -347,6 +360,8 @@ export function createRelayCommands(
         const tabId = number(params, "tabId")
         const page = pageStatusFromJson(params?.status)
         if (!page) throw new Error("Invalid page status")
+        // A stale status from before the relay processed a user cancel must not restore an overlay on a disconnected tab.
+        if (ops.isCanceled(tabId)) return {}
         const wasWaiting = ctx.pageStatuses.get(tabId)?.state === "waiting"
         ctx.pageStatuses.set(tabId, page)
         // An execute starting or ending counts as use, so idle time runs from the end of the last one.
@@ -471,5 +486,5 @@ export function createRelayCommands(
     current.send(serialized)
   }
 
-  return { handle }
+  return { handle, deliverPageStatus }
 }

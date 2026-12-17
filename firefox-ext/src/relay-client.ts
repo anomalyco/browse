@@ -5,7 +5,6 @@ import {
   createRelayConnection,
   type BundledPairingFile,
   type LocalTarget,
-  type RelayConnectionState,
   type RpcHandler,
   type StorageKeyMap,
 } from "../../src/shared/connection"
@@ -89,65 +88,10 @@ async function readBundledPairingFile(): Promise<BundledPairingFile | undefined>
   }
 }
 
-export type BadgeAppearance = {
-  readonly text: string
-  readonly color: string
-  readonly textColor: string
-}
-
-export function computeBadge(status: string, activeAuthorized: boolean, authorizedCount: number): BadgeAppearance {
-  if (status === "connected") {
-    if (activeAuthorized) return { text: "ON", color: "#16a34a", textColor: "#ffffff" }
-    if (authorizedCount > 0) return { text: String(authorizedCount), color: "#3b3b3b", textColor: "#fafafa" }
-    return { text: "", color: "#3b3b3b", textColor: "#fafafa" }
-  }
-  if (
-    status === "unpaired" ||
-    status === "refused" ||
-    status === "incompatible" ||
-    status === "replaced" ||
-    status === "disconnected"
-  ) {
-    return { text: "!", color: "#d97706", textColor: "#ffffff" }
-  }
-  return { text: "", color: "#3b3b3b", textColor: "#fafafa" }
-}
-
 export function createFirefoxRelayClient(options: {
-  readonly getAuthorizedTabCount: () => number
-  readonly isActiveTabAuthorized?: () => Promise<boolean>
   readonly onConnectionReset: () => void
+  readonly onStatusChange: () => void
 }) {
-  let badgeSeq = 0
-  const applyBadge = (appearance: BadgeAppearance) => {
-    const action = ffBrowser().browserAction
-    if (!action?.setBadgeText) return
-    void action.setBadgeText({ text: appearance.text }).catch(() => {})
-    if (appearance.text) {
-      void action.setBadgeBackgroundColor?.({ color: appearance.color }).catch(() => {})
-      void action.setBadgeTextColor?.({ color: appearance.textColor }).catch(() => {})
-    }
-  }
-
-  const updateBadge = (state: RelayConnectionState) => {
-    const seq = ++badgeSeq
-    const count = options.getAuthorizedTabCount()
-    if (state.status !== "connected" || count === 0 || !options.isActiveTabAuthorized) {
-      applyBadge(computeBadge(state.status, false, count))
-      return
-    }
-    void options
-      .isActiveTabAuthorized()
-      .then((activeAuthorized) => {
-        if (seq !== badgeSeq) return
-        applyBadge(computeBadge(connection.getStatus().status, activeAuthorized, options.getAuthorizedTabCount()))
-      })
-      .catch(() => {
-        if (seq !== badgeSeq) return
-        applyBadge(computeBadge(connection.getStatus().status, false, options.getAuthorizedTabCount()))
-      })
-  }
-
   const connection = createRelayConnection({
     storage: ffBrowser().storage.local,
     keys: FIREFOX_STORAGE_KEYS,
@@ -169,7 +113,7 @@ export function createFirefoxRelayClient(options: {
       return { name: "Firefox", version: "" }
     },
     onConnectionReset: options.onConnectionReset,
-    onStatusChange: updateBadge,
+    onStatusChange: options.onStatusChange,
   })
 
   ffBrowser().storage.onChanged.addListener((changes, area) => {
@@ -179,7 +123,6 @@ export function createFirefoxRelayClient(options: {
   return {
     start: (onRpc: RpcHandler) => connection.start(onRpc),
     emit: (event: string, params: Record<string, unknown>) => connection.emit(event, params),
-    updateBadge: () => updateBadge(connection.getStatus()),
     getStatus: () => connection.getStatus(),
     isConnected: () => connection.isConnected(),
     connectTo: (address: unknown, code: unknown) => connection.connectTo(address, code),

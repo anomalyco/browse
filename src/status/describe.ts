@@ -2,6 +2,7 @@
 // backticks shows as code.
 import { cliUpdateCommand, type AgentRelayState, type CliUpdateNotice, type ToStatusPage } from "../shared/protocol"
 import { unpackedReloadAdvice } from "../agent-relay/protocol"
+import { tabCount } from "../shared/toolbar"
 import { installCommand } from "./install"
 
 export type RelayResult = Extract<ToStatusPage, { type: "relay.result" }>
@@ -67,3 +68,26 @@ export function describeStatus(state: AgentRelayState, unpacked: boolean) {
 
 /** Text split into plain parts and `code` parts, for rendering. */
 export const richParts = (text: string) => text.split(/`([^`]+)`/).map((part, index) => ({ code: index % 2 === 1, text: part }))
+
+/** Settings card subtitle. Backticks mark the browser id and commands as code. */
+export function statusDetail(state: AgentRelayState | undefined) {
+  if (!state) return undefined
+  const tabs = state.tabs.length
+  if (state.status === "connected") {
+    const id = state.browser && `\`${state.browser.id}\``
+    if (tabs) return `${id ? `${id} · ` : ""}${tabCount(tabs)} in use by agents`
+    return id ? `${id} is how agents call this browser.` : "No agent is using a tab yet."
+  }
+  const detail = {
+    offline: state.relay.remote
+      ? "It starts the first time an agent there uses the browse tools."
+      : "The relay starts the first time an agent uses the browse tools.",
+    connecting: undefined,
+    conflict: "Close browse in the other browser or profile, then reconnect.",
+    incompatible: "Update this extension and the browse CLI on this computer.",
+    unpaired: "Until it's paired, no agent can use this browser.",
+    untrusted: "Enter a new code from `browse pair` on the relay's computer.",
+  }[state.status]
+  if (!tabs) return detail
+  return [detail?.replace(/\.$/, ""), `${tabCount(tabs)} still attached`].filter(Boolean).join(" · ")
+}
