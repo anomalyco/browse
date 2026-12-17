@@ -4,7 +4,7 @@
 </picture>
 
 Let your AI agents use your real browser: your tabs, your logins, your extensions. A small native MCP server, with a
-Chromium extension and direct WebDriver BiDi support for Firefox-family browsers (beta), for
+Chromium extension and Firefox support (beta), for
 [OpenCode](https://opencode.ai), Claude Code, Codex, Cursor and any other MCP client.
 
 ---
@@ -14,7 +14,7 @@ capture network traffic and record the screen, in tabs grouped out of your way. 
 prompt, a payment), they hand the tab back to you and continue once you click **Continue**.
 
 It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium (via the extension), and in Firefox, Firefox
-Developer Edition and Firefox Nightly (beta, directly over WebDriver BiDi, no extension needed).
+Developer Edition and Firefox Nightly (beta, via the WebExtension or directly over WebDriver BiDi).
 
 ## Install
 
@@ -136,8 +136,21 @@ prints a one-time code (`XXXX-XXXX`, good for 10 minutes) and waits. Open **Exte
 
 ### Firefox (beta)
 
-Firefox support is in beta: browse connects directly over WebDriver BiDi (no extension needed), so it may still have
-rough edges. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
+The [Firefox WebExtension](firefox-ext/README.md) pairs with an open Firefox 140+ profile **without relaunching**
+or enabling remote debugging. In a normal session `navigator.webdriver` stays `false`.
+
+1. Once published, install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse).
+   For a temporary install, download the [dev zip](https://anoma.ly/release/browse/extension/dev/firefox), unzip it,
+   then choose **Load Temporary Add-on…** at `about:debugging#/runtime/this-firefox` and select `manifest.json`.
+   Temporary installs last until Firefox restarts.
+2. Run `browse firefox --webext`, enter the terminal's one-time code in the add-on, and confirm pairing.
+   Check `browse status` and use the toolbar popup to share a tab.
+
+The add-on can screenshot background tabs with `browser.tabs.captureTab`. Input is synthetic (`isTrusted: false`),
+so some sites ignore it. For trusted input, native dialogs or uploads, use **WebDriver BiDi**. For CDP features
+such as PDF export and recording, use Chromium.
+
+**WebDriver BiDi** needs no add-on. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
 
 ```sh
 browse firefox                    # connect your real Firefox profile (starts it with remote control if closed)
@@ -149,7 +162,7 @@ browse disconnect                 # disconnect a directly driven browser
 ```
 
 You can also pass `--firefox` to `browse install` to connect a Firefox-family browser instead of the Chrome extension.
-While browse drives Firefox, Firefox shows a robot icon in the address bar and pages see `navigator.webdriver = true`.
+With BiDi, Firefox shows a robot icon in the address bar and pages see `navigator.webdriver = true`.
 Both Chrome (extension) and Firefox (BiDi) can be connected at the same time; pass `browser` to `navigate` or `tabs new`
 (from `status`) to pick one.
 

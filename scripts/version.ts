@@ -1,4 +1,4 @@
-// The one release version: cli/package.json, the root package.json, the extension manifest and the Rust workspace
+// The one release version: cli/package.json, the root package.json, both extension manifests and the Rust workspace
 // (rust/Cargo.toml and its lockfile; the browse binary also gets it as BROWSE_VERSION at build time) move together.
 // npm takes the version as is (0.1.0, or 0.1.1-dev.42 for a dev build). Chrome's manifest `version` must be one to four
 // dot-separated integers of at most 65535, so a dev build becomes 0.1.1.42 with `version_name` "0.1.1-dev.42" for
@@ -121,7 +121,7 @@ async function setCargoVersion(at: string, version: string) {
   )
 }
 
-/** Writes one version into cli/package.json, package.json, public/manifest.json and the Rust workspace. */
+/** Writes one version into cli/package.json, package.json, both extension manifests and the Rust workspace. */
 export async function setVersion(version: string, at = root) {
   await updateJson(at, "cli/package.json", (data) => void (data.version = version))
   await updateJson(at, "package.json", (data) => void (data.version = version))

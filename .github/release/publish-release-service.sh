@@ -9,6 +9,7 @@
 #
 #   extension  chromium   the extension zip: browse-extension-<version>.zip, the store build on stable and the unpacked
 #                         one on dev
+#              firefox    the temporary Firefox WebExtension zip on dev only; Mozilla distributes stable installs
 #   cli        one target per binary (the same eleven targets as @opencode/browse-<target>), npm's darwin is the
 #              service's macos: opencode-browse-<target>-<version>.tgz
 #
@@ -69,9 +70,16 @@ done
 test -s "$build_dir/$extension" || die "Missing $build_dir/$extension"
 files="$build_dir/$extension$files"
 
+firefox="$build_dir/browse-firefox-$BROWSE_VERSION.zip"
+if [ "$channel" = dev ]; then
+  test -s "$firefox" || die "Missing $firefox"
+  files="$firefox $files"
+fi
+
 if dry_run; then
   summary "### Release service (dry run)" "" "Would publish $BROWSE_VERSION to $release/browse ($channel):"
   summary "- extension $channel chromium $(basename "$build_dir/$extension")"
+  if [ "$channel" = dev ]; then summary "- extension dev firefox $(basename "$firefox")"; fi
   for target in $targets; do
     summary "- cli $channel $(service_target "$target") $(basename "$(target_file "$target")")"
   done
@@ -108,7 +116,9 @@ publish() { # <artifact> <target=file>...
     delay=30
   done
 }
-publish extension --target "chromium=$build_dir/$extension"
+set -- --target "chromium=$build_dir/$extension"
+if [ "$channel" = dev ]; then set -- "$@" --target "firefox=$firefox"; fi
+publish extension "$@"
 set --
 for target in $targets; do
   set -- "$@" --target "$(service_target "$target")=$(target_file "$target")"
@@ -118,6 +128,7 @@ publish cli "$@"
 summary "### Release service ($channel)" "" \
   "- Extension: $release/browse/extension/$channel/chromium" \
   "- CLI: $release/browse/cli/$channel/<target>"
+if [ "$channel" = dev ]; then summary "- Firefox (temporary): $release/browse/extension/dev/firefox"; fi
 for manifest in "$work"/manifest-*.json; do
   summary "" "#### $(basename "$manifest")" '```json' "$(cat "$manifest")" '```'
 done

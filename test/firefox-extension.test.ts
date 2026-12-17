@@ -185,6 +185,14 @@ describe("Firefox WebExtension packaging, source archive, and reproducibility", 
       expect.arrayContaining([expect.stringContaining("relay-pairing.json")]),
     )
 
+    const contaminated = await repack(sourceZip, (dir) => {
+      for (const name of ["src/shared/.env.local", "firefox-ext/src/node_modules/a.ts", "rust/target/b", ".git/config"]) {
+        fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true })
+        fs.writeFileSync(path.join(dir, name), "unexpected")
+      }
+    })
+    expect((await checkFirefoxSourceZip(contaminated, version)).filter((p) => p.includes("unexpected source file"))).toHaveLength(4)
+
     const srcMissingBuildMd = await repack(sourceZip, (dir) => {
       fs.rmSync(path.join(dir, "BUILD.md"))
     })
