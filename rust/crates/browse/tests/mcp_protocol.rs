@@ -211,6 +211,38 @@ async fn fake_extension(port: u16, paths: Paths, profile: &str, seen: Arc<Mutex<
 }
 
 #[test]
+fn cancelling_a_tool_call_stops_the_handoff_without_a_stdio_reply() {
+    let home = std::env::temp_dir().join(format!("browse-mcp-cancel-{}", browse_core::rand::random_hex(6)));
+    let paths = Paths::rooted(home.clone());
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let options = browse_relay::ServeOptions { paths: paths.clone(), port: Some(0), firefox: None, ..Default::default() };
+    let handle = runtime.block_on(browse_relay::start(options, browse_relay::tools())).unwrap();
+    let (_tx, rx) = mpsc::unbounded_channel();
+    runtime.spawn(fake_extension(handle.port(), paths, "cancel-test", Arc::default(), rx));
+    wait_for("the extension", Duration::from_secs(15), || handle.relay.st().connected());
+
+    let mut mcp = Mcp::start(&home, handle.port());
+    let opened = text(&mcp.request("tools/call", json!({ "name": "tabs", "arguments": { "action": "new" }, "_meta": modern_meta() })));
+    let tab = opened["tab"].as_i64().unwrap();
+    let id = mcp.send_request(
+        "tools/call",
+        json!({ "name": "handoff", "arguments": { "tab": tab, "message": "Sign in", "timeoutSeconds": 30 }, "_meta": modern_meta() }),
+    );
+    wait_for("the blocking handoff", Duration::from_secs(10), || handle.relay.st().handoff_for_tab(tab).is_some());
+    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } }));
+    wait_for("the relay to stop the call", Duration::from_secs(10), || handle.idle(Duration::ZERO));
+
+    // Read every remaining byte through EOF: request() would silently skip a late reply for the cancelled id.
+    let ping = mcp.send_request("ping", json!({ "_meta": modern_meta() }));
+    assert!(mcp.close_stdin_and_wait(Duration::from_secs(5)).success());
+    assert_eq!(mcp.read_message()["id"], ping);
+    assert!(mcp.stdout.fill_buf().unwrap().is_empty());
+    handle.stop();
+    runtime.block_on(handle.wait());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn mcp_speaks_both_eras_and_shares_tabs_across_connections() {
     let home: PathBuf = std::env::temp_dir().join(format!("browse-mcp-pool-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
