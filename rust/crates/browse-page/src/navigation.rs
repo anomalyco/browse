@@ -456,7 +456,14 @@ async fn any_frame_has_text(page: &Arc<TabPage>, main: &str, text: &str, exact: 
 }
 
 /// Waits until every given condition holds. Returns a description of what was waited for.
-pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &WaitFor, timeout: Duration) -> Result<String> {
+/// Check the display environment lazily: only a timed-out DOM wait needs it.
+pub async fn wait_for(
+    page: &Arc<TabPage>,
+    tab_state: &PageTab,
+    conditions: &WaitFor,
+    timeout: Duration,
+    wayland_session: fn() -> bool,
+) -> Result<String> {
     if let Some(ms) = conditions.ms {
         tokio::time::sleep(Duration::from_millis(ms.min(120_000))).await;
     }
@@ -506,6 +513,7 @@ pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &Wai
             && let Some(regex) = &conditions.url_regex {
                 ok = regex_matches(regex, "", &page.main_url())?;
             }
+        let url_matched = ok;
         if ok
             && let Some(text) = &conditions.text {
                 ok = any_frame_has_text(page, &main, text, conditions.exact).await == Some(true);
@@ -522,7 +530,25 @@ pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &Wai
             return Ok(waiting_for.join(", "));
         }
         if Instant::now() >= deadline {
-            bail!("Timed out after {} ms waiting for {}", timeout.as_millis(), if waiting_for.is_empty() { "nothing".into() } else { waiting_for.join(", ") });
+            let waiting = if waiting_for.is_empty() { "nothing".into() } else { waiting_for.join(", ") };
+            let message = format!("Timed out after {} ms waiting for {waiting}", timeout.as_millis());
+            if url_matched && wayland_session() {
+                // A 500 ms timer can land on the next 1 Hz tick. Allow another second for setup and IPC.
+                const FRAME_MS: u64 = 500;
+                let budget = Duration::from_millis(FRAME_MS + 2_000);
+                let probe = page.call_value(&main, "nextFrame", vec![v(FRAME_MS)], false);
+                match tokio::time::timeout(budget, probe).await {
+                    Ok(Ok(Value::Bool(false))) => {
+                        bail!("{message}. requestAnimationFrame did not fire within {FRAME_MS} ms. {}", crate::WAYLAND_FRAME_HINT);
+                    }
+                    Ok(Ok(Value::String(state))) if state == "hidden" => {
+                        bail!("{message}. The tab was hidden, which can pause animation frames. Bring it to the foreground on a visible workspace and retry.");
+                    }
+                    // A slow or failed probe alone tells us nothing about frames.
+                    _ => {}
+                }
+            }
+            bail!("{message}");
         }
         let mut rx = page.subscribe();
         let _ = tokio::time::timeout(Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now())), rx.changed()).await;
@@ -564,6 +590,98 @@ pub fn parse_wait_for(args: &Value) -> Result<WaitFor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
+    use browse_core::{ToolContext, testing::SingleTabBrowser};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::broadcast;
+
+    enum FrameReply {
+        Stalled,
+        Hidden,
+        Fired,
+        Unsupported,
+        Hung,
+    }
+
+    struct WaitTab {
+        events: broadcast::Sender<CdpEvent>,
+        reply: FrameReply,
+        probes: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Cdp for WaitTab {
+        async fn send(&self, method: &str, params: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            Ok(match method {
+                "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.test/", "loaderId": "l1" } } }),
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                "Runtime.evaluate" => json!({ "result": { "type": "object", "objectId": "helpers" } }),
+                "Runtime.callFunctionOn" => {
+                    let function = params["functionDeclaration"].as_str().unwrap();
+                    if function.contains("this.hasText(") {
+                        return Ok(json!({ "result": { "value": false } }));
+                    }
+                    assert!(function.contains("this.nextFrame("), "{function}");
+                    assert_eq!(params["awaitPromise"], true);
+                    assert_eq!(params["arguments"][0]["value"], r#"[{"v":500}]"#);
+                    self.probes.fetch_add(1, Ordering::SeqCst);
+                    match self.reply {
+                        FrameReply::Stalled => {
+                            tokio::time::sleep(Duration::from_millis(1_500)).await;
+                            json!({ "result": { "value": false } })
+                        }
+                        FrameReply::Hidden => json!({ "result": { "value": "hidden" } }),
+                        FrameReply::Fired => json!({ "result": { "value": true } }),
+                        FrameReply::Unsupported => return Err(CdpError::Protocol("unsupported helper".into())),
+                        FrameReply::Hung => std::future::pending().await,
+                    }
+                }
+                _ => json!({}),
+            })
+        }
+
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    async fn timed_out_wait(args: Value, reply: FrameReply, wayland: fn() -> bool, probes: usize) -> String {
+        let cdp = Arc::new(WaitTab { events: broadcast::channel(16).0, reply, probes: AtomicUsize::new(0) });
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: vec![] };
+        let tab = crate::state::tab(&ctx, 1).await.unwrap();
+        let page = tab.page(&ctx).await.unwrap();
+        let conditions = parse_wait_for(&args).unwrap();
+        let error = wait_for(&page, &tab, &conditions, Duration::ZERO, wayland).await.unwrap_err();
+        assert_eq!(cdp.probes.load(Ordering::SeqCst), probes);
+        error.to_string()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_distinguishes_stalled_frames_from_background_tabs() {
+        let args = json!({ "text": "ready" });
+        let error = timed_out_wait(args.clone(), FrameReply::Stalled, || true, 1).await;
+        assert!(error.starts_with("Timed out after 0 ms waiting for text \"ready\""));
+        assert!(error.contains("requestAnimationFrame"));
+        assert!(error.contains(crate::WAYLAND_FRAME_HINT));
+        let error = timed_out_wait(args, FrameReply::Hidden, || true, 1).await;
+        assert!(error.contains("tab was hidden"));
+        assert!(!error.contains("Wayland"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_preserves_the_timeout_without_evidence_of_stalled_frames() {
+        let args = json!({ "text": "ready" });
+        let original = "Timed out after 0 ms waiting for text \"ready\"";
+        for reply in [FrameReply::Fired, FrameReply::Unsupported, FrameReply::Hung] {
+            assert_eq!(timed_out_wait(args.clone(), reply, || true, 1).await, original);
+        }
+        assert_eq!(timed_out_wait(args, FrameReply::Stalled, || false, 0).await, original);
+        let unmatched = json!({ "text": "ready", "url": "/elsewhere" });
+        let error = timed_out_wait(unmatched, FrameReply::Stalled, || true, 0).await;
+        assert_eq!(error, format!("{original}, url \"/elsewhere\""));
+    }
 
     #[test]
     fn urls_normalize() {

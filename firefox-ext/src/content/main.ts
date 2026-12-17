@@ -57,6 +57,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "kind",
   "methodSource",
   "nearMisses",
+  "nextFrame",
   "optionLabels",
   "pageScrollPoint",
   "parses",

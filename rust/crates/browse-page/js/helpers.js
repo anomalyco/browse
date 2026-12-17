@@ -51,12 +51,14 @@
   }
   // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
   const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
-  const nextFrame = () => new Promise((resolve) => {
+  const nextFrame = (timeout = 120) => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
-    let done = false
-    const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve() } }
-    const timer = setTimeout(finish, 120)
-    requestAnimationFrame(finish)
+    let frame
+    const timer = setTimeout(() => {
+      globalThis.cancelAnimationFrame?.(frame)
+      resolve(false)
+    }, timeout)
+    frame = requestAnimationFrame(() => { clearTimeout(timer); resolve(true) })
   })
   // Unthrottled macrotask turn for hidden tabs (where Chrome pauses rAF and clamps setTimeout to ~1 Hz).
   const nextTask = () => typeof MessageChannel === "function"
@@ -812,6 +814,12 @@
     },
 
     // Page state.
+    async nextFrame(timeout) {
+      // A background tab can miss frames even on a visible workspace.
+      const visible = document.visibilityState === "visible"
+      if (await nextFrame(timeout)) return true
+      return visible && document.visibilityState === "visible" ? false : "hidden"
+    },
     // status and redirects come from the navigation timing entry (redirectCount only counts same-origin redirects);
     // Chrome's error page reports the HTTP status or net error it shows.
     frameInfo() {

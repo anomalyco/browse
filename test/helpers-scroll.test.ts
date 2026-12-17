@@ -60,7 +60,7 @@ function makeElement(
 function loadHelpers(
   visibilityState: "visible" | "hidden",
   viewport = { width: 1280, height: 800 },
-  opts: { scripts?: unknown[]; captureResult?: Record<string, unknown> } = {},
+  opts: { scripts?: unknown[]; captureResult?: Record<string, unknown>; noCancel?: boolean } = {},
 ) {
   const captureLiteral = JSON.stringify(opts.captureResult ?? {})
   const src = fs
@@ -102,6 +102,7 @@ function loadHelpers(
 
   const getComputedStyle = (el: FakeEl) => el.style
   let rafCalled = 0
+  let rafCancelled = 0
   let mutCb: (() => void) | null = null
   let pendingRecords = 0
   class FakeMutationObserver {
@@ -140,6 +141,7 @@ function loadHelpers(
     "HTMLInputElement",
     "HTMLTextAreaElement",
     "requestAnimationFrame",
+    "globalThis",
     `return (${src})`,
   )
   const helpers = factory(
@@ -156,10 +158,17 @@ function loadHelpers(
     FakeTextArea,
     (cb: () => void) => {
       rafCalled++
-      setTimeout(cb, 16)
+      return setTimeout(cb, 16)
+    },
+    opts.noCancel ? {} : {
+      cancelAnimationFrame(frame: ReturnType<typeof setTimeout>) {
+        rafCancelled++
+        clearTimeout(frame)
+      },
     },
   ) as {
     inj: Record<string, unknown>
+    nextFrame: (timeout: number) => Promise<boolean | "hidden">
     scrollIntoView: (el: FakeEl) => Promise<void>
     clickPoint: (el: FakeEl, position?: { x: number; y: number }) => { x: number; y: number; width?: number; height?: number; inViewport: boolean } | null
     checkStates: (el: FakeEl & { isConnected: boolean }, states: string[]) => Promise<string>
@@ -179,12 +188,34 @@ function loadHelpers(
     FakeTextArea,
     getIoCalled: () => ioCalled,
     getRafCalled: () => rafCalled,
+    getRafCancelled: () => rafCancelled,
     triggerMutation: () => {
       pendingRecords++
       mutCb?.()
     },
   }
 }
+
+describe("helpers.js nextFrame", () => {
+  test("a frame beats the fallback timer", async () => {
+    const { helpers, getRafCancelled } = loadHelpers("visible")
+    expect(await helpers.nextFrame(500)).toBe(true)
+    expect(getRafCancelled()).toBe(0)
+  })
+
+  test("the timer cancels a pending frame and distinguishes a hidden tab", async () => {
+    for (const state of ["visible", "hidden"] as const) {
+      const { helpers, getRafCancelled } = loadHelpers(state)
+      expect(await helpers.nextFrame(0)).toBe(state === "visible" ? false : "hidden")
+      expect(getRafCancelled()).toBe(1)
+    }
+  })
+
+  test("the timer still resolves without cancelAnimationFrame", async () => {
+    const { helpers } = loadHelpers("visible", undefined, { noCancel: true })
+    expect(await helpers.nextFrame(0)).toBe(false)
+  })
+})
 
 describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
   test("hidden background tab skips instant center-scroll when element is already visible in viewport", async () => {
