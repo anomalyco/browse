@@ -2,20 +2,15 @@
 
 Drives your real Firefox browser over `browse`'s authenticated local relay **without** `--remote-debugging-port` (`navigator.webdriver === false`).
 
-## Quick Start (Pairing)
+## Pair with Firefox 140+
 
-1. Build the staged Firefox extension, install zip, and reproducible source archive:
-   ```bash
-   bun run build:firefox
-   ```
-   This builds readable, unminified TypeScript bundles into `dist-firefox/` (for temporary loading) and writes deterministic `release/browse-firefox-<version>.zip` and `release/browse-firefox-source-<version>.zip`.
+1. Once published, install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse). Pair without relaunching Firefox.
 
-2. Load the add-on in Firefox (while dogfooding before AMO signing):
-   - Open `about:debugging#/runtime/this-firefox`
-   - Click **Load Temporary Add-on…**
-   - Select `dist-firefox/manifest.json`
+   For a temporary install, unzip the [dev build](https://anoma.ly/release/browse/extension/dev/firefox) and select its `manifest.json` under `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…**. Repeat after restarting Firefox.
 
-3. Run:
+   To build locally, run `bun install --frozen-lockfile` and `bun run build:firefox` from the repository root. Load `dist-firefox/manifest.json` the same way. The build also writes `release/browse-firefox-<version>.zip` and a matching reviewer archive, `release/browse-firefox-source-<version>.zip`, with `BUILD.md` inside.
+
+2. Run:
    ```bash
    browse firefox --webext
    ```
@@ -24,7 +19,7 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
 
    **Options:** pass `--no-open` (or set `OPENCODE_BROWSER_NO_OPEN=1`) to print the code without launching Firefox, or pass `--ext-dir dist-firefox` for unpacked dev builds to write a private `relay-pairing.json` directly into the extension directory.
 
-4. Verify the connection:
+3. Verify the connection:
    ```bash
    browse status
    ```
@@ -39,9 +34,11 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
 | Tab ownership | Strictly scoped per connection (agent-created tabs, their popups, or explicitly lent tabs) | Session-scoped |
 | Tabs, windows, navigation, snapshots | Supported | Supported |
 | Arbitrary `eval` | Page `world: "main"` only (`world: "isolated"` returns `Unsupported` to protect extension storage) | Both `isolated` and `main` |
-| Background-tab screenshots | Targeted `browser.tabs.captureTab` only (honest `Unsupported` if unavailable; no `captureVisibleTab` fallback) | Supported |
-| Input (`click`, `fill`, `type`, `scroll`) | JS-dispatched (`isTrusted === false`; honest errors for Tab traversal, scaled iframes, cross-frame drags, cancelled edits) | Browser-trusted input |
+| Background-tab screenshots | Targeted `browser.tabs.captureTab` only (`Unsupported` if unavailable; no `captureVisibleTab` fallback) | Supported |
+| Input (`click`, `fill`, `type`, `scroll`) | JS-dispatched (`isTrusted === false`; errors for Tab traversal, scaled iframes, cross-frame drags, cancelled edits) | Browser-trusted input |
 | Network capture & `network_quiet` | Dynamic per-tab observe-only `browser.webRequest`; metadata-only by default (`bodies: false` never reads bodies), byte-capped request bodies when `bodies: true` | Full BiDi network |
-| Console logs, response bodies, native JS dialogs, file upload | Honest `Unsupported` | Supported |
+| Console logs, response bodies, native JS dialogs, file upload | Unsupported | Supported |
 
 Use `browse firefox --webext` for everyday signed-in Firefox tabs without remote debugging; use `browse firefox` (BiDi) when a task requires isolated-world eval, trusted input, console capture, response bodies, or native dialogs/uploads.
+
+For CDP features such as PDF export or recording, use Chromium.

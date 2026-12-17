@@ -1,6 +1,6 @@
 # Releasing browse
 
-One version ships an extension zip, the npm package `@opencode/browse` (`opencode-browse-<version>.tgz`: a Node
+One version ships Chromium and Firefox extension zips, the npm package `@opencode/browse` (`opencode-browse-<version>.tgz`: a Node
 launcher, for `npx` and `npm install -g`) and the `browse` binaries. The npm package carries no extension.
 
 The CLI, relay and MCP server are the Rust `browse` binary (crate `rust/crates/browse`, workspace `rust/`; the
@@ -27,8 +27,8 @@ secrets locally, and nothing is built, tagged or published from a laptop. Work l
 
 | Mode | Starts from | Version | Publishes |
 | --- | --- | --- | --- |
-| dev | every push to `dev` (not Markdown-only) | `<next patch>-dev.<run>`, e.g. `0.2.1-dev.57` | the [release service](#the-release-service) channel `dev` (`browse-extension-<version>.zip`, loaded unpacked, and every CLI binary target), then npm dist-tag `dev` (the binaries, then `@opencode/browse`) |
-| stable | **Actions → Release → Run workflow** on `dev` with a bump or version and release notes | `x.y.z` | tag `v<version>`, the [release service](#the-release-service) channel `stable` (the extension zip and every CLI binary target), npm `latest`, the public Chrome Web Store item (`browse-extension-<version>.zip`), the GitHub release, and optionally the AUR package `opencode-browse-bin` (when `AUR_PUBLISH=true`) |
+| dev | every push to `dev` (not Markdown-only) | `<next patch>-dev.<run>`, e.g. `0.2.1-dev.57` | the [release service](#the-release-service) channel `dev` (Chromium and Firefox dev zips and every CLI binary target), then npm dist-tag `dev` (the binaries, then `@opencode/browse`) |
+| stable | **Actions → Release → Run workflow** on `dev` with a bump or version and release notes | `x.y.z` | tag `v<version>`, the [release service](#the-release-service) channel `stable` (the Chromium zip and every CLI binary target), npm `latest`, the Chrome Web Store item, optional Mozilla Add-ons submission (`AMO_PUBLISH=true`), the GitHub release, and optionally the AUR package `opencode-browse-bin` (when `AUR_PUBLISH=true`) |
 | check | the same button with bump `check` and no version, on any branch (`gh workflow run release.yml --ref <branch>`) | `cli/package.json` | nothing: builds, checks and attests the stable artifacts and runs every publish script, the release service included, as a dry run |
 
 There's no `production` branch: browse has no website. If it gets one, the site deploys from `production`, as in
@@ -48,10 +48,10 @@ opencode and Hex; releases still come from `dev`.
 plan    version from the newest of cli/package.json and the newest v* tag, + bump (the tag exists before any publish,
         so a release commit that missed dev still counts), on a commit that contains the newest tag's commit; actor is
         admin or maintain; notes well-formed; not on npm yet
-tag     commits the versions (cli/package.json, package.json, public/manifest.json, rust/Cargo.toml, rust/Cargo.lock)
+tag     commits the versions (cli/package.json, package.json, public/manifest.json, firefox-ext/manifest.json, rust/Cargo.toml, rust/Cargo.lock)
         and changelog/<version>.md from the notes on the dispatched commit, pushes only the tag v<version> (deploy key);
         git, sed, awk and jq only
-build   from the tag: install, typecheck, extension and cargo tests, release:check (zip + npm launcher tarball +
+build   from the tag: install, typecheck, extension and cargo tests, release:check (Chromium, Firefox and Firefox source zips + npm launcher tarball +
         artifact checks), SHA256SUMS digest
 build-binary    one job per Rust build (linux gnu/musl x64/arm64 with cargo-zigbuild, glibc 2.17; macOS arm64/x64 on
         macos-15; windows-x64 with a static C runtime), version and build id baked in; no secrets
@@ -61,19 +61,20 @@ build-binaries  packs and checks the @opencode/browse-<target> tarballs (every t
 sign-macos      optional (repository variable MACOS_SIGNING=true): Developer ID signs the macOS binaries; skipped now
 sign-windows    optional (repository variable WINDOWS_SIGNING=true): Authenticode signs the Windows binaries (Azure
         Trusted Signing; Smart App Control blocks an unsigned browse.exe); skipped now
-attest  build provenance for the zip and every tarball (Sigstore)
-publish-release-service       the extension and every CLI binary target to the release service (channel dev or
-        stable); a check run prints the list and publishes nothing
+attest  build provenance for all three zips and every tarball (Sigstore)
+publish-amo     optional on stable (AMO_PUBLISH=true): submit browse-firefox-<version>.zip and
+        browse-firefox-source-<version>.zip for listed distribution; offline dry run on check
+publish-release-service       Chromium, Firefox (dev only) and every CLI binary target; dry run on check
 publish-npm  +  publish-cws   npm latest (--ignore-scripts, provenance; the platform packages first, then
         @opencode/browse) and Chrome Web Store upload + submit (none when the extension is unchanged)
-publish-github-release        the release on v<version>: notes, zip, tarball, SHA256SUMS, attestation
+publish-github-release        the release on v<version>: notes, all three zips, tarball, SHA256SUMS, attestation
 publish-aur                   optional (repository variable AUR_PUBLISH=true): generates PKGBUILD + .SRCINFO for
                               opencode-browse-bin from the verified Linux tarballs and pushes to the AUR
                               (shared/AUR_SSH_KEY via with-secrets.sh); skipped on stable until enabled, dry-run on check
 push-release-to-dev           pushes the release commit to dev (deploy key), so dev builds count up from it
 ```
 
-The store review takes hours to a few days (the job summary shows `PENDING_REVIEW`); `publish-cws` cancels an
+Chrome Web Store review takes hours to a few days (the job summary shows `PENDING_REVIEW`); `publish-cws` cancels an
 earlier version still in review, so the newest build is the one reviewed. When the zip is the extension the store
 already has, with only the manifest `version`/`version_name` changed (a CLI or packaging release), it uploads and
 submits nothing, says so in the job summary, and the release goes on: the store keeps the version it has, and the
@@ -98,7 +99,7 @@ Every job that holds a secret, an OIDC token or a write token (tag, attest, ever
 `.github/`: the workflow file and the shell scripts in [.github/release/](.github/release/), checked out with a sparse
 checkout of `/.github/release/`. Those jobs treat the build artifacts as data: each artifact must match the SHA256SUMS
 digest its job reported and, before publishing, its GitHub attestation from this workflow on `dev`. They never run
-repository code, `bun install` or package lifecycle scripts. Only `build` runs repository code, and it has no
+repository code, `bun install` or package lifecycle scripts. Only build jobs run repository code, with no
 environment, secrets or id-token. The tag job checks out the repository but runs only `tag-release.sh` (git and jq,
 hooks off).
 
@@ -108,7 +109,14 @@ rulesets below require their review. The jobs that need a secret run in the envi
 
 ## How a dev install gets its extension
 
-The dev zip keeps the manifest `key`, so it loads with the same unpacked ID as a checkout's `dist/`, which the relay
+For Firefox 140+, use the [signed add-on](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse) once
+published, or unpack the [dev zip](https://anoma.ly/release/browse/extension/dev/firefox) and load `manifest.json`
+temporarily via `about:debugging`. Run `browse firefox --webext` and confirm the code. Firefox stays open and
+`navigator.webdriver` stays `false` in a normal session. Background screenshots use `captureTab`; input is
+synthetic (`isTrusted: false`). Use `browse firefox` (WebDriver BiDi) for trusted input and Chromium for CDP PDF
+export or recording. See the [Firefox guide](firefox-ext/README.md).
+
+The Chromium dev zip keeps the manifest `key`, so it loads with the same unpacked ID as a checkout's `dist/`, which the relay
 trusts, and every dev build still publishes it to the release service
 (`https://anoma.ly/release/browse/extension/dev/chromium`). The Rust CLI doesn't fetch it: `browse install` points at
 the Chrome Web Store item on every channel, and the store build works with dev CLIs (the relay keeps accepting older
@@ -127,6 +135,7 @@ checks the token against `registry/browse.json` there ([scripts/release-registry
 | Artifact | Target | File | Latest link |
 | --- | --- | --- | --- |
 | `extension` | `chromium` | `browse-extension-<version>.zip` (the store build on stable, unpacked on dev); `opencode-browser-<version>.zip` on releases before the rename | https://anoma.ly/release/browse/extension/stable/chromium |
+| `extension` | `firefox` | `browse-firefox-<version>.zip` (temporary install, dev only) | https://anoma.ly/release/browse/extension/dev/firefox |
 | `cli` | `linux-x64`, `linux-x64-baseline`, `linux-arm64`, `linux-x64-musl`, `linux-x64-baseline-musl`, `linux-arm64-musl` | `opencode-browse-<target>-<version>.tgz` | https://anoma.ly/release/browse/cli/stable/linux-x64 |
 | `cli` | `macos-arm64`, `macos-x64`, `macos-x64-baseline` (files say `darwin-*`) | `opencode-browse-darwin-<arch>-<version>.tgz` | https://anoma.ly/release/browse/cli/stable/macos-arm64 |
 | `cli` | `windows-x64`, `windows-x64-baseline` | `opencode-browse-windows-<arch>-<version>.tgz` | https://anoma.ly/release/browse/cli/stable/windows-x64 |
@@ -218,6 +227,26 @@ older installers: relative `url`s, flat target objects, and `release.version` be
     account for that key is maintainer or co-maintainer of `opencode-browse-bin` (the key is shared, so hex's **AUR
     key check** workflow lists that account's packages; browse has no workflow of its own for it, because the release
     role trusts only release.yml), then `gh variable set AUR_PUBLISH --body true`.
+13. **Mozilla Add-ons (AMO).** Before the first listed release:
+    - Confirm the account behind the stored API credentials has accepted the developer agreement and completed
+      any account or two-factor authentication prompts in the [Developer Hub](https://addons.mozilla.org/developers/).
+      The first submission binds `browse@opencode.ai` to that account. Keep the ID fixed. No manual upload is needed.
+    - Set the GitHub Actions repository variable `AMO_PUBLISH=true` (`gh variable set AMO_PUBLISH --body true`).
+      `AMO_CHANNEL` may be omitted or set to `listed`, the only supported channel. The ID is pinned in the release
+      script. The existing `browse-release` role reads both JWT secrets via `with-secrets.sh` in the submit step.
+    - Run `check` to validate both zips offline. It never reads AMO secrets or calls Mozilla, even with publishing
+      enabled. Dev pushes skip AMO. With `AMO_PUBLISH` unset or false, stable releases skip AMO too.
+
+The first submission creates **OpenCode Browse** under Firefox → Web Development, with an English summary and the
+MIT license. API v5 requires JSON for the listing; the job attaches the source by a separate multipart `PATCH` to
+that version. Updates send the validated upload ID and the source together. After an interrupted first upload,
+rerun the job: it attaches missing source without submitting a duplicate version.
+
+The job waits for automated validation only. A submission awaiting review (`unreviewed`, `awaiting-review` or
+`nominated`) or an `incomplete` listing can proceed through the rest of the release. Follow up in the Developer Hub
+for missing fields, review requests and approval. A rejected request, disabled version or missing source fails the
+job. Correct listing fields or permissions there and rerun; [store/firefox-listing.md](store/firefox-listing.md)
+covers permissions and data use. Reviewers can rebuild from `BUILD.md` in the attested source zip.
 
 ## Secrets
 
@@ -232,11 +261,12 @@ publishing).
 | --- | --- |
 | `browse/release/RELEASE_TAG_KEY` | the release deploy key: `tag` pushes `v<version>`, `push-release-to-dev` pushes the release commit |
 | `browse/release/CWS_CLIENT_SECRET`, `browse/release/CWS_REFRESH_TOKEN`, var `CWS_CLIENT_ID` | the Chrome Web Store API (`publish-cws`) |
+| `browse/release/AMO_JWT_ISSUER`, `browse/release/AMO_JWT_SECRET` | Mozilla Add-ons API v5 JWT credentials (`publish-amo`, when `AMO_PUBLISH` is true) |
 | `shared/APPLE_SIGNING_CERTIFICATE` | `sign-macos`, when the repository variable `MACOS_SIGNING` is true |
 | `shared/AUR_SSH_KEY` | `publish-aur` (when `AUR_PUBLISH` is true), read in that one step via `with-secrets.sh` |
 
 The Chrome Web Store ids are repository variables, not secrets: `CWS_CLIENT_ID`, `CWS_PUBLISHER_ID` and `CWS_ITEM_ID`, as
-are the optional feature switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`, `AUR_PUBLISH`) and the Azure ids the Windows signer logs in with.
+are the optional feature switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`, `AMO_PUBLISH`, `AUR_PUBLISH`) and the Azure ids the Windows signer logs in with.
 
 ## Undoing a bad release
 
@@ -244,6 +274,8 @@ are the optional feature switches (`MACOS_SIGNING`, `WINDOWS_SIGNING`, `AUR_PUBL
   warns new installs; a user can rerun the installer with `--version <good>` (which installs from npm) to go back.
 - **Chrome Web Store.** Roll back in the dashboard ([how](https://developer.chrome.com/docs/webstore/rollback)), or
   cancel a pending review.
+- **Mozilla Add-ons (AMO).** Disable the bad version in the AMO Developer Hub; AMO version numbers are immutable, so
+  release a fixed patch version.
 - **Release service.** Binary installs follow the channel's current release: `promote` an earlier release with
   `client.sh action ... --action promote` (anomalyco/release docs/publishing.md), or publish a fixed patch. Because
   versions are never ordered, promoting the earlier one is a rollback even though its version is lower.
