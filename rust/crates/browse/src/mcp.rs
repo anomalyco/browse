@@ -184,27 +184,30 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 let events_enabled = modern && events;
                 *running.count.lock().unwrap() += 1;
                 let key = format!("{:016x}{:016x}", crate::session::random_u64(), crate::session::random_u64());
-                running.calls.lock().unwrap().insert(id.to_string(), Pending { key: key.clone(), cancelled: false });
+                // Like event streams, replace a reused id. The relay key distinguishes the two workers.
+                let id_key = id.to_string();
+                let previous = running.calls.lock().unwrap().insert(id_key.clone(), Pending { key: key.clone(), cancelled: false });
+                if let Some(previous) = previous.filter(|p| !p.cancelled) {
+                    cancel_relay(previous.key);
+                }
                 std::thread::spawn(move || {
                     let mut result = call(&params, &client, &key, events_enabled);
-                    let cancelled = running.calls.lock().unwrap().remove(&id.to_string()).is_some_and(|p| p.cancelled);
-                    // Once per process: a notify-only install tells the agent about an update to pass on.
-                    if let Some((summary, command)) = update::pending_notice()
-                        && params.get("name").and_then(Value::as_str) != Some("status")
-                        && !noted.swap(true, Ordering::SeqCst)
-                    {
-                        result.content.push(Content::Text {
-                            text: format!("Note: browse has an update: {summary}. Tell the user they can run `{command}`, or ask you to run it for them."),
-                        });
-                    }
-                    // A cancelled request gets no response (MCP cancellation).
-                    if !cancelled {
+                    reply_call(&running, &id_key, &key, &out, || {
+                        // Once per process: a notify-only install tells the agent about an update to pass on.
+                        if let Some((summary, command)) = update::pending_notice()
+                            && params.get("name").and_then(Value::as_str) != Some("status")
+                            && !noted.swap(true, Ordering::SeqCst)
+                        {
+                            result.content.push(Content::Text {
+                                text: format!("Note: browse has an update: {summary}. Tell the user they can run `{command}`, or ask you to run it for them."),
+                            });
+                        }
                         let mut value = serde_json::to_value(result).unwrap_or(Value::Null);
                         if modern && let Value::Object(object) = &mut value {
                             object.insert("resultType".into(), json!("complete"));
                         }
-                        reply(&out, id, value);
-                    }
+                        json!({ "jsonrpc": "2.0", "id": id, "result": value }).to_string()
+                    });
                     let mut count = running.count.lock().unwrap();
                     *count -= 1;
                     running.idle.notify_all();
@@ -616,15 +619,51 @@ fn cancel(running: &Running, request: &Value) {
         stream.store(true, Ordering::SeqCst);
         return;
     }
-    let key = {
-        let mut calls = running.calls.lock().unwrap();
-        let Some(pending) = calls.get_mut(&id) else { return };
-        pending.cancelled = true;
-        pending.key.clone()
-    };
+    if let Some(key) = cancel_call(running, &id) {
+        cancel_relay(key);
+    }
+}
+
+fn cancel_call(running: &Running, id: &str) -> Option<String> {
+    let mut calls = running.calls.lock().unwrap();
+    let pending = calls.get_mut(id)?;
+    if std::mem::replace(&mut pending.cancelled, true) {
+        return None;
+    }
+    Some(pending.key.clone())
+}
+
+fn cancel_relay(key: String) {
     std::thread::spawn(move || {
         let _ = relay::cancel(&key);
     });
+}
+
+fn take_if_cancelled(running: &Running, id: &str, key: &str) -> bool {
+    let mut calls = running.calls.lock().unwrap();
+    let Some(pending) = calls.get(id).filter(|p| p.key == key) else { return true };
+    if !pending.cancelled {
+        return false;
+    }
+    calls.remove(id);
+    true
+}
+
+fn reply_call(running: &Running, id: &str, key: &str, out: &Mutex<impl Write>, build: impl FnOnce() -> String) {
+    if take_if_cancelled(running, id, key) {
+        return;
+    }
+    let mut text = build();
+    text.push('\n');
+    // Stay cancellable through serialization and the wait for stdout, as in write_stream.
+    let mut out = out.lock().unwrap();
+    let send = {
+        let mut calls = running.calls.lock().unwrap();
+        calls.get(id).is_some_and(|p| p.key == key) && calls.remove(id).is_some_and(|p| !p.cancelled)
+    };
+    if send {
+        let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
+    }
 }
 
 fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> ToolOutput {
@@ -651,6 +690,54 @@ fn write(out: &Mutex<std::io::Stdout>, message: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn already_cancelled_call_skips_notice_and_serialization() {
+        let running = Running::default();
+        let out = Mutex::new(Vec::new());
+        running.calls.lock().unwrap().insert("1".into(), Pending { key: "a".into(), cancelled: false });
+        assert_eq!(cancel_call(&running, "1").as_deref(), Some("a"));
+        assert_eq!(cancel_call(&running, "1"), None);
+        reply_call(&running, "1", "a", &out, || panic!("must not consume the update notice or build a reply"));
+        assert!(running.calls.lock().unwrap().is_empty());
+        assert!(out.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_while_stdout_is_busy_suppresses_the_reply() {
+        let running = Running::default();
+        let out = Mutex::new(Vec::new());
+        running.calls.lock().unwrap().insert("1".into(), Pending { key: "a".into(), cancelled: false });
+        let (ready, built) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let stdout = out.lock().unwrap();
+            scope.spawn(|| {
+                reply_call(&running, "1", "a", &out, || {
+                    let text = json!({ "id": 1 }).to_string();
+                    ready.send(()).unwrap();
+                    text
+                });
+            });
+            built.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(cancel_call(&running, "1").as_deref(), Some("a"));
+            drop(stdout);
+        });
+        assert!(running.calls.lock().unwrap().is_empty());
+        assert!(out.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reusing_an_id_during_serialization_preserves_the_new_call() {
+        let running = Running::default();
+        let out = Mutex::new(Vec::new());
+        running.calls.lock().unwrap().insert("1".into(), Pending { key: "a".into(), cancelled: false });
+        reply_call(&running, "1", "a", &out, || {
+            running.calls.lock().unwrap().insert("1".into(), Pending { key: "b".into(), cancelled: false });
+            "old".into()
+        });
+        reply_call(&running, "1", "b", &out, || "new".into());
+        assert_eq!(out.into_inner().unwrap(), b"new\n");
+    }
 
     #[test]
     fn tools_flag_picks_the_surface() {
