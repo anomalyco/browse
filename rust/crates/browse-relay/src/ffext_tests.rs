@@ -208,6 +208,9 @@ async fn firefox_extension_pairs_reconnects_replaces_revokes_and_routes_without_
     assert!(crate::ffext::revoke(&h.handle.relay, "ff-profile-1").await);
     assert_eq!(next(&mut third_ws).await["close"], 4006);
     assert!(h.handle.relay.st().drivers.is_empty());
+    h.handle.relay.set_age_for_test(Duration::from_secs(180));
+    let result = tokio::time::timeout(Duration::from_secs(1), h.handle.relay.target_for(Some(&browser_id))).await;
+    assert!(result.expect("a revoked Firefox extension cannot reconnect").is_err());
 }
 
 #[tokio::test]

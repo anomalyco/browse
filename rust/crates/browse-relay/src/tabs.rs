@@ -1030,6 +1030,7 @@ impl Relay {
             if st.links.len() == before {
                 return;
             }
+            st.last_disconnected.insert(link.key.clone(), Instant::now());
             let mine: Vec<(String, KnownOwner)> = st
                 .tabs
                 .values()

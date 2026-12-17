@@ -755,6 +755,7 @@ async fn navigate_new_tab_preserves_tab_when_prompt_detaches_during_page_navigat
     assert!(!out.is_error, "expected live tab + warning, got error: {}", output_text(&out));
     let parsed: Value = serde_json::from_str(&output_text(&out)).unwrap();
     let tab = parsed["tab"].as_i64().expect("tab id returned");
+    assert_eq!(parsed["browser"], "test-chrome");
     assert_eq!(parsed["url"], "https://login.example/passkey");
     assert!(parsed["warning"].as_str().is_some_and(|w| w.contains("Another extension's popup")), "{parsed}");
     assert!(relay.st().tabs.contains_key(&tab), "tab must remain open and registered");

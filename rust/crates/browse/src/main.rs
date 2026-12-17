@@ -105,7 +105,7 @@ SETUP
   set hostname <127.0.0.1|0.0.0.0>
                               Who can reach the relay: this computer only (default), or other computers too
   set browser [<id|name|none>]
-                              Preferred browser for unnamed new tabs (falls back while offline, returns on reconnect)
+                              Require this browser for new tabs unless another is named (none: first connected)
   update [--check]            Update now, or only check
     --mode <on|notify|off>    Automatic updates (OPENCODE_BROWSER_AUTO_UPDATE overrides)
   status [--json]             Setup, relay and extension state

@@ -33,7 +33,7 @@ fn props(value: Value) -> Map<String, Value> {
     map(value)
 }
 
-pub(crate) const NAVIGATE: &str = "Open a page. Without `tab` it opens a new background tab at `url` and returns its id as `tab`: keep it and pass it to every other tool (the options group, allowedOrigins, readOnly, keepVisible, keepOpen and browser apply to the new tab and the popups it opens). With `tab` it goes to `url` in that tab, or back/forward/reload, and waits for the page. Returns JSON: tab, url, title, status (the HTTP status, when known), navigated, from, and when relevant redirects, pending (a navigation still loading when the timeout hit; url is what the tab shows meanwhile), dialog, newTabs, challenge (a bot check or block page was detected; follow its warning, usually handoff) and warning. An HTTP error status is a result, not a failure. A bare host gets https:// (\":3000\" means http://localhost:3000); http(s), about:blank, data:, blob:, file: and view-source: URLs are used as given; javascript: (use eval) and app schemes such as mailto: or tel: are refused. Navigations outside the tab's domain allowlist are refused.";
+pub(crate) const NAVIGATE: &str = "Open a page. Without `tab` it opens a new background tab at `url` and returns its id as `tab`: keep it and pass it to every other tool (the options group, allowedOrigins, readOnly, keepVisible, keepOpen and browser apply to the new tab and the popups it opens). With `tab` it goes to `url` in that tab, or back/forward/reload, and waits for the page. Returns JSON: tab, browser (for a new tab), url, title, status (the HTTP status, when known), navigated, from, and when relevant redirects, pending (a navigation still loading when the timeout hit; url is what the tab shows meanwhile), dialog, newTabs, challenge (a bot check or block page was detected; follow its warning, usually handoff) and warning. An HTTP error status is a result, not a failure. A bare host gets https:// (\":3000\" means http://localhost:3000); http(s), about:blank, data:, blob:, file: and view-source: URLs are used as given; javascript: (use eval) and app schemes such as mailto: or tel: are refused. Navigations outside the tab's domain allowlist are refused.";
 
 pub(crate) fn navigate_schema() -> Value {
     let mut p = TabOptions::schema();
@@ -233,7 +233,7 @@ pub(crate) fn output_schema(name: &str) -> Option<Value> {
     let tab = json!({ "type": "integer", "description": "The tab id: pass it as `tab` to every other tool" });
     Some(match name {
         "eval" => return Some(eval_output_schema()),
-        "navigate" => browse_core::output_schema(with(json!({ "tab": tab, "note": string() })), &["tab", "url"]),
+        "navigate" => browse_core::output_schema(with(json!({ "tab": tab, "browser": string(), "note": string() })), &["tab", "url"]),
         "click" => browse_core::output_schema(with(json!({ "clicked": string() })), &[]),
         "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &[]),
         "type" => browse_core::output_schema(with(json!({ "target": string(), "typed": { "type": "integer" } })), &[]),
