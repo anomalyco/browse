@@ -98,7 +98,7 @@ export interface FirefoxBrowserApi {
     setIcon(details: { tabId?: number; path: Record<number, string> }): Promise<void>
     setTitle(details: { tabId?: number; title: string | null }): Promise<void>
     setBadgeText(details: { tabId?: number; text: string | null }): Promise<void>
-    setBadgeBackgroundColor(details: { tabId?: number; color: string }): Promise<void>
+    setBadgeBackgroundColor(details: { tabId?: number; color: string | null }): Promise<void>
     setBadgeTextColor?(details: { tabId?: number; color: string }): Promise<void>
   }
   tabs: {

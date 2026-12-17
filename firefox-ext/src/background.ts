@@ -755,8 +755,11 @@ export async function revokeAll(net: NetworkManager) {
 if (hasFfBrowser() && ffBrowser().tabs) {
   let pendingPair: (PendingPairLaunch & { readonly expiresAt: number }) | null = null
   const net = createNetworkManager(() => updateBrowserAction())
-  const updateBrowserAction = installBrowserAction(net)
-  const relay = createFirefoxRelayClient({ onConnectionReset: () => net.clearAll() })
+  const relay = createFirefoxRelayClient({
+    onConnectionReset: () => net.clearAll(),
+    onStatusChange: () => updateBrowserAction(),
+  })
+  const updateBrowserAction = installBrowserAction(net, () => relay.getStatus().status)
   const controller = createBackgroundController(net, updateBrowserAction)
   const autoPair = createAutoPairInterceptor({
     hasPersistedCredentials: () =>

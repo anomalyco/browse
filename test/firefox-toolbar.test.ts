@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { revokeAll } from "../firefox-ext/src/background"
 import { createNetworkManager } from "../firefox-ext/src/network"
 import { installBrowserAction } from "../firefox-ext/src/toolbar"
+import type { RelayConnectionStatus } from "../src/shared/connection"
 import { StubEvent } from "./chrome-stub"
 
 test("Stop all attempts every grant even if one release fails", async () => {
@@ -25,21 +26,22 @@ test("Firefox grants override the global action until Stop all, individual relea
   const icons = new Map<number | undefined, Record<number, string>>()
   const titles = new Map<number | undefined, string | null>()
   const badges = new Map<number | undefined, string | null>()
-  const colors = new Map<number, string>()
-  const textColors = new Map<number, string>()
+  const colors = new Map<number | undefined, string | null>()
+  const textColors = new Map<number | undefined, string>()
   g.browser = {
     tabs: { onCreated, onUpdated },
     browserAction: {
       async setIcon({ tabId, path }: { tabId?: number; path: Record<number, string> }) { icons.set(tabId, path) },
       async setTitle({ tabId, title }: { tabId?: number; title: string | null }) { titles.set(tabId, title) },
       async setBadgeText({ tabId, text }: { tabId?: number; text: string | null }) { badges.set(tabId, text) },
-      async setBadgeBackgroundColor({ tabId, color }: { tabId: number; color: string }) { colors.set(tabId, color) },
-      async setBadgeTextColor({ tabId, color }: { tabId: number; color: string }) { textColors.set(tabId, color) },
+      async setBadgeBackgroundColor({ tabId, color }: { tabId?: number; color: string | null }) { colors.set(tabId, color) },
+      async setBadgeTextColor({ tabId, color }: { tabId?: number; color: string }) { textColors.set(tabId, color) },
     },
   }
   try {
+    let status: RelayConnectionStatus = "connected"
     const net = createNetworkManager(() => refresh())
-    const refresh = installBrowserAction(net)
+    const refresh = installBrowserAction(net, () => status)
     await Promise.resolve()
     expect(icons.get(undefined)).toEqual({ 16: "icons/icon-16.png", 32: "icons/icon-32.png" })
     expect(titles.get(undefined)).toBe("OpenCode Browse")
@@ -55,8 +57,19 @@ test("Firefox grants override the global action until Stop all, individual relea
     expect(icons.get(1)?.[16]).toBe("icons/icon-16.png")
     expect(badges.get(1)).toBe("ON")
     expect(colors.get(1)).toBe("#15803d")
+    expect(textColors.get(undefined)).toBe("#ffffff")
     expect(textColors.get(1)).toBe("#ffffff")
     expect(titles.get(1)).toBe("OpenCode Browse · Agents can use this tab")
+
+    for (const next of ["unpaired", "refused", "incompatible", "replaced", "disconnected"] as const) {
+      status = next
+      refresh()
+      await Promise.resolve()
+      expect(badges.get(undefined)).toBe("!")
+      expect(colors.get(undefined)).toBe("#d97706")
+      expect(badges.get(1)).toBe("ON")
+      expect(colors.get(1)).toBe("#15803d")
+    }
 
     badges.delete(1)
     onUpdated.emit(1, { status: "loading" })
@@ -71,7 +84,16 @@ test("Firefox grants override the global action until Stop all, individual relea
     expect(icons.get(1)).toEqual({})
     expect(titles.get(1)).toBeNull()
     expect(badges.get(1)).toBeNull()
+    expect(colors.get(1)).toBeNull()
+    expect(badges.get(undefined)).toBe("!")
     expect(titles.get(undefined)).toBe("OpenCode Browse · Agents are using 1 tab")
+
+    for (const next of ["offline", "connecting", "connected"] as const) {
+      status = next
+      refresh()
+      await Promise.resolve()
+      expect(badges.get(undefined)).toBe("")
+    }
 
     expect(await revokeAll(net)).toEqual({ ok: true, count: 1 })
     expect(icons.get(undefined)?.[16]).toBe("icons/icon-16.png")

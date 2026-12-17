@@ -90,6 +90,7 @@ async function readBundledPairingFile(): Promise<BundledPairingFile | undefined>
 
 export function createFirefoxRelayClient(options: {
   readonly onConnectionReset: () => void
+  readonly onStatusChange: () => void
 }) {
   const connection = createRelayConnection({
     storage: ffBrowser().storage.local,
@@ -112,6 +113,7 @@ export function createFirefoxRelayClient(options: {
       return { name: "Firefox", version: "" }
     },
     onConnectionReset: options.onConnectionReset,
+    onStatusChange: options.onStatusChange,
   })
 
   ffBrowser().storage.onChanged.addListener((changes, area) => {
