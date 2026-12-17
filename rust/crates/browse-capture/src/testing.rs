@@ -15,6 +15,7 @@ pub(crate) struct FakeCdp {
     events: Mutex<Option<broadcast::Sender<CdpEvent>>>,
     pub sent: Mutex<Vec<(String, Value, Option<String>)>>,
     pub replies: Mutex<HashMap<String, Value>>,
+    pub errors: Mutex<HashMap<String, CdpError>>,
 }
 
 impl FakeCdp {
@@ -50,6 +51,9 @@ impl Cdp for FakeCdp {
         self.sent.lock().unwrap().push((method.into(), params, session_id.map(str::to_string)));
         if self.events.lock().unwrap().is_none() {
             return Err(CdpError::TargetClosed);
+        }
+        if let Some(error) = self.errors.lock().unwrap().remove(method) {
+            return Err(error);
         }
         Ok(self.replies.lock().unwrap().get(method).cloned().unwrap_or_else(|| json!({})))
     }

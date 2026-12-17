@@ -1432,7 +1432,7 @@ async fn wait_for(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
     let started = std::time::Instant::now();
-    let waited = navigation::wait_for(&c.page, &c.tab_state, &conditions, timeout).await;
+    let waited = navigation::wait_for(&c.page, &c.tab_state, &conditions, timeout, crate::wayland_session).await;
     c.page.release().await;
     let waited = waited?;
     let mut out = Map::new();

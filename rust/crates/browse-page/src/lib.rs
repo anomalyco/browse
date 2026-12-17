@@ -33,6 +33,13 @@ use std::time::Duration;
 
 use browse_core::{TabId, ToolContext};
 
+/// The relay inherits WAYLAND_DISPLAY when it starts in a Wayland session.
+pub fn wayland_session() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+}
+
+pub const WAYLAND_FRAME_HINT: &str = "Wayland may pause frames on inactive workspaces. Move the browser to a visible workspace or use Hyprland's render_unfocused window rule.";
+
 /// For other crates (screenshots with ref labels, element screenshots): the tab page and an element for a snapshot
 /// ref (of the tab's latest snapshot) or selector, resolved exactly as the page tools resolve it.
 pub async fn resolve_element(ctx: &ToolContext, tab: TabId, reference: Option<&str>, selector: Option<&str>, timeout: Duration) -> anyhow::Result<(Arc<TabPage>, Element, String)> {

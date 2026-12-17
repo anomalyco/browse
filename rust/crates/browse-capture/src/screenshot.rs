@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use browse_core::image::image_size;
 use browse_core::{
-    Content, ImageFormat, Rect, Screenshot, ScreenshotArea, TabDriver, TabId, Tool, ToolContext, ToolOutput, ToolSpec,
+    Content, DriverError, ImageFormat, Rect, Screenshot, ScreenshotArea, TabDriver, TabId, Tool, ToolContext, ToolOutput, ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -121,6 +121,13 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
     }
 }
 
+fn screenshot_error(error: DriverError, wayland: bool) -> anyhow::Error {
+    if wayland && matches!(error, DriverError::Timeout(_)) {
+        return anyhow::anyhow!("Screenshot {error}. {}", browse_page::WAYLAND_FRAME_HINT);
+    }
+    error.into()
+}
+
 /// Captures `region`. Clips inside the viewport are taken as they are on screen; only full pages and clips that reach
 /// beyond the viewport use captureBeyondViewport. Captures whose longest side would exceed `max_side` image pixels are
 /// scaled down; ones the browser can't take in one piece are taken in tiles and returned as PNG.
@@ -188,7 +195,7 @@ async fn capture(
         },
         scale: clip_scale,
     };
-    let image = driver.screenshot(shot).await?;
+    let image = driver.screenshot(shot).await.map_err(|error| screenshot_error(error, browse_page::wayland_session()))?;
     if let Some(driver_note) = image.note {
         note = Some(note.map_or(driver_note.clone(), |existing| format!("{existing}; {driver_note}")));
     }
@@ -488,6 +495,28 @@ mod tests {
     use super::*;
     use crate::testing::FakeCdp;
     use base64::Engine;
+
+    #[test]
+    fn only_wayland_screenshot_timeouts_suggest_a_visible_workspace() {
+        let timeout = || DriverError::Timeout(Duration::from_secs(60));
+        assert_eq!(screenshot_error(timeout(), false).to_string(), "timed out after 60000 ms");
+        let hinted = screenshot_error(timeout(), true).to_string();
+        assert!(hinted.contains("timed out after 60000 ms"));
+        assert!(hinted.contains(browse_page::WAYLAND_FRAME_HINT));
+        let other = screenshot_error(DriverError::Protocol("Chrome returned no image".into()), true);
+        assert_eq!(other.to_string(), "Chrome returned no image");
+    }
+
+    #[tokio::test]
+    async fn capture_reports_driver_timeouts_with_the_session_hint() {
+        let cdp = fake();
+        layout(&cdp, 0.0, 0.0, 800.0, 600.0, 800.0, 600.0);
+        cdp.errors.lock().unwrap().insert("Page.captureScreenshot".into(), browse_cdp::CdpError::Timeout(60_000));
+        let error = capture(driver_of(&cdp).as_ref(), &Region::Viewport, Format::Png, None, true, MAX_SAVED_SIDE)
+            .await.err().expect("the driver timed out").to_string();
+        assert!(error.contains("timed out after 60000 ms"), "{error}");
+        assert_eq!(error.contains(browse_page::WAYLAND_FRAME_HINT), browse_page::wayland_session());
+    }
 
     fn driver_of(cdp: &std::sync::Arc<FakeCdp>) -> std::sync::Arc<browse_cdp::CdpTabDriver> {
         browse_cdp::CdpTabDriver::new(cdp.clone())

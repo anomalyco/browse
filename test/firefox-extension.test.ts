@@ -259,6 +259,9 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
       parseFloat: globalThis.parseFloat,
       navigator: { platform: "MacIntel", userAgent: "Firefox" },
       performance: { getEntriesByType: () => [] },
+      setTimeout,
+      clearTimeout,
+      requestAnimationFrame: (cb: () => void) => queueMicrotask(cb),
       getComputedStyle: () => ({
         borderLeftWidth: "4px",
         borderRightWidth: "4px",
@@ -359,6 +362,17 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     )) as { ok: boolean; result: { value: { title: string } } }
     expect(frameInfoRes.ok).toBe(true)
     expect(frameInfoRes.result.value.title).toBe("Test Page")
+
+    const frame = (await listener!(
+      {
+        __bfx: true,
+        action: "callHelper",
+        payload: { receiverToken: helpersRes.result.token, method: "nextFrame", specJson: '[{"v":500}]', awaitPromise: true },
+      },
+      own,
+    )) as { ok: boolean; result: { value: boolean } }
+    expect(frame.ok).toBe(true)
+    expect(frame.result.value).toBe(true)
 
     const parsesRes = (await listener!(
       {
