@@ -1,7 +1,7 @@
 name: Release
 run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {1}', inputs.bump, inputs.version) || '' }}"
 
-# Releases browse: the extension zip, the @opencode/browse npm package (a Node launcher for the native binary) and the
+# Releases browse: the extension zips, the @opencode/browse npm package (a Node launcher for the native binary) and the
 # browse binaries, built from the Rust workspace in rust/ (an npm package @opencode/browse-<target> per platform, and
 # the same targets on Anomaly's release service, which the install script downloads). RELEASING.md has the flow and the
 # setup.
@@ -9,7 +9,7 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 #   push to dev                        dev:    <next>-dev.<run> to the release service (extension + every binary
 #                                              target) and npm dist-tag dev
 #   dispatch on dev, bump or version   stable: tag v<version>, the release service (extension + every binary target),
-#                                              npm latest, the Chrome Web Store, the GitHub release, and optionally the
+#                                              npm latest, the Chrome Web Store, optional AMO, GitHub release and optional
 #                                              AUR package (opencode-browse-bin, when AUR_PUBLISH is true); repository
 #                                              admins and maintainers only, release_notes required
 #   dispatch without bump or version   check:  builds, checks and attests the stable artifacts; every publish script
@@ -26,7 +26,7 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 # - attest and every publish job check out only .github/release/, verify each artifact against the digest of the job
 #   that made it (and the attestation), and run those scripts on the artifacts as data. They never execute repository
 #   code. Jobs that hold a secret or publish run in environment release, which admits only dev.
-# - the jobs that need an AWS secret (tag, sign-macos, publish-cws, publish-aur, push-release-to-dev) assume
+# - the jobs that need an AWS secret (tag, sign-macos, publish-cws, publish-amo, publish-aur, push-release-to-dev) assume
 #   arn:aws:iam::604439173067:role/github/browse-release over GitHub OIDC in environment release and read only the
 #   secrets they use from AWS Secrets Manager; the Chrome Web Store ids are repository variables.
 # .github/ (CODEOWNERS) is the security boundary for releases.
@@ -200,10 +200,10 @@ jobs:
         working-directory: rust
         run: cargo test --workspace --locked
 
-      # The extension zip (the store zip, or a dev build's unpacked zip) and the npm launcher tarball
+      # Chromium, Firefox and Firefox source zips and the npm launcher tarball
       # (scripts/npm-package.ts), with the artifact checks: `bun run release:check`. The npm install check runs in
       # build-binaries, once there is a binary for it to launch.
-      - name: Build and check the extension zip and npm tarball
+      - name: Build and check Chromium, Firefox, Firefox source and npm packages
         env:
           OPENCODE_BROWSER_STORE_ID: ${{ vars.CWS_ITEM_ID }}
         run: |
@@ -823,11 +823,72 @@ jobs:
           CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
           CWS_ITEM_ID: ${{ vars.CWS_ITEM_ID }}
 
-  # Once npm and the store both have the version: the GitHub release on the tag the tag job pushed.
+  # Stable only with AMO_PUBLISH enabled. Check validates both archives offline; dev never contacts AMO.
+  publish-amo:
+    name: Submit Firefox to Mozilla Add-ons
+    needs: [plan, build, attest]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.channel == 'latest' && needs.attest.result == 'success'
+      && (needs.plan.outputs.dry_run == 'true' || vars.AMO_PUBLISH == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    env:
+      BROWSE_VERSION: ${{ needs.plan.outputs.version }}
+      BROWSE_DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+      AMO_CHANNEL: ${{ vars.AMO_CHANNEL || 'listed' }}
+    steps:
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download
+        uses: ./.github/release/download
+        with:
+          pattern: build
+          digests: build=${{ needs.build.outputs.digest }}
+      - id: aws
+        name: Configure AWS credentials
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/browse-release
+          role-session-name: browse-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Upload and submit for review
+        if: needs.plan.outputs.dry_run != 'true'
+        run: >-
+          bash .github/release/with-secrets.sh
+          AMO_JWT_ISSUER=browse/release/AMO_JWT_ISSUER
+          AMO_JWT_SECRET=browse/release/AMO_JWT_SECRET
+          -- bash .github/release/publish-amo.sh "$RUNNER_TEMP/in/build"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Validate Firefox archives (dry run)
+        if: needs.plan.outputs.dry_run == 'true'
+        run: bash .github/release/publish-amo.sh "$RUNNER_TEMP/in/build"
+
+  # Publish the tag once npm and enabled store submissions succeed. Human review can continue after release.
   publish-github-release:
     name: GitHub release
-    needs: [plan, build, attest, publish-npm, publish-cws]
-    if: ${{ !cancelled() && needs.plan.outputs.channel == 'latest' && needs.publish-npm.result == 'success' && needs.publish-cws.result == 'success' }}
+    needs: [plan, build, attest, publish-npm, publish-cws, publish-amo]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.channel == 'latest'
+      && needs.publish-npm.result == 'success' && needs.publish-cws.result == 'success'
+      && (needs.publish-amo.result == 'success' || needs.publish-amo.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
