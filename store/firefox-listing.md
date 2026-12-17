@@ -1,6 +1,6 @@
 # OpenCode Browse — Firefox Add-on (AMO) Permission Justification
 
-Add-on ID: `browse@opencode.ai` (Manifest V2, persistent background page).
+Add-on ID: `browse@anoma.ly` (Manifest V2, persistent background page).
 
 ## Permissions
 

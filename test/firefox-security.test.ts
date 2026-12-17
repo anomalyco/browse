@@ -72,7 +72,7 @@ describe("P0-2 & P1-1: Dynamic webRequest bodies:false enforcement and strict ta
     const createdWinCalls: unknown[] = []
 
     g.browser = {
-      runtime: { id: "browse@opencode.ai", getURL: (p: string) => `moz-extension://id/${p}`, getManifest: () => ({ version: "0.4.0" }) },
+      runtime: { id: "browse@anoma.ly", getURL: (p: string) => `moz-extension://id/${p}`, getManifest: () => ({ version: "0.4.0" }) },
       tabs: {
         onCreated: tabsOnCreated,
         onRemoved: tabsOnRemoved,
@@ -494,7 +494,7 @@ describe("P1-5: Honest synthetic input (no stray click on drag, real drop accept
       name: "real-name",
       getAttribute: (k: string) => (k === "src" ? "https://real.example/frame" : "real-name"),
     }
-    g.browser = { runtime: { id: "browse@opencode.ai" } }
+    g.browser = { runtime: { id: "browse@anoma.ly" } }
     g.document = { querySelectorAll: () => [soleIframe] }
     try {
       const dispatcher = createContentDispatcher()
@@ -544,7 +544,7 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
     let pingCount = 0
 
     g.browser = {
-      runtime: { id: "browse@opencode.ai", getManifest: () => ({ version: "0.4.0" }) },
+      runtime: { id: "browse@anoma.ly", getManifest: () => ({ version: "0.4.0" }) },
       tabs: {
         get: (id: number) =>
           id === 20

@@ -18,7 +18,7 @@ import { manifestVersionFields } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
 export const PACKAGE_NAME = "@opencode/browse"
-export const FIREFOX_EXTENSION_ID = "browse@opencode.ai"
+export const FIREFOX_EXTENSION_ID = "browse@anoma.ly"
 export const FIREFOX_MIN_VERSION = 140
 export const FIREFOX_DATA_COLLECTION_REQUIRED = ["browsingActivity", "websiteContent"] as const
 const DEFAULT_RELAY_PORT = "19988"

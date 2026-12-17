@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { buildDeterministicZip } from "../scripts/package-firefox"
 
-const id = "browse@opencode.ai"
+const id = "browse@anoma.ly"
 const version = "0.5.0"
 const addon = `/api/v5/addons/addon/${id}/`
 const versions = `${addon}versions/`
