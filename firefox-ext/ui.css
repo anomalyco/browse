@@ -247,7 +247,12 @@ body.options .section-heading h2 {
   color: var(--v2-text-text-base);
 }
 
+body.options #tabs-section .section-heading {
+  padding-inline-end: 20px;
+}
+
 .section-count {
+  margin-inline-end: auto;
   font-size: 12px;
   color: var(--v2-text-text-faint);
 }

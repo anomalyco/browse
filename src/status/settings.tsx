@@ -42,7 +42,8 @@ import {
   type AutoUpdateMode,
 } from "../shared/protocol"
 import { unpackedExtensionId } from "../agent-relay/protocol"
-import { cliUpdateText, describeStatus } from "./describe"
+import { tabCount } from "../shared/toolbar"
+import { cliUpdateText, describeStatus, statusDetail } from "./describe"
 import { RelayForm } from "./relay-form"
 import { applyColorScheme, Brand, CopyBox, createRelay, createStored, Note, Rich } from "./ui"
 import "./settings.css"
@@ -72,11 +73,26 @@ function Settings() {
   }
 
   const reconnect = () => relay.send({ type: "agents.reconnect" })
-  const activeTabs = () => state()?.tabs.length ?? 0
+  // Keep the button stable while individual detach notifications arrive ahead of the result.
+  const [disconnecting, setDisconnecting] = createSignal<number>()
+  const activeTabs = () => disconnecting() ?? state()?.tabs.length ?? 0
   const disconnectAll = () => {
-    relay.send({ type: "tabs.disconnectAll" })
-    showToast({ title: "Disconnected all tabs", variant: "success" })
+    if (disconnecting() !== undefined) return
+    setDisconnecting(activeTabs())
+    try {
+      relay.send({ type: "tabs.disconnectAll" })
+    } catch {
+      // The worker disconnected while the page was reconnecting.
+      setDisconnecting(undefined)
+    }
   }
+  relay.onMessage((message) => {
+    if (!message) return setDisconnecting(undefined)
+    if (message.type !== "tabs.disconnectAll.result" || disconnecting() === undefined) return
+    setDisconnecting(undefined)
+    if (message.ok) showToast({ title: `Disconnected ${tabCount(message.count)}`, variant: "success" })
+    else showToast({ title: "Couldn't disconnect tabs", variant: "error" })
+  })
   const action = () => primaryAction(state())
 
   // The pairing code fields live in Advanced; the pair action opens it and brings them into view.
@@ -119,8 +135,13 @@ function Settings() {
           <Show when={activeTabs() > 0 || action()}>
             <div class="status-actions">
               <Show when={activeTabs() > 0}>
-                <Button variant="danger" onClick={disconnectAll}>
-                  {`Disconnect all tabs (${activeTabs()})`}
+                <Button
+                  variant="ghost-danger"
+                  title="Agents stop using these tabs. The tabs stay open."
+                  disabled={disconnecting() !== undefined}
+                  onClick={disconnectAll}
+                >
+                  {`Disconnect ${tabCount(activeTabs())}`}
                 </Button>
               </Show>
               <Show when={action()}>
@@ -448,35 +469,6 @@ function statusText(state: AgentRelayState | undefined) {
       return "The relay didn't accept this browser"
     default:
       return remote ? `Waiting for the relay at ${remote}` : "Waiting for an agent"
-  }
-}
-
-/** The line under the status: where this browser stands, or the one thing to do next. Text in backticks shows as code. */
-function statusDetail(state: AgentRelayState | undefined) {
-  if (state === undefined) return undefined
-  const remote = state.relay.remote ? state.relay.address : undefined
-  switch (state.status) {
-    case "connected": {
-      const tabs = state.tabs.length
-      const active = tabs ? `Agents are using ${tabs} active tab${tabs === 1 ? "" : "s"}.` : undefined
-      if (state.browser)
-        return active ? `\`${state.browser.id}\` · ${active}` : `\`${state.browser.id}\` is how agents call this browser.`
-      return active ?? "No agent is using a tab yet."
-    }
-    case "offline":
-      return remote
-        ? "It starts the first time an agent there uses the browse tools."
-        : "The relay starts the first time an agent uses the browse tools."
-    case "conflict":
-      return "Close browse in the other browser or profile, then reconnect."
-    case "incompatible":
-      return "Update this extension and the browse CLI on this computer."
-    case "unpaired":
-      return "Until it's paired, no agent can use this browser."
-    case "untrusted":
-      return "Enter a new code from `browse pair` on the relay's computer."
-    default:
-      return undefined
   }
 }
 

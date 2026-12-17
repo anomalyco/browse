@@ -48,13 +48,16 @@ export async function attach(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
 }
 
 /** Detaches the debugger from the tab; the tab's debugger does not need to be attached by this call. */
-export async function detach(tabId: number) {
+export async function detach(tabId: number, options?: { strict: boolean }) {
   attached.delete(tabId)
   detaches.set(tabId, (detaches.get(tabId) ?? 0) + 1)
   void persist()
   // Let an attach in flight land first, so Chrome's detach comes after it instead of leaving it attached.
   await pending.get(tabId)?.catch(() => undefined)
-  await chrome.debugger.detach({ tabId }).catch(() => undefined)
+  await chrome.debugger.detach({ tabId }).catch((error: unknown) => {
+    // A closed tab or a handoff whose debugger Chrome already dropped is a successful disconnect.
+    if (options?.strict && !/not attached|no tab with (?:given )?id/i.test(message(error))) throw error
+  })
 }
 
 /** The tabs this worker holds a debugger attachment on. */

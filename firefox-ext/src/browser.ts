@@ -95,9 +95,11 @@ export interface FirefoxBrowserApi {
     onChanged: BrowserEventTarget<(changes: Record<string, BrowserStorageChange>, area: string) => void>
   }
   browserAction?: {
-    setBadgeText?(details: { text: string }): Promise<void>
-    setBadgeBackgroundColor?(details: { color: string }): Promise<void>
-    setBadgeTextColor?(details: { color: string }): Promise<void>
+    setIcon(details: { tabId?: number; path: Record<number, string> }): Promise<void>
+    setTitle(details: { tabId?: number; title: string | null }): Promise<void>
+    setBadgeText(details: { tabId?: number; text: string | null }): Promise<void>
+    setBadgeBackgroundColor(details: { tabId?: number; color: string }): Promise<void>
+    setBadgeTextColor?(details: { tabId?: number; color: string }): Promise<void>
   }
   tabs: {
     get(tabId: number): Promise<BrowserTab>

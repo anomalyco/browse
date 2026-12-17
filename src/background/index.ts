@@ -3,17 +3,13 @@
 // onboarding page (onboarding.html) walks through setup; the settings page (settings.html, the options page) shows the
 // connection.
 import { AGENT_DIAGNOSTICS, STATUS_PORT, type FromStatusPage, type ToStatusPage } from "../shared/protocol"
+import { ACTIVE_ICON, DEFAULT_ICON, ON_COLOR, tabCount, toolbarTitle } from "../shared/toolbar"
 import { createAgentRelay } from "./agent-relay"
+import { ATTACHED_TITLE } from "./agent-relay/wire"
 import { serialQueue } from "./serial"
 import { TabCleanup } from "./tab-cleanup"
 
-// Neutral by default; amber while an agent runs, blue while it waits for the user.
-const BADGE_COLORS: Record<string, string> = { default: "#3b3b3b", RUN: "#b45309", WAIT: "#2563eb" }
-const DEFAULT_ICON = { 16: "icons/icon-16.png", 32: "icons/icon-32.png" }
-const ACTIVE_ICON = { 16: "icons/icon-active-16.png", 32: "icons/icon-active-32.png" }
-const DEFAULT_TITLE = "OpenCode Browse · Click to let agents use this tab"
-const activeTitle = (count: number) =>
-  `OpenCode Browse · ${count} active tab${count === 1 ? "" : "s"} · Click to share this tab`
+const BADGE_COLORS: Record<string, string> = { default: "#3b3b3b", ON: ON_COLOR, RUN: "#b45309", WAIT: "#2563eb" }
 const badgeQueue = serialQueue()
 let refreshQueued = false
 const pages = new Set<chrome.runtime.Port>()
@@ -21,6 +17,20 @@ const agents = createAgentRelay({
   changed: (state) => broadcast({ type: "agents", state }),
   badgesChanged: () => void updateBadges(),
 })
+
+// Action menus survive worker restarts. Recreate them before the first badge refresh updates the count.
+let menuCount = 0
+if (chrome.contextMenus) {
+  void badgeQueue(async () => {
+    await chrome.contextMenus.removeAll()
+    chrome.contextMenus.create({ id: "disconnect-all", contexts: ["action"], title: "Disconnect tabs", enabled: false })
+    chrome.contextMenus.create({ id: "open-settings", contexts: ["action"], title: "Open settings" })
+  })
+  chrome.contextMenus.onClicked.addListener(({ menuItemId }) => {
+    if (menuItemId === "open-settings") void chrome.runtime.openOptionsPage()
+    if (menuItemId === "disconnect-all") void agents.disconnectAll().catch(() => chrome.runtime.openOptionsPage())
+  })
+}
 
 chrome.action.onClicked.addListener((tab) => {
   // Before setup (or while the relay refuses this browser, or speaks another version) a click can't reach an agent:
@@ -52,7 +62,11 @@ chrome.runtime.onConnect.addListener((port) => {
     if (typeof message !== "object" || message === null) return
     if (message.type === "agents.reconnect") agents.reconnect()
     if (message.type === "tabs.cleanup") void TabCleanup.cleanup({ minutes: 0 })
-    if (message.type === "tabs.disconnectAll") void agents.disconnectAll()
+    if (message.type === "tabs.disconnectAll")
+      void agents.disconnectAll().then(
+        (count) => post(port, { type: "tabs.disconnectAll.result", ok: true, count }),
+        () => post(port, { type: "tabs.disconnectAll.result", ok: false, count: 0 }),
+      )
     if (message.type === "autoUpdate.set") agents.setAutoUpdate(message.mode)
     if (message.type === "pairing.link")
       void agents.pairLink(message.code, message.port).then((ok) => post(port, { type: "pairing.link.result", ok }))
@@ -114,7 +128,12 @@ function updateBadges(tabs?: chrome.tabs.Tab[]) {
     if (!tabs) refreshQueued = false
     const count = agents.activeCount()
     const unattachedIcon = count > 0 ? ACTIVE_ICON : DEFAULT_ICON
-    const unattachedTitle = count > 0 ? activeTitle(count) : DEFAULT_TITLE
+    const unattachedTitle = `${toolbarTitle(count)} · Click to let agents use this tab`
+    if (menuCount !== count) {
+      const title = count ? `Disconnect ${tabCount(count)}` : "Disconnect tabs"
+      await chrome.contextMenus?.update("disconnect-all", { title, enabled: count > 0 }).catch(() => undefined)
+      menuCount = count
+    }
     if (tabs === undefined) {
       await chrome.action.setIcon({ path: unattachedIcon }).catch(() => undefined)
       await chrome.action.setBadgeText({ text: "" }).catch(() => undefined)
@@ -130,7 +149,7 @@ function updateBadges(tabs?: chrome.tabs.Tab[]) {
         const text = badge?.text ?? ""
         const color = BADGE_COLORS[text] ?? BADGE_COLORS.default
         const icon = attached ? DEFAULT_ICON : unattachedIcon
-        const title = attached ? (badge?.title ?? DEFAULT_TITLE) : unattachedTitle
+        const title = attached ? (badge?.title?.replace(/^browse · /, "OpenCode Browse · ") ?? ATTACHED_TITLE) : unattachedTitle
         await chrome.action.setIcon({ tabId: tab.id, path: icon }).catch(() => undefined)
         await chrome.action.setBadgeText({ tabId: tab.id, text }).catch(() => undefined)
         await chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color }).catch(() => undefined)

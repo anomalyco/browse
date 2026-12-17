@@ -151,12 +151,13 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   const releaseCanceledTab = async (tabId: number, source: "bar" | "settings") => {
     if (source === "bar") void DebuggingBarNotice.canceled()
     const wasWaiting = ctx.pageStatuses.get(tabId)?.state === "waiting"
+    // Keep the tab visible for a retry if Chrome refuses to detach it.
+    if (source === "settings") await DebuggerHub.detach(tabId, { strict: true })
     ctx.forget(tabId)
     pending.cancel(tabId)
     // A previous worker may have stored the tracking, so restore it before deciding who opened the tab. If that
     // fails, treat it as agent-opened: leaving it open is safer than letting idle cleanup close a tab the user lent.
     const agentOpened = await TabCleanup.isTracked(tabId).catch(() => true)
-    if (source === "settings") await DebuggerHub.detach(tabId)
     if (agentOpened) {
       await TabCleanup.setReleased(tabId, true)
       canceledAgentTabs.add(tabId)
@@ -458,20 +459,19 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   chrome.storage.onChanged.addListener(handshake.onPairingStorageChanged)
   installPopupAdoption(ctx, { countShared: grouping.countShared })
   void chrome.alarms.create(ALARM, { periodInMinutes: extensionReconnectAlarmPeriodMs / 60_000 })
-  void DebuggerHub.restore()
-    .then(async () => {
-      DebuggerHub.attachedTabs().forEach((tabId) => ctx.relayTabs.add(tabId))
-      // Tabs the previous worker was opening for an agent when it stopped (never tracked, or tracked but never
-      // attached): the relay doesn't know them, so nothing would use them again. Close them.
-      const orphans = [
-        ...(await TabCleanup.reconcileCreates((tabId) => ctx.relayTabs.has(tabId)).catch(() => [])),
-        ...(await TabCleanup.closeUnattached((tabId) => ctx.relayTabs.has(tabId)).catch(() => [])),
-      ]
-      if (ctx.relayTabs.size) ctx.notify()
-      ctx.badgesChanged()
-      ctx.log.add("worker.start", { restoredTabs: ctx.relayTabs.size, ...(orphans.length ? { closedOrphans: orphans.length } : {}) })
-    })
-    .then(() => connect("startup"))
+  const restored = DebuggerHub.restore().then(async () => {
+    DebuggerHub.attachedTabs().forEach((tabId) => ctx.relayTabs.add(tabId))
+    // Tabs the previous worker was opening for an agent when it stopped (never tracked, or tracked but never
+    // attached): the relay doesn't know them, so nothing would use them again. Close them.
+    const orphans = [
+      ...(await TabCleanup.reconcileCreates((tabId) => ctx.relayTabs.has(tabId)).catch(() => [])),
+      ...(await TabCleanup.closeUnattached((tabId) => ctx.relayTabs.has(tabId)).catch(() => [])),
+    ]
+    if (ctx.relayTabs.size) ctx.notify()
+    ctx.badgesChanged()
+    ctx.log.add("worker.start", { restoredTabs: ctx.relayTabs.size, ...(orphans.length ? { closedOrphans: orphans.length } : {}) })
+  })
+  void restored.then(() => connect("startup"))
 
   return {
     state: () => relaySnapshot(ctx),
@@ -483,18 +483,22 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     badge: (tabId: number) => pending.badge(tabId) ?? ctx.badges.get(tabId),
     /** Detaches every active tab cleanly (cancelling runs/handoffs and notifying the relay), leaving user tabs open. */
     async disconnectAll() {
+      // Clicking a persisted toolbar menu can wake a sleeping worker.
+      await restored
       // A protected prompt can leave the relay holding a handoff without a live Chrome debugger.
       const tabIds = Array.from(new Set([...ctx.relayTabs, ...ctx.pageStatuses.keys(), ...DebuggerHub.attachedTabs()]))
       for (const tabId of tabIds) debuggerOps.onDetached(tabId, undefined, "canceled_by_user")
       if (tabIds.length) ctx.log.add("disconnect.all", { tabs: tabIds.length })
-      await Promise.all([
+      const results = await Promise.allSettled([
         pending.cancelAll(),
         ...tabIds.map((tabId) =>
           ctx.relayTabs.has(tabId) || ctx.pageStatuses.has(tabId)
             ? releaseCanceledTab(tabId, "settings")
-            : DebuggerHub.detach(tabId),
+            : DebuggerHub.detach(tabId, { strict: true }),
         ),
       ])
+      const failed = results.find((result) => result.status === "rejected")
+      if (failed) throw failed.reason
       return tabIds.length
     },
     /** The user lets agents use this tab, or stops them (the toolbar button); toggles. */

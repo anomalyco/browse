@@ -26,7 +26,7 @@
       </div>
     </header>
 
-    <div id="status-error" class="banner error" hidden></div>
+    <div id="status-error" role="alert" class="banner error" hidden></div>
 
     <section id="pair-card" class="zone" hidden>
       <form id="pair-form" class="pair-form">
@@ -75,7 +75,8 @@
       <section id="tabs-section" class="zone">
         <div id="tabs-heading" class="section-heading" hidden>
           <h2>Agent tabs</h2>
-          <span id="tab-count" class="section-count">0</span>
+          <span id="tab-count" class="section-count" hidden></span>
+          <button id="stop-all-btn" data-component="button-v2" data-variant="ghost-danger" data-size="small" type="button" title="Agents stop using these tabs. The tabs stay open." hidden>Stop all</button>
         </div>
         <ul id="tabs" class="tabs"></ul>
         <div id="tabs-empty" class="tabs-empty">No active agent tabs</div>

@@ -264,6 +264,7 @@ export const STATUS_PORT = "opencode-browser.status"
 export type ToStatusPage =
   | { type: "agents"; state: AgentRelayState }
   | { type: "pairing.link.result"; ok: boolean }
+  | { type: "tabs.disconnectAll.result"; ok: boolean; count: number }
   /** The outcome of `relay.connect`: the status the new connection settled on, or why nothing was tried. */
   | { type: "relay.result"; status: AgentRelayStatus | "invalid-address" | "invalid-code"; address?: string }
 export type FromStatusPage =

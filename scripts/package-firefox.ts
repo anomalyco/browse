@@ -14,6 +14,8 @@ import { applyManifestVersion } from "./version.ts"
 const root = path.resolve(import.meta.dir, "..")
 const pageJsDir = path.join(root, "rust", "crates", "browse-page", "js")
 
+const icons = ["icon-16.png", "icon-32.png", "icon-48.png", "icon-128.png", "icon-active-16.png", "icon-active-32.png"]
+
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256)
   for (let i = 0; i < 256; i++) {
@@ -225,10 +227,7 @@ async function buildSourceArchive(at: string, version: string, outPath: string):
     "rust/crates/browse-page/js/naming.js",
     "rust/crates/browse-page/js/capture.js",
     "rust/crates/browse-page/js/injected-script.js",
-    "public/icons/icon-16.png",
-    "public/icons/icon-32.png",
-    "public/icons/icon-48.png",
-    "public/icons/icon-128.png",
+    ...icons.map((name) => `public/icons/${name}`),
   ]
   for (const rel of staticFiles) await addFile(rel)
   await addTree("src/shared")
@@ -269,7 +268,7 @@ export async function packageFirefox(
     await cp(path.join(src, entry.name), path.join(dist, entry.name))
   }
 
-  for (const icon of ["icon-16.png", "icon-32.png", "icon-48.png", "icon-128.png"]) {
+  for (const icon of icons) {
     await cp(path.join(at, "public", "icons", icon), path.join(dist, "icons", icon))
   }
 

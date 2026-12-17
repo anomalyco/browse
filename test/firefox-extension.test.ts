@@ -20,11 +20,10 @@ import {
   pairingCodeMaterial,
   pairingProof,
 } from "../src/shared/pairing"
-import { createBackgroundController } from "../firefox-ext/src/background"
+import { createBackgroundController, revokeAll } from "../firefox-ext/src/background"
 import { deepActiveElement, handleKey, handlePointer, insertIntoEditable, resetInputState } from "../firefox-ext/src/content/input"
 import { createContentDispatcher } from "../firefox-ext/src/content/main"
 import { createNetworkManager } from "../firefox-ext/src/network"
-import { computeBadge } from "../firefox-ext/src/relay-client"
 import {
   buildTabAuthorizationMessage,
   computeUiViewModel,
@@ -83,6 +82,8 @@ describe("Firefox WebExtension packaging, source archive, and reproducibility", 
     expect(fs.existsSync(path.join(first.distDir, "content-bundle.js"))).toBe(true)
     expect(fs.existsSync(path.join(first.distDir, "ui-bundle.js"))).toBe(true)
 
+    for (const icon of ["icon-active-16.png", "icon-active-32.png"])
+      expect(sha256(path.join(first.distDir, "icons", icon))).toBe(sha256(path.join(root, "public", "icons", icon)))
     expect(await checkFirefoxZip(first.zip, first.version)).toEqual([])
     expect(await checkFirefoxSourceZip(first.sourceZip, first.version)).toEqual([])
 
@@ -524,23 +525,21 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
     expect(optsPaired.pairedBanner.text).toContain("paired with OpenCode Browse")
   })
 
-  test("code auto-formatter, hostname helper, badge states, and HTML/CSS design invariants hold", () => {
+  test("code auto-formatter, hostname helper, Stop all controls, and HTML/CSS design invariants hold", () => {
     expect(formatCodeInput("abcd1234")).toBe("ABCD-1234")
     expect(formatCodeInput("ab cd-ef gh 99")).toBe("ABCD-EFGH")
     expect(formatCodeInput("abc")).toBe("ABC")
     expect(hostnameLabel("https://www.github.com/anomalyco/browse")).toBe("github.com")
     expect(hostnameLabel("about:debugging")).toBe("about:debugging")
 
-    expect(computeBadge("connected", true, 1)).toMatchObject({ text: "ON", color: "#16a34a" })
-    expect(computeBadge("connected", false, 2)).toMatchObject({ text: "2", color: "#3b3b3b" })
-    expect(computeBadge("connected", false, 0)).toMatchObject({ text: "" })
-    expect(computeBadge("unpaired", false, 0)).toMatchObject({ text: "!" })
-    expect(computeBadge("offline", false, 0)).toMatchObject({ text: "" })
-
     const css = fs.readFileSync(path.join(root, "firefox-ext", "ui.css"), "utf8")
     const popupHtml = fs.readFileSync(path.join(root, "firefox-ext", "popup.html"), "utf8")
     const optionsHtml = fs.readFileSync(path.join(root, "firefox-ext", "options.html"), "utf8")
 
+    for (const html of [popupHtml, optionsHtml]) {
+      expect(html).toMatch(/id="stop-all-btn"[^>]+data-variant="ghost-danger"[^>]+hidden>Stop all<\/button>/)
+      expect(html).toContain('id="tab-count" class="section-count" hidden')
+    }
     // Stone palette (no generic Bootstrap blue) and single-row field headers (never display:grid on <label>)
     expect(css).not.toContain("#2563eb")
     expect(css).not.toMatch(/label\s*\{\s*display:\s*grid/)
@@ -617,6 +616,11 @@ describe("Firefox WebExtension UI state transitions, stone theme, and toolbar ba
       const attached = (await ctrl.handleRpc("tabs.attach", { tabId: 52, leaseId: "l-52" })) as { tabId: number }
       expect(attached.tabId).toBe(52)
       expect(net.getTabGrant(52)?.source).toBe("popup")
+      expect(await revokeAll(net)).toEqual({ ok: true, count: 2 })
+      expect(net.authorizedTabs.size).toBe(0)
+      expect(net.hasAnyAttachOrReservation(52)).toBe(false)
+      expect(await revokeAll(net)).toEqual({ ok: true, count: 0 })
+      expect(emitted.filter((m) => m.event === "tab.removed").map((m) => m.params.tabId)).toEqual([50, 52])
     } finally {
       g.browser = prevBrowser
     }

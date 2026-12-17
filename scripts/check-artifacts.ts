@@ -162,6 +162,8 @@ export async function checkStoreZip(zip: string, version: string, allowlist?: Al
 
 const FIREFOX_REQUIRED_FILES = [
   "manifest.json",
+  "icons/icon-active-16.png",
+  "icons/icon-active-32.png",
   "background-bundle.js",
   "helpers-bundle.js",
   "content-bundle.js",
@@ -181,10 +183,14 @@ const FIREFOX_SOURCE_REQUIRED_FILES = [
   "firefox-ext/src/background.ts",
   "firefox-ext/src/network.ts",
   "firefox-ext/src/relay-client.ts",
+  "firefox-ext/src/toolbar.ts",
   "firefox-ext/src/content/main.ts",
   "firefox-ext/src/content/input.ts",
   "firefox-ext/src/ui.ts",
   "src/shared/pairing.ts",
+  "src/shared/toolbar.ts",
+  "public/icons/icon-active-16.png",
+  "public/icons/icon-active-32.png",
   "src/shared/wire.ts",
   "src/shared/connection.ts",
   "rust/crates/browse-page/js/helpers.js",

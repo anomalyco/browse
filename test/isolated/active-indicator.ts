@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { STATUS_PORT, type AgentRelayState, type FromStatusPage, type ToStatusPage } from "../../src/shared/protocol"
-import { installChrome, settle, type StubEvent } from "../chrome-stub"
+import { statusDetail } from "../../src/status/describe"
+import { installChrome, settle, StubEvent } from "../chrome-stub"
 import { installFakeRelaySocket } from "../relay-stub"
 
-// Browser-wide active indicator (src/background/index.ts) and Settings "Disconnect all tabs" (tabs.disconnectAll):
+// Browser-wide active indicator (src/background/index.ts) and Settings disconnect (tabs.disconnectAll):
 // attached tabs keep ON/RUN/WAIT badges with the default icon, unattached tabs (and newly opened tabs) show the subtle
 // green-dot active icon with empty badge text and active-count tooltip while >=1 tab is attached, and everything
 // reverts to the default icon/tooltip when the last tab detaches or tabs.disconnectAll runs. Run by ../isolated.test.ts.
@@ -30,6 +31,20 @@ const action = {
   tabBadgeColor: new Map<number, string>(),
   tabTitle: new Map<number, string>(),
 }
+
+type Menu = { id: string; title: string; enabled?: boolean; contexts: string[] }
+const menus = new Map<string, Menu>()
+const menuClick = new StubEvent()
+let settingsOpened = 0
+Object.assign(stub.chrome.runtime, { openOptionsPage: async () => { settingsOpened++ } })
+Object.assign(stub.chrome, {
+  contextMenus: {
+    onClicked: menuClick,
+    async removeAll() { menus.clear() },
+    create(item: Menu) { menus.set(item.id, item) },
+    async update(id: string, changes: Partial<Menu>) { Object.assign(menus.get(id)!, changes) },
+  },
+})
 
 const detachedByHub: number[] = []
 const pageMessages: { tabId: number; message: unknown }[] = []
@@ -74,8 +89,8 @@ const event = (path: string) => path.split(".").reduce<any>((value, key) => valu
 
 // Connect a fake settings page port to observe AgentRelayState and send FromStatusPage commands.
 const portMessages: ToStatusPage[] = []
-const portOnMessage = new (event("runtime.onConnect").constructor as typeof StubEvent)()
-const portOnDisconnect = new (event("runtime.onConnect").constructor as typeof StubEvent)()
+const portOnMessage = new StubEvent()
+const portOnDisconnect = new StubEvent()
 const settingsPort = {
   name: STATUS_PORT,
   sender: {
@@ -145,41 +160,45 @@ describe("browser-wide active toolbar indicator", () => {
     // Attached tab keeps ON badge + default icon.
     expect(action.tabIcon.get(first.tabId)).toEqual(DEFAULT_ICON)
     expect(action.tabBadgeText.get(first.tabId)).toBe("ON")
-    expect(action.tabBadgeColor.get(first.tabId)).toBe("#3b3b3b")
+    expect(action.tabBadgeColor.get(first.tabId)).toBe("#15803d")
+    expect(action.tabTitle.get(first.tabId)).toBe("OpenCode Browse · Agents can use this tab. Click to stop.")
+    expect(menus.get("disconnect-all")).toMatchObject({ title: "Disconnect 1 tab", enabled: true })
     // Unattached tab gets subtle active icon, EMPTY badge text (no unread number), and singular active count tooltip.
     expect(action.tabIcon.get(userTab)).toEqual(ACTIVE_ICON)
     expect(action.tabBadgeText.get(userTab)).toBe("")
-    expect(action.tabTitle.get(userTab)).toBe("OpenCode Browse · 1 active tab · Click to share this tab")
+    expect(action.tabTitle.get(userTab)).toBe("OpenCode Browse · Agents are using 1 tab · Click to let agents use this tab")
     // Global/default action matches unattached state for newly opened tabs.
     expect(action.globalIcon).toEqual(ACTIVE_ICON)
     expect(action.globalBadgeText).toBe("")
-    expect(action.globalTitle).toBe("OpenCode Browse · 1 active tab · Click to share this tab")
+    expect(action.globalTitle).toBe("OpenCode Browse · Agents are using 1 tab · Click to let agents use this tab")
 
     // Attach second agent tab; set RUN on first and WAIT on second.
     const second = (await command("tabs.create", { url: "https://b.example/", active: false })) as { tabId: number }
     await command("debugger.attach", { tabId: second.tabId })
-    await command("action.setBadge", { tabId: first.tabId, text: "RUN", title: "Running" })
+    await command("action.setBadge", { tabId: first.tabId, text: "RUN", title: "browse · Running" })
     await command("action.setBadge", { tabId: second.tabId, text: "WAIT", title: "Waiting for you" })
 
-    await until(() => action.tabTitle.get(userTab) === "OpenCode Browse · 2 active tabs · Click to share this tab")
+    await until(() => action.tabTitle.get(userTab) === "OpenCode Browse · Agents are using 2 tabs · Click to let agents use this tab")
+    expect(menus.get("disconnect-all")).toMatchObject({ title: "Disconnect 2 tabs", enabled: true })
     // Attached tabs keep RUN (amber) and WAIT (blue) with default icon.
     expect(action.tabIcon.get(first.tabId)).toEqual(DEFAULT_ICON)
     expect(action.tabBadgeText.get(first.tabId)).toBe("RUN")
     expect(action.tabBadgeColor.get(first.tabId)).toBe("#b45309")
+    expect(action.tabTitle.get(first.tabId)).toBe("OpenCode Browse · Running")
     expect(action.tabIcon.get(second.tabId)).toEqual(DEFAULT_ICON)
     expect(action.tabBadgeText.get(second.tabId)).toBe("WAIT")
     expect(action.tabBadgeColor.get(second.tabId)).toBe("#2563eb")
     // Unattached tab gets plural tooltip and stays empty-badged.
     expect(action.tabIcon.get(userTab)).toEqual(ACTIVE_ICON)
     expect(action.tabBadgeText.get(userTab)).toBe("")
-    expect(action.globalTitle).toBe("OpenCode Browse · 2 active tabs · Click to share this tab")
+    expect(action.globalTitle).toBe("OpenCode Browse · Agents are using 2 tabs · Click to let agents use this tab")
 
     // Newly opened tab gets active icon immediately via tabs.onCreated.
     const freshTab = await stub.chrome.tabs.create({ windowId: win.id, url: "https://new.example/", active: false })
     event("tabs.onCreated").emit(freshTab)
     await until(() => JSON.stringify(action.tabIcon.get(freshTab.id)) === JSON.stringify(ACTIVE_ICON))
     expect(action.tabBadgeText.get(freshTab.id)).toBe("")
-    expect(action.tabTitle.get(freshTab.id)).toBe("OpenCode Browse · 2 active tabs · Click to share this tab")
+    expect(action.tabTitle.get(freshTab.id)).toBe("OpenCode Browse · Agents are using 2 tabs · Click to let agents use this tab")
 
     // Navigating both an attached tab and an unattached tab preserves their respective states.
     event("tabs.onUpdated").emit(first.tabId, { status: "loading" }, stub.state.tabs.get(first.tabId))
@@ -192,7 +211,7 @@ describe("browser-wide active toolbar indicator", () => {
 
     // Detach first tab via chrome.debugger.onDetach: 1 active tab remains.
     event("debugger.onDetach").emit({ tabId: first.tabId }, "canceled_by_user")
-    await until(() => action.tabTitle.get(userTab) === "OpenCode Browse · 1 active tab · Click to share this tab")
+    await until(() => action.tabTitle.get(userTab) === "OpenCode Browse · Agents are using 1 tab · Click to let agents use this tab")
     expect(action.tabIcon.get(userTab)).toEqual(ACTIVE_ICON)
     expect(action.tabIcon.get(first.tabId)).toEqual(ACTIVE_ICON)
     expect(action.tabBadgeText.get(first.tabId)).toBe("")
@@ -232,18 +251,30 @@ describe("browser-wide active toolbar indicator", () => {
     })
 
     await until(() => latestState()?.tabs.length === 3)
-    await until(() => action.tabTitle.get(unattachedUserTab) === "OpenCode Browse · 3 active tabs · Click to share this tab")
+    await until(() => action.tabTitle.get(unattachedUserTab) === "OpenCode Browse · Agents are using 3 tabs · Click to let agents use this tab")
 
     pageMessages.length = 0
     detachedByHub.length = 0
     socket().received.length = 0
 
-    // Click "Disconnect all tabs" on the Settings page.
+    const otherPage: ToStatusPage[] = []
+    const closed = new StubEvent()
+    event("runtime.onConnect").emit({
+      ...settingsPort, onMessage: new StubEvent(), onDisconnect: closed,
+      postMessage: (message: ToStatusPage) => otherPage.push(message),
+    })
+    // Click "Disconnect 3 tabs" on the Settings page.
     portOnMessage.emit({ type: "tabs.disconnectAll" } satisfies FromStatusPage)
 
     await until(() => latestState()?.tabs.length === 0)
     await until(() => JSON.stringify(action.globalIcon) === JSON.stringify(DEFAULT_ICON))
 
+    await until(() => portMessages.some((m) => m.type === "tabs.disconnectAll.result"))
+    expect(portMessages.filter((m) => m.type === "tabs.disconnectAll.result")).toEqual([
+      { type: "tabs.disconnectAll.result", ok: true, count: 3 },
+    ])
+    expect(otherPage.some((m) => m.type === "tabs.disconnectAll.result")).toBe(false)
+    closed.emit()
     // Every attached tab was detached via DebuggerHub and reported canceled_by_user to the relay.
     const expectedTabs = [agentOne.tabId, agentTwo.tabId, lentUserTab].sort((a, b) => a - b)
     // Toolbar refreshes can finish before the release and page-status cleanup that precede each relay event.
@@ -281,6 +312,51 @@ describe("browser-wide active toolbar indicator", () => {
       expect(action.tabIcon.get(tabId)).toEqual(DEFAULT_ICON)
       expect(action.tabBadgeText.get(tabId)).toBe("")
       expect(action.tabTitle.get(tabId)).toBe(DEFAULT_TITLE)
+    }
+  })
+
+  test("a failed detach replies only once Chrome responds and the toolbar can retry", async () => {
+    const win = await stub.chrome.windows.create({ url: "https://retry.example/" })
+    const tabId = win.tabs[0]!.id
+    await command("debugger.attach", { tabId })
+    await until(() => menus.get("disconnect-all")?.enabled === true)
+    const { detach } = stub.chrome.debugger
+    let fail!: (reason: Error) => void
+    stub.chrome.debugger.detach = () => new Promise<void>((_, reject) => { fail = reject })
+    const start = portMessages.length
+    const replies = () => portMessages.slice(start).filter((m) => m.type === "tabs.disconnectAll.result")
+    try {
+      portOnMessage.emit({ type: "tabs.disconnectAll" } satisfies FromStatusPage)
+      await until(() => Boolean(fail))
+      expect(replies()).toEqual([])
+      fail(new Error("Chrome refused to detach"))
+      await until(() => replies().length === 1)
+      expect(replies()).toEqual([{ type: "tabs.disconnectAll.result", ok: false, count: 0 }])
+      expect(latestState()?.tabs).toEqual([{ tabId }])
+    } finally {
+      stub.chrome.debugger.detach = detach
+    }
+    menuClick.emit({ menuItemId: "disconnect-all" })
+    await until(() => latestState()?.tabs.length === 0 && menus.get("disconnect-all")?.enabled === false)
+    expect(menus.get("disconnect-all")).toMatchObject({ contexts: ["action"], title: "Disconnect tabs" })
+    expect(stub.state.tabs.has(tabId)).toBe(true)
+    expect(replies()).toHaveLength(1)
+    expect(menus.get("open-settings")).toMatchObject({ contexts: ["action"], title: "Open settings" })
+    menuClick.emit({ menuItemId: "open-settings" })
+    expect(settingsOpened).toBe(1)
+  })
+
+  test("the subtitle distinguishes agent use from tabs retained without a connection", () => {
+    const state = { ...latestState()!, status: "connected", tabs: [{ tabId: 1 }] } satisfies AgentRelayState
+    expect(statusDetail({ ...state, browser: undefined })).toBe("1 tab in use by agents")
+    state.tabs.push({ tabId: 2 })
+    expect(statusDetail({ ...state, browser: { id: "helium-mac", name: "Helium" } })).toBe(
+      "`helium-mac` · 2 tabs in use by agents",
+    )
+    for (const status of ["offline", "connecting", "unpaired", "conflict", "incompatible", "untrusted"] as const) {
+      const detail = statusDetail({ ...state, status })
+      expect(detail).toEndWith("2 tabs still attached")
+      expect(detail).not.toContain(". ·")
     }
   })
 })

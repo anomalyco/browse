@@ -27,6 +27,7 @@
     "type": "module"
   },
   "permissions": [
+    "contextMenus",
     "debugger",
     "tabs",
     "tabGroups",

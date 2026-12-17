@@ -30,7 +30,7 @@
         </div>
         <button id="reconnect-btn" data-component="button-v2" data-variant="neutral" data-size="normal" type="button">Reconnect</button>
       </div>
-      <div id="status-error" class="banner error" style="margin-top: 12px;" hidden></div>
+      <div id="status-error" role="alert" class="banner error" style="margin-top: 12px;" hidden></div>
     </section>
 
     <section class="section-group">
@@ -68,7 +68,8 @@
     <section id="tabs-section" class="section-group">
       <div class="section-heading">
         <h2>Active agent tabs</h2>
-        <span id="tab-count" class="section-count">0</span>
+        <span id="tab-count" class="section-count" hidden></span>
+        <button id="stop-all-btn" data-component="button-v2" data-variant="ghost-danger" data-size="small" type="button" title="Agents stop using these tabs. The tabs stay open." hidden>Stop all</button>
       </div>
       <div class="card">
         <ul id="tabs" class="tabs"></ul>

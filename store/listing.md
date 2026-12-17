@@ -31,6 +31,7 @@ Everything stays between your browser and browse on your computer (or the comput
 Let the user's AI coding agent (through browse running on their computer) use the user's browser tabs at their request.
 
 **Permission justifications:**
+- `contextMenus`: Let the user disconnect agent tabs or open settings by right-clicking the extension's toolbar button.
 - `debugger`: Lets the user's coding agent drive tabs it opened or the user shared (click, type, navigate, screenshot, read the page), the same as browser automation tools. The toolbar badge shows which tabs are in use.
 - `tabs`, `tabGroups`: Open and list tabs for the agent, and group the agent's tabs so the user can see them.
 - `storage`: Remember which tabs agents opened, the agent tab groups and window, the user's settings from browse's settings page (where agent tabs open and how they're grouped, when idle ones close, whether their tabs are muted, human-like input, handoff notifications), and the pairing code the user entered.

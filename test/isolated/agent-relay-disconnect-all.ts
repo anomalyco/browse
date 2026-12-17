@@ -427,3 +427,26 @@ test("disconnectAll clears detached handoffs and protected tabs without evicting
     tabs.sendMessage = sendMessage
   }
 })
+
+test("disconnectAll releases the other tabs on failure and counts only the remaining tab on retry", async () => {
+  const win = await stub.chrome.windows.create({ url: "https://retry.example/" })
+  const failed = win.tabs[0]!.id
+  const released = (await stub.chrome.tabs.create({ windowId: win.id, url: "https://release.example/" })).id
+  for (const tabId of [failed, released]) expect((await command("debugger.attach", { tabId })).error).toBeUndefined()
+
+  const { detach } = stub.chrome.debugger
+  stub.chrome.debugger.detach = async (target?: { tabId?: number }) => {
+    if (target?.tabId === failed) throw new Error("Detach refused")
+    return realDetach(target ?? {})
+  }
+  try {
+    await expect(relay.disconnectAll()).rejects.toThrow("Detach refused")
+    expect(relay.isAttached(failed)).toBe(true)
+    expect(relay.isAttached(released)).toBe(false)
+    expect(socket().received.some((m) => m.method === "debugger.detached" && m.params?.tabId === released)).toBe(true)
+  } finally {
+    stub.chrome.debugger.detach = detach
+  }
+  expect(await relay.disconnectAll()).toBe(1)
+  expect(relay.activeCount()).toBe(0)
+})
