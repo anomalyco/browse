@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "OpenCode Browse",
   "description": "Lets your coding agent use your real Firefox browser: open and drive tabs, take screenshots, and pair securely with the local browse relay.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "browser_specific_settings": {
     "gecko": {
       "id": "browse@opencode.ai",
