@@ -1,12 +1,9 @@
 // Builds and checks the release artifacts exactly as the release workflow does, without publishing anything:
 //   bun run release:check [--tag v0.1.0] [--require-changelog] [--versions-only]
-// 1. the version is one release version everywhere: cli/package.json, package.json, public/manifest.json, the Rust
-//    workspace (rust/Cargo.toml and every workspace crate in rust/Cargo.lock), and the tag
-// 2. the extension zip (scripts/package.ts): release/browse-extension-<version>.zip, the store build (stable) or the
-//    release service's unpacked build (dev); then release/opencode-browse-<version>.tgz, the npm launcher package
-//    (scripts/npm-package.ts)
-// 3. scripts/check-artifacts.ts on both, then release/SHA256SUMS. The npm install check needs a platform package, so
-//    the release workflow runs it once the binaries are built (--platform-tarball here runs it too).
+// 1. The package versions, Chromium and Firefox manifests, Rust workspace and tag must agree.
+// 2. Package Chromium (store or unpacked), Firefox, the Firefox reviewer source and the npm launcher.
+// 3. Check all four before writing release/SHA256SUMS. The workflow checks installation again once
+//    it has a platform binary (--platform-tarball here runs that check too).
 import { $ } from "bun"
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
@@ -124,7 +121,7 @@ if (import.meta.main) {
   const { version, problems } = await versionProblems({ ...(values.tag ? { tag: values.tag } : {}), requireChangelog: values["require-changelog"] ?? false })
   const parityProblems = await protocolParityProblems()
   if (problems.length || parityProblems.length) fail([...problems, ...parityProblems])
-  console.log(`✓ version ${version} agrees across cli/package.json, package.json, public/manifest.json and the Rust workspace${values.tag ? ` and ${values.tag}` : ""}`)
+  console.log(`✓ version ${version} agrees across cli/package.json, package.json, public/manifest.json, firefox-ext/manifest.json and the Rust workspace${values.tag ? ` and ${values.tag}` : ""}`)
   if (values["versions-only"]) process.exit(0)
   const dev = parseReleaseVersion(version).channel === "dev"
   // The Rust CLI has the public store item built in (rust/crates/browse-relay/src/protocol.rs PUBLIC_STORE_ID), where

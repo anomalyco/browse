@@ -9,6 +9,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { deflateRawSync } from "node:zlib"
 import { firefoxHelperBundleVersion } from "../src/shared/wire.ts"
+import { FIREFOX_SOURCE_FILES } from "./check-artifacts.ts"
 import { applyManifestVersion } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -107,14 +108,14 @@ export function buildDeterministicZip(entries: readonly ZipEntry[]): Uint8Array 
   return Buffer.concat([...localParts, ...centralParts, eocd])
 }
 
-async function collectDirEntries(dir: string, prefix = ""): Promise<ZipEntry[]> {
+async function collectDirEntries(dir: string): Promise<ZipEntry[]> {
   const entries: ZipEntry[] = []
   for (const item of await readdir(dir, { recursive: true, withFileTypes: true })) {
     if (!item.isFile()) continue
     const rel = path.relative(dir, path.join(item.parentPath, item.name)).split(path.sep).join("/")
     if (rel.endsWith(".map") || path.basename(rel) === ".DS_Store" || path.basename(rel) === "relay-pairing.json") continue
     const data = await readFile(path.join(dir, rel))
-    entries.push({ name: prefix ? `${prefix}/${rel}` : rel, data })
+    entries.push({ name: rel, data })
   }
   return entries
 }
@@ -177,6 +178,7 @@ function buildInstructionsMarkdown(version: string, packageManager: string): str
     "## Prerequisites",
     "",
     `- Bun (${packageManager || "bun@1.4.4"})`,
+    "- Node.js 24 (Vite), on Linux x64 as in release CI",
     "",
     "## Build steps",
     "",
@@ -185,10 +187,15 @@ function buildInstructionsMarkdown(version: string, packageManager: string): str
     "bun run build:firefox",
     "```",
     "",
+    "The build uses the included JavaScript helpers directly. The vendored InjectedScript comes from",
+    "`patchright-core` (version and license in `rust/crates/browse-page/js/injected-script.js`). No Rust build is required.",
+    "",
+    "For permission justifications and data use, see `store/firefox-listing.md`.",
+    "",
     "## Outputs",
     "",
     `- \`dist-firefox/\`: unpacked MV2 extension with unminified Vite IIFE bundles (\`background-bundle.js\`, \`content-bundle.js\`, \`ui-bundle.js\`) and \`helpers-bundle.js\`.`,
-    `- \`release/browse-firefox-${version}.zip\`: deterministic installable XPI/ZIP archive.`,
+    `- \`release/browse-firefox-${version}.zip\`: deterministic unsigned extension zip.`,
     `- \`release/browse-firefox-source-${version}.zip\`: this source archive.`,
     "",
   ].join("\n")
@@ -197,42 +204,9 @@ function buildInstructionsMarkdown(version: string, packageManager: string): str
 async function buildSourceArchive(at: string, version: string, outPath: string): Promise<void> {
   const pkg = JSON.parse(await readFile(path.join(at, "package.json"), "utf8")) as { packageManager?: string }
   const entries: ZipEntry[] = []
-  const addFile = async (rel: string) => {
-    const full = path.join(at, rel)
-    entries.push({ name: rel.split(path.sep).join("/"), data: await readFile(full) })
+  for (const name of FIREFOX_SOURCE_FILES) {
+    entries.push({ name, data: await readFile(path.join(at, name)) })
   }
-  const addTree = async (relDir: string) => {
-    entries.push(...(await collectDirEntries(path.join(at, relDir), relDir.split(path.sep).join("/"))))
-  }
-
-  const staticFiles = [
-    "package.json",
-    "bun.lock",
-    "tsconfig.json",
-    "vite.firefox.config.ts",
-    "cli/package.json",
-    "LICENSE",
-    "firefox-ext/manifest.json",
-    "firefox-ext/popup.html",
-    "firefox-ext/options.html",
-    "firefox-ext/ui.css",
-    "src/agent-relay/protocol.ts",
-    "scripts/package-firefox.ts",
-    "scripts/version.ts",
-    "scripts/check-artifacts.ts",
-    "store/firefox-permissions.json",
-    "rust/crates/browse-page/js/helpers.js",
-    "rust/crates/browse-page/js/naming.js",
-    "rust/crates/browse-page/js/capture.js",
-    "rust/crates/browse-page/js/injected-script.js",
-    "public/icons/icon-16.png",
-    "public/icons/icon-32.png",
-    "public/icons/icon-48.png",
-    "public/icons/icon-128.png",
-  ]
-  for (const rel of staticFiles) await addFile(rel)
-  await addTree("src/shared")
-  await addTree("firefox-ext/src")
 
   entries.push({
     name: "BUILD.md",
@@ -263,10 +237,8 @@ export async function packageFirefox(
       .quiet()
   }
 
-  for (const entry of await readdir(src, { withFileTypes: true })) {
-    if (!entry.isFile()) continue
-    if (entry.name === "README.md" || entry.name === "ui.css" || entry.name === "relay-pairing.json" || entry.name === ".DS_Store") continue
-    await cp(path.join(src, entry.name), path.join(dist, entry.name))
+  for (const name of ["manifest.json", "popup.html", "options.html"]) {
+    await cp(path.join(src, name), path.join(dist, name))
   }
 
   for (const icon of ["icon-16.png", "icon-32.png", "icon-48.png", "icon-128.png"]) {

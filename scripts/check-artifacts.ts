@@ -171,24 +171,45 @@ const FIREFOX_REQUIRED_FILES = [
   "ui.css",
 ]
 
-const FIREFOX_SOURCE_REQUIRED_FILES = [
-  "BUILD.md",
-  "package.json",
+// Exhaustive: never sweep local credentials, build output or dependency trees into the reviewer archive.
+export const FIREFOX_SOURCE_FILES = [
+  "LICENSE",
   "bun.lock",
-  "tsconfig.json",
-  "vite.firefox.config.ts",
+  "cli/package.json",
   "firefox-ext/manifest.json",
+  "firefox-ext/options.html",
+  "firefox-ext/popup.html",
+  "firefox-ext/src/autopair.ts",
   "firefox-ext/src/background.ts",
+  "firefox-ext/src/browser.ts",
+  "firefox-ext/src/content/input.ts",
+  "firefox-ext/src/content/main.ts",
+  "firefox-ext/src/globals.d.ts",
   "firefox-ext/src/network.ts",
   "firefox-ext/src/relay-client.ts",
-  "firefox-ext/src/content/main.ts",
-  "firefox-ext/src/content/input.ts",
   "firefox-ext/src/ui.ts",
-  "src/shared/pairing.ts",
-  "src/shared/wire.ts",
-  "src/shared/connection.ts",
+  "firefox-ext/ui.css",
+  "package.json",
+  "public/icons/icon-128.png",
+  "public/icons/icon-16.png",
+  "public/icons/icon-32.png",
+  "public/icons/icon-48.png",
+  "rust/crates/browse-page/js/capture.js",
   "rust/crates/browse-page/js/helpers.js",
   "rust/crates/browse-page/js/injected-script.js",
+  "rust/crates/browse-page/js/naming.js",
+  "scripts/check-artifacts.ts",
+  "scripts/package-firefox.ts",
+  "scripts/version.ts",
+  "src/agent-relay/protocol.ts",
+  "src/shared/connection.ts",
+  "src/shared/pairing.ts",
+  "src/shared/protocol.ts",
+  "src/shared/wire.ts",
+  "store/firefox-listing.md",
+  "store/firefox-permissions.json",
+  "tsconfig.json",
+  "vite.firefox.config.ts",
 ]
 
 /** Checks the AMO-ready Firefox MV2 WebExtension zip (`release/browse-firefox-<version>.zip`). */
@@ -242,9 +263,9 @@ export async function checkFirefoxSourceZip(zip: string, version: string): Promi
     const problems: string[] = []
     for (const name of names) {
       if (path.basename(name) === "relay-pairing.json") problems.push(`${label}: contains ${name}, this machine's pairing code`)
-      if (name.startsWith("dist-firefox/") || name.startsWith(".git/")) problems.push(`${label}: unexpected build/git artifact ${name}`)
+      else if (name !== "BUILD.md" && !FIREFOX_SOURCE_FILES.includes(name)) problems.push(`${label}: unexpected source file ${name}`)
     }
-    for (const required of FIREFOX_SOURCE_REQUIRED_FILES) {
+    for (const required of ["BUILD.md", ...FIREFOX_SOURCE_FILES]) {
       if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
     }
     if (names.includes("firefox-ext/manifest.json")) {

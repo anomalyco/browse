@@ -89,6 +89,17 @@ describe("version stamping", () => {
     expect(read(dir, "rust/Cargo.lock"), "registry crate").toContain('name = "serde"\nversion = "1.0.0"')
   })
 
+  test("stable stamping clears the dev version_name from both manifests", async () => {
+    const dir = checkout("\n")
+    await setVersion("0.5.0-dev.42", dir)
+    await setVersion("0.5.0", dir)
+    for (const file of ["public/manifest.json", "firefox-ext/manifest.json"]) {
+      const manifest = JSON.parse(read(dir, file))
+      expect(manifest.version).toBe("0.5.0")
+      expect(manifest).not.toHaveProperty("version_name")
+    }
+  })
+
   test("reads the cargo versions from LF and CRLF alike", () => {
     for (const text of [CARGO_TOML, crlf(CARGO_TOML)]) expect(cargoWorkspaceVersion(text)).toBe("0.0.17")
     for (const text of [CARGO_LOCK, crlf(CARGO_LOCK)])
