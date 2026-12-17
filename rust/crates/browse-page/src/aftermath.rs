@@ -14,7 +14,6 @@ pub struct Before {
     seq: u64,
     url: String,
     tabs: Vec<TabId>,
-    started: Instant,
     /// The main document's generation: a navigation that really replaced the document changes it.
     generation: Option<u64>,
 }
@@ -30,7 +29,7 @@ async fn popups_of(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Vec<browse_c
 
 pub async fn before(ctx: &ToolContext, page: &Arc<TabPage>) -> Before {
     let tabs = popups_of(ctx, page.tab()).await.map(|tabs| tabs.into_iter().map(|t| t.tab).collect()).unwrap_or_default();
-    Before { seq: page.event_seq(), url: page.main_url(), tabs, started: Instant::now(), generation: generation(page) }
+    Before { seq: page.event_seq(), url: page.main_url(), tabs, generation: generation(page) }
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +63,8 @@ fn started_navigation(events: &[TabEvent]) -> (bool, bool) {
 }
 
 pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, options: AfterOptions) -> Map<String, Value> {
+    // Locating a target or typing can take the entire action timeout before navigation even starts.
+    let started_at = Instant::now();
     let seq = before.seq;
     if options.expect_navigation && page.dialog().is_none() {
         // A navigation the input started synchronously is announced before Chrome answers the input event, so it
@@ -75,22 +76,57 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
         .await;
         let (started, committed) = started_navigation(&page.events_since(seq));
         if started && !committed {
-            page.wait_until(options.navigation_timeout, Duration::from_millis(100), |page| {
+            page.wait_until(options.navigation_timeout.saturating_sub(started_at.elapsed()), Duration::from_millis(100), |page| {
                 started_navigation(&page.events_since(seq)).1 || page.dialog().is_some()
             })
             .await;
         }
         let (_, committed) = started_navigation(&page.events_since(seq));
         if committed {
-            let main = page.main_frame();
-            let remaining = options.navigation_timeout.saturating_sub(before.started.elapsed()).max(Duration::from_millis(500));
-            page.wait_until(remaining, Duration::from_millis(100), |page| page.lifecycle_has(&main, browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()).await;
+            let dcl_timeout = options.navigation_timeout.saturating_sub(started_at.elapsed()).max(Duration::from_millis(500));
+            let waited_gen = generation(page);
+            let wait_started = Instant::now();
+            let dcl_ready = page
+                .wait_until(dcl_timeout, Duration::from_millis(100), |page| {
+                    page.lifecycle_has(&page.main_frame(), browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()
+                })
+                .await;
+            if !dcl_ready && page.dialog().is_none() {
+                return describe_aftermath(ctx, page, before, options, true, waited_gen, wait_started.elapsed()).await;
+            }
         }
     }
     describe(ctx, page, before, options).await
 }
 
 pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, options: AfterOptions) -> Map<String, Value> {
+    describe_aftermath(ctx, page, before, options, false, None, Duration::ZERO).await
+}
+
+async fn frame_info(page: &TabPage, dcl_timed_out: bool, waited_gen: Option<u64>) -> anyhow::Result<(Value, bool)> {
+    // Only evidence for a timeout belongs to a particular document. Metadata follows redirects.
+    let main = page.main_frame();
+    let pinned = dcl_timed_out && waited_gen.is_some() && generation(page) == waited_gen;
+    let info = tokio::time::timeout(Duration::from_secs(2), async {
+        if pinned {
+            page.call_value_for_generation(&main, waited_gen, "frameInfo", vec![]).await
+        } else {
+            page.call_value(&main, "frameInfo", vec![], false).await
+        }
+    }).await??;
+    let loading = pinned && info["readyState"].as_str() == Some("loading") && info["errorPage"].as_bool() != Some(true);
+    Ok((info, loading))
+}
+
+async fn describe_aftermath(
+    ctx: &ToolContext,
+    page: &Arc<TabPage>,
+    before: &Before,
+    options: AfterOptions,
+    mut dcl_timed_out: bool,
+    mut waited_gen: Option<u64>,
+    mut waited: Duration,
+) -> Map<String, Value> {
     // A dialog browse answers by itself (auto policy, beforeunload) is being handled in the background.
     if page.dialog().is_some() && page.blocking_dialog().is_none() {
         page.wait_until(Duration::from_secs(2), Duration::from_millis(25), |page| page.dialog().is_none()).await;
@@ -117,11 +153,12 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
     } else if before.url != url {
         out.insert("urlChanged".into(), json!({ "from": before.url }));
     }
+    let mut ready_state_loading = false;
     let mut protected_ui = false;
     if navigated && page.dialog().is_none() {
-        let main = page.main_frame();
-        match tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
-            Ok(Ok(info)) => {
+        match frame_info(page, dcl_timed_out, waited_gen).await {
+            Ok((info, loading)) => {
+                ready_state_loading = loading;
                 if let Some(title) = info["title"].as_str() {
                     out.insert("title".into(), json!(title));
                 }
@@ -138,7 +175,7 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
                     out.insert("warning".into(), json!(format!("The browser could not load {url} ({error}) and shows its error page instead.")));
                 }
             }
-            Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => {
+            Err(error) if crate::navigation::is_protected_ui_error(&error) => {
                 protected_ui = true;
                 out.insert("warning".into(), json!(error.to_string()));
             }
@@ -151,9 +188,6 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
         out.insert("dialog".into(), json!({ "type": dialog.kind, "message": dialog.message, "pending": true, "next": "call dialog with action \"accept\" or \"dismiss\"; the page is paused until then" }));
     } else if !opened.is_empty() {
         out.insert("dialogs".into(), json!(opened.iter().zip(handled.iter().chain(std::iter::repeat(&json!("handled")))).map(|(d, h)| { let mut d = d.clone(); d["handled"] = h.clone(); d }).collect::<Vec<_>>()));
-    }
-    if events.iter().any(|e| matches!(e, TabEvent::Crashed)) {
-        out.insert("crashed".into(), json!(true));
     }
     // A popup the page opened (Page.windowOpen) can take a moment to show up as a tab.
     let popups = events.iter().filter(|e| matches!(e, TabEvent::Popup { .. })).count();
@@ -183,8 +217,10 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
             let warning = challenge::warning(&outcome);
             out.insert("challenge".into(), serde_json::to_value(&outcome).unwrap_or(Value::Null));
             if outcome.status == "cleared" {
+                // The original timeout describes the challenge. Check the replacement document independently.
+                let mut reload_timed_out = false;
                 if page.dialog().is_none() {
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let deadline = Instant::now() + options.navigation_timeout;
                     let settled = if page.pending_navigation().is_some() {
                         page.wait_until(
                             deadline.saturating_duration_since(Instant::now()),
@@ -196,15 +232,19 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
                         true
                     };
                     if settled && page.blocking_dialog().is_none() {
-                        let _ = crate::navigation::wait_lifecycle(
+                        waited_gen = generation(page);
+                        let wait_started = Instant::now();
+                        reload_timed_out = !crate::navigation::wait_lifecycle(
                             page,
                             browse_core::LoadState::DomContentLoaded,
                             None,
                             deadline,
                         )
                         .await;
+                        waited = wait_started.elapsed();
                     }
                 }
+                dcl_timed_out = reload_timed_out;
                 let url = page.main_url();
                 out.insert("url".into(), json!(url));
                 if let Some(pending) = page.pending_navigation().filter(|p| *p != url) {
@@ -212,53 +252,110 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
                 } else {
                     out.remove("pending");
                 }
-                let main = page.main_frame();
+                ready_state_loading = false;
                 if page.dialog().is_none()
-                    && let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await
-                    && let Some(title) = info["title"].as_str() {
+                    && let Ok((info, loading)) = frame_info(page, dcl_timed_out, waited_gen).await
+                {
+                    ready_state_loading = loading;
+                    if let Some(title) = info["title"].as_str() {
                         out.insert("title".into(), json!(title));
                     }
+                }
             }
             if let Some(warning) = warning {
                 out.insert("warning".into(), json!(warning));
             }
         }
+    // The tab can crash while frameInfo or challenge detection is in flight.
+    if events.iter().any(|e| matches!(e, TabEvent::Crashed))
+        || page.events_since(before.seq).iter().any(|e| matches!(e, TabEvent::Crashed))
+    {
+        out.insert("crashed".into(), json!(true));
+    }
+    if dcl_timed_out
+        && navigated
+        && ready_state_loading
+        && page.alive()
+        && waited_gen.is_some()
+        && generation(page) == waited_gen
+        && page.dialog().is_none()
+        && !page.lifecycle_has(&page.main_frame(), browse_core::LoadState::DomContentLoaded)
+        && !out.contains_key("dialog")
+        && !out.contains_key("crashed")
+        && !out.contains_key("warning")
+    {
+        out.insert("warning".into(), json!(format!("Timed out after {} ms waiting for domcontentloaded; the page may still be loading.", waited.as_millis())));
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use browse_core::testing::SingleTabBrowser;
     use browse_core::{
-        Arg as DriverArg, CallOptions, CaptureDriver, ConsoleEvent, DocumentId, DriverError, DriverResult, Eval, Evaluated, Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screenshot, Subscription, TabDriver, Viewport, World,
+        Arg as DriverArg, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, Dialog, DialogKind, DocumentId, DriverError, DriverResult, Eval, Evaluated, Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screenshot, Subscription, TabDriver, Viewport, World,
     };
-    use tokio::sync::broadcast;
+    use tokio::sync::{Notify, broadcast};
 
     use super::*;
 
+    const SHOP: &str = "https://shop.example/";
+    const PRODUCT: &str = "https://shop.example/product";
+    const CHECKOUT: &str = "https://shop.example/checkout";
+    const WAIT: Duration = Duration::from_millis(500);
+
     #[derive(Clone, Copy)]
-    enum ReloadMode {
-        /// Reload commits before the cleared probe, and `DomContentLoaded` arrives afterwards.
-        AlreadyCommitted,
-        /// Reload is still pending (pre-commit) when the cleared probe runs, then commits and loads.
-        PendingCommit,
-        /// Reload is pending when the cleared probe runs, then aborts back to the current document.
-        PendingAbort,
+    enum Mode {
+        Ready(&'static str),
+        StaleOnce,
+        ErrorPage(Option<u16>),
+        ProtectedUi,
+        Fail,
+        PauseFrameInfo,
+        Challenge,
     }
 
-    /// Fake tab that serves a non-interactive Akamai challenge, then transitions according to `ReloadMode`.
-    struct ReloadAfterChallengeTab {
+    struct FakeTab {
         events: broadcast::Sender<PageEvent>,
-        doc: Arc<AtomicU64>,
-        probes: AtomicU32,
-        dom_ready: Arc<AtomicBool>,
-        mode: ReloadMode,
+        doc: AtomicU64,
+        loaded: AtomicU64,
+        mode: Mode,
+        first_probe: AtomicBool,
+        probed: Notify,
+        resume: Notify,
+    }
+
+    impl FakeTab {
+        fn start(&self, url: &str) {
+            self.events.send(PageEvent::NavigationStarted {
+                frame: FrameId::from("top"), navigation: None, url: url.into(),
+            }).unwrap();
+        }
+
+        fn commit(&self, doc: u64, url: &str) {
+            self.doc.store(doc, Ordering::SeqCst);
+            self.events.send(PageEvent::Committed {
+                frame: FrameId::from("top"), document: DocumentId(doc), navigation: None,
+                url: url.into(), name: String::new(),
+            }).unwrap();
+        }
+
+        fn load(&self, doc: u64) {
+            self.loaded.store(doc, Ordering::SeqCst);
+            self.events.send(PageEvent::Loaded {
+                frame: FrameId::from("top"), document: DocumentId(doc), state: LoadState::DomContentLoaded,
+            }).unwrap();
+        }
+
+        async fn wait_for_probe(&self) {
+            tokio::time::timeout(Duration::from_secs(4), self.probed.notified()).await.unwrap();
+        }
     }
 
     #[async_trait::async_trait]
-    impl CaptureDriver for ReloadAfterChallengeTab {
+    impl CaptureDriver for FakeTab {
         async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
             Err(DriverError::Unsupported("console"))
         }
@@ -271,7 +368,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl TabDriver for ReloadAfterChallengeTab {
+    impl TabDriver for FakeTab {
         fn events(&self) -> broadcast::Receiver<PageEvent> {
             self.events.subscribe()
         }
@@ -302,124 +399,48 @@ mod tests {
             ))))
         }
         async fn call(&self, _: &Receiver, declaration: &str, _: &[DriverArg], _: CallOptions) -> Eval {
-            if declaration.contains("this.probe(") {
-                let n = self.probes.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    // First probe sees the Akamai non-interactive challenge; then the reload either commits
-                    // immediately (AlreadyCommitted) or starts without committing yet (PendingCommit / PendingAbort).
-                    match self.mode {
-                        ReloadMode::AlreadyCommitted => {
-                            self.doc.store(3, Ordering::SeqCst);
-                            let _ = self.events.send(PageEvent::Committed {
-                                frame: FrameId::from("top"),
-                                document: DocumentId(3),
-                                navigation: Some(NavigationId::from("reload")),
-                                url: "https://shop.example/product".into(),
-                                name: String::new(),
-                            });
-                        }
-                        ReloadMode::PendingCommit | ReloadMode::PendingAbort => {
-                            let _ = self.events.send(PageEvent::NavigationStarted {
-                                frame: FrameId::from("top"),
-                                navigation: Some(NavigationId::from("reload")),
-                                url: "https://shop.example/product".into(),
-                            });
-                        }
-                    }
-                    return Ok(Ok(Evaluated::Json(json!({
-                        "url": "https://shop.example/",
-                        "title": "",
-                        "text": "",
-                        "textLength": 0,
-                        "selectors": ["#sec-if-cpt-container"],
-                        "visibleSelectors": []
-                    }))));
-                }
-                // Second probe sees the challenge gone.
-                let events = self.events.clone();
-                let doc = self.doc.clone();
-                let dom_ready = self.dom_ready.clone();
-                match self.mode {
-                    ReloadMode::AlreadyCommitted => {
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(120)).await;
-                            dom_ready.store(true, Ordering::SeqCst);
-                            let _ = events.send(PageEvent::Loaded {
-                                frame: FrameId::from("top"),
-                                document: DocumentId(3),
-                                state: LoadState::DomContentLoaded,
-                            });
-                        });
-                        return Ok(Ok(Evaluated::Json(json!({
-                            "url": "https://shop.example/product",
-                            "title": "",
-                            "text": "",
-                            "textLength": 0,
-                            "selectors": [],
-                            "visibleSelectors": []
-                        }))));
-                    }
-                    ReloadMode::PendingCommit => {
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                            doc.store(3, Ordering::SeqCst);
-                            let _ = events.send(PageEvent::Committed {
-                                frame: FrameId::from("top"),
-                                document: DocumentId(3),
-                                navigation: Some(NavigationId::from("reload")),
-                                url: "https://shop.example/product".into(),
-                                name: String::new(),
-                            });
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                            dom_ready.store(true, Ordering::SeqCst);
-                            let _ = events.send(PageEvent::Loaded {
-                                frame: FrameId::from("top"),
-                                document: DocumentId(3),
-                                state: LoadState::DomContentLoaded,
-                            });
-                        });
-                        return Ok(Ok(Evaluated::Json(json!({
-                            "url": "https://shop.example/",
-                            "title": "Challenge Interstitial",
-                            "text": "",
-                            "textLength": 0,
-                            "selectors": [],
-                            "visibleSelectors": []
-                        }))));
-                    }
-                    ReloadMode::PendingAbort => {
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                            let _ = events.send(PageEvent::NavigationAborted { frame: FrameId::from("top") });
-                        });
-                        return Ok(Ok(Evaluated::Json(json!({
-                            "url": "https://shop.example/",
-                            "title": "Inline Storefront Title",
-                            "text": "",
-                            "textLength": 0,
-                            "selectors": [],
-                            "visibleSelectors": []
-                        }))));
-                    }
-                }
+            let doc = self.doc.load(Ordering::SeqCst);
+            let url = if doc == 3 { PRODUCT } else { SHOP };
+            if matches!(self.mode, Mode::ProtectedUi) {
+                assert!(!declaration.contains("this.probe("), "protected UI must skip challenge detection");
             }
-            if declaration.contains("this.frameInfo(") {
-                let doc = self.doc.load(Ordering::SeqCst);
-                let ready = self.dom_ready.load(Ordering::SeqCst);
-                let (title, ready_state) = match (self.mode, doc, ready) {
-                    (_, 3, true) => ("Real Storefront Title", "interactive"),
-                    (_, 3, false) => ("", "loading"),
-                    (ReloadMode::PendingAbort, _, _) => ("Inline Storefront Title", "interactive"),
-                    _ => ("Challenge Interstitial", "interactive"),
-                };
-                return Ok(Ok(Evaluated::Json(json!({
-                    "title": title,
-                    "readyState": ready_state,
-                    "status": 200,
-                    "redirects": 0
-                }))));
+            if declaration.contains("this.probe(") && matches!(self.mode, Mode::Challenge) {
+                self.probed.notify_one();
+                let first = self.first_probe.swap(false, Ordering::SeqCst);
+                return Ok(Ok(Evaluated::Json(if first {
+                    json!({"url": url, "selectors": ["#sec-if-cpt-container"]})
+                } else {
+                    json!({"url": url})
+                })));
             }
-            Ok(Ok(Evaluated::Json(Value::Null)))
+            if !declaration.contains("this.frameInfo(") {
+                return Ok(Ok(Evaluated::Json(Value::Null)));
+            }
+            let info = match self.mode {
+                Mode::Ready(state) => json!({"title": "Submitted", "readyState": state}),
+                Mode::StaleOnce if self.first_probe.swap(false, Ordering::SeqCst) => return Err(DriverError::Stale),
+                Mode::StaleOnce => json!({"title": "Submitted", "status": 200, "redirects": 1}),
+                Mode::ErrorPage(status) => json!({
+                    "readyState": "loading", "errorPage": true, "status": status, "netError": "net::ERR_CONNECTION_REFUSED",
+                }),
+                Mode::ProtectedUi => return Err(DriverError::Protocol("Another extension's popup is covering the page.".into())),
+                Mode::Fail => return Err(DriverError::Unsupported("frameInfo")),
+                Mode::PauseFrameInfo => {
+                    self.probed.notify_one();
+                    self.resume.notified().await;
+                    json!({"readyState": "loading"})
+                }
+                Mode::Challenge if self.loaded.load(Ordering::SeqCst) != doc => json!({"title": "", "readyState": "loading"}),
+                Mode::Challenge => {
+                    let title = match doc {
+                        4 => "Checkout",
+                        3 => "Real Storefront Title",
+                        _ => "Inline Storefront Title",
+                    };
+                    json!({"title": title, "readyState": "interactive"})
+                }
+            };
+            Ok(Ok(Evaluated::Json(info)))
         }
         async fn release(&self, _: Vec<RemoteRef>) {}
         async fn adopt(&self, _: &RemoteRef, _: World) -> DriverResult<RemoteRef> {
@@ -447,6 +468,7 @@ mod tests {
             Ok(browse_core::DragOutcome::NotDraggable)
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> {
+            self.resume.notified().await;
             Ok(())
         }
         async fn viewport(&self) -> DriverResult<Viewport> {
@@ -460,76 +482,275 @@ mod tests {
         }
     }
 
-    async fn run_challenge_reload_scenario(mode: ReloadMode) -> Map<String, Value> {
-        let driver = Arc::new(ReloadAfterChallengeTab {
+    const OPTIONS: AfterOptions = AfterOptions { expect_navigation: true, navigation_timeout: WAIT, detect_challenge: false };
+
+    async fn setup(mode: Mode) -> (ToolContext, Arc<FakeTab>, Arc<TabPage>, Before) {
+        let tab = Arc::new(FakeTab {
             events: broadcast::channel(32).0,
-            doc: Arc::new(AtomicU64::new(1)),
-            probes: AtomicU32::new(0),
-            dom_ready: Arc::new(AtomicBool::new(false)),
+            doc: AtomicU64::new(1),
+            loaded: AtomicU64::new(0),
             mode,
+            first_probe: AtomicBool::new(true),
+            probed: Notify::new(),
+            resume: Notify::new(),
         });
-        let page = TabPage::attach(1, driver.clone()).await.unwrap();
-        let ctx = ToolContext {
-            browser: Arc::new(SingleTabBrowser::new(driver.clone())),
-            file_roots: Vec::new(),
-        };
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(tab.clone())), file_roots: Vec::new() };
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
         let before = before(&ctx, &page).await;
+        (ctx, tab, page, before)
+    }
 
-        // Initial navigation commits the challenge page (doc 2) and reaches DomContentLoaded.
-        driver.doc.store(2, Ordering::SeqCst);
-        driver
-            .events
-            .send(PageEvent::Committed {
-                frame: FrameId::from("top"),
-                document: DocumentId(2),
-                navigation: Some(NavigationId::from("initial")),
-                url: "https://shop.example/".into(),
-                name: String::new(),
-            })
-            .unwrap();
-        driver
-            .events
-            .send(PageEvent::Loaded {
-                frame: FrameId::from("top"),
-                document: DocumentId(2),
-                state: LoadState::DomContentLoaded,
-            })
-            .unwrap();
-        assert!(
-            page.wait_until(Duration::from_secs(2), Duration::from_millis(10), |p| {
-                p.main_url() == "https://shop.example/" && p.lifecycle_has("top", LoadState::DomContentLoaded)
-            })
-            .await
-        );
+    async fn navigate(tab: &FakeTab, page: &TabPage) {
+        tab.start(SHOP);
+        tab.commit(2, SHOP);
+        assert!(page.wait_until(WAIT, WAIT, |p| generation(p) == Some(2)).await);
+    }
 
-        describe(&ctx, &page, &before, AfterOptions::default()).await
+    async fn run(mode: Mode) -> Map<String, Value> {
+        let (ctx, tab, page, before) = setup(mode).await;
+        navigate(&tab, &page).await;
+        after(&ctx, &page, &before, AfterOptions { detect_challenge: true, ..OPTIONS }).await
+    }
+
+    fn assert_timeout(out: &Map<String, Value>, minimum_ms: u128) {
+        let ms = out["warning"].as_str().unwrap()
+            .strip_prefix("Timed out after ").unwrap()
+            .strip_suffix(" ms waiting for domcontentloaded; the page may still be loading.").unwrap();
+        assert!(ms.parse::<u128>().unwrap() >= minimum_ms, "{out:?}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reload {
+        AlreadyCommitted,
+        Redirect,
+        PendingCommit,
+        PendingAbort,
+        Stuck,
+    }
+
+    async fn challenge_reload(reload: Reload, initial_dcl: bool) -> Map<String, Value> {
+        let (ctx, tab, page, before) = setup(Mode::Challenge).await;
+        navigate(&tab, &page).await;
+        if initial_dcl {
+            tab.load(2);
+            assert!(page.wait_until(WAIT, WAIT, |p| p.lifecycle_has("top", LoadState::DomContentLoaded)).await);
+        }
+        let options = AfterOptions { detect_challenge: true, ..OPTIONS };
+        let report = async {
+            if initial_dcl {
+                describe(&ctx, &page, &before, options).await
+            } else {
+                after(&ctx, &page, &before, options).await
+            }
+        };
+        let (out, ()) = tokio::join!(report, async {
+            tab.wait_for_probe().await; // Akamai interstitial
+            tab.start(PRODUCT);
+            if matches!(reload, Reload::AlreadyCommitted | Reload::Redirect | Reload::Stuck) {
+                tab.commit(3, PRODUCT);
+            }
+            tab.wait_for_probe().await; // Challenge cleared; the reload may still be pending.
+            match reload {
+                Reload::Redirect => {
+                    // The reload committed, but redirects before reaching DOMContentLoaded.
+                    tab.start(CHECKOUT);
+                    tab.commit(4, CHECKOUT);
+                    tab.load(4);
+                }
+                Reload::PendingAbort => {
+                    tab.events.send(PageEvent::NavigationAborted { frame: FrameId::from("top") }).unwrap();
+                }
+                Reload::AlreadyCommitted | Reload::PendingCommit => {
+                    if matches!(reload, Reload::PendingCommit) {
+                        tab.commit(3, PRODUCT);
+                        assert!(page.wait_until(WAIT, WAIT, |p| generation(p) == Some(3)).await);
+                    }
+                    tab.load(3);
+                }
+                Reload::Stuck => {}
+            }
+        });
+        assert_eq!(out["challenge"]["status"], "cleared");
+        assert_eq!(out["challenge"]["vendor"], "akamai");
+        assert!(!out.contains_key("pending"));
+        out
     }
 
     #[tokio::test]
-    async fn describe_waits_for_dom_content_loaded_after_non_interactive_challenge_clears() {
-        let result = run_challenge_reload_scenario(ReloadMode::AlreadyCommitted).await;
-        assert_eq!(result.get("challenge").and_then(|c| c.get("status")), Some(&json!("cleared")));
-        assert_eq!(result.get("challenge").and_then(|c| c.get("vendor")), Some(&json!("akamai")));
-        assert_eq!(result.get("url"), Some(&json!("https://shop.example/product")));
-        assert_eq!(result.get("title"), Some(&json!("Real Storefront Title")));
+    async fn describe_waits_for_committed_and_pending_reloads_after_challenge_clears() {
+        for reload in [Reload::AlreadyCommitted, Reload::PendingCommit] {
+            let out = challenge_reload(reload, true).await;
+            assert_eq!(out["url"], PRODUCT);
+            assert_eq!(out["title"], "Real Storefront Title");
+            assert!(!out.contains_key("warning"));
+        }
     }
 
     #[tokio::test]
-    async fn describe_waits_for_pending_reload_to_commit_and_load_after_challenge_clears() {
-        let result = run_challenge_reload_scenario(ReloadMode::PendingCommit).await;
-        assert_eq!(result.get("challenge").and_then(|c| c.get("status")), Some(&json!("cleared")));
-        assert_eq!(result.get("challenge").and_then(|c| c.get("vendor")), Some(&json!("akamai")));
-        assert_eq!(result.get("url"), Some(&json!("https://shop.example/product")));
-        assert_eq!(result.get("title"), Some(&json!("Real Storefront Title")));
-        assert_eq!(result.get("pending"), None);
+    async fn describe_follows_redirect_during_post_challenge_lifecycle_wait() {
+        let out = challenge_reload(Reload::Redirect, true).await;
+        assert_eq!(out["url"], CHECKOUT);
+        assert_eq!(out["title"], "Checkout");
+        assert!(!out.contains_key("warning"));
     }
 
     #[tokio::test]
     async fn describe_handles_aborted_pending_reload_after_challenge_clears() {
-        let result = run_challenge_reload_scenario(ReloadMode::PendingAbort).await;
-        assert_eq!(result.get("challenge").and_then(|c| c.get("status")), Some(&json!("cleared")));
-        assert_eq!(result.get("url"), Some(&json!("https://shop.example/")));
-        assert_eq!(result.get("title"), Some(&json!("Inline Storefront Title")));
-        assert_eq!(result.get("pending"), None);
+        let out = challenge_reload(Reload::PendingAbort, true).await;
+        assert_eq!(out["url"], SHOP);
+        assert_eq!(out["title"], "Inline Storefront Title");
+        assert!(!out.contains_key("warning"));
+    }
+
+    #[tokio::test]
+    async fn settled_reload_does_not_inherit_the_challenge_dcl_timeout() {
+        let out = challenge_reload(Reload::PendingCommit, false).await;
+        assert_eq!(out["title"], "Real Storefront Title");
+        assert!(!out.contains_key("warning"));
+    }
+
+    #[tokio::test]
+    async fn describe_warns_for_stuck_reload_even_when_challenge_reached_dcl() {
+        let out = challenge_reload(Reload::Stuck, true).await;
+        assert_eq!(out["url"], PRODUCT);
+        assert_timeout(&out, 450); // The reload budget starts just before the lifecycle wait.
+    }
+
+    #[tokio::test]
+    async fn dcl_timeout_with_loading_ready_state_emits_warning() {
+        let out = run(Mode::Ready("loading")).await;
+        assert_eq!(out["navigated"], true);
+        assert_eq!(out["url"], SHOP);
+        assert_eq!(out["title"], "Submitted");
+        assert_timeout(&out, WAIT.as_millis());
+    }
+
+    #[tokio::test]
+    async fn slow_action_leaves_time_for_dcl_beyond_the_half_second_floor() {
+        let (ctx, tab, page, before) = setup(Mode::Ready("loading")).await;
+        tokio::time::sleep(Duration::from_millis(600)).await; // Locate and type before submitting.
+        navigate(&tab, &page).await;
+        let options = AfterOptions { navigation_timeout: Duration::from_secs(1), ..OPTIONS };
+        let (out, ()) = tokio::join!(after(&ctx, &page, &before, options), async {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            tab.load(2);
+        });
+        assert_eq!(out["navigated"], true);
+        assert!(!out.contains_key("warning"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn no_timeout_warning_without_positive_evidence_of_loading() {
+        for mode in [Mode::Ready("complete"), Mode::Ready("interactive"), Mode::Fail, Mode::ErrorPage(Some(503))] {
+            let out = run(mode).await;
+            assert_eq!(out["navigated"], true);
+            assert!(!out.contains_key("warning"), "{out:?}");
+            if let Mode::ErrorPage(Some(status)) = mode {
+                assert_eq!(out["status"], status);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn specific_warnings_take_priority_over_dcl_timeout() {
+        let out = run(Mode::ProtectedUi).await;
+        assert!(out["warning"].as_str().unwrap().contains("Another extension's popup"));
+        assert!(!out.contains_key("challenge"));
+        let out = run(Mode::ErrorPage(None)).await;
+        assert_eq!(out["warning"], format!("The browser could not load {SHOP} (net::ERR_CONNECTION_REFUSED) and shows its error page instead."));
+    }
+
+    #[tokio::test]
+    async fn describe_reads_the_document_committed_while_auto_answering_beforeunload() {
+        for mode in [Mode::StaleOnce, Mode::ProtectedUi] {
+            let (ctx, tab, page, before) = setup(mode).await;
+            tab.events.send(PageEvent::DialogOpened(Dialog {
+                kind: DialogKind::BeforeUnload, message: "Leave?".into(), default_prompt: String::new(), url: "about:blank".into(),
+            })).unwrap();
+            assert!(page.wait_until(WAIT, WAIT, |p| p.dialog().is_some()).await);
+            let options = AfterOptions { detect_challenge: true, ..OPTIONS };
+            let (out, ()) = tokio::join!(biased; describe(&ctx, &page, &before, options), async {
+                navigate(&tab, &page).await;
+                tab.resume.notify_one();
+            });
+            assert_eq!(out["url"], SHOP);
+            assert_eq!(out["dialogs"][0]["handled"], "accepted");
+            if matches!(mode, Mode::ProtectedUi) {
+                assert!(out["warning"].as_str().unwrap().contains("Another extension's popup"));
+                assert!(!out.contains_key("challenge"));
+            } else {
+                assert_eq!(out["title"], "Submitted");
+                assert_eq!(out["status"], 200);
+                assert_eq!(out["redirects"], 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_during_dcl_wait_keeps_metadata_without_inheriting_timeout() {
+        let (ctx, tab, page, before) = setup(Mode::Ready("loading")).await;
+        navigate(&tab, &page).await;
+        let (out, ()) = tokio::join!(biased; after(&ctx, &page, &before, OPTIONS), async {
+            tab.start(PRODUCT);
+            tab.commit(3, PRODUCT);
+        });
+        assert_eq!(out["url"], PRODUCT);
+        assert_eq!(out["title"], "Submitted");
+        assert!(!out.contains_key("warning"));
+    }
+
+    #[tokio::test]
+    async fn dialog_during_dcl_wait_emits_dialog_without_timeout_warning() {
+        let (ctx, tab, page, before) = setup(Mode::Ready("loading")).await;
+        navigate(&tab, &page).await;
+        let (out, ()) = tokio::join!(after(&ctx, &page, &before, OPTIONS), async {
+            tab.events.send(PageEvent::DialogOpened(Dialog {
+                kind: DialogKind::Alert, message: "Hold on".into(), default_prompt: String::new(), url: SHOP.into(),
+            })).unwrap();
+        });
+        assert_eq!(out["dialog"]["message"], "Hold on");
+        assert_eq!(out["dialog"]["pending"], true);
+        assert!(!out.contains_key("warning"));
+    }
+
+    #[tokio::test]
+    async fn fresh_commit_during_frame_info_does_not_inherit_previous_timeout() {
+        let (ctx, tab, page, before) = setup(Mode::PauseFrameInfo).await;
+        navigate(&tab, &page).await;
+        let (out, ()) = tokio::join!(after(&ctx, &page, &before, OPTIONS), async {
+            tab.wait_for_probe().await;
+            tab.commit(3, PRODUCT);
+            assert!(page.wait_until(WAIT, WAIT, |p| generation(p) == Some(3)).await);
+            tab.resume.notify_one();
+        });
+        assert_eq!(page.main_url(), PRODUCT);
+        assert!(!out.contains_key("warning"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn crash_before_describe_sets_crashed_without_timeout_warning() {
+        let (ctx, tab, page, before) = setup(Mode::Ready("loading")).await;
+        navigate(&tab, &page).await;
+        tab.events.send(PageEvent::Closed(CloseReason::Crashed)).unwrap();
+        assert!(page.wait_until(WAIT, WAIT, |p| !p.alive()).await);
+        let out = after(&ctx, &page, &before, OPTIONS).await;
+        assert_eq!(out["crashed"], true);
+        assert!(!out.contains_key("warning"));
+    }
+
+    #[tokio::test]
+    async fn close_or_crash_during_frame_info_suppresses_timeout() {
+        for reason in [CloseReason::Closed, CloseReason::Crashed] {
+            let (ctx, tab, page, before) = setup(Mode::PauseFrameInfo).await;
+            navigate(&tab, &page).await;
+            let (out, ()) = tokio::join!(after(&ctx, &page, &before, OPTIONS), async {
+                tab.wait_for_probe().await;
+                tab.events.send(PageEvent::Closed(reason.clone())).unwrap();
+                assert!(page.wait_until(WAIT, WAIT, |p| !p.alive()).await);
+                tab.resume.notify_one();
+            });
+            assert_eq!(out.contains_key("crashed"), reason == CloseReason::Crashed);
+            assert!(!out.contains_key("warning"), "{out:?}");
+        }
     }
 }
