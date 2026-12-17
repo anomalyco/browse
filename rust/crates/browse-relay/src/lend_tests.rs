@@ -105,6 +105,28 @@ async fn failed_user_lend_detaches_debugger_and_clears_state() {
     assert!(h.handle.browser().tabs().await.unwrap().iter().any(|t| t.tab == 811 && t.lent));
 }
 
+#[tokio::test]
+async fn reattach_detaches_new_debugger_when_target_changes() {
+    let tab = 812;
+    let answers = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-reattach-mismatch", tab, answers.clone()).await;
+    let relay = h.handle.relay.clone();
+    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": tab } })).unwrap();
+    eventually("lent tab published", || relay.st().tabs.contains_key(&tab)).await;
+
+    // The relay retains the detached tab, but Chrome now reports a different target for it.
+    relay.st().tabs.get_mut(&tab).unwrap().extension_mut().unwrap().debugger_detached = true;
+    answers.lock().unwrap().target_prefix = Some("replacement".into());
+    let err = relay.try_reattach_now(tab).await.unwrap_err();
+    assert!(err.to_string().contains("shows another page now"), "{err}");
+    assert_eq!(seen.commands("debugger.attach").len(), 2);
+    eventually("detach after reattaching to a different target", || {
+        seen.commands("debugger.detach").iter().any(|c| c["params"]["tabId"] == tab)
+    })
+    .await;
+    assert!(relay.st().tabs[&tab].extension().unwrap().debugger_detached);
+}
+
 /// Queued `toolbar.clicked` events flushed right after `ready` must survive `link_ready` reconciliation whether
 /// they are still setting up (not detached as failed inventory) or already published (not dropped as missing).
 #[tokio::test]

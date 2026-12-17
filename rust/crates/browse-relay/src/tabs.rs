@@ -232,6 +232,7 @@ impl Relay {
             self.ext_tab(tab, "debugger.attach", params).await?;
         }
         let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. } | AttachKind::UserLend) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
+        let mut target_mismatch = false;
         let initialized: anyhow::Result<_> = async {
             self.debugger(tab, None, "Page.enable", json!({}), enable_limit).await?;
             if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
@@ -242,6 +243,7 @@ impl Relay {
             if let AttachKind::Reattach { expect_target: Some(expected), .. } = &attach.kind
                 && expected != &target_id
             {
+                target_mismatch = true;
                 bail!("Tab {tab} shows another page now");
             }
             let (reclaimed, prior) = match attach.kind {
@@ -266,7 +268,8 @@ impl Relay {
         let (target_id, url, title, owner, options, opener, state, created_at, chosen) = match initialized {
             Ok(ready) => ready,
             Err(error) => {
-                if !already_attached && !self.st().tabs.contains_key(&tab) {
+                // On a mismatch the retained tab entry belongs to the previous target.
+                if !already_attached && (target_mismatch || !self.st().tabs.contains_key(&tab)) {
                     self.ext_best_effort(tab, "debugger.detach", json!({}));
                 }
                 return Err(error);
