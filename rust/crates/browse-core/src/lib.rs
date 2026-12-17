@@ -81,7 +81,7 @@ pub struct TabOptions {
     /// Never close the tab as idle: it stays until an agent closes it or the user does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_open: bool,
-    /// The connected browser to open the tab in (an id or name `status` lists); the first connected one by default.
+    /// The connected browser to open the tab in (an id or name `status` lists); defaults to the preferred browser or, if unset, the first connected one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<String>,
     /// Open this one tab in a new background window. Not kept with the tab: popups and later tabs don't inherit it
@@ -157,7 +157,7 @@ impl TabOptions {
             "readOnly": { "type": "boolean", "description": "When opening a tab: only read it (snapshots, screenshots, page state); input and later navigation commands are refused, but `eval` and `webmcp` still run page JavaScript that can read, change and navigate the page, so it is not a data boundary." },
             "keepVisible": { "type": "boolean", "description": "When opening a tab: keep it focused to the page between calls, for apps that pause while hidden. Pages can notice." },
             "keepOpen": { "type": "boolean", "description": "When opening a tab: never close it as idle; it stays open until an agent closes it or the user does. Off by default." },
-            "browser": { "type": "string", "description": "When opening a tab: which connected browser, by the id or name `status` lists. Defaults to the first connected one." },
+            "browser": { "type": "string", "description": "When opening a tab: which connected browser, by the id or name `status` lists. Omit to use the preferred browser (fails if offline), or the first connected browser if no preference is set." },
             "newWindow": { "type": "boolean", "description": "When opening a tab: open it in a new background window, when the user asks for a task in a new window. Give it a `group`: later tabs with that group open there too." },
             "windowOf": { "type": ["integer", "string"], "description": "When opening a tab: open it in the window this tab (one of yours or a lent one, by id) is in. Use it when the user names the window to continue in." },
         }) else {

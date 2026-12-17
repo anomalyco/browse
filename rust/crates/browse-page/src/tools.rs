@@ -239,7 +239,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             bail!("{} only apply when navigate opens a tab (without tab); this tab keeps the options it was opened with", given.join(", "));
         }
         let c = open(&ctx, &args).await?;
-        return navigate_in(&c, &args).await;
+        return Ok(json_output(Value::Object(navigate_in(&c, &args).await?)));
     }
     let action = str_arg(&args, "action").unwrap_or("goto");
     if action != "goto" {
@@ -247,9 +247,15 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let url = navigation::normalize_url(str_arg(&args, "url").ok_or_else(|| anyhow!("navigate needs a url (and `tab` to navigate an open tab; without it, it opens a new one)"))?)?;
     let options = TabOptions::from_args(&args)?;
+    // A read-only tab refuses navigations, so it opens straight at the URL.
+    let info = ctx.browser.open_tab(options.read_only.then_some(url.as_str()), &options).await?;
+    let output = |mut out: Map<String, Value>| {
+        if let Some(browser) = &info.options.browser {
+            out.insert("browser".into(), json!(browser));
+        }
+        json_output(Value::Object(out))
+    };
     if options.read_only {
-        // A read-only tab refuses navigations, so it opens straight at the URL.
-        let info = ctx.browser.open_tab(Some(&url), &options).await?;
         let c = open_tab(&ctx, info.tab).await?;
         let mut out = Map::new();
         out.insert("tab".into(), json!(info.tab));
@@ -265,16 +271,15 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             _ => {}
         }
         c.page.release().await;
-        return Ok(json_output(Value::Object(out)));
+        return Ok(output(out));
     }
-    let info = ctx.browser.open_tab(None, &options).await?;
     let opened = async {
         let c = open_tab(&ctx, info.tab).await?;
         navigate_in(&c, &args).await
     }
     .await;
     match opened {
-        Ok(output) => Ok(output),
+        Ok(out) => Ok(output(out)),
         Err(error) if navigation::is_protected_ui_error(&error) => {
             // Another extension's UI (e.g. a passkey prompt) detached Chrome during Page.navigate: keep the live tab
             // alive and return its id with the protected-UI guidance so the agent can hand off to the user. If the
@@ -297,7 +302,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             out.insert("tab".into(), json!(info.tab));
             out.insert("url".into(), json!(live.url));
             out.insert("warning".into(), json!(error.to_string()));
-            Ok(json_output(Value::Object(out)))
+            Ok(output(out))
         }
         Err(error) => {
             // Nothing to keep: the tab only ever showed about:blank.
@@ -307,7 +312,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
 }
 
-async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
+async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     let action = str_arg(args, "action").unwrap_or(if args.get("url").is_some() { "goto" } else { "" });
     let wait = WaitUntil::parse(str_arg(args, "waitUntil"))?;
     let timeout = timeout_arg(args, 30_000);
@@ -369,7 +374,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
     out.extend(extra);
     out.insert("tab".into(), json!(c.page.tab()));
     c.page.release().await;
-    Ok(json_output(Value::Object(out)))
+    Ok(out)
 }
 
 // snapshot

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::browser::RelayTabPolicy;
-use crate::relay::{DirectTab, DriverEntry, Owner, Relay, Tab, TabTransport};
+use crate::relay::{DirectTab, DriverEntry, Owner, Relay, State, Tab, TabTransport};
 use crate::rlog;
 use crate::observe::url_allowed;
 use crate::tabs::{Release, real_url};
@@ -27,6 +27,47 @@ pub const MAX_DRIVERS: usize = 8;
 const TEARDOWN_STEP: Duration = Duration::from_millis(700);
 /// How often the relay may try to attach the recorded Firefox profiles.
 const AUTO_ATTACH_EVERY: Duration = Duration::from_secs(2);
+
+/// Names a caller can use before the driver has registered its browser id.
+pub(crate) struct PendingDriver {
+    display: String,
+    url: Option<String>,
+}
+
+impl State {
+    fn matches_driver(&self, name: &str, key: &str, pending: &PendingDriver) -> bool {
+        if let Some(exact) = self.exact_browser_key(name) {
+            return key == exact;
+        }
+        let lower = name.to_lowercase();
+        key == name || self.known.get(key).is_some_and(|k| k.name.to_lowercase() == lower)
+            || pending.display.to_lowercase() == lower || crate::relay::browser_slug(&pending.display) == lower
+            || (name.starts_with("ws://") && pending.url.as_deref().is_some_and(|u| endpoint(u).is_ok_and(|(normalized, _, _)| normalized == name)))
+    }
+
+    pub(crate) fn driver_pending(&self, name: &str) -> bool {
+        self.probing.iter().chain(&self.connecting).any(|(key, pending)| self.matches_driver(name, key, pending))
+    }
+}
+
+/// Keep queued probes visible to other callers and release them even on cancellation.
+struct AutoAttach<'a> {
+    relay: &'a Relay,
+    key: String,
+    queued: bool,
+}
+
+impl Drop for AutoAttach<'_> {
+    fn drop(&mut self) {
+        let mut st = self.relay.st();
+        st.probing.remove(&self.key);
+        if self.queued {
+            self.relay.auto_attached.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+        }
+        drop(st);
+        self.relay.browsers_changed();
+    }
+}
 
 /// A javascript: URL (Firefox never answers a navigation to one).
 pub fn is_javascript(url: &str) -> bool {
@@ -639,7 +680,15 @@ impl Relay {
             let tabs: Vec<i64> = st.tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
             let before = st.drivers.len();
             st.drivers.retain(|d| !Arc::ptr_eq(d, entry));
-            (tabs, st.drivers.len() != before)
+            let removed = st.drivers.len() != before;
+            if removed {
+                let now = Instant::now();
+                st.last_disconnected.insert(entry.key.clone(), now);
+                if let Some(endpoint) = &entry.endpoint {
+                    st.last_disconnected.insert(endpoint.clone(), now);
+                }
+            }
+            (tabs, removed)
         };
         for tab in tabs {
             self.remove_tab(tab, Release { gone: true, ..Release::default() }, reason);
@@ -683,42 +732,54 @@ impl Relay {
     }
 
     /// Connects the Firefox profiles `browse firefox` recorded (`<data>/firefox.json`) that listen for WebDriver BiDi,
-    /// and OPENCODE_BROWSER_BIDI_URL, unless connected already. At most every 2 s. It never scans profiles nobody
+    /// and OPENCODE_BROWSER_BIDI_URL, unless connected already. At most every 2 s per profile. It never scans profiles nobody
     /// recorded (another tool's session isn't browse's to take), and never launches or quits a browser.
     pub async fn auto_attach_firefox(self: &Arc<Self>) {
-        {
-            let mut last = self.auto_attached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.is_stopping() || last.is_some_and(|at| at.elapsed() < AUTO_ATTACH_EVERY) {
-                return;
-            }
-            *last = Some(Instant::now());
+        self.auto_attach_firefox_for(None).await;
+    }
+
+    /// Match a named request before probing ports or taking a profile's single BiDi session.
+    pub(crate) async fn auto_attach_firefox_for(self: &Arc<Self>, name: Option<&str>) {
+        let extension = |key: &str| !key.starts_with("driver:") || crate::ffext::profile_key(key).is_some();
+        if self.is_stopping() || name.is_some_and(|n| self.st().exact_browser_key(n).is_some_and(extension)) {
+            return;
         }
         let mut bodies = Vec::new();
-        if let Some(url) = std::env::var("OPENCODE_BROWSER_BIDI_URL").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
-            bodies.push((None, json!({ "protocol": "webdriver-bidi", "url": url })));
+        if let Ok(raw) = std::env::var("OPENCODE_BROWSER_BIDI_URL")
+            && let Ok((url, host, port)) = endpoint(&raw)
+        {
+            let key = format!("driver:bidi:{host}:{port}");
+            if let Some(probe) = self.claim_auto_attach(name, &key, "Firefox", Some(&url)) {
+                bodies.push((probe, None, json!({ "protocol": "webdriver-bidi", "url": url })));
+            }
         }
         for record in crate::firefox::read_recorded(&self.paths) {
             let key = record.driver_key();
-            let skip = {
-                let st = self.st();
-                st.connecting.contains(&key) || st.drivers.iter().any(|d| d.key == key && d.connected())
+            let display = record.display_name();
+            let candidate = if record.profile.as_os_str().is_empty() {
+                record.endpoint
+            } else {
+                crate::firefox::profile_endpoint(&record.profile)
             };
-            if skip {
-                continue;
-            }
+            let Some(mut probe) = self.claim_auto_attach(name, &key, &display, candidate.as_deref()) else { continue };
             let url = if record.profile.as_os_str().is_empty() {
-                record.endpoint.clone().filter(|u| crate::firefox::live_endpoint(u))
+                candidate.filter(|u| crate::firefox::live_endpoint(u))
             } else if let crate::firefox::ProfileState::Listening { url, .. } = crate::firefox::state(&record.profile) {
                 Some(url)
             } else {
                 None
             };
             if let Some(url) = url {
-                bodies.push((Some(key.clone()), json!({ "protocol": "webdriver-bidi", "url": url, "key": key, "name": record.display_name() })));
+                bodies.push((probe, Some(key.clone()), json!({ "protocol": "webdriver-bidi", "url": url, "key": key, "name": display })));
+            } else {
+                // A completed offline check still counts toward the per-profile throttle.
+                probe.queued = false;
             }
         }
-        for (key, body) in bodies {
+        for (mut probe, key, body) in bodies {
+            probe.queued = false;
             let (status, value) = connect(self, &body).await;
+            drop(probe);
             let busy = status == StatusCode::CONFLICT && value["code"] == "driver-session-busy";
             if let Some(key) = key {
                 let mut held = self.firefox_busy.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -731,6 +792,26 @@ impl Relay {
                 rlog!("driver.auto_attach_failed", status = status.as_u16(), code = value["code"].as_str().unwrap_or("").to_string());
             }
         }
+    }
+
+    /// Throttle each profile separately so a request for one browser cannot delay another.
+    fn claim_auto_attach(&self, name: Option<&str>, key: &str, display: &str, url: Option<&str>) -> Option<AutoAttach<'_>> {
+        let pending = PendingDriver { display: display.to_owned(), url: url.map(str::to_owned) };
+        let mut st = self.st();
+        if name.is_some_and(|n| !st.matches_driver(n, key, &pending)) {
+            return None;
+        }
+        if st.probing.contains_key(key) || st.connecting.contains_key(key) || st.drivers.iter().any(|d| d.key == key && d.connected()) {
+            return None;
+        }
+        let mut last = self.auto_attached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        last.retain(|_, at| at.elapsed() < AUTO_ATTACH_EVERY);
+        if last.contains_key(key) {
+            return None;
+        }
+        last.insert(key.to_owned(), Instant::now());
+        st.probing.insert(key.to_owned(), pending);
+        Some(AutoAttach { relay: self, key: key.to_owned(), queued: true })
     }
 
     /// Spawns `auto_attach_firefox` when a runtime is there to run it.
@@ -916,13 +997,13 @@ pub(crate) async fn connect(relay: &Arc<Relay>, body: &Value) -> (StatusCode, Va
         if let Some(existing) = st.drivers.iter().find(|d| d.key == key && d.connected()) {
             return (StatusCode::OK, json!({ "connected": true, "existing": true, "browser": entry_json(existing) }));
         }
-        if st.connecting.contains(&key) {
+        if st.connecting.contains_key(&key) {
             return failure(StatusCode::CONFLICT, "driver-connecting", format!("browse is already connecting to {url}; try again in a moment"));
         }
         if st.drivers.len() + st.connecting.len() >= MAX_DRIVERS {
             return failure(StatusCode::CONFLICT, "driver-limit", format!("browse already drives {MAX_DRIVERS} browsers; disconnect one first"));
         }
-        st.connecting.insert(key.clone());
+        st.connecting.insert(key.clone(), PendingDriver { display: name.clone().unwrap_or_else(|| "Firefox".into()), url: Some(url.clone()) });
     }
     let (done, answer) = oneshot::channel();
     let task_relay = relay.clone();
@@ -930,6 +1011,7 @@ pub(crate) async fn connect(relay: &Arc<Relay>, body: &Value) -> (StatusCode, Va
         let relay = task_relay;
         let outcome = connect_now(&relay, &url, &host, port, key.clone(), name, allow_remote).await;
         relay.st().connecting.remove(&key);
+        relay.browsers_changed();
         let _ = done.send(outcome);
     });
     answer.await.unwrap_or_else(|_| failure(StatusCode::INTERNAL_SERVER_ERROR, "driver-connect-failed", "the connection task ended".into()))

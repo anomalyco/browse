@@ -1,7 +1,6 @@
 //! Relay-wide configuration in `config.json` (`Paths::relay_config`), shared by the relay and CLI:
 //! - `hostname`: where the relay listens (`127.0.0.1` or `0.0.0.0`).
-//! - `preferredBrowser`: browser id or name that receives unnamed new tabs whenever it is connected,
-//!   falling back to another connected browser while offline and returning automatically on reconnect.
+//! - `preferredBrowser`: the browser id or name to require when opening a tab without a `browser` argument.
 
 use std::io::ErrorKind;
 
@@ -23,22 +22,17 @@ pub fn read_hostname(paths: &Paths) -> String {
 
 /// The preferred browser id or name from `config.json`, or `None` when unset.
 pub fn read_preferred_browser(paths: &Paths) -> Option<String> {
-    read_json::<Value>(&paths.relay_config())?
-        .get("preferredBrowser")?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    normalize_preferred_browser(read_json::<Value>(&paths.relay_config())?["preferredBrowser"].as_str())
 }
 
-/// Whether a CLI value asks to clear the preferred browser.
+/// Whether a value asks to clear the preferred browser.
 pub fn is_clear_preferred(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "" | "none" | "clear" | "default" | "unset")
 }
 
-/// Normalizes a preferred browser value: trims whitespace and turns blank values into `None`.
+/// Normalizes a preferred browser value: trims whitespace and recognizes requests to clear it.
 pub fn normalize_preferred_browser(browser: Option<&str>) -> Option<String> {
-    browser.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    browser.map(str::trim).filter(|s| !is_clear_preferred(s)).map(str::to_owned)
 }
 
 /// Loads `config.json` as a JSON object for read-modify-write updates: missing or blank files start empty, while
@@ -140,6 +134,16 @@ mod tests {
         assert!(write_hostname(&paths, "127.0.0.1").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
 
+        let _ = std::fs::remove_dir_all(&paths.config);
+    }
+
+    #[test]
+    fn legacy_clear_values_on_disk_leave_the_browser_unpinned() {
+        let paths = temp_paths("legacy-clear");
+        for value in ["none", " CLEAR ", "Default", "unset"] {
+            write_private_json(&paths.relay_config(), &json!({ "preferredBrowser": value })).unwrap();
+            assert_eq!(read_preferred_browser(&paths), None, "{value}");
+        }
         let _ = std::fs::remove_dir_all(&paths.config);
     }
 

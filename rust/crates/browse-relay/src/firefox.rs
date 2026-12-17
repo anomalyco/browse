@@ -492,6 +492,11 @@ fn lock_holder(profile: &Path) -> io::Result<Option<Option<u32>>> {
     }
 }
 
+/// The profile's advertised endpoint, before checking its lock and probing the port.
+pub(crate) fn profile_endpoint(profile: &Path) -> Option<String> {
+    std::fs::read_to_string(profile.join("WebDriverBiDiServer.json")).ok().as_deref().and_then(parse_bidi_server)
+}
+
 /// Whether the profile's browser runs (its lock, checked first) and, when it does, whether it listens for WebDriver
 /// BiDi. A stale `WebDriverBiDiServer.json` with a free lock is `NotRunning`. With the lock held, the file's port has
 /// to accept connections: an unclean exit leaves the file behind, so a browser started since (without remote control,
@@ -502,7 +507,7 @@ pub fn state(profile: &Path) -> ProfileState {
         Err(error) => return ProfileState::Unreadable(format!("{}: {error}", profile.display())),
     };
     let Some(pid) = holder else { return ProfileState::NotRunning };
-    match std::fs::read_to_string(profile.join("WebDriverBiDiServer.json")).ok().as_deref().and_then(parse_bidi_server) {
+    match profile_endpoint(profile) {
         Some(url) if live_endpoint(&url) => ProfileState::Listening { url, pid },
         _ => ProfileState::RunningNoBidi { pid },
     }

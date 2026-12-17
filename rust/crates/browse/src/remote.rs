@@ -146,34 +146,18 @@ pub fn install(agent: bool) -> anyhow::Result<i32> {
 fn resolve_browser_id(paths: &browse_relay::paths::Paths, status: Option<&Value>, wanted: &str) -> String {
     let trimmed = wanted.trim();
     let lower = trimmed.to_lowercase();
-    let find_in = |entries: &[&Value]| -> Option<String> {
-        entries
-            .iter()
-            .find_map(|entry| {
-                let id = entry.get("id").and_then(Value::as_str)?;
-                (id.to_lowercase() == lower).then(|| id.to_owned())
-            })
-            .or_else(|| {
-                entries.iter().find_map(|entry| {
-                    let id = entry.get("id").and_then(Value::as_str)?;
-                    let name = entry.get("name").and_then(Value::as_str).unwrap_or_default();
-                    (name.to_lowercase() == lower).then(|| id.to_owned())
-                })
-            })
-    };
-    if let Some(browsers) = status.and_then(|s| s.get("browsers")).and_then(Value::as_array) {
-        let refs: Vec<&Value> = browsers.iter().collect();
-        if let Some(id) = find_in(&refs) {
-            return id;
-        }
-    }
-    if let Some(known) = browse_relay::paths::read_json::<std::collections::BTreeMap<String, Value>>(&paths.browsers()) {
-        let refs: Vec<&Value> = known.values().collect();
-        if let Some(id) = find_in(&refs) {
-            return id;
-        }
-    }
-    trimmed.to_owned()
+    let known = browse_relay::paths::read_json::<std::collections::BTreeMap<String, Value>>(&paths.browsers()).unwrap_or_default();
+    let listed = status.and_then(|s| s["browsers"].as_array()).into_iter().flatten();
+    listed.chain(known.values())
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?;
+            let exact = id.to_lowercase() == lower;
+            let named = entry["name"].as_str().is_some_and(|name| name.to_lowercase() == lower);
+            (exact || named).then_some(((!exact, entry["connected"] != true), id))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map_or(trimmed, |(_, id)| id)
+        .to_owned()
 }
 
 fn print_set_usage() {
@@ -182,7 +166,7 @@ fn print_set_usage() {
     eprintln!("    127.0.0.1  only browsers on this computer can connect (the default)");
     eprintln!("    0.0.0.0    browsers on other computers can connect too, after pairing");
     eprintln!("  browse set browser [<id|name|none>]");
-    eprintln!("    <id|name>  prefer this browser for unnamed new tabs whenever it is connected");
+    eprintln!("    <id|name>  require this browser for new tabs unless another is named");
     eprintln!("    none       clear the preference and use the first connected browser");
 }
 
@@ -216,13 +200,24 @@ pub fn command(args: &[String]) -> anyhow::Result<i32> {
             Ok(0)
         }
         [key, rest @ ..] if !rest.is_empty() && matches!(key.as_str(), "browser" | "preferred-browser" | "preferredBrowser") => {
+            if let Some(flag) = rest.iter().find(|arg| arg.trim_start().starts_with('-')) {
+                eprintln!("Unknown option {flag} for `browse set browser`. Pass a browser id, name or none.");
+                return Ok(2);
+            }
             let raw = rest.join(" ");
             let paths = relay_api::paths();
             let target = if browse_relay::config::is_clear_preferred(&raw) {
                 None
             } else {
                 let status = relay::extension_status(false);
-                Some(resolve_browser_id(&paths, status.as_ref(), &raw))
+                let id = resolve_browser_id(&paths, status.as_ref(), &raw);
+                let connected = status.as_ref().and_then(|s| s["browsers"].as_array()).is_some_and(|browsers| {
+                    browsers.iter().any(|b| b["id"] == id && b["connected"] == true)
+                });
+                if !connected {
+                    eprintln!("Warning: \"{id}\" isn't connected. New tabs without a browser will fail until it connects. Check the id with `browse status`.");
+                }
+                Some(id)
             };
             let (saved, applied_live) = match relay::set_preferred_browser(target.as_deref()) {
                 Ok(Some(saved)) => (saved, true),
@@ -288,6 +283,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolve_browser_id(&paths, None, "brave on home"), "brave-home");
+        let collision = json!({ "browsers": [{ "id": "other", "name": "brave-home", "connected": true }] });
+        assert_eq!(resolve_browser_id(&paths, Some(&collision), "brave-home"), "brave-home");
         assert_eq!(resolve_browser_id(&paths, None, "  future-browser  "), "future-browser");
 
         let _ = std::fs::remove_dir_all(&dir);

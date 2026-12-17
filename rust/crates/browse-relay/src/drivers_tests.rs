@@ -709,7 +709,7 @@ async fn a_browser_that_goes_away_takes_its_tabs_and_entry_with_it() {
 }
 
 /// A fake WebDriver BiDi endpoint: answers the session commands, holding `session.new` until `hold` is notified.
-async fn fake_bidi(hold: Option<Arc<Notify>>) -> (u16, Arc<Mutex<Vec<String>>>) {
+pub(super) async fn fake_bidi(hold: Option<Arc<Notify>>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -792,7 +792,7 @@ async fn a_connect_racing_relay_stop_ends_its_session() {
     let call = tokio::spawn(async move { crate::drivers::connect(&connecting, &json!({ "protocol": "webdriver-bidi", "url": format!("ws://127.0.0.1:{port}") })).await });
     let asked = seen.clone();
     eventually("session.new to be sent", || asked.lock().unwrap().iter().any(|m| m == "session.new")).await;
-    assert!(relay.st().connecting.contains(&format!("driver:bidi:127.0.0.1:{port}")));
+    assert!(relay.st().connecting.contains_key(&format!("driver:bidi:127.0.0.1:{port}")));
     relay.stop();
     hold.notify_one();
     let (status, body) = tokio::time::timeout(Duration::from_secs(10), call).await.unwrap().unwrap();
@@ -934,7 +934,7 @@ async fn the_relay_attaches_a_recorded_profile_while_it_listens() {
     firefox::record(&h.paths, record).unwrap();
 
     // Not running: a stale server file is nothing to connect to.
-    *relay.auto_attached.lock().unwrap() = None;
+    relay.auto_attached.lock().unwrap().clear();
     relay.auto_attach_firefox().await;
     assert!(relay.st().drivers.is_empty());
 
@@ -942,14 +942,14 @@ async fn the_relay_attaches_a_recorded_profile_while_it_listens() {
     let _stranger = firefox::tests::Holder::start(&stranger);
     relay.auto_attach_firefox().await;
     assert!(relay.st().drivers.is_empty(), "at most one try every 2 s");
-    *relay.auto_attached.lock().unwrap() = None;
+    relay.auto_attached.lock().unwrap().clear();
     let target = relay.target_for(None).await.unwrap();
     let BrowserRef::Direct(entry) = target else { panic!("the recorded profile is the browser") };
     assert_eq!(entry.key, firefox::driver_key(&profile));
     assert_eq!(entry.name, "Zen");
     assert_eq!(relay.st().drivers.len(), 1, "an unrecorded profile is never taken");
     assert_eq!(seen.lock().unwrap().iter().filter(|m| *m == "session.new").count(), 1);
-    *relay.auto_attached.lock().unwrap() = None;
+    relay.auto_attached.lock().unwrap().clear();
     relay.auto_attach_firefox().await;
     assert_eq!(seen.lock().unwrap().iter().filter(|m| *m == "session.new").count(), 1, "a connected profile is left alone");
     relay.disconnect_driver(&entry, false).await;
@@ -983,7 +983,7 @@ async fn a_recorded_profile_held_by_another_client_says_so_in_next_step() {
     std::fs::write(profile.join("WebDriverBiDiServer.json"), format!("{{\"ws_host\":\"127.0.0.1\",\"ws_port\":{port}}}")).unwrap();
     firefox::record(&h.paths, RecordedFirefox { app: "firefox".into(), exe: "/x".into(), profile: profile.clone(), endpoint: None, dedicated: false, headless: false, name: None, prefs_added: false }).unwrap();
     let holder = firefox::tests::Holder::start(&profile);
-    *relay.auto_attached.lock().unwrap() = None;
+    relay.auto_attached.lock().unwrap().clear();
     relay.auto_attach_firefox().await;
     assert!(relay.st().drivers.is_empty());
     let next = relay.extension_status()["nextStep"].as_str().unwrap().to_string();

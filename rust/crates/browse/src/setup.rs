@@ -425,6 +425,12 @@ pub fn pair(args: &[String]) -> anyhow::Result<i32> {
             return Ok(match found {
                 Some((key, browser)) if pairing::revoke_browser_token(&paths, &key)? => {
                     relay::drop_browser(&key);
+                    if let Some(preferred) = browse_relay::config::read_preferred_browser(&paths) {
+                        let lower = preferred.to_lowercase();
+                        if browser.id.as_deref() == Some(&lower) || browser.name.as_deref().is_some_and(|n| n.to_lowercase() == lower) {
+                            eprintln!("Warning: \"{preferred}\" is still the preferred browser. Pair it again or run `browse set browser none` to clear the preference.");
+                        }
+                    }
                     println!("✓ Unpaired {}", browser.name.or(browser.id).unwrap_or(key));
                     0
                 }
@@ -561,10 +567,12 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
             if let Some(next) = status.get("nextStep").and_then(Value::as_str) {
                 println!("           {next}");
             }
+            let browsers = status.get("browsers").and_then(Value::as_array).into_iter().flatten();
             if let Some(preferred) = status.get("preferredBrowser").and_then(Value::as_str) {
-                println!("Preferred: {preferred}");
+                let online = browsers.clone().any(|b| b["preferred"] == true && b["connected"] == true);
+                println!("Preferred: {preferred}{}", if online { "" } else { " (offline)" });
             }
-            for browser in status.get("browsers").and_then(Value::as_array).into_iter().flatten() {
+            for browser in browsers {
                 let text = |k: &str| browser.get(k).and_then(Value::as_str).unwrap_or("?").to_owned();
                 let mut tags = Vec::new();
                 if browser["default"] == true {
@@ -590,7 +598,12 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
                 println!("Waiting:   tab {tab} ({url}) waiting on you: {message}");
             }
         }
-        None => println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint()),
+        None => {
+            println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint());
+            if let Some(preferred) = browse_relay::config::read_preferred_browser(&relay_api::paths()) {
+                println!("Preferred: {preferred} (offline)");
+            }
+        }
     }
     Ok(0)
 }

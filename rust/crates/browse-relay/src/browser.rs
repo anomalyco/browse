@@ -20,6 +20,15 @@ pub enum BrowserRef {
     Direct(Arc<DriverEntry>),
 }
 
+impl BrowserRef {
+    pub fn connected(&self) -> bool {
+        match self {
+            Self::Extension(link) => link.connected(),
+            Self::Direct(driver) => driver.connected(),
+        }
+    }
+}
+
 /// A tab the relay's idle sweep may close or release (`Relay::idle_candidates`).
 #[derive(Debug, Clone)]
 pub struct IdleCandidate {
@@ -197,93 +206,81 @@ impl Relay {
             || st.known.contains_key(&crate::ffext::driver_key(profile_key))
     }
 
-    /// The browser to open a tab in, extension or direct. A named one: a connected extension link, else a connected
-    /// direct driver, else wait if it's a paired extension (Chrome or Firefox WebExtension). Unnamed: the Chrome
-    /// extension when connected or expected back (a paired Chromium link in the cold-start window, a link not ready
-    /// yet, or recently connected), else the first connected direct driver (waiting for any paired browser if none is
-    /// connected yet).
+    /// A preference supplies the omitted `browser` argument. Only an unpinned call may use connection order.
     pub async fn target_for(self: &Arc<Self>, browser: Option<&str>) -> anyhow::Result<BrowserRef> {
-        let nothing = !self.st().any_connected();
-        if nothing {
-            self.auto_attach_firefox().await;
-        }
-        if let Some(name) = browser.map(str::trim).filter(|n| !n.is_empty()) {
-            let ffext_wait = {
+        let explicit = browser.map(str::trim).filter(|n| !n.is_empty());
+        loop {
+            let preferred = {
                 let st = self.st();
-                if let Some(link) = st.link_by_name(name).filter(|l| l.connected()) {
-                    return Ok(BrowserRef::Extension(link));
+                if let Some(name) = explicit.or(st.preferred_browser.as_deref())
+                    && let Some(target) = st.browser_by_name(name).filter(BrowserRef::connected)
+                {
+                    return Ok(target);
                 }
-                if let Some(entry) = st.driver_by_name(name).filter(|d| d.connected()) {
-                    return Ok(BrowserRef::Direct(entry));
-                }
-                let wanted = name.to_lowercase();
-                let pairings = crate::pairing::read_browser_pairings(&self.paths);
-                let known_ffext_profile = st.known.iter().find_map(|(key, k)| {
-                    crate::ffext::profile_key(key)
-                        .filter(|_| k.id == wanted || k.name.to_lowercase() == wanted)
-                        .map(str::to_string)
-                });
-                let paired_ffext = known_ffext_profile.as_deref().is_some_and(|p| pairings.contains_key(p))
-                    || pairings.iter().any(|(k, p)| {
-                        Self::is_ffext_pairing(&st, k, p)
-                            && (p.id.as_deref().is_some_and(|id| id.to_lowercase() == wanted)
-                                || p.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-                    });
-                if paired_ffext && st.link_by_name(name).is_none() {
-                    Some(if self.age() < COLD_START_WAIT { self.cold_start_wait() } else { RECONNECT_WAIT })
-                } else {
-                    // A BiDi browser browse drove directly doesn't reconnect by itself: no point waiting for it.
-                    let direct_bidi = st.known.iter().any(|(key, k)| {
-                        key.starts_with("driver:")
-                            && crate::ffext::profile_key(key).is_none()
-                            && (k.id == wanted || k.name.to_lowercase() == wanted)
-                    });
-                    if direct_bidi && st.link_by_name(name).is_none() {
-                        bail!("Browser '{name}' isn't connected to browse right now. Ask the user to run `browse firefox` to connect it again, then retry.");
-                    }
-                    None
-                }
+                st.preferred_browser.clone()
             };
-            if let Some(wait) = ffext_wait {
-                self.wait_until(wait, |st| st.driver_by_name(name).is_some_and(|d| d.connected())).await;
-                if let Some(entry) = self.st().driver_by_name(name).filter(|d| d.connected()) {
-                    return Ok(BrowserRef::Direct(entry));
+            let changed = |st: &State| explicit.is_none() && st.preferred_browser != preferred;
+            let Some(name) = explicit.or(preferred.as_deref()) else {
+                self.wait_for_default_browser().await;
+                let st = self.st();
+                if changed(&st) {
+                    continue;
                 }
-                bail!("Browser '{name}' isn't connected to browse right now. Open Firefox with the browse extension enabled, then retry.");
+                if let Some(browser) = st.default_browser().filter(BrowserRef::connected) {
+                    return Ok(browser);
+                }
+                drop(st);
+                bail!("{}", self.not_connected_advice());
+            };
+
+            self.auto_attach_firefox_for(Some(name)).await;
+            let (wait, pending) = self.named_wait(name);
+            if !wait.is_zero() {
+                self.wait_until(wait, |st| {
+                    changed(st) || st.browser_by_name(name).is_some_and(|b| b.connected()) || (pending && !st.driver_pending(name))
+                }).await;
             }
-            return self.link_for(Some(name)).await.map(BrowserRef::Extension);
+            let st = self.st();
+            if changed(&st) {
+                continue;
+            }
+            let reason = match st.browser_by_name(name) {
+                Some(target) if target.connected() => return Ok(target),
+                Some(BrowserRef::Extension(link)) if link.unresponsive() => protocol::BROWSER_UNRESPONSIVE,
+                Some(_) => "The browser isn't ready yet.",
+                None if st.known_browser_keys(name).any(|key| crate::ffext::profile_key(key).is_some()) => "Open Firefox with the browse extension enabled.",
+                None if st.known_browser_keys(name).any(|key| key.starts_with("driver:")) => "Ask the user to run `browse firefox` to connect it again.",
+                None => "Check the browser id or open that browser.",
+            };
+            let connected = st.connected_browsers();
+            if explicit.is_none() {
+                bail!("Preferred browser \"{name}\" is offline. {reason} {connected} Wait for it to reconnect or pass browser: \"<id>\" to choose another browser.");
+            }
+            bail!("No connected browser is called \"{name}\". {reason} {connected}");
+        }
+    }
+
+    /// With no preference, allow a paired Chrome to wake before using a direct driver.
+    async fn wait_for_default_browser(self: &Arc<Self>) {
+        if !self.st().any_connected() {
+            self.auto_attach_firefox().await;
         }
         let pairings = crate::pairing::read_browser_pairings(&self.paths);
         let (has_direct, wait) = {
             let st = self.st();
-            match st.default_browser() {
-                Some(BrowserRef::Extension(link)) => return Ok(BrowserRef::Extension(link)),
-                Some(BrowserRef::Direct(entry)) if st.preferred_driver().is_some_and(|p| Arc::ptr_eq(&p, &entry)) => {
-                    return Ok(BrowserRef::Direct(entry));
-                }
-                Some(BrowserRef::Direct(_)) => {
-                    let chrome_paired = pairings.iter().any(|(k, p)| !Self::is_ffext_pairing(&st, k, p));
-                    (true, self.extension_wait_window(&st, chrome_paired, Duration::ZERO))
-                }
-                None => {
-                    let any_paired = !pairings.is_empty();
-                    (false, self.extension_wait_window(&st, any_paired, FIRST_CONNECTION_WAIT))
-                }
+            if st.preferred_browser.is_some() || st.connected() {
+                return;
+            }
+            if st.any_connected() {
+                let chrome_paired = pairings.iter().any(|(k, p)| !Self::is_ffext_pairing(&st, k, p));
+                (true, self.extension_wait_window(&st, chrome_paired, Duration::ZERO))
+            } else {
+                (false, self.extension_wait_window(&st, !pairings.is_empty(), FIRST_CONNECTION_WAIT))
             }
         };
-        if has_direct {
-            if !wait.is_zero() {
-                self.wait_until(wait, State::connected).await;
-            }
-        } else if !wait.is_zero() {
-            self.wait_until(wait, State::any_connected).await;
+        if !wait.is_zero() {
+            self.wait_until(wait, |st| st.preferred_browser.is_some() || st.connected() || (!has_direct && st.any_connected())).await;
         }
-        let st = self.st();
-        if let Some(browser) = st.default_browser() {
-            return Ok(browser);
-        }
-        drop(st);
-        Err(anyhow!("{}", self.not_connected_advice()))
     }
 
     /// Says a keepOpen tab still closes when idle: the connected extension runs its own idle cleanup and can't hold
@@ -296,46 +293,46 @@ impl Relay {
         }
     }
 
-    /// The browser to open a tab in: the one named (waiting briefly while it reconnects), else the first connected.
+    /// Resolve a call that specifically requires a Chrome extension link.
     pub async fn link_for(self: &Arc<Self>, browser: Option<&str>) -> anyhow::Result<Arc<Link>> {
-        if let Some(name) = browser.map(str::trim).filter(|n| !n.is_empty()) {
-            // A connected browser is answered without reading the token file.
-            if let Some(link) = self.st().link_by_name(name).filter(|l| l.connected()) {
-                return Ok(link);
-            }
-            // Only a browser browse knows (installed, or paired before) can be reconnecting; any other name fails at once.
-            let pairings = crate::pairing::read_browser_pairings(&self.paths);
-            let wanted = name.to_lowercase();
-            let paired = pairings.values().any(|p| {
-                p.id.as_deref().is_some_and(|id| id.to_lowercase() == wanted) || p.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted)
-            });
-            let known = paired
-                || {
-                    let st = self.st();
-                    st.known.values().any(|k| k.id == wanted || k.name.to_lowercase() == wanted)
-                };
-            let wait = if paired && self.age() < COLD_START_WAIT { self.cold_start_wait() } else { RECONNECT_WAIT };
-            let found = known && self.wait_until(wait, |st| st.link_by_name(name).is_some_and(|l| l.connected())).await;
-
-            let st = self.st();
-            return match st.link_by_name(name) {
-                Some(link) if found => Ok(link),
-                Some(link) if link.unresponsive() => bail!("Browser '{}': {}", link.id, protocol::BROWSER_UNRESPONSIVE),
-                Some(link) => bail!("Browser '{}' isn't ready yet; try again in a moment.", link.id),
-                None => {
-                    let connected = st.links.iter().map(|l| format!("{} ({})", l.id, l.name)).collect::<Vec<_>>().join(", ");
-                    bail!("No connected browser is called \"{name}\". {}", if connected.is_empty() { "No browser is connected.".to_string() } else { format!("Connected: {connected}.") })
-                }
-            };
+        match self.target_for(browser).await? {
+            BrowserRef::Extension(link) => Ok(link),
+            BrowserRef::Direct(driver) => bail!("Browser '{}' is driven directly. This call needs a browse Chrome extension.", driver.id),
         }
-        let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
-        let wait = {
-            let st = self.st();
-            self.extension_wait_window(&st, paired, FIRST_CONNECTION_WAIT)
+    }
+
+    /// Only end the wait on driver failure if there is no independent reconnect or startup wait.
+    fn named_wait(&self, name: &str) -> (Duration, bool) {
+        let pairings = crate::pairing::read_browser_pairings(&self.paths);
+        let st = self.st();
+        let recent = |key: &str| st.last_disconnected.get(key).is_some_and(|at| at.elapsed() < RECENT_CONNECTION);
+        let wanted = name.to_lowercase();
+        let mut paired = st.exact_browser_key(name).is_none() && pairings.values().any(|p| {
+            p.id.as_deref() == Some(&wanted) || p.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted)
+        });
+        let mut reconnecting = name.starts_with("ws://") && recent(name);
+        for key in st.known_browser_keys(name) {
+            if key.starts_with("driver:") && crate::ffext::profile_key(key).is_none() {
+                // A stored BiDi identity alone never dials in after a restart.
+                reconnecting |= recent(key);
+            } else if pairings.contains_key(crate::ffext::profile_key(key).unwrap_or(key)) {
+                // Revoking an extension also closes its socket. Only paired profiles can reconnect.
+                paired = true;
+                reconnecting |= recent(key);
+            }
+        }
+        let wait = if paired && self.age() < COLD_START_WAIT {
+            self.cold_start_wait()
+        } else if reconnecting || (paired && st.browser_by_name(name).is_some()) {
+            RECONNECT_WAIT
+        } else {
+            Duration::ZERO
         };
-        self.wait_until(wait, State::connected).await;
-        let link = self.st().default_link().filter(|l| l.connected());
-        link.ok_or_else(|| anyhow!("{}", self.not_connected_advice()))
+        if st.driver_pending(name) {
+            (wait.max(RECONNECT_WAIT), wait.is_zero())
+        } else {
+            (wait, false)
+        }
     }
 
     /// How long to wait for a paired/recently connected extension to come back, or `unpaired_wait` if none was seen.
@@ -430,7 +427,11 @@ impl Relay {
             crate::firefox::next_step_hint(self.firefox.as_ref().filter(|_| unpaired), &recorded, &busy)
         };
         let st = self.st();
-        let default = st.default_link();
+        let default_browser = st.default_browser();
+        let default = match &default_browser {
+            Some(BrowserRef::Extension(link)) => Some(link),
+            _ => st.links.iter().find(|l| l.connected()).or_else(|| st.links.first()),
+        };
         let now = Instant::now();
         let refused = st.handshake.last_refused.is_some_and(|at| now - at < Duration::from_secs(65));
         let unpaired = st.handshake.last_unpaired.is_some_and(|at| now - at < crate::handshake::UNPAIRED_PRESENCE_TTL);
@@ -477,30 +478,23 @@ impl Relay {
                 protocol::store_id()
             )),
         };
-        let default_browser = st.default_browser();
-        let preferred_link = st.preferred_link();
-        let preferred_driver = st.preferred_driver();
         let mut browsers: Vec<Value> = st
             .links
             .iter()
             .map(|link| {
-                let is_default = match &default_browser {
-                    Some(BrowserRef::Extension(d)) => Arc::ptr_eq(d, link),
-                    Some(BrowserRef::Direct(_)) => false,
-                    None => default.as_ref().is_some_and(|d| Arc::ptr_eq(d, link)),
-                };
+                let selected = matches!(&default_browser, Some(BrowserRef::Extension(d)) if Arc::ptr_eq(d, link));
                 let mut value = json!({
                     "id": link.id,
                     "name": link.name,
                     "driver": "cdp-extension",
                     "protocol": "cdp",
                     "transport": "extension",
-                    "default": is_default,
+                    "default": selected && link.connected(),
                     "connected": link.connected(),
                     "version": link.version,
                     "tabs": st.tabs.values().filter(|t| t.link_key == link.key).count(),
                 });
-                if preferred_link.as_ref().is_some_and(|p| Arc::ptr_eq(p, link)) {
+                if selected && st.preferred_browser.is_some() {
                     value["preferred"] = true.into();
                 }
                 if link.unresponsive() {
@@ -510,7 +504,7 @@ impl Relay {
             })
             .collect();
         browsers.extend(st.drivers.iter().map(|entry| {
-            let is_default = matches!(&default_browser, Some(BrowserRef::Direct(d)) if Arc::ptr_eq(d, entry));
+            let selected = matches!(&default_browser, Some(BrowserRef::Direct(d)) if Arc::ptr_eq(d, entry));
             let mut value = json!({
                 "id": entry.id,
                 "name": entry.name,
@@ -520,12 +514,12 @@ impl Relay {
                 "endpoint": entry.endpoint,
                 "local": entry.local,
                 "key": entry.key,
-                "default": is_default,
+                "default": selected && entry.connected(),
                 "connected": entry.connected(),
                 "version": entry.version,
                 "tabs": st.tabs.values().filter(|t| t.link_key == entry.key).count(),
             });
-            if preferred_driver.as_ref().is_some_and(|p| Arc::ptr_eq(p, entry)) {
+            if selected && st.preferred_browser.is_some() {
                 value["preferred"] = true.into();
             }
             value

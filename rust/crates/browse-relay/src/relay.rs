@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, oneshot};
 
+use crate::browser::BrowserRef;
 use crate::link::{Link, RpcError, Timeouts};
 use crate::paths::Paths;
 use crate::protocol::NOT_CONNECTED;
@@ -539,8 +540,9 @@ pub struct State {
     pub links: Vec<Arc<Link>>,
     /// Browsers driven directly (WebDriver BiDi), connected ones only.
     pub drivers: Vec<Arc<DriverEntry>>,
-    /// Driver keys a `POST /drivers/connect` is connecting right now.
-    pub connecting: HashSet<String>,
+    /// Auto-attach probes and queued attempts do not count against the driver limit.
+    pub(crate) probing: HashMap<String, crate::drivers::PendingDriver>,
+    pub(crate) connecting: HashMap<String, crate::drivers::PendingDriver>,
     pub generation: u64,
     pub ids: TabIdMap,
     next_presentation_epoch: u64,
@@ -563,12 +565,13 @@ pub struct State {
     pub presented: HashMap<i64, Presented>,
     pub last_activity: Instant,
     pub last_connected: Option<Instant>,
+    /// Disconnect times by profile or driver key, and by endpoint for drivers addressed by URL.
+    pub last_disconnected: HashMap<String, Instant>,
     /// A newer browse the extension's pages mention (`update.notice`): summary and command.
     pub update_notice: Option<(String, String)>,
     /// `install` is polling for a browser to pair; the extension's probe hears `installWaiting` until then.
     pub install_waiting_until: Option<Instant>,
-    /// Preferred browser id or name from `config.json` (`preferredBrowser`): gets unnamed new tabs whenever it is
-    /// connected, falling back to another connected browser while offline and returning automatically on reconnect.
+    /// The browser to use when a new tab doesn't name one, even if it is currently offline.
     pub preferred_browser: Option<String>,
 }
 
@@ -583,87 +586,62 @@ impl State {
         self.links.iter().find(|l| l.key == key).cloned()
     }
 
-    /// The single browser (extension or direct) matching `preferred_browser`, if configured.
-    ///
-    /// Exact `id` matches take precedence over display `name` across both extension links and direct drivers, and
-    /// connected entries win over disconnected/connecting ones when multiple browsers share a display name.
-    pub fn preferred_browser_ref(&self) -> Option<crate::browser::BrowserRef> {
-        let wanted = self.preferred_browser.as_deref()?.trim();
-        if wanted.is_empty() {
-            return None;
+    /// An exact id wins even while its browser is offline: another browser may use it as a display name.
+    pub fn browser_by_name(&self, wanted: &str) -> Option<BrowserRef> {
+        let lower = wanted.trim().to_lowercase();
+        if let Some(link) = self.links.iter().find(|l| l.id == lower) {
+            return Some(BrowserRef::Extension(link.clone()));
         }
-        let lower = wanted.to_lowercase();
-        let find_link = |pred: &dyn Fn(&Arc<Link>) -> bool| {
-            self.links
-                .iter()
-                .find(|l| l.connected() && pred(l))
-                .or_else(|| self.links.iter().find(|l| pred(l)))
-                .cloned()
-        };
-        let find_driver = |pred: &dyn Fn(&Arc<DriverEntry>) -> bool| {
-            self.drivers
-                .iter()
-                .find(|d| d.connected() && pred(d))
-                .or_else(|| self.drivers.iter().find(|d| pred(d)))
-                .cloned()
-        };
-        if let Some(link) = find_link(&|l| l.id == lower) {
-            return Some(crate::browser::BrowserRef::Extension(link));
+        if let Some(driver) = self.drivers.iter().find(|d| d.id == lower) {
+            return Some(BrowserRef::Direct(driver.clone()));
         }
-        if let Some(entry) = find_driver(&|d| d.id == lower) {
-            return Some(crate::browser::BrowserRef::Direct(entry));
+        if let Some(key) = self.exact_browser_key(wanted) {
+            return self.link(key).map(BrowserRef::Extension)
+                .or_else(|| self.drivers.iter().find(|d| d.key == key).cloned().map(BrowserRef::Direct));
         }
-        if let Some(link) = find_link(&|l| l.name.to_lowercase() == lower) {
-            return Some(crate::browser::BrowserRef::Extension(link));
-        }
-        if let Some(entry) = find_driver(&|d| d.name.to_lowercase() == lower) {
-            return Some(crate::browser::BrowserRef::Direct(entry));
-        }
-        find_driver(&|d| d.endpoint.as_deref() == Some(wanted) || d.key == wanted).map(crate::browser::BrowserRef::Direct)
+        self.links.iter().filter(|l| l.name.to_lowercase() == lower).cloned().map(BrowserRef::Extension)
+            .chain(self.drivers.iter().filter(|d| d.name.to_lowercase() == lower).cloned().map(BrowserRef::Direct))
+            .min_by_key(|browser| !browser.connected())
+            .or_else(|| self.drivers.iter().find(|d| d.endpoint.as_deref() == Some(wanted)).cloned().map(BrowserRef::Direct))
     }
 
-    /// The preferred extension link when `preferred_browser` resolves to an extension link.
-    pub fn preferred_link(&self) -> Option<Arc<Link>> {
-        match self.preferred_browser_ref() {
-            Some(crate::browser::BrowserRef::Extension(link)) => Some(link),
-            _ => None,
-        }
+    /// Only ids and keys are unique. Revoked profiles can share a name with their replacements.
+    pub fn exact_browser_key(&self, name: &str) -> Option<&str> {
+        let lower = name.to_lowercase();
+        self.known.iter().find(|(_, k)| k.id == lower)
+            .or_else(|| self.known.get_key_value(name))
+            .map(|(key, _)| key.as_str())
     }
 
-    /// The preferred direct driver when `preferred_browser` resolves to a direct driver.
-    pub fn preferred_driver(&self) -> Option<Arc<DriverEntry>> {
-        match self.preferred_browser_ref() {
-            Some(crate::browser::BrowserRef::Direct(entry)) => Some(entry),
-            _ => None,
-        }
+    pub fn known_browser_keys(&self, name: &str) -> impl Iterator<Item = &str> {
+        let exact = self.exact_browser_key(name);
+        let lower = name.to_lowercase();
+        self.known.iter().filter_map(move |(key, browser)| {
+            let matches = exact.map_or_else(|| browser.name.to_lowercase() == lower, |wanted| wanted == key);
+            matches.then_some(key.as_str())
+        })
     }
 
-    /// The extension link agents use when they don't name one: the preferred browser when it is a connected extension
-    /// link, else the first connected link, else the preferred link if connecting, else the first link.
+    pub fn default_browser(&self) -> Option<BrowserRef> {
+        if let Some(name) = &self.preferred_browser {
+            return self.browser_by_name(name);
+        }
+        self.links.iter().find(|l| l.connected()).cloned().map(BrowserRef::Extension)
+            .or_else(|| self.drivers.iter().find(|d| d.connected()).cloned().map(BrowserRef::Direct))
+    }
+
     pub fn default_link(&self) -> Option<Arc<Link>> {
-        self.preferred_link()
-            .filter(|l| l.connected())
-            .or_else(|| self.links.iter().find(|l| l.connected()).cloned())
-            .or_else(|| self.preferred_link())
-            .or_else(|| self.links.first().cloned())
+        match self.default_browser() {
+            Some(BrowserRef::Extension(link)) => Some(link),
+            _ => None,
+        }
     }
 
-    /// The connected browser (extension or direct) agents use when they don't name one: the preferred browser when it
-    /// is connected, else fallback to the first connected extension link, else the first connected direct driver.
-    pub fn default_browser(&self) -> Option<crate::browser::BrowserRef> {
-        match self.preferred_browser_ref() {
-            Some(crate::browser::BrowserRef::Extension(link)) if link.connected() => {
-                return Some(crate::browser::BrowserRef::Extension(link));
-            }
-            Some(crate::browser::BrowserRef::Direct(entry)) if entry.connected() => {
-                return Some(crate::browser::BrowserRef::Direct(entry));
-            }
-            _ => {}
-        }
-        if let Some(link) = self.links.iter().find(|l| l.connected()).cloned() {
-            return Some(crate::browser::BrowserRef::Extension(link));
-        }
-        self.drivers.iter().find(|d| d.connected()).cloned().map(crate::browser::BrowserRef::Direct)
+    pub fn connected_browsers(&self) -> String {
+        let browsers = self.links.iter().filter(|l| l.connected()).map(|l| format!("{} ({})", l.id, l.name))
+            .chain(self.drivers.iter().filter(|d| d.connected()).map(|d| format!("{} ({})", d.id, d.name)))
+            .collect::<Vec<_>>();
+        if browsers.is_empty() { "No browser is connected.".into() } else { format!("Connected: {}.", browsers.join(", ")) }
     }
 
     pub fn link_by_name(&self, wanted: &str) -> Option<Arc<Link>> {
@@ -977,8 +955,8 @@ pub struct Relay {
     pub installed: Option<InstalledBrowsers>,
     /// The name of the local browser profile a browse key belongs to (the Labs "profile names" feature).
     pub profile_names: Option<ProfileNames>,
-    /// When the relay last tried to attach the recorded Firefox profiles.
-    pub(crate) auto_attached: Mutex<Option<Instant>>,
+    /// When the relay last tried to attach each recorded Firefox profile, by driver key.
+    pub(crate) auto_attached: Mutex<HashMap<String, Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
     pub(crate) firefox_busy: Mutex<Vec<String>>,
     /// Active Firefox WebExtension transports bound strictly to their `DriverEntry::reg_id`.
@@ -1051,7 +1029,8 @@ impl Relay {
             state: Mutex::new(State {
                 links: Vec::new(),
                 drivers: Vec::new(),
-                connecting: HashSet::new(),
+                probing: HashMap::new(),
+                connecting: HashMap::new(),
                 generation: 0,
                 ids: TabIdMap::new(),
                 next_presentation_epoch: 1,
@@ -1069,6 +1048,7 @@ impl Relay {
                 presented: HashMap::new(),
                 last_activity: Instant::now(),
                 last_connected: None,
+                last_disconnected: HashMap::new(),
                 update_notice: None,
                 install_waiting_until: None,
                 preferred_browser,
@@ -1089,7 +1069,7 @@ impl Relay {
             firefox: config.firefox,
             installed: config.installed,
             profile_names: config.profile_names,
-            auto_attached: Mutex::new(None),
+            auto_attached: Mutex::new(HashMap::new()),
             firefox_busy: Mutex::new(Vec::new()),
             ffext_transports: Mutex::new(HashMap::new()),
             ffext_profile_locks: Mutex::new(HashMap::new()),
