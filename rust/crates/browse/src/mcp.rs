@@ -8,10 +8,10 @@
 //! A pooled server can serve several agent sessions of a client at once. Tabs are addressed by the ids the relay hands
 //! out, so a call works with any tab id or group label it was given.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use browse_core::{Content, ToolCallRequest, ToolOutput};
@@ -54,9 +54,53 @@ struct Running {
 
 struct Pending {
     /// The key the relay knows the call by (browse_core::CALL_HEADER).
-    key: String,
+    key: Arc<str>,
     /// The client sent `notifications/cancelled` for it, so it gets no answer.
     cancelled: bool,
+}
+
+impl Running {
+    fn register_call(&self, id: &Value) -> Option<Arc<str>> {
+        let mut calls = self.calls.lock().unwrap();
+        let Entry::Vacant(entry) = calls.entry(id.to_string()) else { return None };
+        let key: Arc<str> = format!("{:016x}{:016x}", crate::session::random_u64(), crate::session::random_u64()).into();
+        entry.insert(Pending { key: key.clone(), cancelled: false });
+        Some(key)
+    }
+
+    fn cancel_call(&self, id: &str) -> Option<Arc<str>> {
+        let mut calls = self.calls.lock().unwrap();
+        let pending = calls.get_mut(id)?;
+        pending.cancelled = true;
+        Some(pending.key.clone())
+    }
+
+    fn reply_call<'a, W: Write + 'a>(
+        &self,
+        lock_out: impl FnOnce() -> MutexGuard<'a, W>,
+        id: &Value,
+        key: &Arc<str>,
+        result: ToolOutput,
+        modern: bool,
+    ) {
+        let mut message = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        if modern {
+            message["result"]["resultType"] = json!("complete");
+        }
+        let mut text = message.to_string();
+        text.push('\n');
+        let id = id.to_string();
+        // Cancellation can still win while we wait for stdout. Release calls before any blocking I/O.
+        let mut out = lock_out();
+        {
+            let mut calls = self.calls.lock().unwrap();
+            let Entry::Occupied(entry) = calls.entry(id) else { return };
+            if !Arc::ptr_eq(&entry.get().key, key) || entry.remove().cancelled {
+                return;
+            }
+        }
+        let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
+    }
 }
 
 /// The surface `browse mcp --tools <plain|execute|all>` (or `--tools=<...>`) asks for, lowercased. Other arguments are
@@ -180,14 +224,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
             "tools/call" => {
+                // A second reply with the same id could consume the original request's response handler.
+                let Some(key) = running.register_call(&id) else { continue };
                 let (out, running, noted, client) = (out.clone(), running.clone(), noted.clone(), client.clone());
                 let events_enabled = modern && events;
                 *running.count.lock().unwrap() += 1;
-                let key = format!("{:016x}{:016x}", crate::session::random_u64(), crate::session::random_u64());
-                running.calls.lock().unwrap().insert(id.to_string(), Pending { key: key.clone(), cancelled: false });
                 std::thread::spawn(move || {
                     let mut result = call(&params, &client, &key, events_enabled);
-                    let cancelled = running.calls.lock().unwrap().remove(&id.to_string()).is_some_and(|p| p.cancelled);
                     // Once per process: a notify-only install tells the agent about an update to pass on.
                     if let Some((summary, command)) = update::pending_notice()
                         && params.get("name").and_then(Value::as_str) != Some("status")
@@ -197,14 +240,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                             text: format!("Note: browse has an update: {summary}. Tell the user they can run `{command}`, or ask you to run it for them."),
                         });
                     }
-                    // A cancelled request gets no response (MCP cancellation).
-                    if !cancelled {
-                        let mut value = serde_json::to_value(result).unwrap_or(Value::Null);
-                        if modern && let Value::Object(object) = &mut value {
-                            object.insert("resultType".into(), json!("complete"));
-                        }
-                        reply(&out, id, value);
-                    }
+                    running.reply_call(|| out.lock().unwrap(), &id, &key, result, modern);
                     let mut count = running.count.lock().unwrap();
                     *count -= 1;
                     running.idle.notify_all();
@@ -616,12 +652,7 @@ fn cancel(running: &Running, request: &Value) {
         stream.store(true, Ordering::SeqCst);
         return;
     }
-    let key = {
-        let mut calls = running.calls.lock().unwrap();
-        let Some(pending) = calls.get_mut(&id) else { return };
-        pending.cancelled = true;
-        pending.key.clone()
-    };
+    let Some(key) = running.cancel_call(&id) else { return };
     std::thread::spawn(move || {
         let _ = relay::cancel(&key);
     });
@@ -651,6 +682,67 @@ fn write(out: &Mutex<std::io::Stdout>, message: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_while_waiting_for_stdout_suppresses_only_that_reply() {
+        let running = Running::default();
+        let out = Mutex::new(Vec::new());
+        let id = json!(45);
+        let key = running.register_call(&id).unwrap();
+        let queued = std::sync::Barrier::new(2);
+        let lock_out = || {
+            assert!(out.try_lock().is_err());
+            queued.wait();
+            out.lock().unwrap()
+        };
+        std::thread::scope(|scope| {
+            let blocked = out.lock().unwrap();
+            let worker = scope.spawn(|| running.reply_call(lock_out, &id, &key, ToolOutput::error("Tab 7 is gone"), true));
+            queued.wait();
+            assert!(Arc::ptr_eq(&running.cancel_call("45").unwrap(), &key));
+            drop(blocked);
+            worker.join().unwrap();
+        });
+        assert!(out.lock().unwrap().is_empty());
+        assert!(running.calls.lock().unwrap().is_empty());
+
+        let next = json!(46);
+        let key = running.register_call(&next).unwrap();
+        running.reply_call(|| out.lock().unwrap(), &next, &key, ToolOutput::text("ok"), false);
+        let reply: Value = serde_json::from_slice(&out.into_inner().unwrap()).unwrap();
+        assert_eq!(reply, json!({"jsonrpc": "2.0", "id": 46, "result": {"content": [{"type": "text", "text": "ok"}]}}));
+    }
+
+    #[test]
+    fn duplicate_call_preserves_the_original_and_distinguishes_string_ids() {
+        let running = Running::default();
+        let id = json!(45);
+        let original = running.register_call(&id).unwrap();
+        assert!(running.register_call(&id).is_none());
+        let string = running.register_call(&json!("45")).unwrap();
+        assert!(Arc::ptr_eq(&running.cancel_call("45").unwrap(), &original));
+        assert!(Arc::ptr_eq(&running.cancel_call(r#""45""#).unwrap(), &string));
+    }
+
+    #[test]
+    fn only_the_current_worker_can_write_a_tool_error_once() {
+        let running = Running::default();
+        let out = Mutex::new(Vec::new());
+        let id = json!("call");
+        let key = running.register_call(&id).unwrap();
+        let reply = |key: &Arc<str>| running.reply_call(|| out.lock().unwrap(), &id, key, ToolOutput::error("Tab 7 is gone"), true);
+        reply(&Arc::from(key.as_ref())); // Same key text, different registration.
+        assert!(out.lock().unwrap().is_empty());
+        reply(&key);
+        reply(&key);
+        let bytes = out.into_inner().unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({
+            "jsonrpc": "2.0", "id": "call",
+            "result": {"content": [{"type": "text", "text": "Tab 7 is gone"}], "isError": true, "resultType": "complete"}
+        }));
+        assert!(running.calls.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn tools_flag_picks_the_surface() {
