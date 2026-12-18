@@ -15,8 +15,13 @@ use crate::state::PageTab;
 use crate::target::{self, Resolved, ResolveOptions, Spec};
 
 const RETRY: Duration = Duration::from_millis(100);
-/// Covered-element checks retried before failing: enough for a fading toast or a layout shift, not for a modal.
+/// Covered-element checks retried before failing: enough for a fading toast or a layout shift, not for a modal. A
+/// check where the element moved since the last one doesn't count, for up to MOVE_WAIT: it is still animating into
+/// place (a menu sliding out from under a header).
 const HIT_RETRIES: usize = 3;
+/// How long covered checks keep waiting for a moving element to settle. Bounded so an element that never stops
+/// moving (a carousel behind a cookie banner) still fails in a few seconds, not after the whole action timeout.
+const MOVE_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 pub struct PointerOptions {
@@ -139,6 +144,8 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
     scroll_into_view(page, input, element).await?;
     let mut hit_attempts = 0;
+    let mut last_box: Option<[f64; 4]> = None;
+    let move_deadline = Instant::now() + MOVE_WAIT;
     loop {
         let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
         if point.is_null() {
@@ -181,10 +188,19 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                 return Ok(Some(page_point));
             }
             Some(cover) => {
-                hit_attempts += 1;
+                // prepare's "stable" check can pass while the element is still animating: it samples two frames
+                // once, and a missed frame (a throttled or occluded window) reads as no movement. So a cover over
+                // an element that moved since the last check is retried while it settles, up to MOVE_WAIT.
+                let now_box = [center.x, center.y, point["width"].as_f64().unwrap_or(0.0), point["height"].as_f64().unwrap_or(0.0)];
+                let moving = moved(last_box, now_box);
+                last_box = Some(now_box);
+                if !moving || Instant::now() >= move_deadline {
+                    hit_attempts += 1;
+                }
                 if hit_attempts >= HIT_RETRIES || Instant::now() >= deadline {
+                    let animating = if moving { " (it is still moving: it is animating)" } else { "" };
                     return Err(Prepare::Failed(anyhow!(
-                        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}). Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
+                        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}){animating}. Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
                         page_point.x,
                         page_point.y
                     )));
@@ -193,6 +209,11 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             }
         }
     }
+}
+
+/// Whether the element's box (center x, y, width, height) changed since the previous covered check.
+fn moved(last: Option<[f64; 4]>, now: [f64; 4]) -> bool {
+    last.is_some_and(|last| last.iter().zip(now).any(|(a, b)| (a - b).abs() >= 0.5))
 }
 
 async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
@@ -315,4 +336,17 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
 
 pub fn point_arg(args: &Value) -> Option<Point> {
     Some(Point { x: args.get("x")?.as_f64()?, y: args.get("y")?.as_f64()? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moved;
+
+    #[test]
+    fn moved_needs_a_previous_box_and_a_real_change() {
+        assert!(!moved(None, [10.0, 20.0, 5.0, 5.0]));
+        assert!(!moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 20.2, 5.0, 5.0]));
+        assert!(moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 26.0, 5.0, 5.0]));
+        assert!(moved(Some([10.0, 20.0, 5.0, 5.0]), [10.0, 20.0, 5.0, 9.0]));
+    }
 }
