@@ -228,7 +228,7 @@ browse uninstall
 ```
 
 It removes browse from every agent config it was added to, stops the relay, deletes `~/.local/bin/browse` (for the
-install script and npx installs), the PATH line it added and browse's files. A global or pacman package stays with its package
+install script and npx installs), the PATH line it added (on Windows, the user PATH entry, only if browse added it) and browse's files. A global or pacman package stays with its package
 manager: uninstall prints the command (`npm rm -g @opencode/browse`, `bun remove -g @opencode/browse`, `sudo pacman -R opencode-browse-bin`, ...). Remove the
 extension from your browser to finish.
 

@@ -38,6 +38,7 @@ mod setup;
 mod show;
 mod update;
 mod webext;
+mod win_path;
 
 pub const VERSION: &str = match option_env!("BROWSE_VERSION") {
     Some(version) => version,
