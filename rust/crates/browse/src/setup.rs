@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::browsers::{self, Browser};
 use crate::relay_api::{self, bin_root};
 use browse_relay::pairing;
-use crate::{VERSION, jsonc, relay, session, update};
+use crate::{VERSION, jsonc, relay, session, update, win_path};
 
 const MCP_NAME: &str = "browse";
 const LEGACY_MCP_NAME: &str = "opencode-browser";
@@ -201,10 +201,18 @@ fn path_line(dir: &Path) -> (Vec<PathBuf>, String) {
     (candidates, line)
 }
 
-/// Takes out the PATH line `add_to_path` wrote (with its `# browse` comment). Returns the file it was in.
+/// Where `add_to_path` notes the folder it put on the Windows user PATH, so uninstall takes out only an entry browse
+/// added, never one that was already there.
+fn windows_path_marker() -> PathBuf {
+    relay_api::paths().config.join("windows-path")
+}
+
+/// Takes out the PATH line `add_to_path` wrote (with its `# browse` comment), or on Windows the user PATH entry it
+/// added. Returns where it was.
 pub fn remove_from_path(dir: &Path) -> Option<String> {
     if cfg!(windows) {
-        return None;
+        let removed = win_path::remove(&mut win_path::Registry, &windows_path_marker(), &dir.to_string_lossy());
+        return removed.then(|| "Windows user PATH".into());
     }
     let (candidates, line) = path_line(dir);
     for file in candidates {
@@ -224,11 +232,8 @@ pub fn add_to_path(dir: &Path) -> Option<String> {
         return None;
     }
     if cfg!(windows) {
-        let script = "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (($p -split ';') -notcontains $env:BROWSE_DIR) { [Environment]::SetEnvironmentVariable('Path', ($(if ($p) { \"$p;\" }) + $env:BROWSE_DIR), 'User') }";
-        let mut command = std::process::Command::new("powershell.exe");
-        command.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("BROWSE_DIR", dir);
-        let ok = browse_core::sys::no_window(&mut command).status().is_ok_and(|s| s.success());
-        return ok.then(|| "Windows user PATH".into());
+        let added = win_path::add(&mut win_path::Registry, &windows_path_marker(), &dir.to_string_lossy(), &win_path::env_lookup);
+        return added.then(|| "Windows user PATH".into());
     }
     let (candidates, line) = path_line(dir);
     let file = candidates.iter().find(|f| f.exists()).unwrap_or(&candidates[0]);
