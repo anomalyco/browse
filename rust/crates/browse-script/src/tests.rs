@@ -798,3 +798,30 @@ async fn pending_host_payload_quota_rejects_unbounded_queuing() {
     assert!(out.is_error, "expected quota error, got: {text}");
     assert!(text.contains("exceed 8 MB limit"), "{text}");
 }
+
+#[tokio::test]
+async fn script_tool_calls_see_the_callers_task_locals() {
+    // The relay's own tools (tabs behind page.close() and context.newPage()) read the relay from a task-local the
+    // relay sets around the execute call; a script's calls must run where it is set, sync and async alike.
+    tokio::task_local! {
+        static CALLER: u64;
+    }
+    struct ScopedTabs;
+    #[async_trait]
+    impl Tool for ScopedTabs {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "tabs".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+        }
+        async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+            let caller = CALLER.try_with(|id| *id).map_err(|_| anyhow::anyhow!("called outside the caller's scope"))?;
+            Ok(ToolOutput::text(json!({ "tabs": [], "caller": caller }).to_string()))
+        }
+    }
+    let others: Vec<Arc<dyn Tool>> = vec![Arc::new(ScopedTabs)];
+    let tool = crate::tools(&others).remove(0);
+    let code = "const listed = await browse.tabs(); return { caller: listed.caller, pages: context.pages().length }";
+    let output = CALLER.scope(42, tool.call(context(), json!({ "code": code }))).await.unwrap();
+    let text = output.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.clone()) } else { None }).collect::<Vec<_>>().join("\n");
+    assert!(!output.is_error, "{text}");
+    assert!(text.contains(r#"{"caller":42,"pages":1}"#), "{text}");
+}

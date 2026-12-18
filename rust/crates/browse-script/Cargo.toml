@@ -10,6 +10,7 @@ async-trait.workspace = true
 base64.workspace = true
 browse-core.workspace = true
 browse-page.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 oxc_allocator = "0.159"
 oxc_ast = "0.159"
 oxc_ast_visit = "0.159"
