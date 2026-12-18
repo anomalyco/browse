@@ -54,6 +54,14 @@ impl Active {
         let task = self.events_task.take()?;
         tokio::time::timeout(Duration::from_secs(2), task).await.ok()?.ok()?
     }
+
+    /// Ends the capture without a result, switching its events off before returning: a subscription left to drop on
+    /// its own sends `Network.disable` late, and that would switch off a capture started right after.
+    async fn discard(mut self) {
+        if let Some(sub) = self.stop_events().await {
+            sub.stop().await;
+        }
+    }
 }
 
 impl Drop for Active {
@@ -505,6 +513,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             let mut network = capture.network.lock().await;
             if let Some(mut active) = network.active.take() {
                 active._expiry.disarm();
+                active.discard().await;
             }
             network.ended = Some(format!(
                 "it reached its maximum duration of {} s (maxDurationMs), and what it captured was discarded",
@@ -650,7 +659,11 @@ impl Tool for NetworkTool {
                     _ => {
                         let capture = state::get(&ctx, target_tab(&args)?).await?;
                         let mut network = capture.network.lock().await;
-                        let cancelled = network.active.take().is_some() || network.ended_result.take().is_some();
+                        let active = network.active.take();
+                        let cancelled = active.is_some() || network.ended_result.take().is_some();
+                        if let Some(active) = active {
+                            active.discard().await;
+                        }
                         network.ended = None;
                         json_output(&json!({ "cancelled": cancelled }))
                     }
@@ -742,6 +755,30 @@ mod tests {
         let sent = cdp.sent.lock().unwrap();
         let position = |method: &str| sent.iter().position(|(m, _, _)| m == method).unwrap();
         assert!(position("Network.getResponseBody") < position("Network.disable"), "{:?}", *sent);
+    }
+
+    /// A start right after cancel keeps capturing: cancel switches the old events off before it returns, so no late
+    /// `Network.disable` from the cancelled capture lands after the new one's `Network.enable`.
+    #[tokio::test]
+    async fn cancel_disables_network_before_returning() {
+        let cdp = FakeCdp::new();
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        let (error, cancelled) = call(&ctx, network.as_ref(), json!({ "action": "cancel" })).await;
+        assert!(!error, "{cancelled}");
+        assert_eq!(cancelled["cancelled"], json!(true), "{cancelled}");
+        let disabled = |cdp: &FakeCdp| cdp.sent.lock().unwrap().iter().filter(|(m, _, _)| m == "Network.disable").count();
+        assert_eq!(disabled(&cdp), 1, "{:?}", *cdp.sent.lock().unwrap());
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        settle().await;
+        assert_eq!(disabled(&cdp), 1, "{:?}", *cdp.sent.lock().unwrap());
+        sent(&cdp, "1", "http://a/first");
+        cdp.emit("Network.loadingFailed", json!({ "requestId": "1", "errorText": "net::ERR_ABORTED" }), None);
+        settle().await;
+        let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!error, "{stopped}");
+        assert_eq!(stopped["exchanges"][0]["request"]["url"], json!("http://a/first"), "{stopped}");
     }
 
     /// A request that starts after the stop must not be part of the result.
