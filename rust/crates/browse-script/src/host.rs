@@ -3,13 +3,17 @@
 //! (paused while a handoff waits on the user), and collects logs, images and what happened to the page.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use browse_core::{Content, TabId, Tool, ToolContext};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use psychoscript::{HostError, HostFunction, HostValue, Returned};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 use crate::engine::{self, Finished, Job};
 use crate::files;
@@ -297,7 +301,13 @@ enum CancelSlot {
     Waiting(oneshot::Sender<()>),
 }
 
+/// A host call handed back from the script's thread to run in `Host::run`'s task.
+type HostCall = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 struct RunHost {
+    /// Host calls go back to `Host::run`'s task, so they see the caller's task-locals (the relay's own tools need
+    /// them); the script itself runs on its own thread, where none are set.
+    calls: mpsc::UnboundedSender<HostCall>,
     ctx: ToolContext,
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
     slots: Arc<Semaphore>,
@@ -308,6 +318,18 @@ struct RunHost {
 }
 
 impl RunHost {
+    /// Runs `call` in `Host::run`'s task and waits for its result. Fails once the execute has ended.
+    async fn in_host_task(&self, call: impl Future<Output = Result<Value, String>> + Send + 'static) -> Result<Value, String> {
+        let (tx, rx) = oneshot::channel();
+        let call: HostCall = Box::pin(async move {
+            let _ = tx.send(call.await);
+        });
+        if self.calls.send(call).is_err() {
+            return Err("execute has ended".into());
+        }
+        rx.await.unwrap_or_else(|_| Err("execute has ended".into()))
+    }
+
     fn log(&self, level: String, text: String) {
         let mut col = self.collected.lock().unwrap_or_else(|p| p.into_inner());
         if col.logs.len() >= MAX_LOGS {
@@ -474,16 +496,24 @@ impl RunHost {
                         Ok(HostValue::from("null"))
                     }
                     Prepared::Call { op, payload, _guard } => {
-                        let user = is_handoff(&op, &payload);
-                        let _handoff = user.then(|| host.budget.enter_handoff());
-                        let _permit = if op == "tool" && !user {
-                            host.slots.clone().acquire_owned().await.ok()
-                        } else {
-                            None
-                        };
-                        let result = run_async(host.ctx.clone(), host.tools.clone(), &op, payload).await;
+                        let task_host = host.clone();
+                        let result = host
+                            .in_host_task(async move {
+                                let host = task_host;
+                                let user = is_handoff(&op, &payload);
+                                let _handoff = user.then(|| host.budget.enter_handoff());
+                                let _permit = if op == "tool" && !user {
+                                    host.slots.clone().acquire_owned().await.ok()
+                                } else {
+                                    None
+                                };
+                                run_async(host.ctx.clone(), host.tools.clone(), &op, payload)
+                                    .await
+                                    .map(|value| host.absorb(value))
+                            })
+                            .await;
                         match result {
-                            Ok(value) => Ok(HostValue::from(host.absorb(value).to_string())),
+                            Ok(value) => Ok(HostValue::from(value.to_string())),
                             Err(message) => Err(HostError::new(message).into()),
                         }
                     }
@@ -501,7 +531,8 @@ impl RunHost {
             drop(args);
             Returned::Block(Box::pin(async move {
                 let (op, payload, _guard) = parsed?;
-                match host.run_sync(&op, payload).await {
+                let task_host = host.clone();
+                match host.in_host_task(async move { task_host.run_sync(&op, payload).await }).await {
                     Ok(value) => Ok(HostValue::from(value.to_string())),
                     Err(message) => Err(HostError::new(message).into()),
                 }
@@ -690,7 +721,9 @@ impl Host {
             };
         }
 
+        let (calls_tx, mut calls_rx) = mpsc::unbounded_channel::<HostCall>();
         let run_host = Arc::new(RunHost {
+            calls: calls_tx,
             ctx: self.ctx.clone(),
             tools: self.tools.clone(),
             slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS)),
@@ -744,6 +777,9 @@ impl Host {
             };
         }
 
+        // The script's host calls run here, in the caller's task; whatever is still running when the script ends, times
+        // out or is cancelled is dropped with this set.
+        let mut running = FuturesUnordered::<HostCall>::new();
         let run_result = loop {
             let deadline = budget.deadline();
             tokio::select! {
@@ -764,9 +800,13 @@ impl Host {
                     }
                 }
                 _ = budget.notify.notified() => {}
+                Some(call) = calls_rx.recv() => running.push(call),
+                Some(()) = running.next(), if !running.is_empty() => {}
             }
         };
 
+        drop(running);
+        drop(calls_rx);
         let mut col = std::mem::take(&mut *run_host.collected.lock().unwrap_or_else(|p| p.into_inner()));
         let (finished, timed_out) = match run_result {
             None => (
