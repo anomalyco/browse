@@ -147,8 +147,9 @@ or enabling remote debugging. In a normal session `navigator.webdriver` stays `f
    Check `browse status` and use the toolbar popup to share a tab.
 
 The add-on can screenshot background tabs with `browser.tabs.captureTab`. Input is synthetic (`isTrusted: false`),
-so some sites ignore it. For trusted input, native dialogs or uploads, use **WebDriver BiDi**. For CDP features
-such as PDF export and recording, use Chromium.
+so some sites ignore it. Uploads work on file inputs (browse copies the bytes in), but not through buttons that open a
+native file chooser. For trusted input, emulation or native dialogs, use **WebDriver BiDi**. For CDP features such as
+PDF export, recording and file-chooser uploads, use Chromium.
 
 **WebDriver BiDi** needs no add-on. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
 

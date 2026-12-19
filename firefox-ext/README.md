@@ -37,8 +37,12 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
 | Background-tab screenshots | Targeted `browser.tabs.captureTab` only (`Unsupported` if unavailable; no `captureVisibleTab` fallback) | Supported |
 | Input (`click`, `fill`, `type`, `scroll`) | JS-dispatched (`isTrusted === false`; errors for Tab traversal, scaled iframes, cross-frame drags, cancelled edits) | Browser-trusted input |
 | Network capture & `network_quiet` | Dynamic per-tab observe-only `browser.webRequest`; metadata-only by default (`bodies: false` never reads bodies), byte-capped request bodies when `bodies: true` | Full BiDi network |
-| Console logs, response bodies, native JS dialogs, file upload | Unsupported | Supported |
+| File upload (`upload`) | `<input type=file>` targets only: browse copies the file bytes into the input. Buttons that open a native file chooser are unsupported | `<input type=file>` targets, including local paths without copying. Buttons that open a native file chooser are unsupported (use Chromium) |
+| Emulation (`emulate`: viewport, color scheme, etc.) | Unsupported | Supported, except touch, the `media` type and some media features Firefox refuses (such as `reducedMotion`) |
+| Console logs, response bodies, native JS dialogs | Unsupported | Supported |
 
-Use `browse firefox --webext` for everyday signed-in Firefox tabs without remote debugging; use `browse firefox` (BiDi) when a task requires isolated-world eval, trusted input, console capture, response bodies, or native dialogs/uploads.
+Use `browse firefox --webext` for everyday signed-in Firefox tabs without remote debugging; use `browse firefox` (BiDi) when a task requires isolated-world eval, trusted input, emulation, console capture, response bodies, or native dialogs. Neither Firefox driver can upload through a button that opens a native file chooser; use Chromium for that.
+
+The `settings` tool reads and changes the browse Chrome extension's settings, so it doesn't apply to Firefox. For Firefox, set the relay's environment variables (such as `OPENCODE_BROWSER_HUMAN_INPUT` or `OPENCODE_BROWSER_IDLE_TAB_TTL_MS`) instead.
 
 For CDP features such as PDF export or recording, use Chromium.
