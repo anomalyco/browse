@@ -21,6 +21,8 @@ use crate::quiet::NetActivity;
 use crate::transport::{ExtEvent, FfExtTransport, RpcError};
 
 const DETACH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How much longer than a `network_quiet` wait the extension keeps watching requests, so it can't stop first.
+const NET_QUIET_ARM_SLACK: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureLeaseStatus {
@@ -885,6 +887,13 @@ impl TabDriver for FfExtTabDriver {
 
     async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
         let deadline = Instant::now() + max;
+        if !max.is_zero() {
+            // The extension watches requests only briefly after a commit; keep it watching for this whole wait.
+            let duration_ms = (max + NET_QUIET_ARM_SLACK).as_millis() as u64;
+            self.shared
+                .transport
+                .fire_and_forget("tabs.armNetQuiet", json!({ "tabId": self.shared.tab_id, "durationMs": duration_ms }));
+        }
         let mut wake = self.shared.net_wake.subscribe();
         let answer = loop {
             wake.mark_unchanged();
