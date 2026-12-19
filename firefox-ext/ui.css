@@ -624,3 +624,35 @@ code {
   background: var(--v2-background-bg-layer-01);
   color: var(--v2-text-text-base);
 }
+
+/* Labs toggles on the options page */
+.lab-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  cursor: pointer;
+}
+
+.lab-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lab-name {
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  color: var(--v2-text-text-base);
+}
+
+.lab-description {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--v2-text-text-muted);
+}
+
+.lab-row input[type="checkbox"] {
+  margin-top: 2px;
+  flex: none;
+}

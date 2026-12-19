@@ -2,6 +2,7 @@
 
 import { isShareableTabUrl } from "./autopair"
 import { ffBrowser, hasFfBrowser } from "./browser"
+import { LABS_CONSOLE_KEY } from "./console"
 import "../ui.css"
 
 export type UiTab = {
@@ -250,6 +251,24 @@ function renderTabsList(
   }
 }
 
+/** Binds a Labs checkbox to its storage key (off unless stored as `true`). */
+function wireLabToggle(input: HTMLInputElement | null, key: string) {
+  if (!input) return
+  const storage = ffBrowser().storage
+  void storage.local
+    .get(key)
+    .then((stored) => {
+      input.checked = stored[key] === true
+    })
+    .catch(() => {})
+  input.addEventListener("change", () => {
+    void storage.local.set({ [key]: input.checked }).catch(() => {})
+  })
+  storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && key in changes) input.checked = changes[key]?.newValue === true
+  })
+}
+
 function applyColorScheme() {
   if (typeof globalThis.matchMedia !== "function" || typeof document === "undefined") return
   const light = globalThis.matchMedia("(prefers-color-scheme: light)")
@@ -314,6 +333,7 @@ function bootstrapUi() {
 
   wireCodeFormatting(codeInput)
   wireCodeFormatting(repairCodeInput)
+  if (!isPopup) wireLabToggle(document.getElementById("labs-console") as HTMLInputElement | null, LABS_CONSOLE_KEY)
 
   function render(data: UiStatusResponse | undefined) {
     if (!data) return

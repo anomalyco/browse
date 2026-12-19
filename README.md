@@ -146,7 +146,8 @@ or enabling remote debugging. In a normal session `navigator.webdriver` stays `f
 2. Run `browse firefox --webext`, enter the terminal's one-time code in the add-on, and confirm pairing.
    Check `browse status` and use the toolbar popup to share a tab.
 
-The add-on can screenshot background tabs with `browser.tabs.captureTab`. Input is synthetic (`isTrusted: false`),
+The add-on can screenshot background tabs with `browser.tabs.captureTab`. Console capture (`console`) is in Labs, off
+by default: turn on **Labs → Console capture** in the add-on's settings. Input is synthetic (`isTrusted: false`),
 so some sites ignore it. For trusted input, native dialogs or uploads, use **WebDriver BiDi**. For CDP features
 such as PDF export and recording, use Chromium.
 
@@ -300,7 +301,8 @@ extension from your browser to finish.
   sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
   computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
   profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
-  features only work in browsers that have the Chromium browse extension.
+  features only work in browsers that have the Chromium browse extension. The Firefox add-on has its own **Labs**
+  section in its settings: **Console capture** lets agents use `console` in Firefox tabs.
 
 ## Tools
 

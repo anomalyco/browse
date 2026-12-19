@@ -1,7 +1,6 @@
 //! `CaptureDriver` for `FfExtTabDriver`.
 //!
-//! - Console capture: honest `Unsupported` (isolated content scripts cannot observe page `console.*` without
-//!   injecting a page-visible MAIN-world monkeypatch).
+//! - Console capture: see `console.rs` (off unless the extension's Labs → Console capture toggle is on).
 //! - Network capture: dynamic per-tab observe-only `browser.webRequest` with explicit lease identities,
 //!   bounded queue, strict `bodies: false` metadata-only enforcement, and byte-capped request bodies when `bodies: true`.
 //! - Response bodies: honest `Unsupported`.
@@ -179,7 +178,7 @@ impl CaptureDriver for FfExtTabDriver {
     }
 
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
-        Err(DriverError::Unsupported("console capture"))
+        crate::console::subscribe(&self.shared).await
     }
 
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {

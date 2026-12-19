@@ -1,7 +1,7 @@
 //! Authenticated WebSocket JSON-RPC transport for a connected Firefox WebExtension background page.
 //!
 //! Authentication and origin checks live in `browse-relay`'s pairing handshake; this module pumps RPC
-//! requests, responses, and separates control/lifecycle events from high-volume network capture events.
+//! requests, responses, and separates control/lifecycle events from high-volume network and console capture events.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -125,7 +125,10 @@ impl Drop for PendingGuard<'_> {
 }
 
 fn is_capture_event(event: &str) -> bool {
-    matches!(event, "net.request" | "net.sendHeaders" | "net.response" | "net.finished" | "net.failed")
+    matches!(
+        event,
+        "net.request" | "net.sendHeaders" | "net.response" | "net.finished" | "net.failed" | "console.entry" | "console.closed"
+    )
 }
 
 pub(crate) type ControlObserver = Arc<dyn Fn(&ExtEvent) + Send + Sync>;

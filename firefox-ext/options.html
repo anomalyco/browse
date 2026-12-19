@@ -76,6 +76,21 @@
       </div>
     </section>
 
+    <section id="labs-section" class="section-group">
+      <div class="section-heading">
+        <h2>Labs</h2>
+      </div>
+      <div class="card">
+        <label class="lab-row" for="labs-console">
+          <span class="lab-text">
+            <span class="lab-name">Console capture</span>
+            <span class="lab-description">Experimental. Lets agents read the console messages and errors of the tabs they work in. While a capture runs, the page can tell its console is being watched.</span>
+          </span>
+          <input id="labs-console" type="checkbox">
+        </label>
+      </div>
+    </section>
+
     <p class="foot-note">
       Drives Firefox over the local relay without <code>--remote-debugging-port</code> (<code>navigator.webdriver === false</code>).
       Pairing exchanges a one-time code over ephemeral ECDH for a per-profile token stored locally in Firefox.

@@ -37,8 +37,9 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
 | Background-tab screenshots | Targeted `browser.tabs.captureTab` only (`Unsupported` if unavailable; no `captureVisibleTab` fallback) | Supported |
 | Input (`click`, `fill`, `type`, `scroll`) | JS-dispatched (`isTrusted === false`; errors for Tab traversal, scaled iframes, cross-frame drags, cancelled edits) | Browser-trusted input |
 | Network capture & `network_quiet` | Dynamic per-tab observe-only `browser.webRequest`; metadata-only by default (`bodies: false` never reads bodies), byte-capped request bodies when `bodies: true` | Full BiDi network |
-| Console logs, response bodies, native JS dialogs, file upload | Unsupported | Supported |
+| Console logs | Labs, off by default: turn on **Labs → Console capture** in the add-on's settings. Page `console.log/info/warn/error/debug` calls and uncaught errors, as plain text (objects show as `Object`, `Array(3)`); messages logged while a page is still starting to load can be missed, the page can tell its console is wrapped while a capture runs, and turning the toggle off ends running captures | Supported |
+| Response bodies, native JS dialogs, file upload | Unsupported | Supported |
 
-Use `browse firefox --webext` for everyday signed-in Firefox tabs without remote debugging; use `browse firefox` (BiDi) when a task requires isolated-world eval, trusted input, console capture, response bodies, or native dialogs/uploads.
+Use `browse firefox --webext` for everyday signed-in Firefox tabs without remote debugging; use `browse firefox` (BiDi) when a task requires isolated-world eval, trusted input, complete console capture, response bodies, or native dialogs/uploads.
 
 For CDP features such as PDF export or recording, use Chromium.

@@ -182,6 +182,8 @@ export const FIREFOX_SOURCE_FILES = [
   "firefox-ext/src/autopair.ts",
   "firefox-ext/src/background.ts",
   "firefox-ext/src/browser.ts",
+  "firefox-ext/src/console.ts",
+  "firefox-ext/src/content/console.ts",
   "firefox-ext/src/content/input.ts",
   "firefox-ext/src/content/main.ts",
   "firefox-ext/src/globals.d.ts",

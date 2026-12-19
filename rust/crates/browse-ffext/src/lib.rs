@@ -4,12 +4,15 @@
 //! WebSocket established by `browse-relay`'s pairing handshake (`/firefox-extension`).
 
 mod capture;
+mod console;
 mod eval;
 mod input;
 mod quiet;
 mod tab;
 mod transport;
 
+#[cfg(test)]
+mod console_tests;
 #[cfg(test)]
 mod tests;
 

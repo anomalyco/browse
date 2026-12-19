@@ -7,6 +7,7 @@
 // 4. Every response includes this document's `docToken`, and operations with `expectedDocToken` fail closed if stale.
 
 import { ffBrowser, hasFfBrowser, type BrowserMessageSender } from "../browser"
+import { createConsoleHook } from "./console"
 import {
   clearSelectAllTarget,
   deepActiveElement,
@@ -111,6 +112,7 @@ export function createContentDispatcher() {
   const handles = new Map<string, unknown>()
   const helpersTokens = new Set<string>()
   let nextHandleId = 1
+  let consoleHook: ReturnType<typeof createConsoleHook> | null = null
 
   function safeGetFrameId(el: unknown): number | null {
     const getFrameId = ffBrowser().runtime?.getFrameId
@@ -453,6 +455,24 @@ export function createContentDispatcher() {
 
       case "iframeInfo":
         return handleIframeInfo(payload.token)
+
+      // Labs → Console capture: the background turns the page console hook on or off for this document.
+      case "consoleCapture": {
+        if (payload.enabled === true) {
+          consoleHook ??= createConsoleHook((entry) => {
+            void ffBrowser()
+              .runtime.sendMessage({ bfxConsole: "entry", entry })
+              .then((reply) => {
+                // The tab stopped capturing without this document hearing it (it was suspended, say): unhook.
+                if (reply && typeof reply === "object" && (reply as { ok?: unknown }).ok === false) consoleHook?.uninstall()
+              })
+              .catch(() => {})
+          })
+          return { kind: "json", value: consoleHook.install() }
+        }
+        consoleHook?.uninstall()
+        return { kind: "json", value: false }
+      }
 
       case "historyGo": {
         const before = history.length

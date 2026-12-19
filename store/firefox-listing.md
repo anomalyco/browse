@@ -10,6 +10,7 @@ Add-on ID: `browse@anoma.ly` (Manifest V2, persistent background page).
 - **`storage`**: Persist the per-profile pairing identifier, paired loopback relay address, and HMAC token derived during one-time code pairing in `browser.storage.local`.
 - **`webNavigation`**: Observe navigation lifecycle events (`onBeforeNavigate`, `onCommitted`, `onDOMContentLoaded`, `onCompleted`, `onHistoryStateUpdated`) and enumerate subframes strictly on authorized tracked tabs.
 - **`webRequest`**: Observe-only (non-blocking; no `webRequestBlocking`) listeners registered dynamically and scoped strictly to authorized tabs only during an active network capture lease or brief post-navigation `network_quiet` waiting (zero listeners at idle). Default capture is metadata-only (no `requestBody`, no `requestHeaders`, sensitive headers stripped at source); request bodies are read only when a caller explicitly passes `bodies: true` and are byte-capped before decoding/serialization. Response bodies are not captured.
+- **Console capture (Labs, off by default)**: Uses no extra permission. Only when the user turns on **Labs → Console capture** in the add-on's settings and the local agent starts a console capture on an authorized tab, the content script wraps that tab's page `console.log/info/warn/error/debug` and listens for uncaught errors, forwarding plain-text entries (kind, text, source URL, line; objects are summarized by type, never serialized) to the paired local relay. Stopping the capture, releasing or closing the tab, disconnecting, or turning the toggle off restores the page console.
 
 ## Data collection
 
@@ -18,6 +19,6 @@ Add-on ID: `browse@anoma.ly` (Manifest V2, persistent background page).
 Per Mozilla's add-on data policy (which covers data handled outside the local browser, including a local companion application):
 
 - **`browsingActivity`**: URLs and navigation lifecycle events strictly for explicitly authorized agent tabs are sent to the user's paired local `browse` relay so the user's coding agent can navigate and inspect those tabs. Unlent personal tabs cannot be enumerated, read, attached, screenshotted, or closed.
-- **`websiteContent`**: Accessibility snapshots, DOM query results, targeted tab screenshots, and optional observe-only request/response metadata (plus explicitly opted-in, byte-capped request bodies when `bodies: true`) strictly for authorized agent tabs are sent to the user's paired local `browse` relay on explicit tool calls.
+- **`websiteContent`**: Accessibility snapshots, DOM query results, targeted tab screenshots, and optional observe-only request/response metadata (plus explicitly opted-in, byte-capped request bodies when `bodies: true`), and, with the opt-in Labs console capture toggle on, plain-text console messages and uncaught errors during an explicit console capture, strictly for authorized agent tabs are sent to the user's paired local `browse` relay on explicit tool calls.
 
 All communication stays on the user's local loopback relay (`127.0.0.1` / `localhost` / `[::1]`) after mutual cryptographic pairing. The add-on sends no telemetry, analytics, or browsing data to external servers.

@@ -16,6 +16,13 @@ import {
   isShareableTabUrl,
   type PendingPairLaunch,
 } from "./autopair"
+import {
+  createConsoleCapture,
+  isMissingReceiver,
+  LABS_CONSOLE_KEY,
+  setConsoleHooks,
+  type ConsoleCapture,
+} from "./console"
 import { createNetworkManager, type NetworkManager, type TabGrant } from "./network"
 import { createFirefoxRelayClient, FIREFOX_STORAGE_KEYS } from "./relay-client"
 
@@ -47,7 +54,11 @@ function requireTabIdNumber(raw: unknown): number {
   return raw
 }
 
-export function createBackgroundController(net: NetworkManager, onBadgeUpdate: () => void) {
+export function createBackgroundController(
+  net: NetworkManager,
+  onBadgeUpdate: () => void,
+  consoleCapture?: ConsoleCapture,
+) {
   function requireGrant(raw: unknown, isCurrent: () => boolean): { tabId: number; grant: TabGrant } {
     if (!isCurrent()) {
       throw { code: "disconnected", message: "connection closed" }
@@ -83,11 +94,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
     } catch (err) {
       const m = errorMessage(err)
       if (isClosedTabError(err)) throw { code: "closed", message: m }
-      if (
-        m.includes("Could not establish connection") ||
-        m.includes("Receiving end does not exist") ||
-        m.includes("No matching message handler")
-      ) {
+      if (isMissingReceiver(err)) {
         try {
           for (const file of CONTENT_SCRIPTS) {
             revalidate?.()
@@ -354,7 +361,10 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
         const grant = net.getTabGrant(tabId)
         if (leaseId && net.hasAttachLease(tabId, leaseId)) {
           net.removeAttachLease(tabId, leaseId)
-          if (!net.isTracked(tabId)) net.disableCaptureLease(tabId)
+          if (!net.isTracked(tabId)) {
+            net.disableCaptureLease(tabId)
+            consoleCapture?.disable(tabId)
+          }
           if (grant?.source === "lent" && !net.hasAnyAttachOrReservation(tabId)) {
             net.revokeTab(tabId, false)
           }
@@ -367,7 +377,10 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
           throw { code: "refused", message: `tab ${tabId} is not authorized for this connection` }
         }
         net.removeAttachLease(tabId, leaseId)
-        if (!net.isTracked(tabId)) net.disableCaptureLease(tabId)
+        if (!net.isTracked(tabId)) {
+          net.disableCaptureLease(tabId)
+          consoleCapture?.disable(tabId)
+        }
         if (grant.source === "lent" && !net.hasAnyAttachOrReservation(tabId)) {
           net.revokeTab(tabId, false)
         }
@@ -394,6 +407,33 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
           throw { code: "refused", message: `tab ${parsed.tabId} is not authorized for this connection` }
         }
         net.disableCaptureLease(parsed.tabId, typeof params.leaseId === "string" ? parsed.leaseId : undefined)
+        return { ok: true }
+      }
+
+      case "tabs.captureConsole": {
+        const tabId = requireTabIdNumber(params.tabId)
+        const leaseId = typeof params.leaseId === "string" ? params.leaseId.trim() : ""
+        if (!leaseId || leaseId.length > 128 || typeof params.enabled !== "boolean") {
+          throw { code: "protocol", message: "invalid captureConsole params" }
+        }
+        if (!consoleCapture) throw { code: "unsupported", message: "unknown method: " + method }
+        if (!isCurrent()) throw { code: "disconnected", message: "connection closed during captureConsole" }
+        if (params.enabled) {
+          const { grant } = requireGrant(tabId, isCurrent)
+          await consoleCapture.enable(tabId, leaseId)
+          if (!isCurrent() || !net.hasExactGrant(tabId, grant)) {
+            consoleCapture.disable(tabId, leaseId)
+            throw { code: "refused", message: `tab ${tabId} authorization revoked before captureConsole` }
+          }
+          // The toggle turned off or the lease was disabled while the frames were being hooked.
+          if (!consoleCapture.hasLease(tabId, leaseId) || !consoleCapture.isActive(tabId)) {
+            consoleCapture.disable(tabId, leaseId)
+            throw { code: "refused", message: "console capture stopped before it started" }
+          }
+          return { ok: true, leaseId }
+        }
+        // Idempotent disable by leaseId, even once the tab is closed or released.
+        consoleCapture.disable(tabId, leaseId)
         return { ok: true }
       }
 
@@ -740,7 +780,31 @@ export async function setTabAuthorization(
 if (hasFfBrowser() && ffBrowser().tabs) {
   let relayRef: ReturnType<typeof createFirefoxRelayClient> | undefined
   let pendingPair: (PendingPairLaunch & { readonly expiresAt: number }) | null = null
-  const net = createNetworkManager(() => relayRef?.updateBadge())
+  let consoleRef: ConsoleCapture | undefined
+  const net = createNetworkManager(
+    () => relayRef?.updateBadge(),
+    (tabId) => consoleRef?.disable(tabId),
+  )
+  const consoleCapture = createConsoleCapture({
+    isAuthorized: (tabId) => net.isAuthorized(tabId),
+    setHooks: (tabId, enabled, frameId) =>
+      setConsoleHooks(CONTENT_SCRIPTS, () => consoleCapture.isActive(tabId), tabId, enabled, frameId),
+    emit: () => relay.emit,
+  })
+  consoleRef = consoleCapture
+  void ffBrowser()
+    .storage.local.get(LABS_CONSOLE_KEY)
+    .then((stored) => consoleCapture.setLab(stored[LABS_CONSOLE_KEY] === true))
+    .catch(() => {})
+  ffBrowser().webNavigation.onCommitted.addListener((d) => {
+    if (consoleCapture.isActive(d.tabId)) void consoleCapture.frameCommitted(d.tabId, d.frameId)
+  })
+  ffBrowser().webNavigation.onDOMContentLoaded.addListener((d) => {
+    if (consoleCapture.isActive(d.tabId)) void consoleCapture.frameCommitted(d.tabId, d.frameId)
+  })
+  ffBrowser().storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && LABS_CONSOLE_KEY in changes) consoleCapture.setLab(changes[LABS_CONSOLE_KEY]?.newValue === true)
+  })
   const relay = createFirefoxRelayClient({
     getAuthorizedTabCount: () => net.authorizedTabs.size,
     isActiveTabAuthorized: async () => {
@@ -748,10 +812,13 @@ if (hasFfBrowser() && ffBrowser().tabs) {
       const tab = activeTabs[0]
       return typeof tab?.id === "number" && net.isAuthorized(tab.id)
     },
-    onConnectionReset: () => net.clearAll(),
+    onConnectionReset: () => {
+      net.clearAll()
+      consoleCapture.clearAll()
+    },
   })
   relayRef = relay
-  const controller = createBackgroundController(net, () => relay.updateBadge())
+  const controller = createBackgroundController(net, () => relay.updateBadge(), consoleCapture)
   const autoPair = createAutoPairInterceptor({
     hasPersistedCredentials: () =>
       hasPersistedCredentials(ffBrowser().storage.local, FIREFOX_STORAGE_KEYS, relay.getStatus()),
@@ -775,6 +842,12 @@ if (hasFfBrowser() && ffBrowser().tabs) {
   const extOrigin = typeof ffBrowser().runtime.getURL === "function" ? ffBrowser().runtime.getURL("") : ""
 
   ffBrowser().runtime.onMessage.addListener((msg, sender) => {
+    // Entries captured by this extension's own content scripts in a tab that is capturing its console.
+    if (msg && typeof msg === "object" && (msg as { bfxConsole?: unknown }).bfxConsole === "entry") {
+      const tabId = sender?.tab?.id
+      if (!sender || sender.id !== ffBrowser().runtime.id || typeof tabId !== "number") return
+      return Promise.resolve({ ok: consoleCapture.report(tabId, sender.frameId ?? 0, (msg as { entry?: unknown }).entry) })
+    }
     // Only accept UI messages from this extension's own moz-extension:// UI pages (popup.html / options.html),
     // never from content scripts injected into web pages.
     if (

@@ -615,7 +615,6 @@ async fn p1_honest_input_rejects_scaled_iframe_cross_frame_drag_and_cancelled_dr
 
     // Unsupported capability checks
     assert!(matches!(tab.answer_dialog(true, None).await, Err(DriverError::Unsupported("dialog handling"))));
-    assert!(matches!(tab.capture().console().await, Err(DriverError::Unsupported("console capture"))));
     assert!(matches!(tab.capture().body(&RequestId::from("r1"), BodyKind::Response).await, Err(DriverError::Unsupported("network response bodies"))));
 
     let _peer = peer_task.await.unwrap();

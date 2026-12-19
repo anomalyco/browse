@@ -209,7 +209,7 @@ export function decodeBodyCapped(rb: BrowserRequestBody | undefined, maxBytes: n
   return null
 }
 
-export function createNetworkManager(onBadgeChange?: () => void) {
+export function createNetworkManager(onBadgeChange?: () => void, onTabRevoked?: (tabId: number) => void) {
   const authorizedTabs = new Map<number, TabGrant>()
   const pendingPopups = new Map<number, { readonly openerTabId: number; readonly createdAt: number }>()
   const attachLeases = new Map<number, Set<string>>()
@@ -578,6 +578,7 @@ export function createNetworkManager(onBadgeChange?: () => void) {
     pendingAttachLeases.delete(tabId)
     disableCaptureLease(tabId)
     disarmNetQuiet(tabId)
+    onTabRevoked?.(tabId)
     onBadgeChange?.()
     if (notifyRelay && (wasTracked || wasAuthorized)) {
       emitFn("tab.removed", { tabId })
