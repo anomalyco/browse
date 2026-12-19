@@ -468,7 +468,12 @@ async fn p0_capture_bodies_false_and_mid_flight_cancellation_cleanup_and_disarm(
         assert_eq!(cap_off["params"]["leaseId"], active_lease);
         send_json(&mut peer, json!({ "id": cap_off["id"], "result": { "ok": true } })).await;
 
-        // 3. network_quiet with NetQuietDisarm::Always sends tabs.disarmNetQuiet
+        // 3. network_quiet first keeps the extension watching for its whole wait (plus slack), then with
+        //    NetQuietDisarm::Always sends tabs.disarmNetQuiet
+        let arm_req = recv_json(&mut peer).await;
+        assert_eq!(arm_req["method"], "tabs.armNetQuiet");
+        assert_eq!(arm_req["params"]["tabId"], 5);
+        assert_eq!(arm_req["params"]["durationMs"], 600);
         let disarm_req = recv_json(&mut peer).await;
         assert_eq!(disarm_req["method"], "tabs.disarmNetQuiet");
         assert_eq!(disarm_req["params"]["tabId"], 5);

@@ -60,7 +60,8 @@ type CaptureListenerSet = {
 }
 
 type NetQuietListenerSet = {
-  readonly timer: ReturnType<typeof setTimeout>
+  timer: ReturnType<typeof setTimeout>
+  until: number
   readonly onBeforeRequest: (d: BrowserWebRequestDetails) => void
   readonly onBeforeRedirect: (d: BrowserWebRequestDetails) => void
   readonly onCompleted: (d: BrowserWebRequestDetails) => void
@@ -535,10 +536,19 @@ export function createNetworkManager(onBadgeChange?: () => void) {
 
   function armNetQuiet(tabId: number, durationMs = NET_QUIET_ARM_MS) {
     if (!authorizedTabs.has(tabId) || !isTracked(tabId)) return
-    disarmNetQuiet(tabId)
+    const until = Date.now() + Math.max(100, durationMs)
+    // Already watching: keep the listeners (and the requests they've seen) and only push the expiry out.
+    const active = netQuietListeners.get(tabId)
+    if (active) {
+      if (until <= active.until) return
+      clearTimeout(active.timer)
+      active.until = until
+      active.timer = setTimeout(() => disarmNetQuiet(tabId), until - Date.now())
+      return
+    }
     const filter = { urls: ["<all_urls>"], tabId, types: NET_QUIET_TYPES }
     const onBeforeRequest = (d: BrowserWebRequestDetails) => {
-      if (d.tabId !== tabId || !isTracked(tabId) || captureLeases.has(tabId)) return
+      if (d.tabId !== tabId || !isTracked(tabId)) return
       emitFn("net.started", {
         tabId: d.tabId,
         requestId: String(d.requestId),
@@ -546,24 +556,25 @@ export function createNetworkManager(onBadgeChange?: () => void) {
       })
     }
     const onBeforeRedirect = (d: BrowserWebRequestDetails) => {
-      if (d.tabId !== tabId || !isTracked(tabId) || captureLeases.has(tabId)) return
+      if (d.tabId !== tabId || !isTracked(tabId)) return
       emitFn("net.done", { tabId: d.tabId, requestId: String(d.requestId) })
     }
     const onCompleted = (d: BrowserWebRequestDetails) => {
-      if (d.tabId !== tabId || !isTracked(tabId) || captureLeases.has(tabId)) return
+      if (d.tabId !== tabId || !isTracked(tabId)) return
       emitFn("net.done", { tabId: d.tabId, requestId: String(d.requestId) })
     }
     const onErrorOccurred = (d: BrowserWebRequestDetails) => {
-      if (d.tabId !== tabId || !isTracked(tabId) || captureLeases.has(tabId)) return
+      if (d.tabId !== tabId || !isTracked(tabId)) return
       emitFn("net.done", { tabId: d.tabId, requestId: String(d.requestId) })
     }
-    // Lightweight metadata-only listeners: zero extraInfoSpecs (no bodies, no headers).
+    // Lightweight metadata-only listeners: zero extraInfoSpecs (no bodies, no headers). They keep running during a
+    // network capture: capture events go to the capture stream only, so the quiet signal needs its own.
     ffBrowser().webRequest.onBeforeRequest.addListener(onBeforeRequest, filter)
     ffBrowser().webRequest.onBeforeRedirect.addListener(onBeforeRedirect, filter)
     ffBrowser().webRequest.onCompleted.addListener(onCompleted, filter)
     ffBrowser().webRequest.onErrorOccurred.addListener(onErrorOccurred, filter)
-    const timer = setTimeout(() => disarmNetQuiet(tabId), Math.max(100, durationMs))
-    netQuietListeners.set(tabId, { timer, onBeforeRequest, onBeforeRedirect, onCompleted, onErrorOccurred })
+    const timer = setTimeout(() => disarmNetQuiet(tabId), until - Date.now())
+    netQuietListeners.set(tabId, { timer, until, onBeforeRequest, onBeforeRedirect, onCompleted, onErrorOccurred })
   }
 
   function revokeTab(tabId: number, notifyRelay = false) {
