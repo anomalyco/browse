@@ -927,7 +927,7 @@ async fn refresh_title(relay: &Arc<Relay>, tab: i64) {
     let Some((raw, main)) = found else { return };
     let realm = Realm { frame: browse_core::FrameId::from(main), world: World::Isolated };
     let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
-    let Ok(Ok(Ok(Evaluated::Json(Value::Array(values))))) = tokio::time::timeout(Duration::from_secs(2), raw.evaluate(&realm, "[location.href, document.title]", opts)).await else {
+    let Ok(Ok(Ok(Evaluated::Json(Value::Array(values))))) = tokio::time::timeout(Duration::from_secs(2), raw.evaluate(&realm, &browse_page::packaged::TAB_INFO.call(&[]), opts)).await else {
         return;
     };
     if let Some(entry) = relay.st().tabs.get_mut(&tab) {

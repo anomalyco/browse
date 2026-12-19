@@ -3,7 +3,8 @@
 //! Security boundary: arbitrary agent-supplied JavaScript is NEVER executed in Firefox's MV2 content-script
 //! realm (`World::Isolated`), because content scripts share `browser.storage` with the extension background page.
 //! Only browse's packaged built-in operations (`installHelpers`, `installInjected`, allowlisted `callHelper`,
-//! `selectState`, `probe`, `platform`) are translated into named RPCs with structured data args.
+//! `selectState`, `probe`, `platform`, and `packaged` for exact calls of `browse_page::packaged` scripts with JSON
+//! arguments) are translated into named RPCs with structured data args.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,6 +56,10 @@ impl FfExtTabDriver {
                     ("probe", json!({}))
                 } else if opts.returns == Returns::Json && !opts.await_promise && expression == "navigator.platform" {
                     ("platform", json!({}))
+                } else if opts.returns == Returns::Json
+                    && let Some((script, args)) = browse_page::packaged::parse_call(expression)
+                {
+                    ("packaged", json!({ "name": script.name, "args": args, "awaitPromise": opts.await_promise }))
                 } else {
                     return Err(DriverError::Unsupported(ISOLATED_EVAL_UNSUPPORTED));
                 };

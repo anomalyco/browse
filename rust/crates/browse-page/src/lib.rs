@@ -13,6 +13,7 @@ mod eval;
 pub mod human;
 pub mod input;
 mod navigation;
+pub mod packaged;
 pub mod page;
 mod schemas;
 mod scripts;

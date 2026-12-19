@@ -2,6 +2,7 @@
 declare global {
   var __browseFfextHelpersVersion: string | undefined
   var __browseFfextCreateHelpers: (() => Record<string, unknown>) | undefined
+  var __browseFfextPackaged: Readonly<Record<string, (...args: unknown[]) => unknown>> | undefined
   var __browseFfextInstallInjected: ((helpers: Record<string, unknown>, frameSeq: number) => boolean) | undefined
 }
 
