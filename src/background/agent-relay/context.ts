@@ -50,7 +50,7 @@ export type RelayContext = {
   update: AgentRelayUpdate | undefined
   /** The connection, once its relay has paired; events and data never go to an unpaired one. */
   open(): WebSocket | undefined
-  send(message: JsonObject): void
+  send(message: JsonObject): boolean
   notify(): void
   badgesChanged(): void
   forget(tabId: number): void
