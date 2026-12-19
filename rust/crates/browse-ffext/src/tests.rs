@@ -274,6 +274,12 @@ async fn p0_isolated_eval_is_refused_without_wire_send_while_packaged_ops_and_do
         assert_eq!(req3["params"]["payload"]["method"], "frameInfo");
         send_json(&mut peer, json!({ "id": req3["id"], "result": { "docToken": "doc-A", "result": { "kind": "json", "value": { "title": "hi" } } } })).await;
 
+        // 3b. A packaged relay script sends ONLY its name + JSON args (never its source)
+        let req3b = recv_json(&mut peer).await;
+        assert_eq!(req3b["params"]["action"], "packaged");
+        assert_eq!(req3b["params"]["payload"], json!({ "name": "handoff-wait", "args": ["h1", 15000], "awaitPromise": true, "expectedDocToken": "doc-A" }));
+        send_json(&mut peer, json!({ "id": req3b["id"], "result": { "docToken": "doc-A", "result": { "kind": "json", "value": "pending" } } })).await;
+
         // 4. Reply-before-pump race: probe returns a DIFFERENT docToken ("doc-B") BEFORE nav.committed is ever sent!
         let req4 = recv_json(&mut peer).await;
         assert_eq!(req4["params"]["action"], "probe");
@@ -369,6 +375,15 @@ async fn p0_isolated_eval_is_refused_without_wire_send_while_packaged_ops_and_do
         .unwrap()
         .unwrap();
     assert!(matches!(info, Evaluated::Json(v) if v == json!({ "title": "hi" })));
+
+    // Packaged relay scripts run by name; the same script with extra code is refused before the wire
+    let wait_opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
+    let wait = browse_page::packaged::HANDOFF_WAIT.call(&[json!("h1"), json!(15000)]);
+    let waited = tab.evaluate(&realm, &wait, wait_opts).await.unwrap().unwrap();
+    assert!(matches!(waited, Evaluated::Json(v) if v == json!("pending")));
+    let smuggled = format!("({})(browser.storage.local.get())", browse_page::packaged::HANDOFF_WAIT.source);
+    let smuggled = tab.evaluate(&realm, &smuggled, wait_opts).await;
+    assert!(matches!(smuggled, Err(DriverError::Unsupported(msg)) if msg.contains("isolated eval")));
 
     // Reply-before-pump race: changed docToken immediately returns Stale even without nav.committed!
     let raced = tab

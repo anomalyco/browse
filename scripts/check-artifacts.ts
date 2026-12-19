@@ -171,6 +171,18 @@ const FIREFOX_REQUIRED_FILES = [
   "ui.css",
 ]
 
+/** browse's fixed isolated-world scripts (`rust/crates/browse-page/js/packaged/<name>.js`, `browse_page::packaged`). */
+export const FIREFOX_PACKAGED_SCRIPTS = [
+  "demonstrate-install",
+  "demonstrate-remove",
+  "demonstrate-take",
+  "handoff-install",
+  "handoff-remove",
+  "handoff-wait",
+  "labels",
+  "tab-info",
+] as const
+
 // Exhaustive: never sweep local credentials, build output or dependency trees into the reviewer archive.
 export const FIREFOX_SOURCE_FILES = [
   "LICENSE",
@@ -198,6 +210,7 @@ export const FIREFOX_SOURCE_FILES = [
   "rust/crates/browse-page/js/helpers.js",
   "rust/crates/browse-page/js/injected-script.js",
   "rust/crates/browse-page/js/naming.js",
+  ...FIREFOX_PACKAGED_SCRIPTS.map((name) => `rust/crates/browse-page/js/packaged/${name}.js`),
   "scripts/check-artifacts.ts",
   "scripts/package-firefox.ts",
   "scripts/version.ts",

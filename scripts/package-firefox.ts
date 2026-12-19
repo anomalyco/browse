@@ -9,7 +9,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { deflateRawSync } from "node:zlib"
 import { firefoxHelperBundleVersion } from "../src/shared/wire.ts"
-import { FIREFOX_SOURCE_FILES } from "./check-artifacts.ts"
+import { FIREFOX_PACKAGED_SCRIPTS, FIREFOX_SOURCE_FILES } from "./check-artifacts.ts"
 import { applyManifestVersion } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -127,6 +127,12 @@ export async function buildHelpersBundle(jsDir = pageJsDir): Promise<string> {
     readFile(path.join(jsDir, "capture.js"), "utf8"),
     readFile(path.join(jsDir, "injected-script.js"), "utf8"),
   ])
+  const packaged = await Promise.all(
+    FIREFOX_PACKAGED_SCRIPTS.map(async (name) => {
+      const source = (await readFile(path.join(jsDir, "packaged", `${name}.js`), "utf8")).trimEnd()
+      return `      ${JSON.stringify(name)}: (\n${source}\n      ),`
+    }),
+  )
   const substituted = helpers
     .replace("__NAMING__", () => naming)
     .replace("__CAPTURE__", () => capture)
@@ -140,6 +146,11 @@ export async function buildHelpersBundle(jsDir = pageJsDir): Promise<string> {
     substituted,
     "      );",
     "    };",
+    "  }",
+    "  if (!globalThis.__browseFfextPackaged) {",
+    "    globalThis.__browseFfextPackaged = Object.freeze({",
+    ...packaged,
+    "    });",
     "  }",
     "  if (!globalThis.__browseFfextInstallInjected) {",
     "    globalThis.__browseFfextInstallInjected = function (helpersObj, frameSeq) {",

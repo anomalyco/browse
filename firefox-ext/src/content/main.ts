@@ -2,8 +2,8 @@
 // Security invariants:
 // 1. NEVER executes arbitrary agent-supplied JavaScript (no `eval`, no `new Function`, no `evaluate`/`call` actions).
 // 2. Only accepts messages from this extension's own background page (`sender.id === ffBrowser().runtime.id`).
-// 3. Built-in page helpers and Playwright's InjectedScript are strictly packaged in `helpers-bundle.js` and invoked
-//    ONLY by validated named operation IDs + structured data args.
+// 3. Built-in page helpers, Playwright's InjectedScript and browse's fixed relay scripts (`js/packaged/*.js`) are
+//    strictly packaged in `helpers-bundle.js` and invoked ONLY by validated named operation IDs + structured data args.
 // 4. Every response includes this document's `docToken`, and operations with `expectedDocToken` fail closed if stale.
 
 import { ffBrowser, hasFfBrowser, type BrowserMessageSender } from "../browser"
@@ -318,6 +318,19 @@ export function createContentDispatcher() {
     return { kind: "json", value }
   }
 
+  async function handlePackaged(name: unknown, args: unknown, awaitPromise: boolean) {
+    const scripts = globalThis.__browseFfextPackaged
+    if (!scripts) throw codedError("unsupported", "bundled packaged scripts are not loaded in this frame")
+    if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(scripts, name) || typeof scripts[name] !== "function") {
+      throw codedError("unsupported", "packaged script not allowed: " + String(name))
+    }
+    let val = scripts[name]!(...(Array.isArray(args) ? args : []))
+    if (awaitPromise && val && typeof (val as PromiseLike<unknown>).then === "function") {
+      val = await (val as PromiseLike<unknown>)
+    }
+    return { kind: "json", value: toJsonSafe(val) }
+  }
+
   async function dispatch(action: string, payload: Record<string, unknown>) {
     if (typeof payload.expectedDocToken === "string" && payload.expectedDocToken && payload.expectedDocToken !== docToken) {
       throw codedError("stale", "document changed before action " + action)
@@ -403,6 +416,9 @@ export function createContentDispatcher() {
 
       case "selectState":
         return handleSelectState(payload.elementToken)
+
+      case "packaged":
+        return handlePackaged(payload.name, payload.args, Boolean(payload.awaitPromise))
 
       // Explicitly refuse arbitrary code execution in the privileged content-script realm.
       case "evaluate":
