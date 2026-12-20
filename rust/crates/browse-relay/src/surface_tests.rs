@@ -28,6 +28,10 @@ async fn the_client_name_decides_tools_and_instructions() {
     assert!(plain["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{plain}");
     let scripted = get("/instructions", "cursor").await;
     assert!(scripted["instructions"].as_str().unwrap().contains("execute"), "{scripted}");
+    let plain_skill = get("/skill", "opencode").await;
+    assert!(plain_skill["skill"].as_str().unwrap().contains("## Page verification screens"), "{plain_skill}");
+    let scripted_skill = get("/skill", "cursor").await;
+    assert!(scripted_skill["skill"].as_str().unwrap().contains("execute"), "{scripted_skill}");
     // Logins and 2FA are handed off only without credentials/codes: an unconditional rule blocks authorized vaults (e.g. Deadbolt).
     for given in [&plain, &scripted] {
         assert!(given["instructions"].as_str().unwrap().contains("Complete logins and 2FA yourself when you have the credentials or codes"), "{given}");

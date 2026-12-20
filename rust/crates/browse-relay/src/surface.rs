@@ -8,6 +8,8 @@ use browse_core::ToolSpec;
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 const EXECUTE_INSTRUCTIONS: &str = include_str!("instructions-execute.md");
+const SKILL: &str = include_str!("skill.md");
+const EXECUTE_SKILL: &str = include_str!("skill-execute.md");
 const EXECUTE: &str = "execute";
 /// What clients without a code mode see: `execute` for the browser work, and the tools to look around and clean up.
 const EXECUTE_SURFACE: &[&str] = &[EXECUTE, "status", "tabs"];
@@ -95,6 +97,14 @@ pub fn instructions(client: &str, requested: Option<&str>) -> &'static str {
     }
 }
 
+/// The MCP skill body for a client (the proxy adds frontmatter).
+pub fn skill(client: &str, requested: Option<&str>) -> &'static str {
+    match for_client(client, requested) {
+        Surface::Plain => SKILL,
+        Surface::Execute | Surface::All => EXECUTE_SKILL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +164,9 @@ mod tests {
             assert!(instructions("opencode", None).contains("navigate"));
             assert!(instructions("cursor", None).contains("execute"));
             assert!(instructions("cursor", Some("plain")).contains("navigate"));
+            assert!(skill("opencode", None).contains("## Page verification screens"));
+            assert!(skill("cursor", None).contains("execute"));
+            assert!(skill("cursor", Some("plain")).contains("## Page verification screens"));
         }
         assert_eq!(names(tools(None, None, all())).len(), 6, "the CLI sees every tool");
     }

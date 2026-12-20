@@ -34,7 +34,7 @@ const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 /// `instructions`; every other client gets `instructions` and no skill.
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://browse/SKILL.md";
-const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse's tools: tabs, snapshot refs, verifying each step, when to hand a login to the user and closing tabs. Read it before using browse's tools.";
+const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse: tabs, snapshots, pacing, page confirmation screens, logins, profiles, and closing tabs. Read it before using browse's tools.";
 /// MCP Events (SEP-3415, 2026-07-28): push notifications when a non-blocking handoff finishes.
 const EVENTS: &str = "io.modelcontextprotocol/events";
 const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
@@ -574,12 +574,12 @@ fn write_stream<W: Write>(out: &Mutex<W>, cancelled: &AtomicBool, message: &Valu
     out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
 }
 
-/// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
+/// The skill's SKILL.md: frontmatter, then this client surface's skill body.
 fn skill_file(client: &str, tools: Option<&str>) -> String {
     format!(
         "---\nname: browse\ndescription: {}\n---\n\n{}\n",
         serde_json::to_string(SKILL_DESCRIPTION).expect("skill description is a valid JSON string"),
-        relay::instructions(client, tools).trim_end()
+        relay::skill(client, tools).trim_end()
     )
 }
 

@@ -420,7 +420,8 @@ fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     let frontmatter: serde_yaml::Value = serde_yaml::from_str(yaml).expect("valid skill frontmatter");
     assert_eq!(frontmatter["name"].as_str(), Some("browse"));
     assert!(frontmatter["description"].as_str().is_some_and(|description| description.contains("browse's tools")));
-    assert!(text.contains(full.trim_end()), "the skill carries the instructions: {text}");
+    assert!(text.contains("## Page verification screens"), "the skill carries the skill body: {text}");
+    assert!(text.contains("Use real input"), "the skill carries real-input guidance: {text}");
     use sha2::{Digest, Sha256};
     let digest: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(entry["resources"][0]["digest"], format!("sha256:{digest}"), "the digest covers the served bytes");

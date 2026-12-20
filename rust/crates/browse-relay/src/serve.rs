@@ -546,6 +546,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             json_response(StatusCode::OK, &serde_json::to_value(specs).unwrap_or_default())
         }
         ("GET", "/instructions") => json_response(StatusCode::OK, &json!({ "instructions": crate::surface::instructions(client.as_deref().unwrap_or_default(), requested.as_deref()) })),
+        ("GET", "/skill") => json_response(StatusCode::OK, &json!({ "skill": crate::surface::skill(client.as_deref().unwrap_or_default(), requested.as_deref()) })),
         ("POST", "/tools/call") => {
             let request: ToolCallRequest = match parsed().map(serde_json::from_value) {
                 Ok(Ok(request)) => request,
