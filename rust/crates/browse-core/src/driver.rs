@@ -999,6 +999,9 @@ pub trait TabDriver: Send + Sync {
         modifiers: Modifiers,
     ) -> DriverResult<DragOutcome>;
     async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
+    /// Whether the driver reports native `alert`/`confirm`/`prompt` dialogs. One that doesn't (the Firefox
+    /// WebExtension) can't see a dialog that blocks the page, so its calls into that page just time out.
+    fn reports_dialogs(&self) -> bool { true }
 
     // --- View ---
 
@@ -1106,6 +1109,7 @@ macro_rules! guarded_tab_driver {
             fn events(&self) -> broadcast::Receiver<PageEvent> { self.inner.events() }
             fn prepare_file_chooser_interception(&self) -> FileChooserArm { self.inner.prepare_file_chooser_interception() }
             fn flushes_move_on_down(&self) -> bool { self.inner.flushes_move_on_down() }
+            fn reports_dialogs(&self) -> bool { self.inner.reports_dialogs() }
             fn capture(&self) -> &dyn CaptureDriver { self.inner.capture() }
             $(
                 async fn $rname(&self $(, $rarg: $rty)*) $(-> $rret)? {
