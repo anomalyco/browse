@@ -202,7 +202,8 @@ channel's release when it isn't the one running (a rollback reaches everyone too
 - `npx`, `bunx`, `pnpm dlx` and `yarn dlx` runs resolve the package themselves: they only tell you another release is
   out;
 - Arch Linux pacman/AUR installs (`opencode-browse-bin`) never self-update: they tell you when a newer release is out
-  so you can update with your AUR helper (`yay -Syu opencode-browse-bin` or `paru -Syu opencode-browse-bin`).
+  so you can update with your AUR helper (`yay -Syu opencode-browse-bin` or `paru -Syu opencode-browse-bin`). Once
+  the package is upgraded, a relay browse started moves to the new version when it's idle, like the others.
 
 Update checks and downloads use this computer's trusted certificates — the system store on macOS, Windows and Linux; on
 Linux `SSL_CERT_FILE`/`SSL_CERT_DIR` replace the system bundle, as with `curl` — and fall back to the bundled

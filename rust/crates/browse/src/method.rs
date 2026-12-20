@@ -152,8 +152,15 @@ impl Install {
         match self {
             Install::Binary(binary) => Some(binary.clone()),
             Install::Global(global) => global.binary(),
+            Install::Pacman(pacman) => Some(pacman.binary.clone()),
             _ => None,
         }
+    }
+
+    /// Whether a relay browse started restarts onto a newer build that replaced this install's executable on disk: a
+    /// self-updating install's, or the binary pacman replaces when the package is upgraded (browse never runs pacman).
+    pub fn restarts_onto_new_builds(&self) -> bool {
+        matches!(self, Install::Binary(_) | Install::Global(_) | Install::Pacman(_)) && self.executable().is_some()
     }
 
     /// The command that updates this install in a terminal for `version`'s channel; for one that can't update, the
@@ -1040,7 +1047,8 @@ mod tests {
         let found = detect_with_root(&usr_bin, &Launcher::default(), &installed, &arch);
         assert_eq!(found, Install::Pacman(Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() }));
         assert!(!found.updates_itself());
-        assert_eq!(found.executable(), None);
+        assert_eq!(found.executable(), Some(usr_bin.clone()));
+        assert!(found.restarts_onto_new_builds());
         assert_eq!(found.name(), "pacman");
         assert_eq!(found.compatible_name(), "other");
         assert_eq!(found.update_command("0.4.0", &usr_bin), "yay -Syu opencode-browse-bin");

@@ -556,7 +556,11 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
                 _ => None,
             };
             if let Some(running) = relay_version.filter(|v| v != VERSION) {
-                println!("           runs {running}, this CLI is {VERSION}; it restarts with the new version once idle");
+                if update::install().restarts_onto_new_builds() {
+                    println!("           runs {running}, this CLI is {VERSION}; a relay browse started restarts with it once idle (`browse restart` does it now)");
+                } else {
+                    println!("           runs {running}, this CLI is {VERSION}; run `browse restart` to use it");
+                }
             }
             let state = match status.get("pairingState").and_then(Value::as_str).unwrap_or_default() {
                 "connected" => "connected",
