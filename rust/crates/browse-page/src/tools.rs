@@ -20,7 +20,7 @@ use crate::schemas::*;
 use crate::upload::upload;
 use crate::webmcp::webmcp;
 use crate::navigation::{self, NavResult, WaitUntil};
-use crate::page::{Arg, DialogPolicy, TabPage, truncate, v};
+use crate::page::{self, Arg, DialogPolicy, TabPage, truncate, v};
 use crate::snapshot;
 use crate::state::{self, PageTab};
 use crate::target::{self, ResolveOptions, Spec};
@@ -51,6 +51,7 @@ impl Tool for PageTool {
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
         // timeout (each tool's own waits finish well inside this).
         let limit = overall_limit(self.name, &args);
+        let (hint_ctx, tab) = (ctx.clone(), args.get("tab").cloned());
         match tokio::time::timeout(limit, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
             // or being restored, so its wait is inside the same timeout as the call.
@@ -64,12 +65,8 @@ impl Tool for PageTool {
         .await
         {
             Ok(Ok(output)) => Ok(output),
-            Ok(Err(error)) => Ok(ToolOutput::error(error.to_string())),
-            Err(_) => Ok(ToolOutput::error(format!(
-                "{} did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
-                self.name,
-                limit.as_secs()
-            ))),
+            Ok(Err(error)) => Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await)),
+            Err(_) => Ok(ToolOutput::error(page::overall_timeout(&hint_ctx, tab.as_ref(), self.name, limit).await)),
         }
     }
 }

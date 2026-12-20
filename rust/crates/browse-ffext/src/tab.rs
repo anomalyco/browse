@@ -877,6 +877,10 @@ impl TabDriver for FfExtTabDriver {
         Err(DriverError::Unsupported("dialog handling"))
     }
 
+    fn reports_dialogs(&self) -> bool {
+        false
+    }
+
     async fn viewport(&self) -> DriverResult<Viewport> {
         self.do_viewport().await
     }
