@@ -19,6 +19,7 @@ mod pdf;
 mod raster;
 mod screencast;
 mod ua;
+mod unload;
 pub mod wire;
 
 pub use wire::{Cdp, CdpError, CdpEvent, DEBUGGER_REATTACHED};
@@ -106,6 +107,8 @@ pub(crate) struct Shared {
     pub(crate) world_lock: tokio::sync::Mutex<()>,
     pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
     pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
+    /// An agent's own tab: the page's beforeunload handlers can't ask "Leave site?" (see `unload`).
+    pub(crate) quiet_leave_prompts: bool,
 }
 
 impl Shared {
@@ -158,6 +161,11 @@ impl Shared {
                 // `document.hidden && document.hasFocus()` true (the relay enables it only on active tabs).
                 let enable = self.cdp.send("Page.enable", json!({}), None);
                 let lifecycle = self.cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None);
+                let leave_prompts = async {
+                    if self.quiet_leave_prompts {
+                        unload::quiet_leave_prompts(&self.cdp, None).await;
+                    }
+                };
                 let frames = async {
                     let tree = self
                         .cdp
@@ -176,7 +184,7 @@ impl Shared {
                         .await;
                     Ok::<_, DriverError>(())
                 };
-                let (enabled, _, frames) = tokio::join!(enable, lifecycle, frames);
+                let (enabled, _, _, frames) = tokio::join!(enable, lifecycle, leave_prompts, frames);
                 enabled.map_err(map_cdp_error)?;
                 frames
             })
@@ -205,6 +213,10 @@ impl Shared {
 
     /// Sets up what the driver needs on a new attachment: it has Page enabled again (by the relay), but nothing else.
     async fn catch_up_after_reattach(&self) -> DriverResult<()> {
+        // A new debugger session starts without the scripts the last one registered.
+        if self.quiet_leave_prompts {
+            unload::quiet_leave_prompts(&self.cdp, None).await;
+        }
         self.cdp
             .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
             .await
@@ -729,6 +741,9 @@ impl Shared {
         if self.cdp.send("Page.enable", json!({}), s).await.is_ok() {
             self.state.lock().unwrap().ready_sessions.insert(session.clone());
         }
+        if self.quiet_leave_prompts {
+            unload::quiet_leave_prompts(&self.cdp, s).await;
+        }
         let may_be_armed = {
             let st = self.state.lock().unwrap();
             st.intercept_file_chooser
@@ -805,6 +820,16 @@ pub struct CdpTabDriver {
 
 impl CdpTabDriver {
     pub fn new(cdp: Arc<dyn Cdp>) -> Arc<Self> {
+        Self::build(cdp, false)
+    }
+
+    /// A driver for a tab the agent opened: its pages can't hold a navigation or close on a "Leave site?" prompt,
+    /// which on macOS raises the window and activates the browser before browse can accept it.
+    pub fn for_agent_tab(cdp: Arc<dyn Cdp>) -> Arc<Self> {
+        Self::build(cdp, true)
+    }
+
+    fn build(cdp: Arc<dyn Cdp>, quiet_leave_prompts: bool) -> Arc<Self> {
         let mut raw_events = cdp.events();
         let (events, _) = broadcast::channel(2048);
         let (drag_watch, _) = watch::channel(0u64);
@@ -822,6 +847,7 @@ impl CdpTabDriver {
             world_lock: tokio::sync::Mutex::new(()),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
+            quiet_leave_prompts,
         });
         let pump_shared = shared.clone();
         let pump = tokio::spawn(async move {
@@ -1349,6 +1375,17 @@ mod tests {
         assert_eq!(sent().last().map(String::as_str), Some("Target.setAutoAttach"));
         assert_eq!(sent().len(), 4);
         assert!(!sent().iter().any(|m| m == "Emulation.setFocusEmulationEnabled"));
+    }
+
+    #[tokio::test]
+    async fn only_an_agent_tab_quiets_leave_prompts() {
+        for agent in [true, false] {
+            let cdp = Arc::new(GatedCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()), gate: watch::channel(true).0 });
+            let driver = if agent { CdpTabDriver::for_agent_tab(cdp.clone()) } else { CdpTabDriver::new(cdp.clone()) };
+            driver.frames().await.unwrap();
+            let sent = cdp.sent.lock().unwrap().clone();
+            assert_eq!(sent.iter().any(|m| m == "Page.addScriptToEvaluateOnNewDocument"), agent, "{sent:?}");
+        }
     }
 
     #[tokio::test]
