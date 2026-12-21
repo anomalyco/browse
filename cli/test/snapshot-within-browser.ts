@@ -348,6 +348,29 @@ try {
   assert.doesNotMatch(readonlySnapshot, /readonly value="(?:cbval|SubmitVal)"/, readonlySnapshot)
   assert.doesNotMatch(readonlySnapshot, /^- checkbox "checkbox" .*disabled/m, readonlySnapshot)
 
+  // Controls disabled by an enclosing <fieldset disabled> are marked disabled; the first legend's controls stay enabled.
+  const fieldsetContent = `
+    <main>
+      <fieldset id="form" disabled>
+        <legend>Example <button>Help</button></legend>
+        <button>Save</button>
+        <input aria-label="Name">
+      </fieldset>
+      <button disabled>Cancel</button>
+    </main>
+  `
+  await page.setContent(fieldsetContent)
+  const fieldsetSnapshot = await createSnapshotHelpers(page, registry()).snapshot()
+  assert.match(fieldsetSnapshot, /button "Save" \[ref=e\d+ disabled\]/, fieldsetSnapshot)
+  assert.match(fieldsetSnapshot, /textbox "Name" \[ref=e\d+ disabled\]/, fieldsetSnapshot)
+  assert.match(fieldsetSnapshot, /button "Cancel" \[ref=e\d+ disabled\]/, fieldsetSnapshot)
+  assert.match(fieldsetSnapshot, /button "Help" \[ref=e\d+\]/, fieldsetSnapshot)
+  await page.evaluate(() => document.querySelector("#form")!.removeAttribute("disabled"))
+  const enabledSnapshot = await createSnapshotHelpers(page, registry()).snapshot()
+  assert.match(enabledSnapshot, /button "Save" \[ref=e\d+\]/, enabledSnapshot)
+  assert.match(enabledSnapshot, /textbox "Name" \[ref=e\d+\]/, enabledSnapshot)
+  assert.match(enabledSnapshot, /button "Cancel" \[ref=e\d+ disabled\]/, enabledSnapshot)
+
   // A fresh CDP context: the redaction selector has to be registered before the page's first evaluate.
   const readonlyConnection = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`)
   try {

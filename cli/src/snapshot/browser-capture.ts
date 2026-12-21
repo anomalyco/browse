@@ -199,7 +199,8 @@ const captureSnapshotInBrowser = (
       details.push(`${element.options.length} options`)
     }
     if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) {
-      if (element.disabled) details.push("disabled")
+      // :disabled also covers controls disabled by an enclosing <fieldset disabled> (outside its first legend).
+      if (element.matches(":disabled")) details.push("disabled")
     }
     if (element.getAttribute("aria-disabled") === "true" && !details.includes("disabled")) {
       details.push("disabled")
@@ -856,7 +857,7 @@ const captureSnapshotInBrowser = (
     const displayName = isFrame ? frameName(element) : isStructural ? structuralName(element, role) : accessibleName(element)
     if (isInteractive && isDuplicateCardLink(element, displayName)) continue
     const identityName = isInteractive ? identityNameFor(element, role) : displayName
-    const isDisabled = ((element as HTMLButtonElement).disabled === true) || element.getAttribute("aria-disabled") === "true"
+    const isDisabled = element.matches(":disabled") || element.getAttribute("aria-disabled") === "true"
     if (isInteractive && isDisabled && !displayName && !element.getAttribute("name") && !isNativeTextControl(element)) continue
     const fallbackName = role === "group" ? "Group"
       : role === "dialog" || role === "alertdialog" ? "Dialog"
