@@ -46,20 +46,57 @@ use tokio::sync::Mutex;
 
 pub type TabId = i64;
 
-tokio::task_local! {
-    static PROTECTED_UI_EVICTION_TAB: TabId;
+/// An active eviction authorization: the tab, and how many times foreign UI was evicted in it since input last
+/// reached the page. Nested scopes for the same tab share the count.
+#[derive(Clone)]
+struct EvictionScope {
+    tab: TabId,
+    evictions: Arc<std::sync::atomic::AtomicU32>,
 }
+
+tokio::task_local! {
+    static PROTECTED_UI_EVICTION: EvictionScope;
+}
+
+/// How many times one eviction scope may evict foreign extension UI without any input reaching the page in between.
+/// A popup that reopens each time the page regains focus would otherwise be evicted and reattached in a loop.
+pub const PROTECTED_UI_EVICTION_LIMIT: u32 = 3;
 
 /// Runs `fut` with explicit authorization to evict another extension's UI in `tab` (used only for
 /// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`). Scoped lexically to
 /// the polled future so concurrent operations on the same tab cannot inherit it.
 pub async fn with_protected_ui_eviction<F: std::future::Future>(tab: TabId, fut: F) -> F::Output {
-    PROTECTED_UI_EVICTION_TAB.scope(tab, fut).await
+    let evictions = PROTECTED_UI_EVICTION
+        .try_with(|scope| (scope.tab == tab).then(|| scope.evictions.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    PROTECTED_UI_EVICTION.scope(EvictionScope { tab, evictions }, fut).await
 }
 
 /// Whether the currently polled async operation is authorized to evict foreign extension UI in `tab`.
 pub fn protected_ui_eviction_allowed(tab: TabId) -> bool {
-    PROTECTED_UI_EVICTION_TAB.try_with(|allowed| *allowed == tab).unwrap_or(false)
+    PROTECTED_UI_EVICTION.try_with(|scope| scope.tab == tab).unwrap_or(false)
+}
+
+/// Counts one eviction in the current scope for `tab`. False once the scope has evicted
+/// [`PROTECTED_UI_EVICTION_LIMIT`] times without input reaching the page, so the caller stops evicting.
+pub fn take_protected_ui_eviction(tab: TabId) -> bool {
+    use std::sync::atomic::Ordering;
+    PROTECTED_UI_EVICTION
+        .try_with(|scope| {
+            scope.tab == tab && scope.evictions.fetch_add(1, Ordering::SeqCst) < PROTECTED_UI_EVICTION_LIMIT
+        })
+        .unwrap_or(false)
+}
+
+/// Input reached the page in `tab`: a popup evicted before it isn't looping, so the current scope's count restarts.
+pub fn protected_ui_input_delivered(tab: TabId) {
+    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
+        if scope.tab == tab {
+            scope.evictions.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
 }
 
 /// How an agent tab is opened, kept with it for its life (and across relay restarts). Popups a tab opens inherit

@@ -9,9 +9,9 @@ struct ProtectedMock {
     attach_refuse: Option<String>,
     /// Refusal returned by `Runtime.evaluate` / `Input.dispatchKeyEvent` when still attached (cleared on `evict: true`).
     command_refuse: Option<String>,
-    /// If true, the next `Runtime.callFunctionOn` fails once with `Detached while handling command.` and arms
+    /// How many of the next `Runtime.callFunctionOn` calls fail with `Detached while handling command.`, each arming
     /// `attach_refuse` until `evict: true` clears it (simulating an autofill popup opening mid-fill).
-    detach_on_next_call: bool,
+    detach_on_next_call: usize,
     /// If set, the next `Input.dispatchKeyEvent` fails once with this error and arms `attach_refuse`.
     detach_on_next_key: Option<String>,
     /// If set, `Page.navigate` fails once with this error (e.g. `NAVIGATE_DETACHED` + protected UI detail).
@@ -193,8 +193,8 @@ async fn connected_protected(
                         "Runtime.callFunctionOn" => {
                             let detach_now = {
                                 let mut m = mock.lock().unwrap();
-                                if m.detach_on_next_call {
-                                    m.detach_on_next_call = false;
+                                if m.detach_on_next_call > 0 {
+                                    m.detach_on_next_call -= 1;
                                     m.attach_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
                                     true
                                 } else {
@@ -539,7 +539,7 @@ async fn preexisting_prompt_blocks_fill_and_type_while_scoped_eviction_handles_m
     // 2. Task-local eviction stays active across setup_tab until the future exits.
     // 3. After the scope exits (before submit: true presses Enter), a passkey prompt on Enter is NOT evicted.
     browse_core::with_protected_ui_eviction(tab, async {
-        mock.lock().unwrap().detach_on_next_call = true;
+        mock.lock().unwrap().detach_on_next_call = 1;
         let err = cdp.send("Runtime.callFunctionOn", json!({}), None).await.unwrap_err();
         assert!(
             err.to_string().contains("was cut off when another extension's UI took the debugger"),
@@ -996,3 +996,5 @@ async fn stale_already_attached_retries_debugger_attach_cleanly() {
     assert_eq!(seen.commands("debugger.attach").len(), attaches_before + 2);
     cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
 }
+#[path = "protected_ui_reopen_tests.rs"]
+mod reopen;
