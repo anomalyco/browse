@@ -833,7 +833,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
   }, coveringElements = new Set, shownNames = new Set, headerSelector = "input, textarea, select, button, [role='searchbox'], [role='combobox'], [role='button'], a[href][aria-label]", headerRoots = autoScopedMain && typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll("header, [role='banner']")).filter((h) => isVisible(h) && !root.contains?.(h)) : [], headerCandidateSet = new Set(headerRoots.flatMap((h) => querySelectorAllDeep(h, headerSelector).filter((el) => !el.closest?.("nav, [role='navigation']")))), collapsedNavigation = new Set, nonCollapsibleNavigation = new WeakSet;
   let reservedLists = 0;
   const scopeNote = (() => {
-    if (!autoScopedMain || window.top !== window)
+    if (settings.discardNotes || !autoScopedMain || window.top !== window)
       return;
     const scope = document.body ?? document.documentElement;
     if (!scope)
@@ -1044,7 +1044,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
         inActiveOverlay,
         structuralEssential: isStructural && role !== "iframe" && role !== "row" && role !== "listitem" && role !== "code" && (role !== "group" || Boolean(displayName)) && (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10)))
       })
-    }) && displayName) {
+    }) && displayName && !settings.discardNotes) {
       shownNames.add(displayName);
       if (!isFrame && (!isStructural || role === "listitem" || role === "row"))
         coveringElements.add(element);
@@ -1062,7 +1062,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     ...rest,
     ...interactiveElement ? { selector: cssPath(interactiveElement) } : frameElement ? { selector: frameSelector(frameElement), iframe: !0 } : {}
   }), selected = settings.findAll ? entries.map(finish) : entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
-    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
+    if (settings.discardNotes || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
       return;
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {
       const display = styleOf(element).display;
