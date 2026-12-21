@@ -798,9 +798,11 @@ const captureSnapshotInBrowser = (
       }
     }
     if (!isVisible(element)) continue
-    const role = roleFor(element)
-    const isHeading = role === "heading"
     const isFrame = frameTags.has(element.localName)
+    // A frame is a frame first: contenteditable or a control role on it must not turn it into an action target and
+    // hide its document from the frame walk.
+    const role = isFrame ? element.localName : roleFor(element)
+    const isHeading = role === "heading"
     // A 1-2px tracking iframe is not worth a line or a document capture; real embeds are larger.
     if (isFrame) {
       const rect = element.getBoundingClientRect()
@@ -817,7 +819,7 @@ const captureSnapshotInBrowser = (
     if (role === "option" && element.querySelector?.("a[href], button")) {
       continue
     }
-    const isInteractive = isInteractiveElement(element)
+    const isInteractive = !isFrame && isInteractiveElement(element)
     const isSafetyText = role === "alert" || role === "status"
     const isParagraph = element.localName === "p"
     const isStructural = isFrame || (!isInteractive && isStructuralElement(element))
