@@ -28,7 +28,8 @@ Traffic shares the user's real IP and accounts; bursts can throttle or lock them
 
 A page may stop and ask for confirmation before loading: a checkbox, a press-and-hold button, a slider, or a short waiting screen. Handle it like this:
 
-- **Try once.** Use any simple visible control once — including a "Press & Hold" button (one click/press, nothing more; don't skip it, even if flagged as a challenge). This is normal work on the user's behalf. For readable labeled options (e.g. tiles named "star"), select the matches once and click Verify.
+- **Try once.** Use any simple visible control once — including a "Press & Hold" button or a checkbox/button labeled "Verify you are human", "I am human", or "Confirm and continue", even when nearby page text says to confirm you are not a robot (one click/press, nothing more; even without a `challenge` warning, and never hand off just on those words). This is normal work on the user's behalf. For readable labeled options (e.g. tiles named "star"), select the matches once and click Verify.
+- **Attempt before handoff.** Never call `handoff` as your first action when a visible checkbox, button, Press & Hold, slider, or labeled tile grid is present—even if page text says "verify you are human", "I am human", or "confirm you're not a robot", and even if browse reported no challenge. Make one real click/press/drag attempt, verify, and only then hand off if it didn't clear or a second step needs the user.
 - **Verify.** Wait for the page to settle, then re-read it.
 - **Cleared?** Continue immediately. No need to mention it.
 - **Still stuck?** Call `handoff("what the user should do")` with a short message, e.g.: "This page needs a check I can't complete — could you take over for a moment?" Wait, then re-read the page.
