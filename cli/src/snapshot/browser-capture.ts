@@ -972,34 +972,58 @@ const captureSnapshotInBrowser = (
       return display.startsWith("inline") || display === "contents"
     }
     const blocks = new Map<Element, string[]>()
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-      acceptNode(node) {
+    // Candidates come from open shadow roots too, so their text counts as well. Slotted light DOM text is walked once,
+    // in the light DOM, and grouped by where its slot renders it; a slot's fallback is skipped once something is
+    // assigned to it, and a shadow host's light DOM children that aren't slotted aren't rendered at all.
+    const scopes: Array<Element | ShadowRoot> = [root, ...(root.shadowRoot ? [root.shadowRoot] : [])]
+    // The parent across a shadow boundary is the host, and slotted content renders where its slot is.
+    const parentOf = (node: Node): Element | null =>
+      node.parentElement ?? (node.parentNode instanceof ShadowRoot ? node.parentNode.host : null)
+    const flatParentOf = (node: Node): Element | null => (node as Element | Text).assignedSlot ?? parentOf(node)
+    const excluded = (element: Element): boolean => {
+      if (skippedTags.has(element.localName) || coveringElements.has(element)) return true
+      const style = styleOf(element)
+      return (
+        element.hasAttribute("hidden") ||
+        element.getAttribute("aria-hidden") === "true" ||
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.opacity === "0"
+      )
+    }
+    // Slotted text is left out like the slot's shadow ancestors are.
+    const slotShown = (slot: HTMLSlotElement, host: Element): boolean => {
+      for (let element: Element | null = slot; element && element !== host && element !== root; element = flatParentOf(element)) {
+        if (excluded(element)) return false
+      }
+      return true
+    }
+    const filter = {
+      acceptNode(node: Node) {
+        const host = node.parentElement?.shadowRoot ? node.parentElement : undefined
+        const slot = (node as Element | Text).assignedSlot
+        if (host && (!slot || !slotShown(slot, host))) return NodeFilter.FILTER_REJECT
         if (node instanceof Element) {
-          if (skippedTags.has(node.localName) || coveringElements.has(node)) return NodeFilter.FILTER_REJECT
-          const style = styleOf(node)
-          if (
-            node.hasAttribute("hidden") ||
-            node.getAttribute("aria-hidden") === "true" ||
-            style.display === "none" ||
-            style.visibility === "hidden" ||
-            style.opacity === "0"
-          ) {
-            return NodeFilter.FILTER_REJECT
-          }
+          if (node instanceof HTMLSlotElement && node.assignedNodes().length > 0) return NodeFilter.FILTER_REJECT
+          if (excluded(node)) return NodeFilter.FILTER_REJECT
+          if (node.shadowRoot) scopes.push(node.shadowRoot)
           return NodeFilter.FILTER_SKIP
         }
         return NodeFilter.FILTER_ACCEPT
       },
-    })
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const text = node.textContent ?? ""
-      if (!/[\p{L}\p{N}]/u.test(text)) continue
-      let block = node.parentElement
-      while (block && block !== root && isInline(block)) block = block.parentElement
-      if (!block) continue
-      const parts = blocks.get(block) ?? []
-      parts.push(text)
-      blocks.set(block, parts)
+    }
+    for (let index = 0; index < scopes.length; index++) {
+      const walker = document.createTreeWalker(scopes[index]!, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter)
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = node.textContent ?? ""
+        if (!/[\p{L}\p{N}]/u.test(text)) continue
+        let block = flatParentOf(node)
+        while (block && block !== root && isInline(block)) block = flatParentOf(block)
+        if (!block) continue
+        const parts = blocks.get(block) ?? []
+        parts.push(text)
+        blocks.set(block, parts)
+      }
     }
     let count = 0
     for (const [block, parts] of blocks) {

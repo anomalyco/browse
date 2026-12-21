@@ -1069,31 +1069,48 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {
       const display = styleOf(element).display;
       return display.startsWith("inline") || display === "contents";
-    }, blocks = new Map, walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    }, blocks = new Map, scopes = [root, ...root.shadowRoot ? [root.shadowRoot] : []], parentOf = (node) => node.parentElement ?? (node.parentNode instanceof ShadowRoot ? node.parentNode.host : null), flatParentOf = (node) => node.assignedSlot ?? parentOf(node), excluded = (element) => {
+      if (skippedTags.has(element.localName) || coveringElements.has(element))
+        return !0;
+      const style = styleOf(element);
+      return element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true" || style.display === "none" || style.visibility === "hidden" || style.opacity === "0";
+    }, slotShown = (slot, host) => {
+      for (let element = slot;element && element !== host && element !== root; element = flatParentOf(element))
+        if (excluded(element))
+          return !1;
+      return !0;
+    }, filter = {
       acceptNode(node) {
+        const host = node.parentElement?.shadowRoot ? node.parentElement : void 0, slot = node.assignedSlot;
+        if (host && (!slot || !slotShown(slot, host)))
+          return NodeFilter.FILTER_REJECT;
         if (node instanceof Element) {
-          if (skippedTags.has(node.localName) || coveringElements.has(node))
+          if (node instanceof HTMLSlotElement && node.assignedNodes().length > 0)
             return NodeFilter.FILTER_REJECT;
-          const style = styleOf(node);
-          if (node.hasAttribute("hidden") || node.getAttribute("aria-hidden") === "true" || style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+          if (excluded(node))
             return NodeFilter.FILTER_REJECT;
+          if (node.shadowRoot)
+            scopes.push(node.shadowRoot);
           return NodeFilter.FILTER_SKIP;
         }
         return NodeFilter.FILTER_ACCEPT;
       }
-    });
-    for (let node = walker.nextNode();node; node = walker.nextNode()) {
-      const text = node.textContent ?? "";
-      if (!/[\p{L}\p{N}]/u.test(text))
-        continue;
-      let block = node.parentElement;
-      while (block && block !== root && isInline(block))
-        block = block.parentElement;
-      if (!block)
-        continue;
-      const parts = blocks.get(block) ?? [];
-      parts.push(text);
-      blocks.set(block, parts);
+    };
+    for (let index = 0;index < scopes.length; index++) {
+      const walker = document.createTreeWalker(scopes[index], NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter);
+      for (let node = walker.nextNode();node; node = walker.nextNode()) {
+        const text = node.textContent ?? "";
+        if (!/[\p{L}\p{N}]/u.test(text))
+          continue;
+        let block = flatParentOf(node);
+        while (block && block !== root && isInline(block))
+          block = flatParentOf(block);
+        if (!block)
+          continue;
+        const parts = blocks.get(block) ?? [];
+        parts.push(text);
+        blocks.set(block, parts);
+      }
     }
     let count = 0;
     for (const [block, parts] of blocks) {
