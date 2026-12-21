@@ -68,7 +68,26 @@ fn is_autofill_detach(error: &RpcError) -> bool {
     }
 }
 
+/// Begins with the same words as `protected_ui_message`, so callers treat it as another extension's popup.
+fn reopening_message(tab: TabId, url: &str) -> String {
+    let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
+    format!(
+        "Another extension's popup (a password manager or autofill menu, maybe) reopened in tab {tab}{page} each time browse dismissed it, so browse stopped dismissing it. It likely opens whenever the field gets focus. Use the handoff tool so the user can fill the field or close the popup, then retry. The tab is still yours."
+    )
+}
+
 impl TabCdp {
+    /// Evicts foreign extension UI and reattaches, unless this scope already did so too many times without any input
+    /// reaching the page: a popup that reopens whenever the page regains focus is reported instead of looped on.
+    async fn evict(&self, epoch: u64) -> Result<(), CdpError> {
+        if !browse_core::take_protected_ui_eviction(self.tab) {
+            let url = self.relay.st().tabs.get(&self.tab).map(|t| t.url.clone()).unwrap_or_default();
+            crate::rlog!("tab.protected_ui_reopens", tabId = self.tab);
+            return Err(CdpError::Protocol(reopening_message(self.tab, &url)));
+        }
+        self.relay.evict_and_reattach(self.tab, epoch).await.map_err(evict_error)
+    }
+
     /// Chrome doesn't announce targets the relay's own auto-attach already attached: replay them.
     fn replay_children(&self) {
         let st = self.relay.st();
@@ -144,7 +163,7 @@ impl Cdp for TabCdp {
             }
         } else if detached || protected {
             // Explicit eviction authorized for this call (`press Escape` or mid-`fill`/`type` autofill): clear foreign UI up front.
-            self.relay.evict_and_reattach(self.tab, epoch).await.map_err(evict_error)?;
+            self.evict(epoch).await?;
             if session_id.is_some() {
                 return Err(CdpError::Protocol(format!("{method} {INTERRUPTED_COMMAND}")));
             }
@@ -175,7 +194,7 @@ impl Cdp for TabCdp {
                     && self.relay.evict_authorized(self.tab) =>
             {
                 let refused_before_exec = matches!(error, RpcError::ProtectedUi { interrupted: false, .. });
-                self.relay.evict_and_reattach(self.tab, send_epoch).await.map_err(evict_error)?;
+                self.evict(send_epoch).await?;
                 if session_id.is_none() && (refused_before_exec || is_replayable_cdp(method)) {
                     self.relay.debugger(self.tab, None, method, params, None).await.map_err(cdp_error)?
                 } else {
@@ -186,6 +205,9 @@ impl Cdp for TabCdp {
         };
         if auto_attach {
             self.replay_children();
+        }
+        if method.starts_with("Input.") {
+            browse_core::protected_ui_input_delivered(self.tab);
         }
         Ok(crate::guardrails::scope_result(method, result, &|| self.page_urls()))
     }
