@@ -248,6 +248,24 @@ async function reusableId(): Promise<number | undefined> {
   return undefined
 }
 
+/**
+ * After a browser start, the agent window the browser restored: window ids don't survive a restart, so the "separate"
+ * setting would make a new window beside it. The first of `windowIds` that holds only agent tabs becomes the agent
+ * window again, unless there is one already.
+ */
+export function adoptRestored(windowIds: readonly number[]): Promise<void> {
+  return serially(async () => {
+    if ((await placement()) !== "separate" || (await id()) !== undefined) return
+    for (const windowId of new Set(windowIds)) {
+      const window = await withTimeout(chrome.windows.get(windowId, { populate: true }), WINDOW_QUERY_MS).catch(() => undefined)
+      if (window === undefined || window === TIMED_OUT || window.type !== "normal" || !window.tabs?.length) continue
+      if ((await userTabs(window)).length) continue
+      await chrome.storage.session.set({ [KEY]: windowId })
+      return
+    }
+  })
+}
+
 /** One at a time, so concurrent sessions share one new window instead of each making one. */
 function serially<T>(run: () => Promise<T>): Promise<T> {
   const next = queue.then(run, run)

@@ -1,5 +1,6 @@
 import { isJsonObject } from "../../agent-relay/protocol"
 import { AgentGroups } from "./groups"
+import { AgentWindow } from "./window"
 import { serialQueue } from "../serial"
 import { TabCleanup } from "../tab-cleanup"
 import type { RelayContext } from "./context"
@@ -182,13 +183,22 @@ export function createRelayGrouping(ctx: RelayContext) {
    * (a named session reclaims the ones its inventory marks as an agent's, and idle cleanup closes the rest), so a
    * restart never leaves loose agent tabs behind; a tab the user lent an agent goes back to being an ordinary tab.
    * A tab the relay released instead of closing stays grouped and tracked, so the idle setting still applies.
+   * After a browser restart nothing is tracked yet (tab ids changed), so on the first connection every tab the
+   * browser restored into a relay group is taken back as an agent's tab, with its group and, for the "separate"
+   * setting, the agent window it is in.
    */
   const ungroupStale = async () => {
+    const browserStarted = await TabCleanup.takeBrowserStart()
     const groups = (await chrome.tabGroups.query({})).filter((item) => ownedGroup(item.title))
-    for (const item of groups)
-      for (const tab of await chrome.tabs.query({ groupId: item.id }))
-        if (tab.id !== undefined && !ctx.relayTabs.has(tab.id) && !(await TabCleanup.isTracked(tab.id)))
-          await chrome.tabs.ungroup(tab.id).catch(() => undefined)
+    for (const item of groups) {
+      if (browserStarted) await AgentGroups.adopt(item.id)
+      for (const tab of await chrome.tabs.query({ groupId: item.id })) {
+        if (tab.id === undefined || ctx.relayTabs.has(tab.id)) continue
+        if (browserStarted) await TabCleanup.adoptRestored(tab.id)
+        else if (!(await TabCleanup.isTracked(tab.id))) await chrome.tabs.ungroup(tab.id).catch(() => undefined)
+      }
+    }
+    if (browserStarted && groups.length) await AgentWindow.adoptRestored(groups.map((item) => item.windowId))
   }
 
   const onGroupRemoved = (removed: chrome.tabGroups.TabGroup) => {
