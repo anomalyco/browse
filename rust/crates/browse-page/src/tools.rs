@@ -509,10 +509,15 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             // pressing Enter so a passkey prompt opened by form submission is preserved.
             let mut armed = false;
             for field in &fields {
-                let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
-                if let Err(error) = &result && is_retryable_input_interrupt(error) {
-                    // Another extension's autofill menu can take focus and the debugger; once browse is back, retry.
-                    result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
+                let mut typed = false;
+                let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
+                // Another extension's autofill menu can take focus and the debugger; once browse is back, retry, but
+                // only if no text was typed yet: the page may already have it, and typing it again fires a second input.
+                if let Err(error) = &result && is_retryable_input_interrupt(error) && !typed {
+                    result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
+                } else if let Err(error) = &result && typed && error.to_string().contains(snapshot::INTERRUPTED_COMMAND) {
+                    let label = field.spec.label();
+                    result = Err(anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying."));
                 }
                 match result {
                     Ok(done) => filled.push(done),
@@ -543,11 +548,11 @@ fn is_retryable_input_interrupt(error: &anyhow::Error) -> bool {
         || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)
 }
 
-async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool) -> Result<Value> {
+async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool, typed: &mut bool) -> Result<Value> {
     if *armed {
-        browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed)).await
+        browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed, typed)).await
     } else {
-        fill_one(c, input, field, timeout, force, armed).await
+        fill_one(c, input, field, timeout, force, armed, typed).await
     }
 }
 
@@ -558,6 +563,7 @@ async fn fill_one(
     timeout: Duration,
     force: bool,
     armed: &mut bool,
+    typed: &mut bool,
 ) -> Result<Value> {
     let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&field.spec, &resolved.label);
@@ -622,6 +628,8 @@ async fn fill_one(
                         if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
                             bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
                         }
+                        // From here on the page may receive trusted input, so the field must not be filled twice.
+                        *typed = true;
                         if text.is_empty() {
                             input.press("Delete").await?;
                         } else if typed_fill {
@@ -1935,6 +1943,8 @@ mod tests {
         log: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
         interrupt_first_fill: std::sync::atomic::AtomicBool,
         interrupt_first_focus: std::sync::atomic::AtomicBool,
+        /// Records the inserted text, then fails as if Chrome lost the reply after dispatching it.
+        interrupt_first_insert: std::sync::atomic::AtomicBool,
         protected_nav: bool,
         redirect_mismatch: bool,
     }
@@ -2046,7 +2056,7 @@ mod tests {
                     if self.interrupt_first_fill.swap(false, Ordering::SeqCst) {
                         return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
                     }
-                    Ok(Ok(browse_core::Evaluated::Json(json!("ok"))))
+                    Ok(Ok(browse_core::Evaluated::Json(json!("needsinput"))))
                 }
                 _ => Ok(Ok(browse_core::Evaluated::Json(json!({})))),
             }
@@ -2071,6 +2081,9 @@ mod tests {
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
             self.log.lock().unwrap().push((format!("insert:{text}"), browse_core::protected_ui_eviction_allowed(1)));
+            if self.interrupt_first_insert.swap(false, Ordering::SeqCst) {
+                return Err(browse_core::DriverError::Protocol(format!("Input.insertText {}", snapshot::INTERRUPTED_COMMAND)));
+            }
             Ok(())
         }
         async fn drag(
@@ -2102,6 +2115,7 @@ mod tests {
             log: log.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(true),
             interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: false,
             redirect_mismatch: false,
         });
@@ -2141,6 +2155,7 @@ mod tests {
             log: log.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
             interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: false,
             redirect_mismatch: false,
         });
@@ -2164,6 +2179,7 @@ mod tests {
             log: log_blocked.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
             interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: true,
             redirect_mismatch: false,
         });
@@ -2179,6 +2195,31 @@ mod tests {
         assert!(blocked_entries.iter().all(|(op, a)| !op.starts_with("key:") && !*a), "must send zero keystrokes and never arm eviction: {blocked_entries:?}");
     }
 
+    /// Issue #650: an autofill frame that opens on the first input can cut off `Input.insertText` after it ran.
+    /// `fill` must not type the value a second time (the page would see two input events); it reports the doubt.
+    #[tokio::test]
+    async fn fill_does_not_retype_after_input_was_interrupted() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(true),
+            protected_nav: false,
+            redirect_mismatch: false,
+        });
+        let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
+        let ctx = ToolContext { browser, file_roots: Vec::new() };
+        let fill_tool = tools().into_iter().find(|t| t.spec().name == "fill").unwrap();
+        let out = fill_tool.call(ctx, json!({ "tab": 1, "selector": "#first", "value": "Ada" })).await.unwrap();
+        assert!(out.is_error, "an interrupted insert must not report success: {}", text_of(&out));
+        assert!(text_of(&out).contains("check the field before retrying"), "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        let inserts = entries.iter().filter(|(op, _)| op.starts_with("insert:")).count();
+        assert_eq!(inserts, 1, "the value must be typed exactly once: {entries:?}");
+    }
+
     /// Issue #586: `navigate` / `wait_lifecycle` returns early with a `warning` instead of stalling 30 s when a
     /// passkey prompt detaches the debugger before `Page.loadEventFired` — including after a 302 redirect whose
     /// `loaderId` no longer matches `Page.navigate`'s initial navigation id.
@@ -2190,6 +2231,7 @@ mod tests {
                 log: Arc::new(std::sync::Mutex::new(Vec::new())),
                 interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
                 interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
                 protected_nav: true,
                 redirect_mismatch,
             });
