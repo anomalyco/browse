@@ -579,6 +579,7 @@ test("debugger.attach evicts foreign frames only when params.evict === true and 
   const realAttach = debuggerApi.attach
   const realTabsSend = tabsApi.sendMessage
   const order: string[] = []
+  let removed = 1
   debuggerApi.attach = async (debuggee, version) => {
     order.push("attach")
     return realAttach(debuggee, version)
@@ -586,7 +587,7 @@ test("debugger.attach evicts foreign frames only when params.evict === true and 
   tabsApi.sendMessage = async (_id: number, message: unknown) => {
     if ((message as { action?: string })?.action === "evict-extension-frames") {
       order.push("evict")
-      return { removed: 1 }
+      return { removed }
     }
     return undefined
   }
@@ -595,14 +596,22 @@ test("debugger.attach evicts foreign frames only when params.evict === true and 
   const { DebuggerHub } = await import("../../src/background/debugger-hub")
   try {
     // Plain debugger.attach never evicts.
-    await answerFor(command("debugger.attach", { tabId }))
+    expect(await answerFor(command("debugger.attach", { tabId }))).toEqual({})
     expect(order).toEqual(["attach"])
 
-    // Explicit debugger.attach { evict: true } evicts BEFORE attaching.
+    // Explicit debugger.attach { evict: true } evicts BEFORE attaching, and says how many frames it removed (#649).
     order.length = 0
     await DebuggerHub.detach(tabId)
-    await answerFor(command("debugger.attach", { tabId, evict: true }))
+    expect(await answerFor(command("debugger.attach", { tabId, evict: true }))).toEqual({ evicted: 1 })
     expect(order).toEqual(["evict", "attach"])
+
+    // A popup that already closed itself leaves nothing to remove: the attach still succeeds, with evicted: 0.
+    order.length = 0
+    removed = 0
+    await DebuggerHub.detach(tabId)
+    expect(await answerFor(command("debugger.attach", { tabId, evict: true }))).toEqual({ evicted: 0 })
+    expect(order).toEqual(["evict", "attach"])
+    removed = 1
 
     // Even with evict: true, a tab in "waiting" (active handoff) is never evicted.
     order.length = 0
@@ -613,7 +622,7 @@ test("debugger.attach evicts foreign frames only when params.evict === true and 
       }),
     )
     await DebuggerHub.detach(tabId)
-    await answerFor(command("debugger.attach", { tabId, evict: true }))
+    expect(await answerFor(command("debugger.attach", { tabId, evict: true }))).toEqual({ evicted: 0 })
     expect(order).toEqual(["attach"])
     await answerFor(command("pageStatus.clear", { tabId }))
   } finally {
@@ -753,7 +762,7 @@ test("tabs.focus activates tab and focuses window only while waiting on a handof
   }
   const commands = createRelayCommands(ctx as never, {
     sendCommand: async () => ({}),
-    evictForeignFrames: async () => {},
+    evictForeignFrames: async () => 0,
     group: async () => 1,
     ungroup: async () => {},
     consumeCanceledUngroup: () => false,

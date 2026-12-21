@@ -281,7 +281,8 @@ extension from your browser to finish.
   are left alone by default—if one covers a page, browse pauses so you can hand it off instead of dismissing it.
   Overlays are only dismissed when an agent presses `Escape` or when an autofill popup interrupts an active `fill` or
   `type` call. A popup that keeps reopening each time it's dismissed (for example, every time the field gets focus) is
-  dismissed only a few times before browse stops and reports it, so you can take over.
+  dismissed only a few times before browse stops and reports it, so you can take over. An `Escape` that dismisses such
+  a popup isn't passed on to the page, so a form in the page's own dialog stays open.
 - **Uploads.** Large files, or sites that reject copied files, work when the browser is on the same computer and the
   extension has "Allow access to file URLs" turned on in the browser's extensions page (browse → Details): that lets
   the extension read files on this computer, and browse only hands it files from its file roots. Otherwise browse

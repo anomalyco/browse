@@ -131,6 +131,8 @@ pub(crate) fn type_schema() -> Value {
 }
 
 pub(crate) const PRESS: &str = "Press a key or shortcut on the focused element (or ref/selector after focusing it): \"Enter\", \"Escape\", \"Tab\", \"ArrowDown\", \"PageDown\", \"Control+A\", \"ControlOrMeta+K\", \"Shift+Tab\". key can be a list pressed in order; count repeats it.";
+/// press's `dismissed` when its lone Escape evicted another extension's popup instead of reaching the page.
+pub(crate) const PRESS_DISMISSED: &str = "another extension's popup; the page didn't receive this Escape";
 
 pub(crate) fn press_schema() -> Value {
     object(
@@ -237,7 +239,7 @@ pub(crate) fn output_schema(name: &str) -> Option<Value> {
         "click" => browse_core::output_schema(with(json!({ "clicked": string() })), &[]),
         "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &[]),
         "type" => browse_core::output_schema(with(json!({ "target": string(), "typed": { "type": "integer" } })), &[]),
-        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string() })), &[]),
+        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string(), "dismissed": string() })), &[]),
         "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &["selected"]),
         "hover" => browse_core::output_schema(with(json!({ "hovered": string() })), &[]),
         "drag" => browse_core::output_schema(with(json!({ "from": {}, "to": {}, "html5": { "type": "boolean" } })), &[]),

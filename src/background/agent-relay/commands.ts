@@ -119,7 +119,7 @@ export function createRelayCommands(
   ctx: RelayContext,
   ops: {
     readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
-    readonly evictForeignFrames: (tabId: number) => Promise<void>
+    readonly evictForeignFrames: (tabId: number) => Promise<number>
     readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
     readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
@@ -175,9 +175,11 @@ export function createRelayCommands(
         TabCleanup.touch(tabId)
         // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
         const clicked = ToolbarNotice.take(tabId)
+        // How many foreign frames an evicting attach removed, so the relay can tell a dismissal from a plain attach.
+        let evicted = 0
         try {
           if (params?.evict === true && ctx.pageStatuses.get(tabId)?.state !== "waiting") {
-            await ops.evictForeignFrames(tabId)
+            evicted = await ops.evictForeignFrames(tabId)
             await sleep(45)
           }
           await DebuggerHub.attach(tabId)
@@ -191,7 +193,7 @@ export function createRelayCommands(
         else await TabCleanup.setReleased(tabId, false)
         ctx.relayTabs.add(tabId)
         ctx.notify()
-        return {}
+        return params?.evict === true ? { evicted } : {}
       }
       case "debugger.detach": {
         const tabId = number(params, "tabId")

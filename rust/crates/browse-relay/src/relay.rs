@@ -1393,7 +1393,7 @@ pub fn protected_ui_error(message: &str) -> bool {
 pub fn protected_ui_message(tab: i64, url: &str) -> String {
     let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
     format!(
-        "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab {tab}{page}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape to dismiss an unwanted autofill popup, then retry. The tab is still yours."
+        "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab {tab}{page}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape (without a ref or selector) to dismiss an unwanted autofill popup, then retry: when that Escape dismisses a popup, the page doesn't receive it. The tab is still yours."
     )
 }
 

@@ -46,12 +46,13 @@ use tokio::sync::Mutex;
 
 pub type TabId = i64;
 
-/// An active eviction authorization: the tab, and how many times foreign UI was evicted in it since input last
-/// reached the page. Nested scopes for the same tab share the count.
+/// An active eviction authorization: the tab, how many times foreign UI was evicted in it since input last reached
+/// the page, and whether it evicted any at all. Nested scopes for the same tab share both.
 #[derive(Clone)]
 struct EvictionScope {
     tab: TabId,
     evictions: Arc<std::sync::atomic::AtomicU32>,
+    evicted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 tokio::task_local! {
@@ -66,12 +67,27 @@ pub const PROTECTED_UI_EVICTION_LIMIT: u32 = 3;
 /// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`). Scoped lexically to
 /// the polled future so concurrent operations on the same tab cannot inherit it.
 pub async fn with_protected_ui_eviction<F: std::future::Future>(tab: TabId, fut: F) -> F::Output {
+    let evicted = PROTECTED_UI_EVICTION
+        .try_with(|scope| (scope.tab == tab).then(|| scope.evicted.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    with_protected_ui_eviction_tracked(tab, evicted, fut).await
+}
+
+/// [with_protected_ui_eviction], setting `evicted` once the scope actually evicts foreign UI (see
+/// [note_protected_ui_evicted]), so the caller can tell a dismissal apart from a plain action.
+pub async fn with_protected_ui_eviction_tracked<F: std::future::Future>(
+    tab: TabId,
+    evicted: Arc<std::sync::atomic::AtomicBool>,
+    fut: F,
+) -> F::Output {
     let evictions = PROTECTED_UI_EVICTION
         .try_with(|scope| (scope.tab == tab).then(|| scope.evictions.clone()))
         .ok()
         .flatten()
         .unwrap_or_default();
-    PROTECTED_UI_EVICTION.scope(EvictionScope { tab, evictions }, fut).await
+    PROTECTED_UI_EVICTION.scope(EvictionScope { tab, evictions, evicted }, fut).await
 }
 
 /// Whether the currently polled async operation is authorized to evict foreign extension UI in `tab`.
@@ -95,6 +111,15 @@ pub fn protected_ui_input_delivered(tab: TabId) {
     let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
         if scope.tab == tab {
             scope.evictions.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+}
+
+/// Records that the current eviction scope for `tab` removed foreign extension UI.
+pub fn note_protected_ui_evicted(tab: TabId) {
+    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
+        if scope.tab == tab {
+            scope.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     });
 }

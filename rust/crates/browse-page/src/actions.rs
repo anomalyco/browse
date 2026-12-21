@@ -3,10 +3,11 @@
 //! overlay) would receive the input there.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::human::{self, Point};
 use crate::input::Input;
@@ -336,6 +337,46 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
 
 pub fn point_arg(args: &Value) -> Option<Point> {
     Some(Point { x: args.get("x")?.as_f64()?, y: args.get("y")?.as_f64()? })
+}
+
+/// press's keys. A lone untargeted Escape that evicts another extension's popup is spent on it (issue #649): the page
+/// doesn't get it, so its own dialog (with the form in it) stays open. Other presses, and an Escape with nothing to
+/// evict, reach the page as usual.
+pub(crate) struct EscapePress {
+    keys: Vec<String>,
+    count: u64,
+    lone_escape: bool,
+    evicted: Arc<AtomicBool>,
+}
+
+impl EscapePress {
+    /// The keys, and the flag the press's eviction scope sets once it removes another extension's popup.
+    pub(crate) fn new(keys: Vec<String>, count: u64, args: &Value) -> (Self, Arc<AtomicBool>) {
+        let lone_escape = count == 1
+            && matches!(keys.as_slice(), [key] if key == "Escape" || key == "Esc")
+            && Spec::from_args(args).is_none();
+        let evicted = Arc::new(AtomicBool::new(false));
+        (EscapePress { keys, count, lone_escape, evicted: evicted.clone() }, evicted)
+    }
+
+    pub(crate) async fn press(&self, page: &TabPage, input: &mut Input<'_>, out: &mut Map<String, Value>) -> Result<()> {
+        if self.lone_escape {
+            // Reach the page first so a popup still covering it is evicted here, before any key is sent.
+            let _ = page.call_value(&page.main_frame(), "frameInfo", vec![], false).await;
+            if self.evicted.load(Ordering::SeqCst) {
+                out.insert("pressed".into(), json!([]));
+                out.insert("dismissed".into(), json!(crate::schemas::PRESS_DISMISSED));
+                return Ok(());
+            }
+        }
+        for _ in 0..self.count {
+            for key in &self.keys {
+                input.press(key).await?;
+            }
+        }
+        out.insert("pressed".into(), json!(self.keys));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

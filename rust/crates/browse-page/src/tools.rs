@@ -766,21 +766,16 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let tab = browse_core::require_tab(&args)?;
     ctx.check_input(tab, "press", false).await?;
     let is_escape = keys.iter().any(|k| matches!(k.as_str(), "Escape" | "Esc"));
+    let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+    let (keys, evicted) = actions::EscapePress::new(keys, count, &args);
     let body = async move {
         let c = open_input(&ctx, &args, "press").await?;
-        let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
         run_action(&c, AfterOptions::default(), move |c, input, out| {
             Box::pin(async move {
                 if let Some(target) = focus_target_with_retry(c, input, &args, is_escape, false).await? {
                     out.insert("target".into(), target);
                 }
-                for _ in 0..count {
-                    for key in &keys {
-                        input.press(key).await?;
-                    }
-                }
-                out.insert("pressed".into(), json!(keys));
-                Ok(())
+                keys.press(&c.page, input, out).await
             })
         })
         .await
@@ -788,7 +783,7 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     // Escape / Esc is the explicit agent gesture to dismiss an unwanted extension popup; arm before `open_input`
     // so initial page attachment can also evict if the popup was already open.
     if is_escape {
-        browse_core::with_protected_ui_eviction(tab, body).await
+        browse_core::with_protected_ui_eviction_tracked(tab, evicted, body).await
     } else {
         body.await
     }
@@ -1947,6 +1942,8 @@ mod tests {
         interrupt_first_insert: std::sync::atomic::AtomicBool,
         protected_nav: bool,
         redirect_mismatch: bool,
+        /// Another extension's popup covers the page until the first helper call made with eviction armed.
+        popup: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -2021,6 +2018,9 @@ mod tests {
             _: browse_core::CallOptions,
         ) -> browse_core::Eval {
             let allowed = browse_core::protected_ui_eviction_allowed(1);
+            if allowed && self.popup.swap(false, Ordering::SeqCst) {
+                browse_core::note_protected_ui_evicted(1);
+            }
             let op = decl
                 .split("this.")
                 .nth(1)
@@ -2118,6 +2118,7 @@ mod tests {
             interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: false,
             redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2158,6 +2159,7 @@ mod tests {
             interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: false,
             redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
         });
         let ctx_esc = ToolContext {
             browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
@@ -2182,6 +2184,7 @@ mod tests {
             interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: true,
             redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
         });
         let state = Arc::new(TabState::default());
         let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
@@ -2208,6 +2211,7 @@ mod tests {
             interrupt_first_insert: std::sync::atomic::AtomicBool::new(true),
             protected_nav: false,
             redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2218,6 +2222,37 @@ mod tests {
         let entries = log.lock().unwrap().clone();
         let inserts = entries.iter().filter(|(op, _)| op.starts_with("insert:")).count();
         assert_eq!(inserts, 1, "the value must be typed exactly once: {entries:?}");
+    }
+
+    /// Issue #649: a lone untargeted Escape that evicts another extension's popup is spent on it and never reaches the
+    /// page (which could close its own dialog); with nothing to evict, or with a target, Escape is sent as usual.
+    #[tokio::test]
+    async fn untargeted_escape_that_evicts_a_popup_is_not_sent_to_the_page() {
+        let press_tool = tools().into_iter().find(|t| t.spec().name == "press").unwrap();
+        for (popup, args, sent) in [
+            (true, json!({ "tab": 1, "key": "Escape" }), false),
+            (false, json!({ "tab": 1, "key": "Escape" }), true),
+            (true, json!({ "tab": 1, "key": "Escape", "count": 2 }), true),
+            (true, json!({ "tab": 1, "selector": "#email", "key": "Escape" }), true),
+        ] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: log.clone(),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(popup),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let out = press_tool.call(ctx, args.clone()).await.unwrap();
+            assert!(!out.is_error, "{}", text_of(&out));
+            let entries = log.lock().unwrap().clone();
+            assert_eq!(entries.iter().any(|(op, _)| op == "key:Escape"), sent, "{args}: {entries:?}");
+            assert_eq!(text_of(&out).contains("dismissed"), !sent, "{args}: {}", text_of(&out));
+        }
     }
 
     /// Issue #586: `navigate` / `wait_lifecycle` returns early with a `warning` instead of stalling 30 s when a
@@ -2234,6 +2269,7 @@ mod tests {
                 interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
                 protected_nav: true,
                 redirect_mismatch,
+                popup: std::sync::atomic::AtomicBool::new(false),
             });
             let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };

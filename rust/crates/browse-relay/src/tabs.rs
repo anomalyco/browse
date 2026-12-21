@@ -229,7 +229,12 @@ impl Relay {
             if attach.evict {
                 params["evict"] = true.into();
             }
-            self.ext_tab(tab, "debugger.attach", params).await?;
+            let attached = self.ext_tab(tab, "debugger.attach", params).await?;
+            // Only frames the extension says it removed count as a dismissal; an older extension that doesn't say
+            // (no `evicted`) counts as none, so an Escape still reaches the page.
+            if attach.evict && attached.get("evicted").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+                browse_core::note_protected_ui_evicted(tab);
+            }
         }
         let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. }) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
         self.debugger(tab, None, "Page.enable", json!({}), enable_limit).await?;
