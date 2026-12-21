@@ -651,7 +651,10 @@ return ((rootOrSettings, locatorSettings, naming) => {
     "slider",
     "spinbutton",
     "treeitem"
-  ]), controlSelector = ["a[href]", "[contenteditable]", ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", "), extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"]), extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"]), isStructuralElement = (element) => {
+  ]), editableSelector = "[contenteditable=''], [contenteditable='true' i], [contenteditable='plaintext-only' i]", isEditingHost = (element) => {
+    const value = element.getAttribute("contenteditable")?.toLowerCase();
+    return value === "" || value === "true" || value === "plaintext-only";
+  }, controlSelector = ["a[href]", editableSelector, ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", "), extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"]), extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"]), isStructuralElement = (element) => {
     if (structuralTags.has(element.localName))
       return !0;
     const role = element.getAttribute("role");
@@ -662,7 +665,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     if (local === "a" && element.hasAttribute("href"))
       return !0;
-    if (element.hasAttribute("contenteditable"))
+    if (isEditingHost(element))
       return !0;
     const role = element.getAttribute("role");
     return role !== null && interactiveRoles.has(role);
@@ -674,7 +677,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     if (local === "a" && element.hasAttribute("href"))
       return !0;
-    if (element.hasAttribute("contenteditable"))
+    if (isEditingHost(element))
       return !0;
     const role = element.getAttribute("role");
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role));

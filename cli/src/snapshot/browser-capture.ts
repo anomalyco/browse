@@ -444,7 +444,14 @@ const captureSnapshotInBrowser = (
     "combobox", "searchbox", "textbox",
     "slider", "spinbutton", "treeitem",
   ])
-  const controlSelector = ["a[href]", "[contenteditable]", ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", ")
+  // contenteditable="false" (mentions and other read-only spans in rich text editors) is not an editing host, so only
+  // the values that turn editing on make an element a control. isContentEditable would also match inherited descendants.
+  const editableSelector = "[contenteditable=''], [contenteditable='true' i], [contenteditable='plaintext-only' i]"
+  const isEditingHost = (element: Element): boolean => {
+    const value = element.getAttribute("contenteditable")?.toLowerCase()
+    return value === "" || value === "true" || value === "plaintext-only"
+  }
+  const controlSelector = ["a[href]", editableSelector, ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", ")
   const extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"])
   const extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"])
   const isStructuralElement = (element: Element): boolean => {
@@ -456,7 +463,7 @@ const captureSnapshotInBrowser = (
     const local = element.localName
     if (interactiveTags.has(local)) return true
     if (local === "a" && element.hasAttribute("href")) return true
-    if (element.hasAttribute("contenteditable")) return true
+    if (isEditingHost(element)) return true
     const role = element.getAttribute("role")
     return role !== null && interactiveRoles.has(role)
   }
@@ -465,7 +472,7 @@ const captureSnapshotInBrowser = (
     if (frameTags.has(local)) return true
     if (extraCandidateTags.has(local) || structuralTags.has(local) || interactiveTags.has(local)) return true
     if (local === "a" && element.hasAttribute("href")) return true
-    if (element.hasAttribute("contenteditable")) return true
+    if (isEditingHost(element)) return true
     const role = element.getAttribute("role")
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role))
   }
