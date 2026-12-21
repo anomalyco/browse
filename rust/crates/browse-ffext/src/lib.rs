@@ -27,6 +27,10 @@ use tokio::sync::broadcast;
 pub use tab::FfExtTabDriver;
 pub use transport::{ExtEvent, FfExtTransport, HelloInfo, RpcError};
 
+/// Unsupported payload when the extension advertises a different helper bundle version.
+pub(crate) const HELPER_BUNDLE_UNSUPPORTED: &str =
+    "the helper bundle version of this Firefox add-on (update or reload the add-on)";
+
 /// Expected packaged helper bundle version advertised by the Firefox extension.
 pub const EXPECTED_HELPERS_VERSION: &str = "ffext-helpers-v1";
 
