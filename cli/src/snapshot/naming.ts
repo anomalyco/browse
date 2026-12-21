@@ -98,6 +98,22 @@ export const snapshotNamingInBrowser = () => {
             }
             return NodeFilter.FILTER_REJECT
           }
+          // Flattened assigned nodes already hold the fallback when nothing is assigned, so read them once here and
+          // skip the slot's own children, which are only the (possibly unrendered) fallback.
+          if (typeof HTMLSlotElement !== "undefined" && node instanceof HTMLSlotElement) {
+            for (const assigned of node.assignedNodes({ flatten: true })) {
+              if (assigned.nodeType === Node.TEXT_NODE) {
+                parts.push(assigned.textContent ?? "")
+              } else if (assigned instanceof Element) {
+                const display = styleOf(assigned).display
+                const block = display && display !== "inline" && display !== "contents"
+                const text = safeText(assigned)
+                parts.push(block && text ? ` ${text} ` : text)
+              }
+            }
+            lastBlock = undefined
+            return NodeFilter.FILTER_REJECT
+          }
         }
         return NodeFilter.FILTER_ACCEPT
       },
@@ -112,18 +128,6 @@ export const snapshotNamingInBrowser = () => {
       } else if (node instanceof HTMLImageElement) {
         const alt = node.getAttribute("alt")
         if (alt) parts.push(` ${alt} `)
-        lastBlock = undefined
-      } else if (typeof HTMLSlotElement !== "undefined" && node instanceof HTMLSlotElement) {
-        for (const assigned of node.assignedNodes({ flatten: true })) {
-          if (assigned.nodeType === Node.TEXT_NODE) {
-            parts.push(assigned.textContent ?? "")
-          } else if (assigned instanceof Element) {
-            const display = styleOf(assigned).display
-            const block = display && display !== "inline" && display !== "contents"
-            const text = safeText(assigned)
-            parts.push(block && text ? ` ${text} ` : text)
-          }
-        }
         lastBlock = undefined
       } else if (node instanceof Element && node.tagName === "BR") {
         parts.push(" ")
