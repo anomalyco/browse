@@ -970,7 +970,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     }
     if (!isVisible(element))
       continue;
-    const role = roleFor(element), isHeading = role === "heading", isFrame = frameTags.has(element.localName);
+    const isFrame = frameTags.has(element.localName), role = isFrame ? element.localName : roleFor(element), isHeading = role === "heading";
     if (isFrame) {
       const rect = element.getBoundingClientRect();
       if (rect.width < 20 && rect.height < 20)
@@ -982,7 +982,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       continue;
     if (role === "option" && element.querySelector?.("a[href], button"))
       continue;
-    const isInteractive = isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
+    const isInteractive = !isFrame && isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
     if (isStructural) {
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel"))
         continue;
