@@ -14,6 +14,7 @@ type Tracked = { touched: number; keepOpen?: boolean; released?: boolean }
 
 const STORAGE_KEY = "tabCleanup"
 const SESSION_KEY = "tabCleanupSession"
+const STARTED_KEY = "tabCleanupBrowserStarted"
 const ALARM = "opencode-browser-tab-cleanup"
 
 const tracked = new Map<number, Tracked>()
@@ -27,6 +28,8 @@ let writes: Promise<unknown> = Promise.resolve()
 /** Bumped when the browser starts; a restore already reading the old list must not apply it. */
 let generation = 0
 let browserSession: Promise<boolean> | undefined
+/** The browser started and the relay hasn't taken back the tabs it restored yet (takeBrowserStart). */
+let browserStarted = false
 /** Touches are written at most this often; which tabs are tracked is written at once. */
 const TOUCH_SAVE_MS = 2_000
 /** How long restore() waits for the tab and group lists; Dia's tab-group API can never settle. */
@@ -131,6 +134,34 @@ export async function relayUngroup<T>(tabId: number, ungroup: () => Promise<T>):
     // Let a group-change event queued by the ungroup consume the mark first.
     setTimeout(() => relayUngrouping.delete(tabId), 0)
   }
+}
+
+/**
+ * A tab the browser restored into one of browse's groups when it started. Tab ids don't survive a restart, so the
+ * stored list can't say which tab it was or whether it was opened with keepOpen; it is taken back as an agent's tab
+ * and kept open (as before the restart for a keepOpen tab) until an agent or the user closes it, rather than being
+ * ungrouped and left behind as a loose tab.
+ */
+export async function adoptRestored(tabId: number) {
+  await restore()
+  if (tracked.has(tabId)) return
+  tracked.set(tabId, { touched: Date.now(), keepOpen: true })
+  save()
+}
+
+/**
+ * True once after the browser starts: the first relay connection since then takes back the tabs the browser restored
+ * into browse's groups (adoptRestored). Kept in session storage too, so a worker that stopped before the relay
+ * connected still knows; session storage is cleared by a browser restart and an extension reload, neither of which
+ * leaves the flag behind.
+ */
+export async function takeBrowserStart(): Promise<boolean> {
+  const pending = browserStarted
+  browserStarted = false
+  const stored = (await chrome.storage.session.get(STARTED_KEY).catch(() => ({}))) as Record<string, unknown>
+  if (!pending && stored[STARTED_KEY] !== true) return false
+  await chrome.storage.session.remove(STARTED_KEY).catch(() => undefined)
+  return true
 }
 
 /** Whether an agent opened this tab (and it hasn't been handed to the user). */
@@ -500,12 +531,15 @@ function updateCreating(change: (list: Creating[]) => Creating[]) {
 
 // The user switching to a tab counts as using it; a tab the user moves out of the agent's group is theirs now.
 // Kept in local storage so a service worker restart or an extension reload doesn't forget which tabs agents opened.
-// A browser start clears it instead: tab ids can be reused across a restart, so the stored ids aren't trusted then.
+// A browser start clears it instead: tab ids can be reused across a restart, so the stored ids aren't trusted then;
+// the relay's first connection afterwards takes back the tabs the browser restored into browse's groups.
 chrome.runtime.onStartup.addListener(() => {
   generation += 1
   tracked.clear()
   closing.clear()
   relayUngrouping.clear()
+  browserStarted = true
+  void chrome.storage.session.set({ [STARTED_KEY]: true }).catch(() => undefined)
   void chrome.storage.local.remove([STORAGE_KEY, CREATING_KEY])
 })
 chrome.tabs.onActivated.addListener(({ tabId }) => touch(tabId))

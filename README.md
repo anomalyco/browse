@@ -265,6 +265,9 @@ extension from your browser to finish.
   browse leaves a new tab (or window) behind when it would close the last one.
 - **Relay restarts keep agent tabs.** The relay saves the tabs agents opened and their options, and takes them back
   when it starts again (after an update, say).
+- **Browser restarts keep agent tabs grouped.** Tabs the browser restores into an agent group stay there (and with
+  "separate" windows, their window stays the agents'). browse can't tell after a restart which of them were opened
+  with `keepOpen`, so it keeps them all open until an agent or you close them.
 - **Hand an agent one of your tabs** by clicking the toolbar button on it. The badge shows **ON**; click again to take
   it back. While an agent works the badge reads **RUN**, and **WAIT** when it needs you. The button always works: a
   click while an agent runs takes the tab back. The browser's debugging bar (**Cancel**, or **OK** in some browsers)
