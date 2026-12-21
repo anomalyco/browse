@@ -28,7 +28,7 @@ Traffic shares the user's real IP and accounts; bursts can throttle or lock them
 
 A page may stop and ask for confirmation before loading: a checkbox, a press-and-hold button, a slider, or a short waiting screen. Handle it like this:
 
-- **Try once.** If it's a simple visible control, use it — a single attempt, nothing more. This is normal work on the user's behalf. If it gives readable labeled options (e.g. tiles named "star"), make the matching selections once and press its Verify button.
+- **Try once.** Use any simple visible control once — including a "Press & Hold" button (one click/press, nothing more; don't skip it, even if flagged as a challenge). This is normal work on the user's behalf. For readable labeled options (e.g. tiles named "star"), select the matches once and click Verify.
 - **Verify.** Wait for the page to settle, then re-read it.
 - **Cleared?** Continue immediately. No need to mention it.
 - **Still stuck?** Call `handoff("what the user should do")` with a short message, e.g.: "This page needs a check I can't complete — could you take over for a moment?" Wait, then re-read the page.
