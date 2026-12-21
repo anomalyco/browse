@@ -188,29 +188,40 @@ struct RenderedCapture {
 fn render_capture(capture: &Capture) -> RenderedCapture {
     let by_key: HashMap<&str, usize> = capture.entries.iter().enumerate().filter_map(|(i, e)| e.key.as_deref().map(|k| (k, i))).collect();
     let mut cache: HashMap<usize, i64> = HashMap::new();
-    fn resolved(index: usize, capture: &Capture, by_key: &HashMap<&str, usize>, cache: &mut HashMap<usize, i64>, guard: usize) -> i64 {
+    // `floor` is (root index, the least depth below it): an entry with no listed parent sits under the root, and the
+    // floor is applied before caching so its descendants indent from the raised depth, not beside it.
+    fn resolved(index: usize, capture: &Capture, by_key: &HashMap<&str, usize>, cache: &mut HashMap<usize, i64>, floor: Option<(usize, i64)>, guard: usize) -> i64 {
         if let Some(depth) = cache.get(&index) {
             return *depth;
         }
         let entry = &capture.entries[index];
         let parent = entry.parent_keys.as_ref().and_then(|keys| keys.iter().find_map(|k| by_key.get(k.as_str()).copied()));
         let depth = match parent {
-            Some(parent) if guard < 64 && parent != index => resolved(parent, capture, by_key, cache, guard + 1) + 1,
-            _ => entry.base_depth.unwrap_or(entry.depth),
+            Some(parent) if guard < 64 && parent != index => resolved(parent, capture, by_key, cache, floor, guard + 1) + 1,
+            _ => {
+                let base = entry.base_depth.unwrap_or(entry.depth);
+                match floor {
+                    Some((root, least)) if root != index => base.max(least),
+                    _ => base,
+                }
+            }
         };
         cache.insert(index, depth);
         depth
     }
+    // The root is rendered as an entry of its own (a modal dialog, a within table); everything else sits at least one
+    // level below it, while keeping the heading depth it already has.
     let root = capture.entries.iter().position(|e| e.root);
-    let root_depth = root.map(|r| resolved(r, capture, &by_key, &mut cache, 0));
-    let depth_of = |index: usize, cache: &mut HashMap<usize, i64>| -> i64 {
-        let depth = resolved(index, capture, &by_key, cache, 0);
-        match (root, root_depth) {
-            (Some(r), Some(rd)) if r != index => depth.max(rd + 1),
-            _ => depth,
-        }
-    };
-    let depths: Vec<i64> = (0..capture.entries.len()).map(|i| depth_of(i, &mut cache)).collect();
+    let floor = root.map(|r| (r, resolved(r, capture, &by_key, &mut cache, None, 0) + 1));
+    let depths: Vec<i64> = (0..capture.entries.len())
+        .map(|i| {
+            let depth = resolved(i, capture, &by_key, &mut cache, floor, 0);
+            match floor {
+                Some((r, least)) if r != i => depth.max(least),
+                _ => depth,
+            }
+        })
+        .collect();
     let offset = depths.iter().copied().min().unwrap_or(0);
     let depths: Vec<i64> = depths.iter().map(|d| (d - offset).max(0)).collect();
     let entries = capture
@@ -1313,6 +1324,36 @@ mod tests {
         assert_eq!(rendered.entries[2].role.as_deref(), Some("label"));
         assert_eq!(format_line(&rendered.entries[0], None), "- list \"Items\" [2 items]");
         assert_eq!(format_line(&rendered.entries[1], Some("e3")), "  - link \"One \\\"1\\\"\" [ref=e3]");
+    }
+
+    /// A `within` root's children have no listed parent; their own children still indent one level below them.
+    #[test]
+    fn children_of_a_within_root_keep_their_nesting() {
+        let table: Capture = serde_json::from_value(json!({
+            "entries": [
+                { "depth": 0, "baseDepth": 0, "key": "s1", "root": true, "role": "table", "name": "table", "unnamed": true, "priority": 2 },
+                { "depth": 0, "baseDepth": 0, "role": "row", "name": "Team | Wins", "priority": 1 },
+                { "depth": 0, "baseDepth": 0, "key": "s2", "role": "group", "name": "Scores", "priority": 2 },
+                { "depth": 1, "baseDepth": 0, "parentKeys": ["s2"], "role": "row", "name": "Islanders | 25", "priority": 1 }
+            ],
+            "truncated": false
+        }))
+        .unwrap();
+        let prefixes: Vec<String> = render_capture(&table).entries.into_iter().map(|e| e.prefix).collect();
+        assert_eq!(prefixes, vec!["- table", "  - row \"Team | Wins\"", "  - group \"Scores\"", "    - row \"Islanders | 25\""]);
+
+        let dialog: Capture = serde_json::from_value(json!({
+            "entries": [
+                { "depth": 0, "baseDepth": 0, "key": "s1", "root": true, "role": "dialog", "name": "Pick", "priority": 2 },
+                { "depth": 0, "baseDepth": 0, "key": "s2", "role": "list", "name": "Options", "priority": 2 },
+                { "depth": 1, "baseDepth": 0, "parentKeys": ["s2"], "key": "s3", "role": "listitem", "name": "One", "priority": 1 },
+                { "depth": 2, "baseDepth": 0, "parentKeys": ["s3", "s2"], "role": "button", "name": "Choose", "selector": "#c", "priority": 1 }
+            ],
+            "truncated": false
+        }))
+        .unwrap();
+        let prefixes: Vec<String> = render_capture(&dialog).entries.into_iter().map(|e| e.prefix).collect();
+        assert_eq!(prefixes, vec!["- dialog \"Pick\"", "  - list \"Options\"", "    - listitem \"One\"", "      - button \"Choose\""]);
     }
 
     #[test]

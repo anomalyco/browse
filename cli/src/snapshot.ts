@@ -63,21 +63,24 @@ type RenderedCapture = {
 function renderSnapshotCapture(capture: SnapshotCaptureResult): RenderedCapture {
   const structuralEntries = new Map(capture.entries.flatMap((entry) => entry.key ? [[entry.key, entry] as const] : []))
   const resolvedDepths = new Map<SnapshotEntry, number>()
+  // The root is rendered as an entry of its own (a modal dialog, a within table); everything else sits at least one
+  // level below it, while keeping the heading depth dev already gave it. The floor applies before caching, so an
+  // entry's children indent from its raised depth rather than beside it.
+  const rootEntry = capture.entries.find((entry) => entry.root)
+  let floor: number | undefined
   const resolvedDepth = (entry: SnapshotEntry): number => {
     const cached = resolvedDepths.get(entry)
     if (cached !== undefined) return cached
     const parent = entry.parentKeys?.map((key) => structuralEntries.get(key)).find((candidate) => candidate !== undefined)
-    const depth = parent ? resolvedDepth(parent) + 1 : entry.baseDepth ?? entry.depth
+    const base = entry.baseDepth ?? entry.depth
+    const depth = parent ? resolvedDepth(parent) + 1 : floor !== undefined && entry !== rootEntry ? Math.max(base, floor) : base
     resolvedDepths.set(entry, depth)
     return depth
   }
-  // The root is rendered as an entry of its own (a modal dialog, a within row); its descendants then sit at
-  // least one level below it, while keeping the heading depth dev already gave them.
-  const rootEntry = capture.entries.find((entry) => entry.root)
-  const rootDepth = rootEntry ? resolvedDepth(rootEntry) : undefined
+  if (rootEntry) floor = resolvedDepth(rootEntry) + 1
   const depthOf = (entry: SnapshotEntry): number => {
     const depth = resolvedDepth(entry)
-    return rootEntry && rootDepth !== undefined && entry !== rootEntry ? Math.max(depth, rootDepth + 1) : depth
+    return floor !== undefined && entry !== rootEntry ? Math.max(depth, floor) : depth
   }
   const minimumDepth = capture.entries.reduce((minimum, entry) => Math.min(minimum, depthOf(entry)), Number.POSITIVE_INFINITY)
   const depthOffset = Number.isFinite(minimumDepth) ? minimumDepth : 0
