@@ -88,6 +88,17 @@ const naming = (() => {
             }
             return NodeFilter.FILTER_REJECT;
           }
+          if (typeof HTMLSlotElement < "u" && node instanceof HTMLSlotElement) {
+            for (const assigned of node.assignedNodes({ flatten: !0 }))
+              if (assigned.nodeType === Node.TEXT_NODE)
+                parts.push(assigned.textContent ?? "");
+              else if (assigned instanceof Element) {
+                const display = styleOf(assigned).display, block = display && display !== "inline" && display !== "contents", text = safeText(assigned);
+                parts.push(block && text ? ` ${text} ` : text);
+              }
+            lastBlock = void 0;
+            return NodeFilter.FILTER_REJECT;
+          }
         }
         return NodeFilter.FILTER_ACCEPT;
       }
@@ -104,15 +115,6 @@ const naming = (() => {
         const alt = node.getAttribute("alt");
         if (alt)
           parts.push(` ${alt} `);
-        lastBlock = void 0;
-      } else if (typeof HTMLSlotElement < "u" && node instanceof HTMLSlotElement) {
-        for (const assigned of node.assignedNodes({ flatten: !0 }))
-          if (assigned.nodeType === Node.TEXT_NODE)
-            parts.push(assigned.textContent ?? "");
-          else if (assigned instanceof Element) {
-            const display = styleOf(assigned).display, block = display && display !== "inline" && display !== "contents", text = safeText(assigned);
-            parts.push(block && text ? ` ${text} ` : text);
-          }
         lastBlock = void 0;
       } else if (node instanceof Element && node.tagName === "BR") {
         parts.push(" ");

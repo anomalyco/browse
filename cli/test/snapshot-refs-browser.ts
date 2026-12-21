@@ -129,6 +129,28 @@ try {
   }
 
   {
+    // Slot fallback is read once: replaced when the slot is filled, used when it is empty, and text after the slot
+    // is still read.
+    const { page, helpers, refFor } = await open(`
+      <x-action id="save">Save</x-action><x-action id="empty"></x-action>
+      <x-suffix id="suffix">Open</x-suffix>
+      <script>
+        for (const el of document.querySelectorAll("x-action")) {
+          el.attachShadow({ mode: "open" }).innerHTML = "<button><slot>Default</slot></button>"
+          el.shadowRoot.querySelector("button").onclick = () => clicked.push(el.id)
+        }
+        const suffix = document.querySelector("x-suffix")
+        suffix.attachShadow({ mode: "open" }).innerHTML = "<button><slot>Fallback</slot> now</button>"
+        suffix.shadowRoot.querySelector("button").onclick = () => clicked.push(suffix.id)
+      </script>`)
+    await helpers.ref(refFor(/button "Save"/)).click()
+    await helpers.ref(refFor(/button "Default"/)).click()
+    await helpers.ref(refFor(/button "Open now"/)).click()
+    assert.deepEqual(await clicked(page), ["save", "empty", "suffix"])
+    results.slotFallback = "PASS"
+  }
+
+  {
     // Reads never throw: polling isVisible() and count() on a stale ref for longer than the grace period keeps
     // returning false and 0, and an aria-hidden control is matched no more than getByRole matched it.
     const { page, helpers, refFor } = await open(`<div><button>Save</button></div><div aria-hidden="true"><button>Hidden</button></div>`)
