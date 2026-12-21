@@ -118,7 +118,10 @@ export const snapshotNamingInBrowser = () => {
           if (assigned.nodeType === Node.TEXT_NODE) {
             parts.push(assigned.textContent ?? "")
           } else if (assigned instanceof Element) {
-            parts.push(safeText(assigned))
+            const display = styleOf(assigned).display
+            const block = display && display !== "inline" && display !== "contents"
+            const text = safeText(assigned)
+            parts.push(block && text ? ` ${text} ` : text)
           }
         }
         lastBlock = undefined

@@ -109,6 +109,26 @@ try {
   }
 
   {
+    // Slotted block children keep their word boundary and inline ones stay joined, even around hidden siblings.
+    const { page, helpers, refFor } = await open(`
+      <x-action id="reports"><span style="display:block">Open</span><span style="display:block">Reports</span></x-action>
+      <x-action id="rainbow"><span>Rain</span><span>bow</span></x-action>
+      <x-action id="sunset"><span>Sun</span><span hidden>x</span><span style="display:none">y</span><span>set</span></x-action>
+      <script>
+        for (const el of document.querySelectorAll("x-action")) {
+          el.attachShadow({ mode: "open" }).innerHTML = "<button><slot></slot></button>"
+          el.shadowRoot.querySelector("button").onclick = () => clicked.push(el.id)
+        }
+      </script>`)
+    await helpers.ref(refFor(/button "Open Reports"/)).click()
+    await helpers.ref(refFor(/button "Rainbow"/)).click()
+    // Shadow refs are checked by Playwright's getByRole, which reads hidden siblings as a break, so only the name here.
+    refFor(/button "Sunset"/)
+    assert.deepEqual(await clicked(page), ["reports", "rainbow"])
+    results.slottedBlocks = "PASS"
+  }
+
+  {
     // Reads never throw: polling isVisible() and count() on a stale ref for longer than the grace period keeps
     // returning false and 0, and an aria-hidden control is matched no more than getByRole matched it.
     const { page, helpers, refFor } = await open(`<div><button>Save</button></div><div aria-hidden="true"><button>Hidden</button></div>`)

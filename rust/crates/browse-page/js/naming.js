@@ -106,8 +106,10 @@
         for (const assigned of node.assignedNodes({ flatten: !0 }))
           if (assigned.nodeType === Node.TEXT_NODE)
             parts.push(assigned.textContent ?? "");
-          else if (assigned instanceof Element)
-            parts.push(safeText(assigned));
+          else if (assigned instanceof Element) {
+            const display = styleOf(assigned).display, block = display && display !== "inline" && display !== "contents", text = safeText(assigned);
+            parts.push(block && text ? ` ${text} ` : text);
+          }
         lastBlock = void 0;
       } else if (node instanceof Element && node.tagName === "BR") {
         parts.push(" ");
