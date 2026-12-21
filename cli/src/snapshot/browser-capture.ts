@@ -660,7 +660,7 @@ const captureSnapshotInBrowser = (
   let reservedLists = 0
   const scopeNote = (() => {
     // A frame document's notes are discarded, and `within: "body"` would not mean that frame anyway.
-    if (!autoScopedMain || window.top !== window) return undefined
+    if (settings.discardNotes || !autoScopedMain || window.top !== window) return undefined
     const scope = (document.body ?? document.documentElement) as Element | null
     if (!scope) return undefined
     const landmarkSelector = "nav, [role='navigation'], aside, [role='complementary'], [role='search'], [role='region'], form, [role='form'], footer, [role='contentinfo'], search, header, [role='banner']"
@@ -919,7 +919,8 @@ const captureSnapshotInBrowser = (
           (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10))),
       }),
     })
-    if (added && displayName) {
+    // The text note is the only reader of this coverage; a child frame's notes are discarded.
+    if (added && displayName && !settings.discardNotes) {
       shownNames.add(displayName)
       // Lists, tables, groups and dialogs are named by a label, not by the text inside them.
       if (!isFrame && (!isStructural || role === "listitem" || role === "row")) coveringElements.add(element)
@@ -964,7 +965,7 @@ const captureSnapshotInBrowser = (
   // match for some text isn't read as the page not having it. A truncated or controls-only snapshot already says
   // it isn't the whole page.
   const textNote = (() => {
-    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
+    if (settings.discardNotes || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"])
     const isInline = (element: Element): boolean => {
       const display = styleOf(element).display

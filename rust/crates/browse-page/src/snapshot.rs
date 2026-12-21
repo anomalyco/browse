@@ -133,6 +133,8 @@ struct Settings {
     report_root_fallback: bool,
     /// Every candidate in page order instead of the first maxItems, for find to match over.
     find_all: bool,
+    /// A child frame's notes are never printed, so its capture skips the text note's walk and geometry reads.
+    discard_notes: bool,
 }
 
 impl Settings {
@@ -154,6 +156,9 @@ impl Settings {
         if self.find_all {
             value["findAll"] = json!(true);
         }
+        if self.discard_notes {
+            value["discardNotes"] = json!(true);
+        }
         value
     }
 
@@ -171,6 +176,7 @@ impl Settings {
             root_name: None,
             report_root_fallback: false,
             find_all: self.find_all,
+            discard_notes: true,
         }
     }
 }
@@ -810,6 +816,8 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         root_name,
         report_root_fallback: scope.report_fallback,
         find_all: find.is_some(),
+        // The document asked for, a `within` frame included, keeps its notes.
+        discard_notes: false,
     };
     let signature = json!({
         "compact": settings.compact,
@@ -1449,11 +1457,13 @@ mod tests {
             root_name: None,
             report_root_fallback: false,
             find_all: true,
+            discard_notes: false,
         };
         let json = settings.to_json();
         assert_eq!((json["findAll"].as_bool(), json.get("findPattern")), (Some(true), None));
         let child = settings.child(1).to_json();
         assert_eq!((child["findAll"].as_bool(), child["maxCandidates"].as_i64()), (Some(true), Some(MAX_FIND_CANDIDATES_CHILD)));
+        assert_eq!((json.get("discardNotes"), child["discardNotes"].as_bool()), (None, Some(true)));
         let plain = Settings { find_all: false, ..settings };
         assert!(plain.to_json().get("findAll").is_none());
     }
@@ -1605,7 +1615,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }

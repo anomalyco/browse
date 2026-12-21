@@ -182,6 +182,7 @@ function childSettings(settings: SnapshotCaptureSettings, iframeDepth: number): 
     rootSelector: undefined,
     rootRole: undefined,
     rootName: undefined,
+    discardNotes: true,
   }
 }
 
