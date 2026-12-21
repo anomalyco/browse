@@ -2,6 +2,7 @@
 //! passkey prompts, password-manager overlays, `press Escape`, mid-`fill`/`type` autofill, and `handoff`.
 
 use super::*;
+mod protected_ui_escape_tests;
 
 #[derive(Default)]
 struct ProtectedMock {
@@ -112,10 +113,9 @@ async fn connected_protected(
                     let mut m = mock.lock().unwrap();
                     if evict {
                         m.evictions += 1;
-                        m.attach_refuse = None;
-                        m.command_refuse = None;
+                        let removed = m.attach_refuse.take().is_some() | m.command_refuse.take().is_some();
                         m.detached_until_attach = false;
-                        json!({})
+                        json!({ "evicted": u64::from(removed) })
                     } else if let Some(err) = m.attach_refuse.clone() {
                         let _ = replies.send(json!({ "id": id, "error": err }));
                         continue;
@@ -469,7 +469,7 @@ async fn press_escape_explicitly_evicts_while_other_keys_readonly_and_handoff_do
     relay.complete_handoff(tab, &hid);
     let _ = handoff.await;
 
-    // 4. Escape on an interactive, non-handoff tab authorizes debugger.attach { evict: true } and dispatches Escape.
+    // 4. Escape on an interactive, non-handoff tab evicts the popup and is spent on it, never reaching the page (#649).
     let esc = call_page_tool(&relay, "press", json!({ "tab": tab, "key": "Escape" })).await;
     assert!(!esc.is_error, "Escape should succeed after explicit eviction: {}", output_text(&esc));
     assert_eq!(mock.lock().unwrap().evictions, 1, "exactly one explicit eviction");
@@ -477,7 +477,7 @@ async fn press_escape_explicitly_evicts_while_other_keys_readonly_and_handoff_do
         seen.commands("debugger.attach").iter().any(|c| c["params"]["tabId"] == tab && c["params"]["evict"] == true),
         "expected debugger.attach with evict: true"
     );
-    assert!(!seen.cdp("Input.dispatchKeyEvent").is_empty(), "Escape key event dispatched");
+    assert!(seen.cdp("Input.dispatchKeyEvent").is_empty() && output_text(&esc).contains("dismissed"), "{}", output_text(&esc));
     assert!(
         relay
             .st()

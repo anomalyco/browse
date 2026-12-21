@@ -64,9 +64,10 @@ export function createRelayDebugger(
 
   /**
    * Removes foreign extension frames from `tabId`. Never called autonomously on detach or sendCommand failure:
-   * only runs when the relay explicitly authorizes eviction via `debugger.attach { tabId, evict: true }`.
+   * only runs when the relay explicitly authorizes eviction via `debugger.attach { tabId, evict: true }`. Returns how
+   * many frames it removed.
    */
-  const evictForeignFrames = async (tabId: number) => {
+  const evictForeignFrames = async (tabId: number): Promise<number> => {
     // A tab the page-status script isn't in yet gets it injected first.
     const result: unknown = await withTimeout(
       PageScripts.send(tabId, { action: "evict-extension-frames" }).catch(() => undefined),
@@ -74,6 +75,7 @@ export function createRelayDebugger(
     )
     const removed = isJsonObject(result) && typeof result.removed === "number" ? result.removed : 0
     if (removed) deps.log.add("evict", { tabId, removed })
+    return removed
   }
 
   /** The tab outlived the detach: attach again and say where it ended up, instead of reporting it closed. */
