@@ -34,7 +34,9 @@ function aboutBlankNavigation(url: string): string {
 }
 
 export function createRelayDebugger(
-  deps: Pick<RelayContext, "log" | "relayTabs" | "pageStatuses" | "notify" | "forget" | "send">,
+  deps: Pick<RelayContext, "log" | "relayTabs" | "pageStatuses" | "notify" | "forget"> & {
+    send(message: JsonObject): unknown
+  },
 ) {
   const isWaiting = (tabId: number) => deps.pageStatuses.get(tabId)?.state === "waiting"
   const inflight = new Map<number, Set<Inflight>>()

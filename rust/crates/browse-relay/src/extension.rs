@@ -56,7 +56,6 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         "tabs.active" => {}
         "toolbar.clicked" => {
             if let Some(tab) = tab {
-                link.announced.lock().unwrap().insert(tab);
                 let relay = relay.clone();
                 tokio::spawn(async move { relay.toolbar_clicked(tab).await });
             }

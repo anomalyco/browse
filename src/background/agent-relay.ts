@@ -76,8 +76,19 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     send: (message: JsonObject) => {
       const data = serialize(message)
       // The relay drops a connection that sends more than it accepts; a lost event is better than a reconnect loop.
-      if (data === undefined) return ctx.log.add("event.dropped", { method: String(message.method) })
-      ctx.open()?.send(data)
+      if (data === undefined) {
+        ctx.log.add("event.dropped", { method: String(message.method) })
+        return false
+      }
+      const socket = ctx.open()
+      if (!socket) return false
+      try {
+        socket.send(data)
+        return true
+      } catch (error) {
+        ctx.log.add("send.failed", { method: String(message.method), error: text(error) })
+        return false
+      }
     },
     notify: () => input.changed(relaySnapshot(ctx)),
     badgesChanged: input.badgesChanged,
@@ -472,26 +483,25 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       ctx.log.add("attach.requested", { tabId, connected: !!ctx.open() })
       // Wait for the queue a previous worker left: a click on a tab it holds is the user's second one.
       await pending.restored
-      // A lend makes the tab the user's again; do that before the relay answers the click with `tabs.ungroup`, which
-      // must leave a lent tab open. A take-back (the tab is already an agent tab, or a queued lend) keeps tracking.
-      const lending = !ctx.relayTabs.has(tabId) && !pending.has(tabId)
-      // A click that reaches the relay always goes through: the relay may still hold the tab as an agent's after Chrome
-      // dropped its debugger (a navigation to chrome://, say), and the button must stay able to stop that agent. The
-      // attach reply then says why the tab couldn't be lent.
-      if (ctx.open() && ctx.status === "connected") {
-        // Queued and not sent yet: this click takes it back rather than queueing it a second time.
-        if (pending.cancel(tabId)) return
-        if (lending) {
-          await lendTab(tabId)
-          ToolbarNotice.expect(tabId)
-        }
-        return ctx.send({ method: "toolbar.clicked", params: { tabId } })
-      }
-      // No relay yet: a second click takes the queued one back before anything else.
+      // A second click on a queued tab takes it back before anything else (whether connected or offline).
       if (pending.cancel(tabId)) return
+      // A lend makes the tab the user's again; do that before the relay answers the click with `tabs.ungroup`, which
+      // must leave a lent tab open, and even if the page ends up blocked or queued offline. A take-back keeps tracking.
+      const lending = !ctx.relayTabs.has(tabId)
+      if (lending) await lendTab(tabId)
+      // Re-check connection state after awaiting `lendTab`: if the socket closed meanwhile, fall through to queue it
+      // instead of dropping the click. A click that reaches the relay always goes through: the relay may still hold the
+      // tab as an agent's after Chrome dropped its debugger (a navigation to chrome://, say), and the button must stay
+      // able to stop that agent. The attach reply then says why the tab couldn't be lent.
+      const sendNow = () => {
+        if (!ctx.open() || ctx.status !== "connected") return false
+        if (lending) ToolbarNotice.expect(tabId)
+        if (ctx.send({ method: "toolbar.clicked", params: { tabId } })) return true
+        if (lending) void ToolbarNotice.clear(tabId)
+        return false
+      }
+      if (sendNow()) return
       if (lending) {
-        // The user clicked to keep an agent-opened tab, so take it off idle cleanup even if the page can't be queued.
-        await lendTab(tabId)
         // A page that can't be attached can't be queued either; say why now instead of after a reconnect.
         const blocked = await ToolbarNotice.unavailable(tabId)
         if (blocked) {
@@ -506,6 +516,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
         ctx.log.add("attach.dropped", { reason: ctx.status, tabs: 1 })
         return
       }
+      if (sendNow()) return
       pending.queue(tabId, lending)
       attempts = 0
       void connect("attach")
