@@ -482,7 +482,7 @@ impl FfExtTabDriver {
             && hv != EXPECTED_HELPERS_VERSION
         {
             guard.cleanup_now().await;
-            return Err(DriverError::Unsupported("incompatible Firefox extension helper bundle"));
+            return Err(DriverError::Unsupported(crate::HELPER_BUNDLE_UNSUPPORTED));
         }
 
         let top_url = info.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string();
@@ -554,7 +554,7 @@ impl FfExtTabDriver {
                 if let Some(hv) = item.get("helpersVersion").and_then(Value::as_str)
                     && hv != EXPECTED_HELPERS_VERSION
                 {
-                    return Err(DriverError::Unsupported("incompatible Firefox extension helper bundle"));
+                    return Err(DriverError::Unsupported(crate::HELPER_BUNDLE_UNSUPPORTED));
                 }
             }
 

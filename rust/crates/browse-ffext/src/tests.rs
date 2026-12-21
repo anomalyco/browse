@@ -84,6 +84,21 @@ fn rpc_error_maps_missing_tab_and_window_and_resource_types() {
     };
     assert!(matches!(win_err.into_driver_error(), DriverError::Stale));
 
+    // Unsupported payloads are noun phrases, so the driver suffix reads as one sentence.
+    let unsupported = |message: &str| {
+        RpcError { code: "unsupported".into(), message: message.into(), name: None, stack: None, is_syntax: false }
+            .into_driver_error()
+            .to_string()
+    };
+    assert_eq!(
+        unsupported("Tab focus traversal requires native browser input"),
+        "Tab focus traversal without native browser input is not supported by this browser driver"
+    );
+    assert_eq!(
+        unsupported("focused element is not editable"),
+        "text input into an element that is not editable is not supported by this browser driver"
+    );
+
     assert_eq!(normalize_resource_type("main_frame"), "Document");
     assert_eq!(normalize_resource_type("sub_frame"), "Document");
     assert_eq!(normalize_resource_type("xmlhttprequest"), "XHR");
@@ -616,7 +631,7 @@ async fn p1_honest_input_rejects_scaled_iframe_cross_frame_drag_and_cancelled_dr
     assert!(matches!(xframe, Err(DriverError::Unsupported("cross-frame drag"))));
 
     let unaccepted = tab.drag((10.0, 10.0), (20.0, 20.0), &[], Modifiers::NONE).await;
-    assert!(matches!(unaccepted, Err(DriverError::Unsupported("drag cancelled or drop not accepted"))));
+    assert!(matches!(unaccepted, Err(DriverError::Unsupported("a drag the page cancelled or did not accept"))));
 
     let dropped = tab.drag((10.0, 10.0), (20.0, 20.0), &[], Modifiers::NONE).await.unwrap();
     assert_eq!(dropped, DragOutcome::Dropped);

@@ -156,7 +156,7 @@ impl FfExtTabDriver {
             )
             .await?;
         if res.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err(DriverError::Unsupported("key input failed"));
+            return Err(DriverError::Unsupported("this key input"));
         }
         Ok(())
     }
@@ -166,7 +166,7 @@ impl FfExtTabDriver {
         let target_frame_id = self.active_input_frame().await?;
         let res = self.send_frame_rpc(target_frame_id, "insertText", json!({ "text": text })).await?;
         if res.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err(DriverError::Unsupported("focused element is not editable"));
+            return Err(DriverError::Unsupported("text input into an element that is not editable"));
         }
         Ok(())
     }
@@ -207,7 +207,7 @@ impl FfExtTabDriver {
             Some("dropped") => Ok(DragOutcome::Dropped),
             Some("not_draggable") => Ok(DragOutcome::NotDraggable),
             Some("cancelled") | Some("not_accepted") => {
-                Err(DriverError::Unsupported("drag cancelled or drop not accepted"))
+                Err(DriverError::Unsupported("a drag the page cancelled or did not accept"))
             }
             _ => Err(DriverError::Protocol("unexpected drag outcome".into())),
         }

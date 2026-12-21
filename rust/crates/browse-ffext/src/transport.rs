@@ -53,19 +53,17 @@ impl RpcError {
                 } else if msg.contains("main world") {
                     DriverError::Unsupported("MAIN world execution")
                 } else if msg.contains("isolated eval") {
-                    DriverError::Unsupported(
-                        "isolated eval is not available in the Firefox WebExtension driver; use world: \"main\"",
-                    )
+                    DriverError::Unsupported(crate::eval::ISOLATED_EVAL_UNSUPPORTED)
                 } else if msg.contains("dialog") {
                     DriverError::Unsupported("dialog handling")
                 } else if msg.contains("tab focus traversal") {
-                    DriverError::Unsupported("Tab focus traversal requires native browser input")
+                    DriverError::Unsupported("Tab focus traversal without native browser input")
                 } else if msg.contains("not editable") {
-                    DriverError::Unsupported("focused element is not editable")
+                    DriverError::Unsupported("text input into an element that is not editable")
                 } else if msg.contains("contenteditable") {
-                    DriverError::Unsupported("contentEditable input failed")
+                    DriverError::Unsupported("text editing in this contentEditable element")
                 } else if msg.contains("helper") {
-                    DriverError::Unsupported("incompatible Firefox extension helper bundle")
+                    DriverError::Unsupported(crate::HELPER_BUNDLE_UNSUPPORTED)
                 } else {
                     DriverError::Unsupported("operation")
                 }
