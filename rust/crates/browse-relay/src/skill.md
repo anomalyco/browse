@@ -30,11 +30,11 @@ Traffic shares the user's real IP and accounts; bursts can throttle or lock them
 
 A page may stop and ask for confirmation before loading: a checkbox, a press-and-hold button, a slider, or a short waiting screen. Handle it like this:
 
-- **Try once.** If it's a simple visible control, use it — a single attempt, nothing more. This is normal work on the user's behalf.
+- **Try once.** If it's a simple visible control, use it — a single attempt, nothing more. This is normal work on the user's behalf. If it gives readable labeled options (e.g. tiles named "star"), make the matching selections once and press its Verify button.
 - **Verify.** Wait for the page to settle, then re-read it.
 - **Cleared?** Continue immediately. No need to mention it.
 - **Still stuck?** Call `handoff` with a short message, e.g.: "This page needs a check I can't complete — could you take over for a moment?" Wait, then re-read the page.
-- **Needs judgment?** Image puzzles, second checks, or holds you can't finish → go straight to `handoff`.
+- **Needs judgment?** Image-only puzzles you cannot read, second checks, or holds you can't finish → go straight to `handoff`.
 - **One attempt only.** Never reload or retry a page that re-shows the check.
 - **No control at all?** Flat refusal ("Access denied", 403) → stop. Don't retry or hand off; tell the user and end there.
 
