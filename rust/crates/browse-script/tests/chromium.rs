@@ -250,6 +250,32 @@ return {{
     assert!(output.is_error && text.contains("setInputFiles"), "{text}");
 }
 
+/// Playwright's click delay with the Press and hold lab off (this harness has every lab off): clicks as before, no
+/// error, and no long press.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn click_delay_with_the_hold_lab_off_still_clicks() {
+    let h = harness!();
+    let url = h.server.page(
+        "/press",
+        r###"<!doctype html><button id="b" style="width:120px;height:40px" onmousedown="window.down = performance.now()"
+onmouseup="window.held = Math.max(window.held || 0, performance.now() - window.down)" onclick="window.clicks = (window.clicks || 0) + 1">Press</button>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+await page.click("#b", {{ delay: 50 }});
+await page.locator("#b").dblclick({{ delay: 50.5 }});
+const box = await page.locator("#b").boundingBox();
+await page.mouse.click(box.x + 10, box.y + 10, {{ delay: 99999 }});
+return {{ clicks: await page.evaluate(() => window.clicks), held: await page.evaluate(() => window.held) }}
+"###
+        ))
+        .await;
+    assert_eq!(result["clicks"], 4, "{result}");
+    assert!(result["held"].as_f64().unwrap() < 1000.0, "no long press while the lab is off: {result}");
+}
+
 const COUNTER: &str = r###"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="315" height="100">
 <defs><image id="0" href="data:,"/><image id="2" href="data:,"/><image id="6" href="data:,"/></defs>
 <use x="270" xlink:href="#6"/><use x="0" xlink:href="#0"/><use x="45" xlink:href="#0"/><use x="90" xlink:href="#0"/><use x="135" xlink:href="#0"/><use x="180" xlink:href="#2"/><use x="225" xlink:href="#2"/>

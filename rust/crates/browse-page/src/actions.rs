@@ -339,6 +339,42 @@ pub fn point_arg(args: &Value) -> Option<Point> {
     Some(Point { x: args.get("x")?.as_f64()?, y: args.get("y")?.as_f64()? })
 }
 
+/// The Labs feature `hold` on click belongs to (`browse_relay::settings::LAB_ARGS`).
+pub(crate) const HOLD_LAB: &str = "hold";
+/// Longest press `hold` takes, in milliseconds.
+pub(crate) const MAX_HOLD_MS: u64 = 30_000;
+const HOLD_OFF: &str = "Press and hold is a browse Labs feature and it's off in this browser. The user can turn on \"Press and hold\" under labs on the browse extension's options page.";
+
+/// click's `hold`: milliseconds to keep the button down, refused while its Labs feature is off. `delay` is
+/// Playwright's click delay from execute scripts: a soft hold, used only for a single click with the lab on (rounded
+/// and capped), and otherwise ignored as it always was.
+pub(crate) async fn hold_arg(ctx: &browse_core::ToolContext, args: &Value, count: i64) -> Result<Option<u64>> {
+    let hold = match args.get("hold") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().filter(|ms| (1..=MAX_HOLD_MS).contains(ms)) {
+            Some(ms) => Some(ms),
+            None => bail!("hold must be a whole number of milliseconds from 1 to {MAX_HOLD_MS}"),
+        },
+    };
+    if let Some(hold) = hold {
+        if count > 1 {
+            bail!("hold presses once: leave out clickCount");
+        }
+        if !ctx.browser.lab_enabled(browse_core::require_tab(args)?, HOLD_LAB).await {
+            bail!("{HOLD_OFF}");
+        }
+        return Ok(Some(hold));
+    }
+    let delay = args.get("delay").and_then(Value::as_f64).filter(|ms| ms.is_finite()).map(|ms| ms.round().min(MAX_HOLD_MS as f64));
+    match delay {
+        Some(ms) if ms >= 1.0 && count == 1 => {
+            let Ok(tab) = browse_core::require_tab(args) else { return Ok(None) };
+            Ok(ctx.browser.lab_enabled(tab, HOLD_LAB).await.then_some(ms as u64))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// press's keys. A lone untargeted Escape that evicts another extension's popup is spent on it (issue #649): the page
 /// doesn't get it, so its own dialog (with the form in it) stays open. Other presses, and an Escape with nothing to
 /// evict, reach the page as usual.
@@ -381,7 +417,47 @@ impl EscapePress {
 
 #[cfg(test)]
 mod tests {
-    use super::moved;
+    use super::{hold_arg, moved};
+    use serde_json::json;
+
+    struct NoCdp(tokio::sync::broadcast::Sender<browse_cdp::CdpEvent>);
+
+    #[async_trait::async_trait]
+    impl browse_cdp::Cdp for NoCdp {
+        async fn send(&self, _: &str, _: serde_json::Value, _: Option<&str>) -> Result<serde_json::Value, browse_cdp::CdpError> {
+            Err(browse_cdp::CdpError::Disconnected)
+        }
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_cdp::CdpEvent> {
+            self.0.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_is_refused_until_its_lab_is_on() {
+        let ctx = |labs: bool| browse_core::ToolContext {
+            browser: std::sync::Arc::new(
+                browse_core::testing::SingleTabBrowser::new(browse_cdp::CdpTabDriver::new(std::sync::Arc::new(NoCdp(tokio::sync::broadcast::channel(1).0))))
+                    .with_labs(labs),
+            ),
+            file_roots: vec![],
+        };
+        let (off, on) = (ctx(false), ctx(true));
+        assert_eq!(hold_arg(&off, &json!({ "tab": 1, "x": 1, "y": 1 }), 1).await.unwrap(), None, "no hold, no lab needed");
+        let refused = hold_arg(&off, &json!({ "tab": 1, "hold": 3000 }), 1).await.unwrap_err().to_string();
+        assert!(refused.contains("\"Press and hold\" under labs"), "{refused}");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "hold": 3000 }), 1).await.unwrap(), Some(3000));
+        assert!(hold_arg(&on, &json!({ "tab": 1, "hold": 0 }), 1).await.is_err());
+        assert!(hold_arg(&on, &json!({ "tab": 1, "hold": 30001 }), 1).await.is_err());
+        assert!(hold_arg(&on, &json!({ "tab": 1, "hold": 3000 }), 2).await.is_err(), "one press only");
+        // Playwright's delay from execute: never an error, a hold only for one click with the lab on.
+        for (args, count) in [(json!({ "tab": 1, "delay": 50 }), 1), (json!({ "tab": 1, "delay": 50.5 }), 2), (json!({ "tab": 1, "delay": 99999 }), 1)] {
+            assert_eq!(hold_arg(&off, &args, count).await.unwrap(), None, "lab off: {args} is ignored as before");
+        }
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 50.5 }), 1).await.unwrap(), Some(51), "rounded");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 99999 }), 1).await.unwrap(), Some(30_000), "capped");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 3100 }), 2).await.unwrap(), None, "a double click keeps clicking");
+        assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 0.2 }), 1).await.unwrap(), None);
+    }
 
     #[test]
     fn moved_needs_a_previous_box_and_a_real_change() {

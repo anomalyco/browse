@@ -308,8 +308,10 @@ extension from your browser to finish.
   as PDF** gives agents the `pdf` tool and `page.pdf()` in `execute`. Restart your agent after turning one on so it
   sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
   computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
-  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
-  features only work in browsers that have the Chromium browse extension.
+  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. **Press
+  and hold** lets `click` keep the mouse button down for up to 30 seconds before letting go (`hold`, in
+  milliseconds; in `execute`, Playwright's `delay` on a single click, ignored as before while it's off), for controls
+  that only act on a long press. Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools
 

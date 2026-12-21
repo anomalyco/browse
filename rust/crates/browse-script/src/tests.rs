@@ -72,7 +72,7 @@ impl Tool for Fake {
             // Without a tab, navigate opens tab 7.
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
             // Echo the upload args so a test can see what setInputFiles hands the tool.
-            "upload" | "pdf" => ToolOutput::text(args.to_string()),
+            "upload" | "pdf" | "click" => ToolOutput::text(args.to_string()),
             "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
@@ -100,7 +100,7 @@ fn front_context() -> (ToolContext, Arc<Front>) {
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "click"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -371,6 +371,23 @@ async fn page_pdf_passes_playwright_lengths_in_inches() {
     assert_eq!(args["landscape"], true);
     assert!(err("await page.pdf({})").await.contains("pass path"));
     assert!(err("await page.pdf({ path: 'a.pdf', width: 'wide' })").await.contains("width must be"));
+}
+
+#[tokio::test]
+async fn click_delay_goes_to_click_as_delay_not_hold() {
+    // click decides what a delay does (a hold only with the lab on); the script layer never sends a strict hold.
+    let code = r##"
+      const sent = (result) => [result.delay ?? null, result.hold ?? null]
+      return [
+        sent(await page.mouse.click(5, 6, { delay: 3100 })),
+        sent(await page.locator("#b").click({ delay: 50.5 })),
+        sent(await page.click("#b", { delay: 250 })),
+        sent(await page.locator("#b").click()),
+      ]
+    "##;
+    let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
+    assert!(!output.is_error, "{text}");
+    assert!(text.contains("[[3100,null],[50.5,null],[250,null],[null,null]]"), "{text}");
 }
 
 /// `tabs` lists tab 7 (an allowlist and a group), tab 9 (read-only) and tab 11 (no options) until they are closed;

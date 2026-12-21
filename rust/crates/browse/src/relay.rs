@@ -546,6 +546,12 @@ pub fn cli_specs() -> Vec<ToolSpec> {
 }
 
 fn with_labs(mut specs: Vec<ToolSpec>, local: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    for (tool, arg, _) in browse_relay::settings::LAB_ARGS {
+        let Some(schema) = local.iter().find(|s| s.name == tool).and_then(|s| s.input_schema["properties"].get(arg)).cloned() else { continue };
+        if let Some(props) = specs.iter_mut().find(|s| s.name == tool).and_then(|s| s.input_schema.get_mut("properties")).and_then(|p| p.as_object_mut()) {
+            props.entry(arg).or_insert(schema);
+        }
+    }
     for spec in local {
         if browse_relay::settings::LABS.contains(&spec.name.as_str()) && !specs.iter().any(|s| s.name == spec.name) {
             specs.push(spec);
@@ -612,6 +618,9 @@ mod tests {
         assert_eq!(cli.iter().filter(|s| s.name == "pdf").count(), 1);
         let all = with_labs(local_specs(), local_specs());
         assert_eq!(all.len(), local_specs().len(), "a listed Labs tool isn't added twice");
+        let click = |list: &[ToolSpec]| list.iter().find(|s| s.name == "click").unwrap().input_schema["properties"].get("hold").is_some();
+        assert!(!click(&browse_relay::surface::labs(local_specs(), |_| false)), "a tool list hides a Labs argument that's off");
+        assert!(click(&cli), "the CLI still takes it");
     }
 
     #[test]

@@ -56,9 +56,21 @@ pub fn tools(client: Option<&str>, requested: Option<&str>, specs: Vec<ToolSpec>
     }
 }
 
-/// Leaves out the tools of Labs features that are off (`on` says which are on).
+/// Leaves out the tools, and tool arguments, of Labs features that are off (`on` says which are on).
 pub fn labs(specs: Vec<ToolSpec>, on: impl Fn(&str) -> bool) -> Vec<ToolSpec> {
-    specs.into_iter().filter(|spec| !crate::settings::LABS.contains(&spec.name.as_str()) || on(&spec.name)).collect()
+    specs
+        .into_iter()
+        .filter(|spec| !crate::settings::LABS.contains(&spec.name.as_str()) || on(&spec.name))
+        .map(|mut spec| {
+            for (tool, arg, lab) in crate::settings::LAB_ARGS {
+                if spec.name == tool && !on(lab)
+                    && let Some(props) = spec.input_schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                        props.remove(arg);
+                    }
+            }
+            spec
+        })
+        .collect()
 }
 
 /// The MCP server instructions for a client.
@@ -84,6 +96,17 @@ mod tests {
         let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(labs(all(), |_| false)), ["navigate"]);
         assert_eq!(names(labs(all(), |lab| lab == "pdf")), ["navigate", "pdf"]);
+    }
+
+    #[test]
+    fn labs_arguments_are_listed_only_when_on() {
+        let click = || {
+            let schema = json!({ "type": "object", "properties": { "ref": { "type": "string" }, "hold": { "type": "integer" } } });
+            vec![ToolSpec { name: "click".into(), description: String::new(), input_schema: schema, output_schema: None }]
+        };
+        let props = |list: Vec<ToolSpec>| list[0].input_schema["properties"].as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        assert_eq!(props(labs(click(), |_| false)), ["ref"]);
+        assert_eq!(props(labs(click(), |lab| lab == "hold")), ["hold", "ref"]);
     }
 
     #[test]
