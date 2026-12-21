@@ -22,6 +22,7 @@ import {
   HANDOFF_NOTIFICATIONS_KEY,
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
+  LABS_CLICKABLES_KEY,
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
   MUTE_TABS_KEY,
@@ -62,6 +63,7 @@ function Settings() {
   const [notifications, setNotifications] = createStored(HANDOFF_NOTIFICATIONS_KEY, handoffNotifications)
   const [labsPdf, setLabsPdf] = createStored(LABS_PDF_KEY, labToggle)
   const [labsProfileNames, setLabsProfileNames] = createStored(LABS_PROFILE_NAMES_KEY, labToggle)
+  const [labsClickables, setLabsClickables] = createStored(LABS_CLICKABLES_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -247,6 +249,14 @@ function Settings() {
             onChange={(on) => setLabsProfileNames(on ? "on" : "off")}
           >
             Name this browser after its profile
+          </Switch>
+        </Row>
+        <Row
+          label="Click custom cards and rows"
+          description="Experimental. Page snapshots also give agents a way to click cards, list rows and other things a page makes clickable without a real button or link."
+        >
+          <Switch hideLabel checked={labsClickables() === "on"} onChange={(on) => setLabsClickables(on ? "on" : "off")}>
+            Click custom cards and rows
           </Switch>
         </Row>
       </Section>

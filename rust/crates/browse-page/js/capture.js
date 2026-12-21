@@ -664,6 +664,86 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     const role = element.getAttribute("role");
     return role !== null && interactiveRoles.has(role);
+  }, rowContainerTags = new Set(["ul", "ol", "menu", "dl", "table", "tbody", "tfoot"]), rowContainerRoles = new Set(["list", "listbox", "grid", "table", "treegrid", "rowgroup", "tree", "menu", "tablist", "radiogroup"]), isRowContainer = (element) => {
+    if (rowContainerTags.has(element.localName))
+      return !0;
+    const role = element.getAttribute("role");
+    return role !== null && rowContainerRoles.has(role);
+  }, notClickableTags = new Set([
+    "html",
+    "body",
+    "head",
+    "main",
+    "label",
+    "iframe",
+    "frame",
+    "frameset",
+    "thead",
+    "option",
+    "optgroup",
+    "slot",
+    "script",
+    "style",
+    "template",
+    "noscript",
+    "svg",
+    "img",
+    "video",
+    "audio",
+    "canvas",
+    "br",
+    "hr"
+  ]), flatParent = (element) => element.assignedSlot ?? parentElementOrHost(element), clickableHintCache = new WeakMap, hasClickableHint = (element) => {
+    if (settings.clickables !== !0)
+      return !1;
+    const cached = clickableHintCache.get(element);
+    if (cached !== void 0)
+      return cached;
+    let result = !1;
+    const local = element.localName;
+    if (!notClickableTags.has(local) && !isInteractiveElement(element) && !isRowContainer(element) && !(local === "tr" && !element.querySelector?.("td"))) {
+      if (element.hasAttribute("onclick"))
+        result = !0;
+      else if (styleOf(element).cursor === "pointer") {
+        let parent = flatParent(element);
+        while (parent && parent.localName === "slot")
+          parent = flatParent(parent);
+        result = !parent || styleOf(parent).cursor !== "pointer" || isRowContainer(parent);
+      }
+    }
+    clickableHintCache.set(element, result);
+    return result;
+  }, clickableCache = new WeakMap, isClickableElement = (element) => {
+    if (!hasClickableHint(element))
+      return !1;
+    const cached = clickableCache.get(element);
+    if (cached !== void 0)
+      return cached;
+    const result = (() => {
+      if (!isVisible(element) || element.getAttribute("aria-disabled") === "true" || closestDeep(element, "[inert]"))
+        return !1;
+      const parent = parentElementOrHost(element);
+      if (parent && closestDeep(parent, `${controlSelector}, label`))
+        return !1;
+      const rect = element.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4)
+        return !1;
+      const viewport = window.innerWidth * window.innerHeight;
+      if (viewport > 0 && rect.width * rect.height > viewport * 0.5)
+        return !1;
+      if (querySelectorAllDeep(element, `${controlSelector}, iframe, frame`).some(isVisible))
+        return !1;
+      return accessibleName(element) !== "";
+    })();
+    clickableCache.set(element, result);
+    return result;
+  }, clickableElements = new Set, isInsideClickable = (element) => {
+    if (clickableElements.size === 0)
+      return !1;
+    for (let node = parentElementOrHost(element);node; node = parentElementOrHost(node))
+      if (clickableElements.has(node))
+        return !0;
+    return !1;
   }, isCandidateElement = (element) => {
     const local = element.localName;
     if (frameTags.has(local))
@@ -675,7 +755,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (element.hasAttribute("contenteditable"))
       return !0;
     const role = element.getAttribute("role");
-    return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role));
+    return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role)) || hasClickableHint(element);
   }, isLinkElement = (element) => roleFor(element) === "link", structuralKeys = new WeakMap;
   let nextStructuralKey = 1;
   const structuralKey = (element) => {
@@ -893,7 +973,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
           continue;
         if (child.localName === "iframe" && isVisible(child))
           frames++;
-        if (child.matches(controlSelector) && !countControl(child))
+        if ((child.matches(controlSelector) || isClickableElement(child)) && !countControl(child))
           return !1;
         if (child.shadowRoot && !walk(child.shadowRoot))
           return !1;
@@ -970,7 +1050,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     }
     if (!isVisible(element))
       continue;
-    const role = roleFor(element), isHeading = role === "heading", isFrame = frameTags.has(element.localName);
+    const isFrame = frameTags.has(element.localName), isClickable = !isFrame && isClickableElement(element), role = isClickable ? "clickable" : roleFor(element), isHeading = role === "heading";
     if (isFrame) {
       const rect = element.getBoundingClientRect();
       if (rect.width < 20 && rect.height < 20)
@@ -978,11 +1058,13 @@ return ((rootOrSettings, locatorSettings, naming) => {
     }
     if (isHeading && isRedundantHeadingForLink(element))
       continue;
+    if ((isHeading || element.localName === "p") && settings.compact && isInsideClickable(element))
+      continue;
     if (role === "combobox" && !(element instanceof HTMLInputElement || element instanceof HTMLButtonElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) && element.querySelector?.("input, textarea, select"))
       continue;
     if (role === "option" && element.querySelector?.("a[href], button"))
       continue;
-    const isInteractive = isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
+    const isInteractive = isClickable || isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
     if (isStructural) {
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel"))
         continue;
@@ -1023,11 +1105,10 @@ return ((rootOrSettings, locatorSettings, naming) => {
       if (styleOf(element).opacity !== "0")
         return;
       return document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) === element ? void 0 : label;
-    })();
-    if (add({
+    })(), added = add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
-      ...isStructural ? { key: structuralKey(element) } : {},
+      ...isStructural || isClickable && isStructuralElement(element) ? { key: structuralKey(element) } : {},
       ...parentKeys.length > 0 ? { parentKeys } : {},
       role,
       name,
@@ -1044,7 +1125,10 @@ return ((rootOrSettings, locatorSettings, naming) => {
         inActiveOverlay,
         structuralEssential: isStructural && role !== "iframe" && role !== "row" && role !== "listitem" && role !== "code" && (role !== "group" || Boolean(displayName)) && (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10)))
       })
-    }) && displayName) {
+    });
+    if (added && isClickable)
+      clickableElements.add(element);
+    if (added && displayName) {
       shownNames.add(displayName);
       if (!isFrame && (!isStructural || role === "listitem" || role === "row"))
         coveringElements.add(element);

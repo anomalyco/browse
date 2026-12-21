@@ -72,6 +72,13 @@ pub fn aria_role(role: &str) -> bool {
     )
 }
 
+/// Whether a ref with this role is checked against its role and name when it is used: the ARIA roles, and
+/// `clickable` (an element a page makes clickable with a script, the Labs feature "clickables"), which has no role
+/// to check, so its name is compared with the element's accessible name.
+pub fn checked_role(role: &str) -> bool {
+    aria_role(role) || role == "clickable"
+}
+
 /// A compact-snapshot ref ("e12", "@e12").
 pub fn is_compact_ref(id: &str) -> bool {
     let id = id.strip_prefix('@').unwrap_or(id);
@@ -219,7 +226,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
         }
         None => page.main_frame(),
     };
-    let role = aria_role(&target.role).then(|| target.role.clone());
+    let role = checked_role(&target.role).then(|| target.role.clone());
     let name = if role.is_some() { target.name.clone() } else { None };
     let injected = target.selector.contains(" >> ");
     let started = Instant::now();

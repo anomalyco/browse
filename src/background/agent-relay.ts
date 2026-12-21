@@ -13,6 +13,7 @@ import {
 import {
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
+  LABS_CLICKABLES_KEY,
   LABS_PDF_KEY,
   MUTE_TABS_KEY,
   humanInput,
@@ -180,15 +181,16 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   // The relay-side settings apply as soon as they change; the relay answers with what its environment fixes.
   const sendSettings = async () => {
     if (!ctx.open()) return
-    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, IDLE_MINUTES_KEY])
+    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_CLICKABLES_KEY, IDLE_MINUTES_KEY])
     const settings: RelaySettings = {
       humanInput: humanInput(stored[HUMAN_INPUT_KEY]),
-      labs: { pdf: labToggle(stored[LABS_PDF_KEY]) },
+      labs: { pdf: labToggle(stored[LABS_PDF_KEY]), clickables: labToggle(stored[LABS_CLICKABLES_KEY]) },
       idleMinutes: idleMinutesSetting(stored[IDLE_MINUTES_KEY]),
     }
     ctx.log.add("settings", {
       humanInput: settings.humanInput,
       labsPdf: settings.labs.pdf,
+      labsClickables: settings.labs.clickables,
       idleMinutes: settings.idleMinutes,
     })
     ctx.send({ method: "settings", params: settings })
@@ -441,7 +443,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (alarm.name === ALARM) void connect("alarm")
   })
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && (HUMAN_INPUT_KEY in changes || LABS_PDF_KEY in changes || IDLE_MINUTES_KEY in changes))
+    if (area === "local" && (HUMAN_INPUT_KEY in changes || LABS_PDF_KEY in changes || LABS_CLICKABLES_KEY in changes || IDLE_MINUTES_KEY in changes))
       void sendSettings()
     if (area === "local" && MUTE_TABS_KEY in changes)
       void TabCleanup.setMuted(muteTabs(changes[MUTE_TABS_KEY]?.newValue) === "on").catch(() => undefined)

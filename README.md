@@ -306,8 +306,12 @@ extension from your browser to finish.
   as PDF** gives agents the `pdf` tool and `page.pdf()` in `execute`. Restart your agent after turning one on so it
   sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
   computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
-  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
-  features only work in browsers that have the Chromium browse extension.
+  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. **Click
+  custom cards and rows**: snapshots also list cards, list and table rows and other elements a page makes clickable
+  with a script instead of a button or link, as `clickable` lines with refs; a page-sized wrapper, or one holding a
+  real control, is left out. A click by one of these refs is refused as stale when the element no longer reads what
+  the snapshot showed (the page re-rendered the list, or the row's text changed), and is still checked for being
+  visible and not covered. Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools
 

@@ -97,6 +97,9 @@ pub struct Options {
     pub timeout_ms: u64,
     pub frames: bool,
     pub aria: bool,
+    /// The browse Labs feature `clickables` is on for the tab's browser: elements a page makes clickable with a
+    /// script (an inline onclick, its own pointer cursor) get refs too. Not a tool argument.
+    pub clickables: bool,
 }
 
 impl Options {
@@ -115,6 +118,7 @@ impl Options {
             timeout_ms: args.get("timeout").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS).max(100),
             frames: args.get("frames").and_then(Value::as_bool).unwrap_or(true),
             aria: args.get("mode").and_then(Value::as_str) == Some("aria"),
+            clickables: false,
         }
     }
 }
@@ -133,6 +137,8 @@ struct Settings {
     report_root_fallback: bool,
     /// Every candidate in page order instead of the first maxItems, for find to match over.
     find_all: bool,
+    /// Script-made clickable elements get refs (`Options::clickables`).
+    clickables: bool,
 }
 
 impl Settings {
@@ -154,6 +160,9 @@ impl Settings {
         if self.find_all {
             value["findAll"] = json!(true);
         }
+        if self.clickables {
+            value["clickables"] = json!(true);
+        }
         value
     }
 
@@ -171,6 +180,7 @@ impl Settings {
             root_name: None,
             report_root_fallback: false,
             find_all: self.find_all,
+            clickables: self.clickables,
         }
     }
 }
@@ -662,7 +672,7 @@ async fn capture_main(
         let result = with_deadline(deadline, async {
             let value = match (&scope.ref_root, &scope.settings_root) {
                 (Some(id), Some((selector, role, name))) => {
-                    let checked_role = role.as_deref().filter(|r| target::aria_role(r)).map(str::to_string);
+                    let checked_role = role.as_deref().filter(|r| target::checked_role(r)).map(str::to_string);
                     let checked_name = if checked_role.is_some() { name.clone() } else { None };
                     let mut unrooted = settings.clone();
                     unrooted.root_selector = None;
@@ -799,6 +809,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         root_name,
         report_root_fallback: scope.report_fallback,
         find_all: find.is_some(),
+        clickables: options.clickables,
     };
     let signature = json!({
         "compact": settings.compact,
@@ -806,6 +817,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         "interactive": settings.interactive,
         "frames": options.frames,
         "maxItems": settings.max_items,
+        "clickables": settings.clickables,
         "scope": scope.signature,
     })
     .to_string();
@@ -1008,8 +1020,8 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                 Some(key) => frame_objects.get(key).cloned(),
                 None => root_owner.clone(),
             };
-            // As target::resolve_ref checks it: role and name only for roles getByRole knows.
-            let checked_role = target::aria_role(role).then(|| role.clone());
+            // As target::resolve_ref checks it: role and name only for roles getByRole knows, and clickable's name.
+            let checked_role = target::checked_role(role).then(|| role.clone());
             let checked_name = if checked_role.is_some() { entry.identity_name.clone() } else { None };
             let frame = owner.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| main_frame.clone());
             remember.entry(frame).or_default().push(json!({ "id": id, "role": checked_role, "name": checked_name, "selector": selector }));
@@ -1408,6 +1420,7 @@ mod tests {
             root_name: None,
             report_root_fallback: false,
             find_all: true,
+            clickables: false,
         };
         let json = settings.to_json();
         assert_eq!((json["findAll"].as_bool(), json.get("findPattern")), (Some(true), None));
@@ -1564,7 +1577,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, clickables: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }

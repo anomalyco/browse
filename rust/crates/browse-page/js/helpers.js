@@ -49,6 +49,9 @@
     const style = getComputedStyle(element)
     return style.display === "none" || style.visibility === "hidden"
   }
+  // A ref's role check: `clickable` (an element a page makes clickable with a script, the Labs feature "clickables")
+  // has no role of its own to compare, so only its name tells it apart; every other role must still be the element's.
+  const hasRefRole = (naming, element, role) => role === "clickable" || naming.roleFor(element) === role
   // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
   const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
   const nextFrame = (timeout = 120) => new Promise((resolve) => {
@@ -277,7 +280,7 @@
     refMatches(role, name, selector) {
       const naming = createNaming()
       const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
-      const sameRole = role == null ? bySelector : bySelector.filter((element) => naming.roleFor(element) === role)
+      const sameRole = role == null ? bySelector : bySelector.filter((element) => hasRefRole(naming, element, role))
       const matches = role == null
         ? sameRole
         : sameRole.filter((element) => !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
@@ -310,7 +313,7 @@
       const remembered = this.refElements?.get(id)?.deref()
       if (remembered && remembered.isConnected) {
         if (role == null) return remembered
-        if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
+        if (!hasRefRole(naming, remembered, role) || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
         return hiddenFromAria(remembered) ? "hidden" : remembered
       }
       const { sameRole, matches } = this.refMatches(role, name, selector)
@@ -325,7 +328,7 @@
         // The original element was replaced: accept the new one only when nothing else reads the same.
         if (remembered && role != null) {
           const local = matches[0].localName
-          const lookalikes = Array.from(document.querySelectorAll(local)).filter((element) => naming.roleFor(element) === role && !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
+          const lookalikes = Array.from(document.querySelectorAll(local)).filter((element) => hasRefRole(naming, element, role) && !hiddenFromAria(element) && (name == null || naming.identityNameFor(element, role) === name))
           if (lookalikes.length > 1) return `multiple:${lookalikes.length}:${preview(lookalikes)}`
         }
         return matches[0]
@@ -344,7 +347,7 @@
       const was = `${role} ${quoted(name ?? "")}`
       const current = bySelector.length === 1 ? bySelector[0] : undefined
       const change = current
-        ? naming.roleFor(current) === role
+        ? hasRefRole(naming, current, role)
           ? `now reads ${quoted(naming.identityNameFor(current, role))}`
           : `is now ${naming.roleFor(current)} ${quoted(naming.identityNameFor(current, naming.roleFor(current)))}`
         : bySelector.length === 0

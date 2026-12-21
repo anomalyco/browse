@@ -124,6 +124,11 @@ export type SnapshotCaptureSettings = {
    * query the caller matches against the rendered lines, so a match late in a long page isn't cut.
    */
   readonly findAll?: boolean
+  /**
+   * browse Labs "clickables": elements a page makes clickable with a script rather than a control tag or role (an
+   * inline onclick, their own pointer cursor, a row of a list that sets one) get `clickable` entries with refs.
+   */
+  readonly clickables?: boolean
 }
 
 export type SnapshotCaptureResult = {

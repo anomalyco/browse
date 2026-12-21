@@ -460,6 +460,72 @@ const captureSnapshotInBrowser = (
     const role = element.getAttribute("role")
     return role !== null && interactiveRoles.has(role)
   }
+  // browse Labs "clickables": elements a page makes clickable with a script instead of a control tag or role. A
+  // pointer cursor is only a hint, so the rules are conservative: the element sets the pointer itself (or is a row of
+  // a list, table or grid that sets it for its rows) or has an inline onclick, has a name, is not a page-sized
+  // wrapper, a label or a frame, and holds no visible control or frame (through open shadow roots). The snapshot's
+  // lines and its count of controls outside <main> both use isClickableElement, so they agree.
+  const rowContainerTags = new Set(["ul", "ol", "menu", "dl", "table", "tbody", "tfoot"])
+  const rowContainerRoles = new Set(["list", "listbox", "grid", "table", "treegrid", "rowgroup", "tree", "menu", "tablist", "radiogroup"])
+  const isRowContainer = (element: Element): boolean => {
+    if (rowContainerTags.has(element.localName)) return true
+    const role = element.getAttribute("role")
+    return role !== null && rowContainerRoles.has(role)
+  }
+  const notClickableTags = new Set([
+    "html", "body", "head", "main", "label", "iframe", "frame", "frameset", "thead", "option", "optgroup", "slot",
+    "script", "style", "template", "noscript", "svg", "img", "video", "audio", "canvas", "br", "hr",
+  ])
+  // Computed styles inherit through the flat tree: a slotted element's parent is its slot, a shadow root's is its host.
+  const flatParent = (element: Element): Element | null => (element as HTMLElement).assignedSlot ?? parentElementOrHost(element)
+  const clickableHintCache = new WeakMap<Element, boolean>()
+  const hasClickableHint = (element: Element): boolean => {
+    if (settings.clickables !== true) return false
+    const cached = clickableHintCache.get(element)
+    if (cached !== undefined) return cached
+    let result = false
+    const local = element.localName
+    if (!notClickableTags.has(local) && !isInteractiveElement(element) && !isRowContainer(element) && !(local === "tr" && !element.querySelector?.("td"))) {
+      if (element.hasAttribute("onclick")) result = true
+      else if (styleOf(element).cursor === "pointer") {
+        let parent = flatParent(element)
+        // A slot only passes its host's styles on: the row's parent is the element around the slot.
+        while (parent && parent.localName === "slot") parent = flatParent(parent)
+        result = !parent || styleOf(parent).cursor !== "pointer" || isRowContainer(parent)
+      }
+    }
+    clickableHintCache.set(element, result)
+    return result
+  }
+  const clickableCache = new WeakMap<Element, boolean>()
+  const isClickableElement = (element: Element): boolean => {
+    if (!hasClickableHint(element)) return false
+    const cached = clickableCache.get(element)
+    if (cached !== undefined) return cached
+    const result = (() => {
+      if (!isVisible(element) || element.getAttribute("aria-disabled") === "true" || closestDeep(element, "[inert]")) return false
+      const parent = parentElementOrHost(element)
+      // Inside a control or a label, the control is the target.
+      if (parent && closestDeep(parent, `${controlSelector}, label`)) return false
+      const rect = element.getBoundingClientRect()
+      if (rect.width < 4 || rect.height < 4) return false
+      const viewport = window.innerWidth * window.innerHeight
+      if (viewport > 0 && rect.width * rect.height > viewport * 0.5) return false
+      if (querySelectorAllDeep(element, `${controlSelector}, iframe, frame`).some(isVisible)) return false
+      // A pointer cursor alone is no name: without text of its own, there is nothing to tell the element by.
+      return accessibleName(element) !== ""
+    })()
+    clickableCache.set(element, result)
+    return result
+  }
+  const clickableElements = new Set<Element>()
+  const isInsideClickable = (element: Element): boolean => {
+    if (clickableElements.size === 0) return false
+    for (let node = parentElementOrHost(element); node; node = parentElementOrHost(node)) {
+      if (clickableElements.has(node)) return true
+    }
+    return false
+  }
   const isCandidateElement = (element: Element): boolean => {
     const local = element.localName
     if (frameTags.has(local)) return true
@@ -467,7 +533,7 @@ const captureSnapshotInBrowser = (
     if (local === "a" && element.hasAttribute("href")) return true
     if (element.hasAttribute("contenteditable")) return true
     const role = element.getAttribute("role")
-    return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role))
+    return (role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role))) || hasClickableHint(element)
   }
   const isLinkElement = (element: Element): boolean => roleFor(element) === "link"
   const structuralKeys = new WeakMap<Element, string>()
@@ -714,7 +780,7 @@ const captureSnapshotInBrowser = (
       for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
         if (child === root) continue
         if (child.localName === "iframe" && isVisible(child)) frames++
-        if (child.matches(controlSelector) && !countControl(child)) return false
+        if ((child.matches(controlSelector) || isClickableElement(child)) && !countControl(child)) return false
         if (child.shadowRoot && !walk(child.shadowRoot)) return false
         if (child.firstElementChild && !walk(child)) return false
       }
@@ -798,15 +864,18 @@ const captureSnapshotInBrowser = (
       }
     }
     if (!isVisible(element)) continue
-    const role = roleFor(element)
-    const isHeading = role === "heading"
     const isFrame = frameTags.has(element.localName)
+    const isClickable = !isFrame && isClickableElement(element)
+    const role = isClickable ? "clickable" : roleFor(element)
+    const isHeading = role === "heading"
     // A 1-2px tracking iframe is not worth a line or a document capture; real embeds are larger.
     if (isFrame) {
       const rect = element.getBoundingClientRect()
       if (rect.width < 20 && rect.height < 20) continue
     }
     if (isHeading && isRedundantHeadingForLink(element)) continue
+    // A card's heading and paragraphs are already in the card's name.
+    if ((isHeading || element.localName === "p") && settings.compact && isInsideClickable(element)) continue
     if (
       role === "combobox" &&
       !(element instanceof HTMLInputElement || element instanceof HTMLButtonElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) &&
@@ -817,7 +886,7 @@ const captureSnapshotInBrowser = (
     if (role === "option" && element.querySelector?.("a[href], button")) {
       continue
     }
-    const isInteractive = isInteractiveElement(element)
+    const isInteractive = isClickable || isInteractiveElement(element)
     const isSafetyText = role === "alert" || role === "status"
     const isParagraph = element.localName === "p"
     const isStructural = isFrame || (!isInteractive && isStructuralElement(element))
@@ -893,7 +962,7 @@ const captureSnapshotInBrowser = (
     const added = add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
-      ...(isStructural ? { key: structuralKey(element) } : {}),
+      ...(isStructural || (isClickable && isStructuralElement(element)) ? { key: structuralKey(element) } : {}),
       ...(parentKeys.length > 0 ? { parentKeys } : {}),
       role,
       name,
@@ -917,6 +986,7 @@ const captureSnapshotInBrowser = (
           (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10))),
       }),
     })
+    if (added && isClickable) clickableElements.add(element)
     if (added && displayName) {
       shownNames.add(displayName)
       // Lists, tables, groups and dialogs are named by a label, not by the text inside them.

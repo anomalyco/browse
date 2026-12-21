@@ -285,6 +285,11 @@ impl Harness {
         Self::start_with(human, false, true).await
     }
 
+    /// A harness whose browser has every browse Labs feature on.
+    pub async fn start_with_labs() -> Option<Harness> {
+        Self::start_configured(false, false, true, true).await
+    }
+
     /// A harness whose browser is on another machine, so uploads copy the files' bytes into the page.
     pub async fn start_elsewhere(human: bool) -> Option<Harness> {
         Self::start_with(human, false, false).await
@@ -296,6 +301,10 @@ impl Harness {
     }
 
     async fn start_with(human: bool, read_only: bool, connected_locally: bool) -> Option<Harness> {
+        Self::start_configured(human, read_only, connected_locally, false).await
+    }
+
+    async fn start_configured(human: bool, read_only: bool, connected_locally: bool, labs: bool) -> Option<Harness> {
         let chrome = launch().await?;
         let connection = Connection::connect(&chrome.ws).await;
         let tab = TabCdp::open(&connection).await;
@@ -306,6 +315,7 @@ impl Harness {
             .with_human(human)
             .with_read_only(read_only)
             .with_connected_locally(connected_locally)
+            .with_labs(labs)
             .with_state(state.clone());
         let ctx = ToolContext { browser: Arc::new(browser), file_roots: vec![files.0.clone()] };
         let server = Server::start().await;
