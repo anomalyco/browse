@@ -399,6 +399,7 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         bail!("button must be left, right or middle");
     }
     let count = args.get("clickCount").and_then(Value::as_i64).unwrap_or(if bool_arg(&args, "double") { 2 } else { 1 }).clamp(1, 3);
+    let hold = actions::hold_arg(&ctx, &args, count).await?;
     let modifiers = modifiers_arg(&args);
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
@@ -418,7 +419,10 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 (None, None) => unreachable!(),
             };
             let held = actions::with_modifiers(input, &modifiers).await?;
-            let clicked = input.click(at, &button, count).await;
+            let clicked = match hold {
+                Some(ms) => input.hold(at, &button, ms).await,
+                None => input.click(at, &button, count).await,
+            };
             // A dialog that opened before the press (on mouseenter, say) stopped the click.
             if let Some(label) = label.filter(|_| input.pressed()) {
                 out.insert("clicked".into(), label);

@@ -7,7 +7,11 @@ pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleM
 
 /// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
 /// event). Their tools are left out of tool lists, and refuse, while off in every connected browser.
-pub const LABS: [&str; 1] = ["pdf"];
+pub const LABS: [&str; 2] = ["pdf", "hold"];
+
+/// Labs features that add an argument to a tool rather than a tool: (tool, argument, lab). Tool lists leave the
+/// argument out while the lab is off in every connected browser, and the tool refuses it.
+pub const LAB_ARGS: [(&str, &str, &str); 1] = [("click", "hold", "hold")];
 
 pub struct Spec {
     pub label: &'static str,

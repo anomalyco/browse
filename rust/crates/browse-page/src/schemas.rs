@@ -81,6 +81,7 @@ pub(crate) fn click_schema() -> Value {
         "button": { "type": "string", "enum": ["left", "right", "middle"] },
         "clickCount": { "type": "integer", "description": "2 for a double click." },
         "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Shift", "Control", "Alt", "Meta", "ControlOrMeta"] }, "description": "Keys held during the click." },
+        "hold": { "type": "integer", "minimum": 1, "maximum": 30000, "description": "Labs: keep the button pressed this many milliseconds before releasing it (a long press). One click only." },
         "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "description": "Click point relative to the element's top-left corner instead of its center." },
         "force": { "type": "boolean", "description": "Skip the visible/enabled/covered checks." },
         "timeout": { "type": "integer", "description": "Milliseconds to wait for the element (default 10000)." },
