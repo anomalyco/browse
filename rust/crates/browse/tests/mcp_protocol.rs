@@ -293,7 +293,8 @@ fn mcp_speaks_both_eras_and_shares_tabs_across_connections() {
         json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "opencode", "version": "test" } }),
     );
     assert_eq!(init["protocolVersion"], "2025-11-25");
-    assert!(init["instructions"].as_str().unwrap_or_default().contains("Pass that `tab` to every other tool"), "{init}");
+    let instructions = init["instructions"].as_str().unwrap_or_default();
+    assert!(instructions.contains("skill://browse/SKILL.md") && instructions.contains("navigate"), "{init}");
     legacy.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     let listed = legacy.request("tools/list", json!({}));
     assert!(listed["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "{listed}");
@@ -381,8 +382,9 @@ fn list_tabs(mcp: &mut Mcp) -> Value {
     text(&mcp.request("tools/call", json!({ "name": "tabs", "arguments": {}, "_meta": modern_meta() })))
 }
 
-/// The Skills extension: a client that declares it gets browse's instructions as skill://browse/SKILL.md and no
-/// `instructions`; any other client gets `instructions` and no skill.
+/// The Skills extension: a client that declares it gets `skill://browse/SKILL.md` via skills methods and no
+/// `instructions`. Any other client gets short pointer `instructions` and can still read `skill://browse/SKILL.md`
+/// as a standard MCP resource, without the skills extension methods.
 #[test]
 fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     let home: PathBuf = std::env::temp_dir().join(format!("browse-mcp-skills-{}", std::process::id()));
@@ -391,13 +393,19 @@ fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     let port = free_port();
     let skills = json!({ "extensions": { "io.modelcontextprotocol/skills": {} } });
 
-    // Without the extension: instructions, and nothing about skills.
+    // Without the extension: short pointer instructions, standard resource access, and no skills methods.
     let mut plain = Mcp::start(&home, port);
     let init = plain.request("initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "opencode", "version": "test" } }));
-    let full = init["instructions"].as_str().unwrap_or_default().to_string();
-    assert!(full.contains("Pass that `tab` to every other tool"), "{init}");
-    assert_eq!(init["capabilities"], json!({ "tools": { "listChanged": false } }), "{init}");
-    assert_eq!(plain.request("resources/list", json!({}))["resources"], json!([]));
+    let stub = init["instructions"].as_str().unwrap_or_default().to_string();
+    assert!(stub.contains("skill://browse/SKILL.md") && stub.contains("navigate"), "{init}");
+    assert!(stub.len() < 400, "pointer instructions stay short: {}", stub.len());
+    assert_eq!(init["capabilities"], json!({ "tools": { "listChanged": false }, "resources": {} }), "{init}");
+    let plain_resources = plain.request("resources/list", json!({}))["resources"].clone();
+    assert_eq!(plain_resources[0]["uri"], "skill://browse/SKILL.md", "{plain_resources}");
+    let plain_read = plain.request("resources/read", json!({ "uri": "skill://browse/SKILL.md" }));
+    let plain_text = plain_read["contents"][0]["text"].as_str().unwrap_or_default().to_string();
+    assert!(plain_text.contains("## Page verification screens"), "{plain_read}");
+    assert_eq!(plain.request_raw("skills/list", json!({}))["error"]["code"], -32601);
 
     // A 2026-07-28 client that declares it: the skill, and no instructions.
     let mut modern = Mcp::start(&home, port);
@@ -420,6 +428,7 @@ fn mcp_serves_its_instructions_as_a_skill_or_as_instructions() {
     let frontmatter: serde_yaml::Value = serde_yaml::from_str(yaml).expect("valid skill frontmatter");
     assert_eq!(frontmatter["name"].as_str(), Some("browse"));
     assert!(frontmatter["description"].as_str().is_some_and(|description| description.contains("browse's tools")));
+    assert_eq!(text, plain_text, "skills and non-skills clients read the exact same SKILL.md");
     assert!(text.contains("## Page verification screens"), "the skill carries the skill body: {text}");
     assert!(text.contains("Use real input"), "the skill carries real-input guidance: {text}");
     use sha2::{Digest, Sha256};
