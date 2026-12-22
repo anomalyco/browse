@@ -291,6 +291,10 @@ extension from your browser to finish.
   copies the files in, up to 50 MB per call. Files that aren't on the relay's machine can be passed inline as base64
   (`{ name, data }`): those always copy in and fit about 10 MB per call (the 50 MB limit is for paths copied in), and
   mixing them with paths copies the paths in too.
+- **Calls sent together.** When an agent sends several calls at once, the ones for the same tab run one at a time in
+  the order they were sent (reads like `snapshot` included), so a click never overtakes the fill before it. Calls for
+  other tabs still run in parallel. `handoff` and `demonstrate` wait their turn but don't hold up the calls after
+  them, and `dialog` never waits.
 - **Several browsers at once.** Each connected browser has an id (like `chrome-macbook`); `status` lists them.
   New tabs use the first connected browser unless you set a default with `browse set browser <id>`. If that browser
   is reconnecting, browse waits briefly. If it stays offline, opening a tab fails and browse lists the connected
