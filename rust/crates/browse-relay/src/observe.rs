@@ -83,6 +83,9 @@ impl Relay {
                     let target_id = info.get("targetId").and_then(Value::as_str).unwrap_or("");
                     let url = info.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                     if target_id == entry.target_id {
+                        if entry.url != url {
+                            entry.nav_seq += 1;
+                        }
                         entry.url = url;
                         entry.title = info.get("title").and_then(Value::as_str).unwrap_or("").to_string();
                     } else if let Some(child_session) = ext.children.iter().find(|(_, c)| c.target_id == target_id).map(|(s, _)| s.clone()) {
@@ -100,6 +103,7 @@ impl Relay {
                     let frame = &event_params["frame"];
                     if frame.get("parentId").is_none()
                         && let Some(url) = frame.get("url").and_then(Value::as_str) {
+                            entry.nav_seq += 1;
                             entry.url = url.to_string();
                             entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
                             committed = Some(url.to_string());
@@ -112,6 +116,7 @@ impl Relay {
                     let frame = event_params.get("frameId").and_then(Value::as_str);
                     if (frame.is_none() || frame == entry.main_frame.as_deref())
                         && let Some(url) = event_params.get("url").and_then(Value::as_str) {
+                            entry.nav_seq += 1;
                             entry.url = url.to_string();
                         }
                 }

@@ -247,6 +247,13 @@ impl FakeBrowser {
         self.tabs.lock().unwrap()[target].clone()
     }
 
+    /// Change what evaluate sees without sending a page event; None makes the driver report Closed.
+    pub(super) fn set_page_reply(&self, target: &str, url: Option<&str>) {
+        let tab = self.tab(target);
+        tab.closed.store(url.is_none(), Ordering::SeqCst);
+        *tab.url.lock().unwrap() = url.unwrap_or_default().into();
+    }
+
     /// The browser window `target` is in.
     fn window_of(&self, target: &str) -> String {
         self.windows.lock().unwrap()[target].clone()

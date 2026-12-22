@@ -244,6 +244,10 @@ pub struct Tab {
     pub warnings: Vec<String>,
     pub created_at: String,
     pub crashed: bool,
+    /// Fresh for each attachment, even when a reconnect restores the same target and tool state.
+    pub attachment_epoch: u64,
+    /// Main-frame navigations (including reloads) and URL changes discovered by polling.
+    pub nav_seq: u64,
     pub main_frame: Option<String>,
     pub last_used: Instant,
     /// `last_used` as ISO 8601, for the `tabs` list.
@@ -258,6 +262,14 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// A refresh only signals navigation if the URL changed. Navigation events count even at the same URL.
+    pub fn set_url(&mut self, url: String) {
+        if self.url != url {
+            self.nav_seq += 1;
+            self.url = url;
+        }
+    }
+
     pub fn is_direct(&self) -> bool {
         matches!(self.transport, TabTransport::Direct(_))
     }
@@ -545,7 +557,7 @@ pub struct State {
     pub(crate) connecting: HashMap<String, crate::drivers::PendingDriver>,
     pub generation: u64,
     pub ids: TabIdMap,
-    next_presentation_epoch: u64,
+    next_epoch: u64,
     pub known: BTreeMap<String, KnownBrowser>,
     pub tabs: HashMap<i64, Tab>,
     pub calls: CallTracker,
@@ -701,10 +713,10 @@ impl State {
         self.ids.local_tab_id(tab)
     }
 
-    /// Allocates a strictly fresh non-zero epoch for tab presentation writes and workers.
+    /// Allocates a fresh non-zero epoch for tab attachments, presentation writes and workers.
     pub fn next_epoch(&mut self) -> u64 {
-        let epoch = self.next_presentation_epoch;
-        self.next_presentation_epoch = self.next_presentation_epoch.wrapping_add(1).max(1);
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
         epoch
     }
 
@@ -1033,7 +1045,7 @@ impl Relay {
                 connecting: HashMap::new(),
                 generation: 0,
                 ids: TabIdMap::new(),
-                next_presentation_epoch: 1,
+                next_epoch: 1,
                 known,
                 tabs: HashMap::new(),
                 calls: CallTracker::default(),
@@ -1200,6 +1212,7 @@ impl Relay {
                 let protected = {
                     let mut st = self.st();
                     if let Some(entry) = st.tabs.get_mut(&tab) {
+                        entry.nav_seq += 1;
                         if !url.is_empty() {
                             entry.url = url.clone();
                         }

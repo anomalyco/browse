@@ -160,6 +160,11 @@ async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> an
     let tab = picked_tab(relay, raw)?;
     relay.await_tab(tab).await;
     relay.usable_tab(tab)?;
+    let (target_id, direct, attachment_epoch, nav_seq, current) = {
+        let st = relay.st();
+        let entry = st.tabs.get(&tab).context("The tab went away")?;
+        (entry.target_id.clone(), entry.is_direct(), entry.attachment_epoch, entry.nav_seq, entry.options.clone())
+    };
     if !ctx.browser.lab_enabled(tab, RESTRICT_LAB).await {
         bail!("{RESTRICT_OFF}");
     }
@@ -169,28 +174,52 @@ async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> an
         bail!("restrict needs allowedOrigins: the hosts or origins the tab may still load, like [\"example.com\"]");
     }
     let new_rules = crate::domain::parse_origin_patterns(&patterns).map_err(|e| anyhow!(e))?;
-    let current = relay.st().tabs.get(&tab).map(|t| t.options.clone()).context("The tab went away")?;
     crate::domain::check_narrower(crate::observe::rules(&current).as_deref(), &new_rules).map_err(|e| anyhow!("browse didn't narrow tab {tab}: {e}"))?;
-    refresh_titles(relay).await;
-    let url = relay.st().tabs.get(&tab).map(|t| t.url.clone()).context("The tab went away")?;
-    if let crate::domain::UrlDecision::Refused(reason) = crate::domain::check_url(&url, &new_rules, false) {
-        bail!("browse didn't narrow tab {tab}: its current page is outside the new list ({reason}), and narrowing never navigates a page away. Include the page's site, or ask the user.");
-    }
-    {
+    let (url, title) = fresh_tab_page(relay, tab, direct, &target_id)
+        .await
+        .with_context(|| format!("browse didn't narrow tab {tab}: could not verify the tab's current URL. Try again."))?;
+    let info = {
         let mut st = relay.st();
         let entry = st.tabs.get_mut(&tab).context("The tab went away")?;
+        // A reconnect can restore the very same tab, and a navigation can return to the same URL.
+        if entry.closing || entry.crashed || entry.target_id != target_id || entry.attachment_epoch != attachment_epoch || entry.nav_seq != nav_seq {
+            bail!("Tab {tab} changed while browse checked it. Try again.");
+        }
         if entry.options.allowed_origins != current.allowed_origins {
             bail!("Tab {tab}'s allowed origins changed while browse checked them. Try again.");
         }
+        entry.set_url(url);
+        if let Some(title) = title {
+            entry.title = title;
+        }
+        if let crate::domain::UrlDecision::Refused(reason) = crate::domain::check_url(&entry.url, &new_rules, false) {
+            bail!("browse didn't narrow tab {tab}: its current page is outside the new list ({reason}), and narrowing never navigates a page away. Include the page's site, or ask the user.");
+        }
         entry.options.allowed_origins = Some(patterns);
-    }
-    relay.note_call_tab(tab);
-    relay.schedule_persist();
-    let info = {
-        let st = relay.st();
         relay.tab_info(&st, tab).context("The tab went away")?
     };
+    relay.note_call_tab(tab);
+    relay.schedule_persist();
     Ok(json_output(serde_json::to_value(info)?))
+}
+
+/// Unlike `tabs list`, narrowing needs a browser answer even when the debugger is detached.
+pub(crate) async fn fresh_tab_page(relay: &Relay, tab: i64, direct: bool, target_id: &str) -> Option<(String, Option<String>)> {
+    if direct {
+        let (url, title) = crate::drivers::direct_page_info(relay, tab).await;
+        return Some((url.filter(|url| !url.is_empty())?, title));
+    }
+    if let Ok(result) = relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await {
+        let info = &result["targetInfo"];
+        if info["targetId"].as_str().is_some_and(|id| id != target_id) {
+            return None;
+        }
+        if let Some(url) = info["url"].as_str().filter(|url| !url.is_empty()) {
+            return Some((url.to_string(), info["title"].as_str().map(str::to_string)));
+        }
+    }
+    let (url, title) = relay.tab_pages(&[tab]).await.remove(&tab)?;
+    Some((url, Some(title)))
 }
 
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.
@@ -207,7 +236,7 @@ async fn refresh_titles(relay: &Arc<Relay>) {
         if let Some(entry) = relay.st().tabs.get_mut(&tab) {
             // A tab on another extension's page reports no url; keep the one browse last knew.
             if let Some(url) = result["targetInfo"]["url"].as_str().filter(|url| !url.is_empty()) {
-                entry.url = url.to_string();
+                entry.set_url(url.to_string());
             }
             if let Some(title) = result["targetInfo"]["title"].as_str() {
                 entry.title = title.to_string();
@@ -221,7 +250,7 @@ async fn refresh_titles(relay: &Arc<Relay>) {
     }
     for (tab, (url, title)) in relay.tab_pages(&unanswered).await {
         if let Some(entry) = relay.st().tabs.get_mut(&tab) {
-            entry.url = url;
+            entry.set_url(url);
             entry.title = title;
         }
     }

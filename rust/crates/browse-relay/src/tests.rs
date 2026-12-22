@@ -160,6 +160,8 @@ impl Seen {
 struct TargetAnswers {
     queued: HashMap<i64, VecDeque<String>>,
     held: HashMap<i64, Arc<Notify>>,
+    /// Optional replacement for the browser's tab-id-to-page map in `tabs.pages`.
+    pages: Option<Value>,
     /// What `Page.enable` answers instead of succeeding, until the test clears it.
     refuse: Option<String>,
     /// Prefix for synthetic targetIds (defaults to "T").
@@ -214,6 +216,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                     let tabs = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64);
                     let windows: serde_json::Map<String, Value> = tabs.clone().map(|tab| (tab.to_string(), json!(500 + tab))).collect();
                     let pages: serde_json::Map<String, Value> = tabs.map(|tab| (tab.to_string(), json!({ "url": format!("https://example.com/now/{tab}"), "title": "Now" }))).collect();
+                    let pages = urls.lock().unwrap().pages.clone().unwrap_or(Value::Object(pages));
                     json!({ "windows": windows, "pages": pages })
                 }
                 "debugger.attach" => json!({}),
