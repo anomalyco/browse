@@ -427,7 +427,7 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             if let Some(label) = label.filter(|_| input.pressed()) {
                 out.insert("clicked".into(), label);
             }
-            clicked?;
+            clicked.map_err(|error| crate::input::after_release(error, input.released()))?;
             actions::release_modifiers(input, &held).await?;
             Ok(())
         })
@@ -1948,6 +1948,8 @@ mod tests {
         redirect_mismatch: bool,
         /// Another extension's popup covers the page until the first helper call made with eviction armed.
         popup: std::sync::atomic::AtomicBool,
+        /// Another extension's popup takes the debugger on this mouse event ("down" or "up") and every one after it.
+        popup_on_pointer: Option<&'static str>,
     }
 
     #[async_trait]
@@ -2078,7 +2080,20 @@ mod tests {
         async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
             Err(browse_core::DriverError::Unsupported("set_files"))
         }
-        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn pointer(&self, event: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            let kind = match event {
+                browse_core::PointerEvent::Down { .. } => "down",
+                browse_core::PointerEvent::Up { .. } => "up",
+                _ => return Ok(()),
+            };
+            let mut log = self.log.lock().unwrap();
+            let blocked = self.popup_on_pointer.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("pointer:{on}")));
+            log.push((format!("pointer:{kind}"), false));
+            if blocked {
+                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+            }
+            Ok(())
+        }
         async fn key(&self, event: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
             self.log.lock().unwrap().push((format!("key:{}", event.key), browse_core::protected_ui_eviction_allowed(1)));
             Ok(())
@@ -2123,6 +2138,7 @@ mod tests {
             protected_nav: false,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2164,6 +2180,7 @@ mod tests {
             protected_nav: false,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
         });
         let ctx_esc = ToolContext {
             browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
@@ -2189,6 +2206,7 @@ mod tests {
             protected_nav: true,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
         });
         let state = Arc::new(TabState::default());
         let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
@@ -2216,6 +2234,7 @@ mod tests {
             protected_nav: false,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2249,6 +2268,7 @@ mod tests {
                 protected_nav: false,
                 redirect_mismatch: false,
                 popup: std::sync::atomic::AtomicBool::new(popup),
+                popup_on_pointer: None,
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let out = press_tool.call(ctx, args.clone()).await.unwrap();
@@ -2274,6 +2294,7 @@ mod tests {
                 protected_nav: true,
                 redirect_mismatch,
                 popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: None,
             });
             let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2290,6 +2311,37 @@ mod tests {
                 parsed["warning"].as_str().is_some_and(|w| w.contains("Another extension's popup")),
                 "{wait_until} (redirect={redirect_mismatch}): expected protected-ui warning, got {parsed}"
             );
+        }
+    }
+
+    /// Issue #667: when another extension's popup takes the debugger while the release is in flight (an autofill menu
+    /// the click itself opened), the page may already have the click, so click must not suggest a plain retry. A popup
+    /// that refused the press passes the usual dismiss-and-retry advice through.
+    #[tokio::test]
+    async fn click_cut_off_after_the_release_went_out_does_not_suggest_a_retry() {
+        let click_tool = tools().into_iter().find(|t| t.spec().name == "click").unwrap();
+        for (on, landed) in [("up", true), ("down", false)] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: log.clone(),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: Some(on),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let text = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
+                Ok(out) => text_of(&out),
+                Err(error) => error.to_string(),
+            };
+            let entries = log.lock().unwrap().clone();
+            assert_eq!(entries.iter().filter(|(op, _)| op == "pointer:down").count(), 1, "{on}: pressed once: {entries:?}");
+            assert_eq!(text.contains("may already have handled it"), landed, "{on}: {text}");
+            assert_eq!(text.contains("is covering the page"), !landed, "{on}: the original message passes through: {text}");
         }
     }
 }
