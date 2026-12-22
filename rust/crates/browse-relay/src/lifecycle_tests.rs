@@ -669,6 +669,24 @@ async fn a_renewed_debugger_ends_the_tabs_network_capture() {
     eventually("the tab to be set up again", || relay.st().tabs.contains_key(&tab)).await;
 }
 
+/// Chrome can keep the extension's attachment through a reattach (an "already attached" answer, a worker restart) and
+/// doesn't announce the frames it already auto-attached there: the relay turns auto-attach off and on again, so
+/// cross-origin iframes come back instead of going missing from snapshots.
+#[tokio::test]
+async fn a_reattach_asks_chrome_to_announce_its_frames_again() {
+    let (h, seen, events) = connected("profile-renew-frames", 58).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let auto_attach = || seen.cdp("Target.setAutoAttach").iter().map(|c| c["params"]["params"]["autoAttach"].clone()).collect::<Vec<_>>();
+    assert_eq!(auto_attach(), vec![json!(true)], "a fresh tab only turns auto-attach on");
+
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
+    eventually("the tab to be set up again", || auto_attach().len() == 3).await;
+    assert_eq!(auto_attach(), vec![json!(true), json!(false), json!(true)]);
+    assert!(relay.st().tabs.contains_key(&tab));
+}
+
 /// A tab another extension's frame blocks stays blocked while the frame is there, even when the browser answers a
 /// command, and a command Chrome never answers then fails within seconds with the popup message instead of running
 /// into a tool's deadline (snapshot's 10 s).
