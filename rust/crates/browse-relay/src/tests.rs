@@ -37,6 +37,8 @@ mod handoff_events_tests;
 mod protected_ui_tests;
 #[path = "surface_tests.rs"]
 mod surface_tests;
+#[path = "allowlist_tests.rs"]
+mod allowlist_tests;
 
 struct Harness {
     handle: RelayHandle,
@@ -528,29 +530,6 @@ async fn serves_the_tool_api_behind_the_token() {
     assert!(listed.get("currentSession").is_none() && listed.get("sessions").is_none(), "{listed}");
     let (_, tabs) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "tabs", "arguments": {} }))).await;
     assert_eq!(text(&tabs), json!({ "tabs": [] }));
-}
-
-#[tokio::test]
-async fn navigation_respects_the_tab_allowlist() {
-    let h = harness().await;
-    let relay = h.handle.relay.clone();
-    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-e").await;
-    let (seen, events) = fake_extension(socket, 9);
-    events.send(json!({ "method": "ready" })).unwrap();
-    eventually("the browser", || relay.st().connected()).await;
-    let browser = h.handle.browser();
-    let strict = TabOptions { allowed_origins: Some(vec!["Example.com".into()]), ..TabOptions::default() };
-    let refused = browser.open_tab(Some("https://evil.test/"), &strict).await.unwrap_err();
-    assert!(refused.to_string().contains("allowlist"), "{refused}");
-    assert!(seen.commands("tabs.create").is_empty());
-    let tab = browser.open_tab(None, &strict).await.unwrap();
-    assert_eq!(tab.options.allowed_origins, Some(vec!["example.com".to_string()]), "the allowlist is normalized");
-    let cdp = browser.cdp(tab.tab).await.unwrap();
-    let error = cdp.send("Page.navigate", json!({ "url": "http://10.0.0.1/" }), None).await.unwrap_err();
-    assert!(matches!(error, CdpError::Protocol(m) if m.contains("allowlist")));
-    events.send(json!({ "method": "debugger.event", "params": { "tabId": 9, "method": "Page.frameNavigated", "params": { "frame": { "id": "T9", "url": "https://evil.test/" } } } })).unwrap();
-    eventually("the tab to be sent back", || seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")).await;
-    assert!(relay.st().tabs[&9].warnings[0].contains("Domain allowlist"), "the tab carries the news to its next call");
 }
 
 /// A navigate call whose page the allowlist sends back ends with the allowlist's error right away; other calls keep

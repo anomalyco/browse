@@ -320,6 +320,13 @@ extension from your browser to finish.
   that only act on a long press. **Fresh snapshot on stale refs**: when the page changed and a ref no longer points at
   the element it was taken from, the action still fails without touching it, but its error also carries a fresh snapshot
   (only what changed, when it can compare with the last one), so the agent can retry with a current ref straight away.
+  **Narrow an open tab's sites** lets an agent give a tab that's already open, a lent one included, a smaller
+  `allowedOrigins` list (`tabs` with `action: "restrict"`), say to finish a half-filled form on one site only. A tab
+  without a list gets one; a tab with a list only takes entries it already allows (a host a wildcard covers stays a
+  wildcard), never more. It's refused when the page the tab shows is outside the new list, so setting it never moves
+  your page. After that every navigation in the tab is checked, yours included: going to a site outside the list (a
+  link you click, a form that redirects) is stopped, or sends the tab to a blank page, and what was on it can be lost. A
+  lent tab keeps the list across a relay restart and drops it when you take it back. Widening still means a new tab.
   Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools

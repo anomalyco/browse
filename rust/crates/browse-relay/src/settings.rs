@@ -8,11 +8,16 @@ pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleM
 /// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
 /// event). Their tools are left out of tool lists, and refuse, while off in every connected browser. `staleSnapshot`
 /// has no tool or argument: with it on, a page tool that refuses a stale ref also returns a fresh snapshot.
-pub const LABS: [&str; 3] = ["pdf", "hold", "staleSnapshot"];
+pub const LABS: [&str; 4] = ["pdf", "hold", "staleSnapshot", "restrictTabs"];
 
 /// Labs features that add an argument to a tool rather than a tool: (tool, argument, lab). Tool lists leave the
 /// argument out while the lab is off in every connected browser, and the tool refuses it.
 pub const LAB_ARGS: [(&str, &str, &str); 1] = [("click", "hold", "hold")];
+
+/// Labs features that add an `action` to a tool: (tool, action, lab). Tool lists leave the action out of the enum, and
+/// the tool description's paragraph that starts with it, while the lab is off in every connected browser; the tool
+/// refuses it.
+pub const LAB_ACTIONS: [(&str, &str, &str); 1] = [("tabs", "restrict", "restrictTabs")];
 
 pub struct Spec {
     pub label: &'static str,
