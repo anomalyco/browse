@@ -320,6 +320,7 @@ impl Relay {
             ext.reattaching = reattaching;
             ext.reattach_lock = reattach_lock;
             ext.reattach_epoch = reattach_epoch;
+            let attachment_epoch = st.next_epoch();
             st.tabs.insert(
                 tab,
                 Tab {
@@ -337,6 +338,8 @@ impl Relay {
                     warnings,
                     created_at,
                     crashed: false,
+                    attachment_epoch,
+                    nav_seq: 0,
                     main_frame: Some(target_id.clone()),
                     last_used: Instant::now(),
                     last_used_at: browse_core::time::now_iso(),
@@ -715,7 +718,7 @@ impl Relay {
                         if !url_allowed(&options, &url) {
                             self.debugger_best_effort(tab, None, "Page.navigate", json!({ "url": "about:blank" }));
                         } else if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                            entry.url = url;
+                            entry.set_url(url);
                             entry.title = title;
                         }
                     }
@@ -881,7 +884,7 @@ impl Relay {
                         // An event during the query can set the stored URL (a title change, a history.replaceState)
                         // without it ever being checked, so it is a document too: check both when they differ.
                         if real_url(&current) && (entry.url == url || !real_url(&entry.url)) {
-                            entry.url = current.clone();
+                            entry.set_url(current.clone());
                         }
                         if real_url(&entry.url) {
                             documents.push(entry.url.clone());
@@ -1173,9 +1176,7 @@ impl Relay {
         if let Some((url, title)) = self.tab_pages(&[tab]).await.remove(&tab)
             && let Some(entry) = self.st().tabs.get_mut(&tab)
         {
-            if !url.is_empty() {
-                entry.url = url;
-            }
+            entry.set_url(url);
             entry.title = title;
         }
     }
