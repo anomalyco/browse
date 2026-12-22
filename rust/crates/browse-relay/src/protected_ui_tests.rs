@@ -25,6 +25,8 @@ struct ProtectedMock {
     attach_gate: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     /// Optional one-shot gate that pauses `Runtime.evaluate` until released (to test mid-flight guard drop).
     eval_gate: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    /// One-shot result returned by the next `debugger.attach` with `evict: true`.
+    evict_reply: Option<Value>,
     /// Number of `debugger.attach` calls with `evict: true`.
     evictions: usize,
     /// Number of `Input.dispatchKeyEvent` commands that reached Chrome.
@@ -37,11 +39,7 @@ struct ProtectedMock {
 
 type SharedMock = Arc<Mutex<ProtectedMock>>;
 
-async fn connected_protected(
-    profile: &str,
-    next_tab: i64,
-    mock: SharedMock,
-) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
+async fn connected_protected(profile: &str, next_tab: i64, mock: SharedMock) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
     let h = harness().await;
     let caps = ["tab-release", "tab-windows", "keep-open", "tab-pages"];
     let socket = pair_with_capabilities(h.handle.port(), &h.paths, profile, &caps).await;
@@ -115,7 +113,7 @@ async fn connected_protected(
                         m.evictions += 1;
                         let removed = m.attach_refuse.take().is_some() | m.command_refuse.take().is_some();
                         m.detached_until_attach = false;
-                        json!({ "evicted": u64::from(removed) })
+                        m.evict_reply.take().unwrap_or_else(|| json!({ "evicted": u64::from(removed) }))
                     } else if let Some(err) = m.attach_refuse.clone() {
                         let _ = replies.send(json!({ "id": id, "error": err }));
                         continue;
