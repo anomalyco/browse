@@ -25,6 +25,7 @@ import {
   LABS_HOLD_KEY,
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
+  LABS_STALE_SNAPSHOT_KEY,
   MUTE_TABS_KEY,
   agentGroupCollapse,
   agentGrouping,
@@ -64,6 +65,7 @@ function Settings() {
   const [labsPdf, setLabsPdf] = createStored(LABS_PDF_KEY, labToggle)
   const [labsProfileNames, setLabsProfileNames] = createStored(LABS_PROFILE_NAMES_KEY, labToggle)
   const [labsHold, setLabsHold] = createStored(LABS_HOLD_KEY, labToggle)
+  const [labsStaleSnapshot, setLabsStaleSnapshot] = createStored(LABS_STALE_SNAPSHOT_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -257,6 +259,18 @@ function Settings() {
         >
           <Switch hideLabel checked={labsHold() === "on"} onChange={(on) => setLabsHold(on ? "on" : "off")}>
             Press and hold
+          </Switch>
+        </Row>
+        <Row
+          label="Fresh snapshot on stale refs"
+          description="Experimental. When the page changed and an agent's ref no longer points at the same element, the failed action also returns a new snapshot, so the agent can retry without asking for one."
+        >
+          <Switch
+            hideLabel
+            checked={labsStaleSnapshot() === "on"}
+            onChange={(on) => setLabsStaleSnapshot(on ? "on" : "off")}
+          >
+            Fresh snapshot on stale refs
           </Switch>
         </Row>
       </Section>

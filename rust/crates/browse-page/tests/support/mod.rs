@@ -282,20 +282,25 @@ pub static UPLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 impl Harness {
     pub async fn start(human: bool) -> Option<Harness> {
-        Self::start_with(human, false, true).await
+        Self::start_with(human, false, true, false).await
+    }
+
+    /// A harness whose browser has every Labs feature on.
+    pub async fn start_labs(human: bool) -> Option<Harness> {
+        Self::start_with(human, false, true, true).await
     }
 
     /// A harness whose browser is on another machine, so uploads copy the files' bytes into the page.
     pub async fn start_elsewhere(human: bool) -> Option<Harness> {
-        Self::start_with(human, false, false).await
+        Self::start_with(human, false, false, false).await
     }
 
     /// A harness whose tab reports `readOnly` to the tools.
     pub async fn start_read_only(human: bool) -> Option<Harness> {
-        Self::start_with(human, true, true).await
+        Self::start_with(human, true, true, false).await
     }
 
-    async fn start_with(human: bool, read_only: bool, connected_locally: bool) -> Option<Harness> {
+    async fn start_with(human: bool, read_only: bool, connected_locally: bool, labs: bool) -> Option<Harness> {
         let chrome = launch().await?;
         let connection = Connection::connect(&chrome.ws).await;
         let tab = TabCdp::open(&connection).await;
@@ -306,6 +311,7 @@ impl Harness {
             .with_human(human)
             .with_read_only(read_only)
             .with_connected_locally(connected_locally)
+            .with_labs(labs)
             .with_state(state.clone());
         let ctx = ToolContext { browser: Arc::new(browser), file_roots: vec![files.0.clone()] };
         let server = Server::start().await;

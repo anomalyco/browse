@@ -51,7 +51,7 @@ impl Tool for PageTool {
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
         // timeout (each tool's own waits finish well inside this).
         let limit = overall_limit(self.name, &args);
-        let (hint_ctx, tab) = (ctx.clone(), args.get("tab").cloned());
+        let (hint_ctx, tab, call_args) = (ctx.clone(), args.get("tab").cloned(), args.clone());
         match tokio::time::timeout(limit, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
             // or being restored, so its wait is inside the same timeout as the call.
@@ -65,7 +65,10 @@ impl Tool for PageTool {
         .await
         {
             Ok(Ok(output)) => Ok(output),
-            Ok(Err(error)) => Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await)),
+            Ok(Err(error)) => {
+                let fresh = crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await;
+                Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await + fresh.as_deref().unwrap_or("")))
+            }
             Err(_) => Ok(ToolOutput::error(page::overall_timeout(&hint_ctx, tab.as_ref(), self.name, limit).await)),
         }
     }

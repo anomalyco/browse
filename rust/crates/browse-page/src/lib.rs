@@ -19,6 +19,7 @@ mod schemas;
 mod scripts;
 mod settle;
 pub mod snapshot;
+mod stale;
 pub mod state;
 pub mod target;
 mod tools;
