@@ -175,6 +175,7 @@ function loadHelpers(
     capture: (settings: Record<string, unknown>) => { epoch: number; needsSettle?: boolean }
     domQuiet: (quietMs: number, maxMs: number) => Promise<{ epoch: number; hidden?: boolean; scripts?: boolean }>
     isLoginField: (el: unknown) => boolean
+    isFocused: (el: unknown, requireDocumentFocus?: boolean) => boolean
     isTextEntry: (el: unknown) => boolean
   }
   helpers.inj = {
@@ -183,6 +184,7 @@ function loadHelpers(
   }
   return {
     helpers,
+    fakeDocument,
     body,
     FakeInput,
     FakeTextArea,
@@ -305,6 +307,17 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(reply.hidden).toBe(true)
     expect(reply.scripts).toBe(true)
     expect(reply.epoch).toBeGreaterThan(initial.epoch)
+  })
+
+  test("an iframe can retain its active editor while the document lacks focus", () => {
+    const { helpers, fakeDocument } = loadHelpers("visible")
+    const editor = {}
+    let focused = false
+    Object.assign(fakeDocument, { activeElement: editor, hasFocus: () => focused })
+    expect(helpers.isFocused(editor)).toBe(true)
+    expect(helpers.isFocused(editor, true)).toBe(false)
+    focused = true
+    expect(helpers.isFocused(editor, true)).toBe(true)
   })
 
   test("isLoginField matches password, email, and login/OTP autocomplete while skipping ordinary text and non-text inputs", () => {

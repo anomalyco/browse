@@ -308,6 +308,26 @@ pub async fn release_modifiers(input: &mut Input<'_>, held: &[crate::input::KeyD
     Ok(())
 }
 
+/// Prepare a field for replacement. CodeMirror can discard a DOM selection while its iframe lacks browser focus.
+pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Element, point: Option<Point>, kind: &str, text: &str) -> Result<Value> {
+    let frame_editor = kind == "contenteditable" && element.frame != page.main_frame();
+    let focused = || page.call_element(element, "isFocused", vec![v(true)], false);
+    if frame_editor && let Some(at) = point && focused().await?.as_bool() != Some(true) {
+        // Click only at a hit-tested point, then give the child process a moment to observe focus.
+        input.click(at, "left", 1).await?;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while focused().await?.as_bool() != Some(true) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let state = page.call_element(element, "fill", vec![v(text)], true).await?;
+    // Let virtualized editors select their whole document. The DOM range covers pages that cancel the shortcut.
+    if frame_editor && state == "needsinput" && focused().await?.as_bool() == Some(true) {
+        input.press("ControlOrMeta+a").await?;
+    }
+    Ok(state)
+}
+
 /// Waits until the element is visible, enabled and editable.
 pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: Instant, force: bool) -> Result<()> {
     if force {
