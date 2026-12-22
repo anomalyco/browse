@@ -24,10 +24,10 @@ async fn blocked_tab(profile: &str, next_tab: i64, mock: SharedMock) -> (Harness
 
 #[tokio::test]
 async fn escape_that_removes_nothing_still_reaches_the_page() {
-    // The popup closed itself before the Escape: the evicting attach succeeds but reports `evicted: 0`.
+    // Keep non-evicting background reattach probes refused so Escape drives the evicting attach and gets `evicted: 0`.
     let mock = SharedMock::default();
     let (h, seen, tab) = blocked_tab("profile-649-closed", 960, mock.clone()).await;
-    mock.lock().unwrap().attach_refuse = None;
+    mock.lock().unwrap().evict_reply = Some(json!({ "evicted": 0 }));
     let esc = call_page_tool(&h.handle.relay, "press", json!({ "tab": tab, "key": "Escape" })).await;
     assert!(!esc.is_error, "{}", output_text(&esc));
     assert_eq!(mock.lock().unwrap().evictions, 1, "the Escape went through an evicting attach");
@@ -37,17 +37,11 @@ async fn escape_that_removes_nothing_still_reaches_the_page() {
 
 #[tokio::test]
 async fn escape_reaches_the_page_when_the_extension_does_not_say_what_it_removed() {
-    // An older extension answers the evicting attach with `{}`: count that as nothing removed.
+    // An older extension answers the evicting attach with `{}`: use `evict_reply` so a background probe can't race.
     let mock = SharedMock::default();
     let (h, seen, tab) = blocked_tab("profile-649-older", 970, mock.clone()).await;
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    mock.lock().unwrap().attach_gate = Some((entered_tx, release_rx));
-    let relay = h.handle.relay.clone();
-    let press = tokio::spawn(async move { call_page_tool(&relay, "press", json!({ "tab": tab, "key": "Escape" })).await });
-    entered_rx.await.unwrap();
-    let _ = release_tx.send(());
-    let esc = press.await.unwrap();
+    mock.lock().unwrap().evict_reply = Some(json!({}));
+    let esc = call_page_tool(&h.handle.relay, "press", json!({ "tab": tab, "key": "Escape" })).await;
     assert!(!esc.is_error, "{}", output_text(&esc));
     assert_eq!(mock.lock().unwrap().evictions, 1, "the popup was evicted");
     assert!(!seen.cdp("Input.dispatchKeyEvent").is_empty(), "Escape must reach the page");
