@@ -516,12 +516,13 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             // pressing Enter so a passkey prompt opened by form submission is preserved.
             let mut armed = false;
             for field in &fields {
-                let mut typed = false;
+                let (mut typed, attachment) = (false, c.page.attachment());
                 let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
                 // Another extension's autofill menu can take focus and the debugger; once browse is back, retry, but
                 // only if no text was typed yet: the page may already have it, and typing it again fires a second input.
-                if let Err(error) = &result && is_retryable_input_interrupt(error) && !typed {
+                if let Err(error) = &result && !typed && target::retry_after_interrupt(&c.page, &c.tab_state, &field.spec, error, attachment).await {
                     result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
+                    result = result.map_err(|error| if typed { error } else { target::interrupt_error(&c.page, &field.spec.label(), error, attachment) });
                 } else if let Err(error) = &result && typed && error.to_string().contains(snapshot::INTERRUPTED_COMMAND) {
                     let label = field.spec.label();
                     result = Err(anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying."));
@@ -547,12 +548,6 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         })
     })
     .await
-}
-
-fn is_retryable_input_interrupt(error: &anyhow::Error) -> bool {
-    crate::page::is_stale(error)
-        || error.to_string().contains("navigated or re-rendered")
-        || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)
 }
 
 async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool, typed: &mut bool) -> Result<Value> {
@@ -725,7 +720,7 @@ async fn focus_target_with_retry(
 ) -> Result<Option<Value>> {
     let mut armed = false;
     match focus_target(c, input, args, arm_after_resolve, Some(&mut armed)).await {
-        Err(error) if allow_retry && (!arm_after_resolve || armed) && is_retryable_input_interrupt(&error) => {
+        Err(error) if allow_retry && (!arm_after_resolve || armed) && target::is_input_interrupt(&error) => {
             if arm_after_resolve {
                 browse_core::with_protected_ui_eviction(c.page.tab(), focus_target(c, input, args, false, None)).await
             } else {

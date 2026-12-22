@@ -439,6 +439,59 @@ fn format_near_misses(found: &NearMisses, place: &str, current_ref: impl Fn(&str
     }
 }
 
+/// Whether an input call was cut off in a way that's worth one more try: the page re-rendered under it, or another
+/// extension's UI (an autofill menu) took the debugger and browse is back.
+pub(crate) fn is_input_interrupt(error: &anyhow::Error) -> bool {
+    crate::page::is_stale(error)
+        || error.to_string().contains("navigated or re-rendered")
+        || error.to_string().contains(crate::snapshot::INTERRUPTED_COMMAND)
+}
+
+/// Whether `error` says the element's iframe went missing, as a cross-origin iframe does for a moment when browse
+/// attaches to the page again.
+fn lost_frame(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    matches!(error.downcast_ref::<TargetGone>(), Some(TargetGone::DetachedFrame(_)))
+        || message.contains("frame is gone")
+        || message.contains("iframe's document is not available")
+}
+
+/// How long a retry waits for a snapshot ref's iframe to come back after browse attached to the page again.
+const FRAME_BACK: Duration = Duration::from_secs(3);
+
+/// Whether an input call that failed (and typed nothing) should go once more. Another extension's popup taking the
+/// debugger can make browse attach again (`attachment` is the page's attachment when the call started), which drops
+/// cross-origin iframes until Chrome announces them again: wait for a snapshot ref's iframe to be back first.
+pub(crate) async fn retry_after_interrupt(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, error: &anyhow::Error, attachment: u64) -> bool {
+    let reattached = page.attachment() != attachment;
+    if !is_input_interrupt(error) && !(reattached && lost_frame(error)) {
+        return false;
+    }
+    if reattached && let Spec::Ref(id) = spec {
+        let normalized = id.strip_prefix('@').unwrap_or(id);
+        let frame = tab_state.refs.lock().unwrap().selectors.get(normalized).and_then(|target| target.frame.clone());
+        if let Some((frame, generation)) = frame {
+            let deadline = Instant::now() + FRAME_BACK;
+            while page.frame(&frame).map(|f| f.generation) != Some(generation) && Instant::now() < deadline {
+                let _ = page.refresh_frames().await;
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    }
+    true
+}
+
+/// The error for an input call that still failed, having typed nothing, after another extension's popup made browse
+/// attach to the page again: says so and what to do, instead of an error about browse's own internals.
+pub(crate) fn interrupt_error(page: &TabPage, label: &str, error: anyhow::Error, attachment: u64) -> anyhow::Error {
+    if page.attachment() == attachment || !(is_input_interrupt(&error) || lost_frame(&error)) {
+        return error;
+    }
+    anyhow!(
+        "Another extension's popup (an autofill menu, for example) took over the page while browse was filling {label}, and browse couldn't get back to the field, so nothing was typed. Call snapshot again for fresh refs, then retry. ({error})"
+    )
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_string() } else { format!("{}...", text.chars().take(max).collect::<String>()) }
 }
