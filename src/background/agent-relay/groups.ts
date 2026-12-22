@@ -107,6 +107,28 @@ export async function settleTab(tabId: number) {
   if (tab && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && groups.has(tab.groupId)) await collapseUnlessActive(tab.groupId)
 }
 
+/**
+ * Runs `work` with the collapsed group holding a tab opened, then folds the group back unless the user is on one of
+ * its tabs now. Chrome freezes the tabs of a collapsed group a few seconds in; debugger commands wake them, but none
+ * gets through while another extension's popup holds the tab, and a frozen page never handles the message that
+ * removes that popup. Any collapsed group, not only an agent's: a tab the user lent can sit in one of their own.
+ */
+export async function openWhile<T>(tabId: number, work: () => Promise<T>): Promise<T> {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  const group =
+    tab && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE ? await chrome.tabGroups.get(tab.groupId).catch(() => undefined) : undefined
+  if (!group?.collapsed) return work()
+  await expand(group.id)
+  try {
+    return await work()
+  } finally {
+    const now = await chrome.tabGroups.get(group.id).catch(() => undefined)
+    const [active] = await chrome.tabs.query({ active: true, windowId: group.windowId }).catch(() => [])
+    if (now && !now.collapsed && active?.groupId !== group.id && !(await needed(group.id)))
+      await chrome.tabGroups.update(group.id, { collapsed: true }).catch(() => undefined)
+  }
+}
+
 async function collapseUnlessActive(groupId: number) {
   // "off": the user decides when a group is folded, and browse doesn't touch it.
   if ((await collapseMode()) === "off") return
