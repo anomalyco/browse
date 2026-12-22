@@ -748,7 +748,7 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 // automatically refreshes a stale isolated world after on-demand recovery.
                 let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
-            browse_core::with_protected_ui_eviction(c.page.tab(), input.type_text(&text, delay)).await?;
+            browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await?;
             if submit {
                 input.press("Enter").await?;
             }
@@ -2166,6 +2166,14 @@ mod tests {
         assert_eq!(entries.iter().find(|(op, _)| op == "key:a").map(|(_, a)| *a), Some(true), "{entries:?}");
         let enters: Vec<bool> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, a)| *a).collect();
         assert!(!enters.is_empty() && enters.iter().all(|&a| !a), "submit Enter must run without eviction: {entries:?}");
+
+        // 2b. Issue #689: `insert` (execute's keyboard.insertText) inserts the whole text in one step, with no keys.
+        log.lock().unwrap().clear();
+        let out = type_tool.call(ctx.clone(), json!({ "tab": 1, "selector": "#email", "text": "hello", "insert": true })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        let typed: Vec<(String, bool)> = entries.into_iter().filter(|(op, _)| op.starts_with("key:") || op.starts_with("insert:")).collect();
+        assert_eq!(typed, vec![("insert:hello".to_string(), true)], "one insert with eviction armed, no key events");
 
         // 3. press({ selector, key: "Escape" }) retries focus_target once on INTERRUPTED_COMMAND while eviction is armed.
         log.lock().unwrap().clear();
