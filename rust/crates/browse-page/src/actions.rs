@@ -375,6 +375,53 @@ pub(crate) async fn hold_arg(ctx: &browse_core::ToolContext, args: &Value, count
     }
 }
 
+/// The Labs feature `frame` on the input tools belongs to (`browse_relay::settings::LAB_ARGS`).
+pub(crate) const FRAME_LAB: &str = "inputFrame";
+/// The input tools that take `frame` with that lab on.
+const FRAME_TOOLS: [&str; 6] = ["click", "fill", "type", "press", "select", "hover"];
+const FRAME_OFF: &str = "frame on input tools is a browse Labs feature and it's off in this browser. The user can turn on \"Iframe option for input tools\" under labs on the browse extension's options page. Until then, chain the selector instead: `iframe[title=\"Pay\"] >> frame >> role=button[name=\"Pay\"]`, or use a ref from snapshot.";
+
+/// An input tool's `frame` (the selector of an <iframe>, as eval takes it), refused while its Labs feature is off:
+/// its selectors (each field's, for fill) become `<frame> >> frame >> <selector>`, so they resolve inside that iframe
+/// exactly as a chained selector does. Refs already know their iframe, so they don't take it.
+pub(crate) async fn frame_arg(ctx: &browse_core::ToolContext, tool: &str, mut args: Value) -> Result<Value> {
+    if !FRAME_TOOLS.contains(&tool) {
+        return Ok(args);
+    }
+    let frame = match args.get("frame") {
+        None | Some(Value::Null) => return Ok(args),
+        Some(Value::String(frame)) if !frame.trim().is_empty() => frame.trim().to_string(),
+        Some(_) => bail!("frame must be the selector of an <iframe>, like iframe[title=\"Pay\"]"),
+    };
+    if !ctx.browser.lab_enabled(browse_core::require_tab(&args)?, FRAME_LAB).await {
+        bail!("{FRAME_OFF}");
+    }
+    let scope = |target: &mut Value| -> bool {
+        let Some(selector) = target.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { return false };
+        let has_ref = target.get("ref").and_then(Value::as_str).is_some_and(|r| !r.trim().is_empty());
+        if has_ref {
+            return false;
+        }
+        let chained = format!("{frame} >> frame >> {selector}");
+        target["selector"] = Value::String(chained);
+        true
+    };
+    if let Some(fields) = args.get_mut("fields").and_then(Value::as_array_mut) {
+        let scoped = fields.iter_mut().map(scope).filter(|&done| done).count();
+        if scoped == 0 {
+            bail!("frame applies to the fields' selectors, and no field has a selector (refs already know their iframe)");
+        }
+    } else if args.get("ref").and_then(Value::as_str).is_some_and(|r| !r.trim().is_empty()) {
+        bail!("a ref already knows its iframe: leave out frame, or pass frame with a selector instead of the ref");
+    } else if !scope(&mut args) {
+        bail!("frame goes with selector: pass the selector of the element inside the iframe");
+    }
+    if let Some(map) = args.as_object_mut() {
+        map.remove("frame");
+    }
+    Ok(args)
+}
+
 /// press's keys. A lone untargeted Escape that evicts another extension's popup is spent on it (issue #649): the page
 /// doesn't get it, so its own dialog (with the form in it) stays open. Other presses, and an Escape with nothing to
 /// evict, reach the page as usual.
@@ -417,7 +464,7 @@ impl EscapePress {
 
 #[cfg(test)]
 mod tests {
-    use super::{hold_arg, moved};
+    use super::{frame_arg, hold_arg, moved};
     use serde_json::json;
 
     struct NoCdp(tokio::sync::broadcast::Sender<browse_cdp::CdpEvent>);
@@ -457,6 +504,36 @@ mod tests {
         assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 99999 }), 1).await.unwrap(), Some(30_000), "capped");
         assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 3100 }), 2).await.unwrap(), None, "a double click keeps clicking");
         assert_eq!(hold_arg(&on, &json!({ "tab": 1, "delay": 0.2 }), 1).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn frame_scopes_selectors_once_its_lab_is_on() {
+        let ctx = |labs: bool| browse_core::ToolContext {
+            browser: std::sync::Arc::new(
+                browse_core::testing::SingleTabBrowser::new(browse_cdp::CdpTabDriver::new(std::sync::Arc::new(NoCdp(tokio::sync::broadcast::channel(1).0))))
+                    .with_labs(labs),
+            ),
+            file_roots: vec![],
+        };
+        let (off, on) = (ctx(false), ctx(true));
+        let plain = json!({ "tab": 1, "selector": ".cm-content", "value": "x" });
+        assert_eq!(frame_arg(&off, "fill", plain.clone()).await.unwrap(), plain, "no frame, no lab needed");
+        let framed = json!({ "tab": 1, "frame": "iframe[title=\"Cells\"]", "selector": ".cm-content", "value": "x" });
+        assert_eq!(frame_arg(&off, "eval", framed.clone()).await.unwrap(), framed, "eval keeps its own frame");
+        let refused = frame_arg(&off, "fill", framed.clone()).await.unwrap_err().to_string();
+        assert!(refused.contains("\"Iframe option for input tools\" under labs"), "{refused}");
+        assert_eq!(
+            frame_arg(&on, "fill", framed).await.unwrap(),
+            json!({ "tab": 1, "selector": "iframe[title=\"Cells\"] >> frame >> .cm-content", "value": "x" })
+        );
+        let fields = json!({ "tab": 1, "frame": "iframe", "fields": [{ "selector": "#a", "value": "1" }, { "ref": "e3", "value": "2" }] });
+        assert_eq!(
+            frame_arg(&on, "fill", fields).await.unwrap(),
+            json!({ "tab": 1, "fields": [{ "selector": "iframe >> frame >> #a", "value": "1" }, { "ref": "e3", "value": "2" }] })
+        );
+        assert!(frame_arg(&on, "click", json!({ "tab": 1, "frame": "iframe", "ref": "e3" })).await.is_err(), "a ref knows its iframe");
+        assert!(frame_arg(&on, "click", json!({ "tab": 1, "frame": "iframe", "x": 1, "y": 1 })).await.is_err(), "frame needs a selector");
+        assert!(frame_arg(&on, "press", json!({ "tab": 1, "frame": 3, "selector": "#a" })).await.is_err());
     }
 
     #[test]

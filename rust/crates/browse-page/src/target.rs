@@ -377,11 +377,45 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
             }
         }
         if Instant::now() >= deadline {
-            let hint = near_misses(page, frame, part, tab_state).await;
+            let mut hint = near_misses(page, frame, part, tab_state).await;
+            if wants_iframe_hint(*frame == page.main_frame(), full, timeout) {
+                hint += &tokio::time::timeout(Duration::from_secs(2), inside_iframes(page, frame, part)).await.unwrap_or_default();
+            }
             return Err(missing(format!("No element matches selector {full:?} (waited {} ms){hint}", timeout.as_millis())));
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Whether a no-match failure is worth probing the page's iframes for: a selector without frame parts that missed in
+/// the page, reported after a real wait. A zero-timeout lookup is a poll (wait_for's state checks), not a failure to
+/// report, and must stay cheap.
+fn wants_iframe_hint(in_main_frame: bool, full: &str, timeout: Duration) -> bool {
+    in_main_frame && !timeout.is_zero() && frame_parts(full).len() == 1
+}
+
+/// For a selector that matched nothing in the page: the iframes (directly in it, a few at most) where it does match,
+/// as a suffix for the no-match error saying how to reach into them. Empty when it matches in none. The caller bounds it.
+async fn inside_iframes(page: &Arc<TabPage>, main: &str, part: &str) -> String {
+    let mut found: Vec<String> = Vec::new();
+    for child in page.frames().into_iter().filter(|f| f.parent.as_deref() == Some(main)).take(8) {
+        let query = page.call_element_result(&child.id, "query", vec![v(part), v(false)], true);
+        let Ok(Ok(ElementOr::Element(_))) = tokio::time::timeout(Duration::from_secs(1), query).await else { continue };
+        let described = async {
+            let owner = page.frame_owner(&child.id).await?;
+            page.call_element(&owner, "frameSelector", vec![], true).await
+        };
+        if let Ok(Ok(Value::String(selector))) = tokio::time::timeout(Duration::from_secs(1), described).await {
+            found.push(selector);
+        }
+        if found.len() == 2 {
+            break;
+        }
+    }
+    let Some(first) = found.first() else { return String::new() };
+    // Each is checked to match only its iframe, and a bare `frame` is never one (it would read as entering a frame).
+    let places = found.join(" and ");
+    format!(".\nIt matches inside {places}, which a selector doesn't enter by itself: chain it as `{first} >> frame >> {part}`, use a ref from snapshot, or snapshot with within: `{first}`")
 }
 
 #[derive(Deserialize)]
@@ -524,6 +558,17 @@ mod tests {
         assert_eq!(frame_parts("button"), vec!["button"]);
         assert_eq!(frame_parts("iframe[title=Pay] >> internal:control=enter-frame >> role=button"), vec!["iframe[title=Pay]", "role=button"]);
         assert_eq!(frame_parts("#a >> frame >> #b >> frame >> text=Hi"), vec!["#a", "#b", "text=Hi"]);
+    }
+
+    #[test]
+    fn only_a_real_miss_in_the_page_probes_iframes() {
+        let wait = Duration::from_millis(10_000);
+        assert!(wants_iframe_hint(true, ".cm-content", wait));
+        assert!(!wants_iframe_hint(true, ".cm-content", Duration::ZERO), "a zero-timeout poll (wait_for state) stays cheap");
+        assert!(!wants_iframe_hint(false, ".cm-content", wait), "a miss inside an iframe");
+        assert!(!wants_iframe_hint(true, "iframe >> frame >> .cm-content", wait), "already enters a frame");
+        // The suggested chain for a <frame> is css=frame, never a bare frame that reads as entering one.
+        assert_eq!(frame_parts("css=frame >> nth=1 >> frame >> #b"), vec!["css=frame >> nth=1", "#b"]);
     }
 
     #[test]
