@@ -167,6 +167,29 @@
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
   }
+  // Rows of lookalike refs (one "Delete" button per row): for each element, the highest ancestor below body that holds
+  // it and no other lookalike, with its text. A list drawn by index keeps its row elements and writes the next item into
+  // them, so the button reads the same while its row now reads as another row did. Rows with very long text are skipped
+  // (the lookalikes sit far apart).
+  const ROW_TEXT_MAX = 2000
+  const rowText = (row) => (row.textContent || "").replace(/\s+/g, " ").trim()
+  const lookalikeRows = (elements) => {
+    const counts = new Map()
+    for (const element of elements) {
+      for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        counts.set(parent, (counts.get(parent) ?? 0) + 1)
+      }
+    }
+    return elements.map((element) => {
+      let row = null
+      for (let parent = element.parentElement; parent && parent !== document.body && counts.get(parent) === 1; parent = parent.parentElement) {
+        row = parent
+      }
+      if (!row) return null
+      const text = rowText(row)
+      return text.length > ROW_TEXT_MAX ? null : { row: new WeakRef(row), text }
+    })
+  }
 
   return {
     inj: undefined,
@@ -288,19 +311,51 @@
     // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
     rememberRefs(refs, merge) {
       const kept = new Map()
+      const keptRows = new Map()
       for (const [id, ref] of merge ? this.refElements ?? [] : []) {
         // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
-        if (ref.deref()) kept.set(id, ref)
+        if (!ref.deref()) continue
+        kept.set(id, ref)
+        if (this.refRows?.has(id)) keptRows.set(id, this.refRows.get(id))
       }
       this.refElements = kept
+      this.refRows = keptRows
+      // This snapshot's refs that share a role and name with another of its refs, by role and name.
+      const lookalikes = new Map()
       for (const ref of refs) {
         this.refElements.delete(ref.id)
+        this.refRows.delete(ref.id)
         try {
           const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
-          if (matches.length === 1) this.refElements.set(ref.id, new WeakRef(matches[0]))
+          if (matches.length !== 1) continue
+          this.refElements.set(ref.id, new WeakRef(matches[0]))
+          if (ref.role == null) continue
+          const key = `${ref.role}\n${ref.name ?? ""}`
+          if (!lookalikes.has(key)) lookalikes.set(key, [])
+          lookalikes.get(key).push({ id: ref.id, element: matches[0] })
         } catch {}
       }
+      for (const group of lookalikes.values()) {
+        if (group.length < 2) continue
+        const rows = lookalikeRows(group.map((item) => item.element))
+        // Shared by the group's rows: what each row read at the snapshot.
+        const texts = new Set(rows.filter(Boolean).map((row) => row.text))
+        group.forEach((item, index) => {
+          if (rows[index]) this.refRows.set(item.id, { ...rows[index], texts })
+        })
+      }
       return this.refElements.size
+    },
+    // True when the page reused the remembered element of a lookalike ref for another item: the element left its row,
+    // or its row now reads as another row of the group read at the snapshot (the items shifted, as in a list drawn by
+    // index after a delete). Other edits inside the row (a progress label, a timer) don't count.
+    refMoved(id, element) {
+      const entry = this.refRows?.get(id)
+      if (!entry) return false
+      const row = entry.row.deref()
+      if (!row || !row.isConnected || !row.contains(element)) return true
+      const text = rowText(row)
+      return text !== entry.text && entry.texts.has(text)
     },
     // The element, "hidden" (a match exists but is hidden), "none", or "multiple:<count>:<preview>\n<preview>" when
     // browse can't tell which element the ref meant. The remembered element wins while it is in the page; only when
@@ -311,6 +366,7 @@
       if (remembered && remembered.isConnected) {
         if (role == null) return remembered
         if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
+        if (this.refMoved(id, remembered)) return "none"
         return hiddenFromAria(remembered) ? "hidden" : remembered
       }
       const { sameRole, matches } = this.refMatches(role, name, selector)
@@ -340,6 +396,10 @@
     },
     refStale(id, role, name, selector) {
       const naming = createNaming()
+      const remembered = this.refElements?.get(id)?.deref()
+      if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
+        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
+      }
       const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const was = `${role} ${quoted(name ?? "")}`
       const current = bySelector.length === 1 ? bySelector[0] : undefined

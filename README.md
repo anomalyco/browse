@@ -347,6 +347,9 @@ plain`), say for a client with its own code mode; `browse install` keeps the fla
 | `execute` | For other clients: JavaScript with a Playwright-style `page`, `snapshot()`, `ref()`, `handoff()`, `state` and `browse.<tool>()`. Each result starts with the tab it ended in, to pass back as `tab` |
 
 `click` and `fill` on text fields fail when something covers the target, naming what is on top, unless you pass `force: true`.
+A ref to one of several controls with the same name (a **Delete** button on every row) fails as stale when the list
+reuses its row for another item (a list that shifts the remaining items up after a delete), instead of acting on that
+item; take a new snapshot after an action that changes a list.
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>
