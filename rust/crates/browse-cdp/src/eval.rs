@@ -26,7 +26,46 @@ pub(crate) fn world_name() -> String {
     format!("__b{:x}", (nanos as u64) ^ (std::process::id() as u64).rotate_left(17))
 }
 
+/// Separates the attachment a handle came from and its CDP object id in a handle's token.
+const ATTACHMENT_MARK: char = '#';
+
+/// A handle's token: the CDP object id, marked with the attachment it came from once the debugger has reattached.
+fn tag(attachment: u64, object_id: &str) -> String {
+    if attachment == 0 { object_id.to_string() } else { format!("{attachment}{ATTACHMENT_MARK}{object_id}") }
+}
+
+/// The attachment a handle's token came from, and its CDP object id.
+fn untag(token: &str) -> (u64, &str) {
+    if let Some((attachment, object_id)) = token.split_once(ATTACHMENT_MARK)
+        && let Ok(attachment) = attachment.parse::<u64>()
+    {
+        return (attachment, object_id);
+    }
+    (0, token)
+}
+
 impl Shared {
+    /// The attachment handles made now belong to.
+    pub(crate) fn attachment(&self) -> u64 {
+        self.state.lock().unwrap().reattach_generation
+    }
+
+    /// A handle for `object_id`, made while `attachment` was current.
+    pub(crate) fn remote_ref(attachment: u64, frame: FrameId, world: World, document: DocumentId, object_id: &str) -> RemoteRef {
+        RemoteRef::new(frame, world, document, tag(attachment, object_id))
+    }
+
+    /// The CDP object id behind `handle`. A handle from before the debugger reattached is stale: Chrome numbers a new
+    /// attachment's objects from scratch, so its id may now name another object (browse's helpers id naming an
+    /// iframe element made later, say).
+    pub(crate) fn object_id<'a>(&self, handle: &'a RemoteRef) -> DriverResult<&'a str> {
+        let (attachment, object_id) = untag(handle.token());
+        if attachment != self.attachment() {
+            return Err(DriverError::Stale);
+        }
+        Ok(object_id)
+    }
+
     pub(crate) async fn isolated_context(&self, frame: &FrameId) -> DriverResult<(i64, DocumentId, Option<String>)> {
         {
             let st = self.state.lock().unwrap();
@@ -140,6 +179,7 @@ impl CdpTabDriver {
     pub(crate) async fn eval_expression(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval {
         self.shared.ensure_page_enabled().await?;
         let return_by_value = opts.returns == Returns::Json;
+        let attachment = self.shared.attachment();
         match realm.world {
             World::Isolated => {
                 let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
@@ -166,7 +206,7 @@ impl CdpTabDriver {
                         }
                         mapped
                     })?;
-                Ok(parse_eval_result(&result, &realm.frame, World::Isolated, doc, return_by_value))
+                Ok(parse_eval_result(&result, attachment, &realm.frame, World::Isolated, doc, return_by_value))
             }
             World::Main => {
                 let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
@@ -190,7 +230,7 @@ impl CdpTabDriver {
                     .map_err(|e| map_eval_error(e, session.as_deref()));
                 self.shared.release_object_in_background(doc_obj, session);
                 let result = result?;
-                Ok(parse_eval_result(&result, &realm.frame, World::Main, doc, return_by_value))
+                Ok(parse_eval_result(&result, attachment, &realm.frame, World::Main, doc, return_by_value))
             }
         }
     }
@@ -198,14 +238,17 @@ impl CdpTabDriver {
     pub(crate) async fn call_function(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval {
         self.shared.ensure_page_enabled().await?;
         let return_by_value = opts.returns == Returns::Json;
+        let attachment = self.shared.attachment();
         let encoded_args: Vec<Value> = args
             .iter()
-            .map(|arg| match arg {
-                Arg::Json(v) => json!({ "value": v }),
-                Arg::Ref(r) => json!({ "objectId": r.token() }),
-                Arg::Undefined => json!({}),
+            .map(|arg| {
+                Ok(match arg {
+                    Arg::Json(v) => json!({ "value": v }),
+                    Arg::Ref(r) => json!({ "objectId": self.shared.object_id(r)? }),
+                    Arg::Undefined => json!({}),
+                })
             })
-            .collect();
+            .collect::<DriverResult<_>>()?;
         let mut params = json!({
             "functionDeclaration": function,
             "arguments": encoded_args,
@@ -220,7 +263,7 @@ impl CdpTabDriver {
 
         let (frame, world, doc, session, temp_doc_obj) = match on {
             Receiver::Ref(handle) => {
-                params["objectId"] = json!(handle.token());
+                params["objectId"] = json!(self.shared.object_id(handle)?);
                 let session = self.shared.session_for(&handle.frame);
                 (handle.frame.clone(), handle.world, handle.document, session, None)
             }
@@ -254,7 +297,7 @@ impl CdpTabDriver {
             self.shared.release_object_in_background(doc_obj, session);
         }
         let result = result?;
-        Ok(parse_eval_result(&result, &frame, world, doc, return_by_value))
+        Ok(parse_eval_result(&result, attachment, &frame, world, doc, return_by_value))
     }
 
     pub(crate) async fn release_refs(&self, refs: Vec<RemoteRef>) {
@@ -264,8 +307,9 @@ impl CdpTabDriver {
         let mut set = tokio::task::JoinSet::new();
         for handle in refs {
             let cdp = self.shared.cdp.clone();
+            // An earlier attachment's objects went with it.
+            let Ok(id) = self.shared.object_id(&handle).map(str::to_string) else { continue };
             let session = self.shared.session_for(&handle.frame);
-            let id = handle.token().to_string();
             set.spawn(async move {
                 let _ = cdp
                     .send("Runtime.releaseObject", json!({ "objectId": id }), session.as_deref())
@@ -283,11 +327,13 @@ impl CdpTabDriver {
         if node.world == world {
             return Ok(node.clone());
         }
+        let attachment = self.shared.attachment();
+        let object_id = self.shared.object_id(node)?;
         let session = self.shared.session_for(&node.frame);
         let described = self
             .shared
             .cdp
-            .send("DOM.describeNode", json!({ "objectId": node.token() }), session.as_deref())
+            .send("DOM.describeNode", json!({ "objectId": object_id }), session.as_deref())
             .await
             .map_err(map_cdp_error)?;
         let backend = described["node"]["backendNodeId"]
@@ -312,10 +358,11 @@ impl CdpTabDriver {
         if object_id.is_empty() {
             return Err(DriverError::Protocol("Chrome could not resolve the node in the target world".into()));
         }
-        Ok(RemoteRef::new(node.frame.clone(), world, doc, object_id))
+        Ok(Shared::remote_ref(attachment, node.frame.clone(), world, doc, &object_id))
     }
 
     pub(crate) async fn frame_element_ref(&self, frame: &FrameId) -> DriverResult<RemoteRef> {
+        let attachment = self.shared.attachment();
         let (parent, parent_session) = {
             let st = self.shared.state.lock().unwrap();
             let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
@@ -353,15 +400,16 @@ impl CdpTabDriver {
         if object_id.is_empty() {
             return Err(DriverError::Protocol("Chrome could not resolve the iframe element".into()));
         }
-        Ok(RemoteRef::new(parent, World::Isolated, doc, object_id))
+        Ok(Shared::remote_ref(attachment, parent, World::Isolated, doc, &object_id))
     }
 
     pub(crate) async fn content_frame_id(&self, node: &RemoteRef) -> DriverResult<Option<FrameId>> {
+        let object_id = self.shared.object_id(node)?;
         let session = self.shared.session_for(&node.frame);
         let described = self
             .shared
             .cdp
-            .send("DOM.describeNode", json!({ "objectId": node.token() }), session.as_deref())
+            .send("DOM.describeNode", json!({ "objectId": object_id }), session.as_deref())
             .await
             .map_err(map_cdp_error)?;
         let frame_id = str_of(&described["node"], "frameId");
@@ -371,6 +419,7 @@ impl CdpTabDriver {
 
 fn parse_eval_result(
     value: &Value,
+    attachment: u64,
     frame: &FrameId,
     world: World,
     doc: DocumentId,
@@ -384,7 +433,7 @@ fn parse_eval_result(
         && let Some(object_id) = result.get("objectId").and_then(Value::as_str)
         && !object_id.is_empty()
     {
-        let handle = RemoteRef::new(frame.clone(), world, doc, object_id);
+        let handle = Shared::remote_ref(attachment, frame.clone(), world, doc, object_id);
         return if result.get("subtype").and_then(Value::as_str) == Some("node") {
             Ok(Evaluated::Node(handle))
         } else {

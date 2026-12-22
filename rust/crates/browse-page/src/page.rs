@@ -52,6 +52,8 @@ struct WorldCache {
     helpers: RemoteRef,
     injected: bool,
     document: DocumentId,
+    /// The driver's attachment the helpers were made in; after a reattach they may name another object.
+    attachment: u64,
 }
 
 /// An element handle in browse's isolated world of a frame.
@@ -220,6 +222,11 @@ impl TabPage {
 
     pub fn alive(&self) -> bool {
         !self.pump.is_finished() && !self.shared.state.lock().unwrap().closed
+    }
+
+    /// Changes each time another extension's popup took the debugger and browse attached again.
+    pub fn attachment(&self) -> u64 {
+        self.shared.driver.attachment()
     }
 
     pub fn main_frame(&self) -> String {
@@ -432,6 +439,7 @@ impl TabPage {
             .frame(frame)
             .ok_or_else(|| anyhow!("The frame is gone (it navigated away or was removed)."))?;
         let realm = Realm { frame: FrameId::from(frame), world: World::Isolated };
+        let attachment = self.shared.driver.attachment();
         let eval_res = tokio::time::timeout(
             Duration::from_secs(10),
             self.guard_dialog(self.shared.driver.evaluate(
@@ -462,16 +470,19 @@ impl TabPage {
                 helpers: helpers.clone(),
                 injected: false,
                 document: DocumentId(info.generation),
+                attachment,
             },
         );
         Ok(helpers)
     }
 
     fn cached_helpers(&self, frame: &str) -> Option<RemoteRef> {
+        let attachment = self.shared.driver.attachment();
         let state = self.shared.state.lock().unwrap();
         let info = state.frames.get(frame)?;
         let world = state.worlds.get(frame)?;
-        if world.document.0 != info.generation {
+        // Another extension's popup took the debugger since: the helpers went with the old attachment.
+        if world.document.0 != info.generation || world.attachment != attachment {
             return None;
         }
         Some(world.helpers.clone())

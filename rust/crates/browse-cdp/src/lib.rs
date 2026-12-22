@@ -89,6 +89,9 @@ pub(crate) struct DriverState {
     pub(crate) reattach_generation: u64,
     /// The newest reattach the driver finished catching up with.
     pub(crate) recovered_generation: u64,
+    /// The loader and document of each frame a reattach dropped until auto-attach brings it back (cross-origin
+    /// iframes): one that comes back with the same loader is the same document, so its snapshot refs still hold.
+    pub(crate) reattached_documents: HashMap<FrameId, (String, DocumentId)>,
 }
 
 pub(crate) struct Shared {
@@ -319,6 +322,7 @@ impl Shared {
         let url = format!("{}{}", str_of(frame_obj, "url"), str_of(frame_obj, "urlFragment"));
         let name = str_of(frame_obj, "name");
         let loader = str_of(frame_obj, "loaderId");
+        let (known_loader, known_document) = st.reattached_documents.remove(&id).unwrap_or_default();
 
         let entry = st.frames.entry(id.clone()).or_insert_with(|| FrameEntry {
             frame: Frame {
@@ -326,9 +330,9 @@ impl Shared {
                 parent: parent.clone(),
                 url: String::new(),
                 name: String::new(),
-                document: DocumentId::next(),
+                document: if known_loader.is_empty() { DocumentId::next() } else { known_document },
             },
-            loader_id: String::new(),
+            loader_id: known_loader,
             session: session.map(str::to_string),
         });
         entry.session = session.map(str::to_string);
@@ -655,6 +659,12 @@ impl Shared {
                     st.file_chooser = None;
                     st.drag_data = None;
                     let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
+                    st.reattached_documents = st
+                        .frames
+                        .values()
+                        .filter(|e| e.session.is_some() && !e.loader_id.is_empty())
+                        .map(|e| (e.frame.id.clone(), (e.loader_id.clone(), e.frame.document)))
+                        .collect();
                     for id in &ids {
                         Self::remove_frame_tree(&mut st, id);
                     }
@@ -964,13 +974,14 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()> {
+        let object_id = self.shared.object_id(input)?;
         let session = self.shared.session_for(&input.frame);
         let strings: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         self.shared
             .cdp
             .send(
                 "DOM.setFileInputFiles",
-                json!({ "objectId": input.token(), "files": strings }),
+                json!({ "objectId": object_id, "files": strings }),
                 session.as_deref(),
             )
             .await
@@ -995,6 +1006,10 @@ impl TabDriver for CdpTabDriver {
     }
 
     fn flushes_move_on_down(&self) -> bool { true }
+
+    fn attachment(&self) -> u64 {
+        self.shared.attachment()
+    }
 
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
         self.dispatch_pointer(event).await
@@ -1453,6 +1468,47 @@ mod tests {
             });
         }
         assert_eq!(seen, vec!["detached A", "attached B", "committed B"]);
+    }
+
+    /// A handle from before a reattach is stale instead of naming whatever object the new attachment gave its id
+    /// (browse's helpers id naming an iframe element made later), and one made after it works.
+    #[tokio::test]
+    async fn a_handle_from_before_a_reattach_is_stale() {
+        let cdp = TreeCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        assert_eq!(main_frame(&driver).await, "A");
+        let handle = |attachment| Shared::remote_ref(attachment, FrameId::from("A"), World::Isolated, DocumentId(1), "1.2.1");
+        let old = handle(driver.attachment());
+        let options = CallOptions { returns: browse_core::Returns::Json, await_promise: false, user_activation: false };
+        assert!(driver.call(&Receiver::Ref(old.clone()), "function () {}", &[], options).await.is_ok());
+
+        reattach(&driver, &cdp, 1).await;
+        assert_eq!(driver.attachment(), 1);
+        assert!(matches!(driver.call(&Receiver::Ref(old.clone()), "function () {}", &[], options).await, Err(DriverError::Stale)));
+        let new = handle(driver.attachment());
+        assert!(matches!(driver.call(&Receiver::Ref(new.clone()), "function (a) {}", &[Arg::Ref(old)], options).await, Err(DriverError::Stale)));
+        assert!(driver.call(&Receiver::Ref(new), "function () {}", &[], options).await.is_ok());
+    }
+
+    /// A cross-origin iframe a reattach dropped keeps its document when Chrome announces it again with the same
+    /// loader, so snapshot refs taken in it still hold; a new loader is a new document.
+    #[tokio::test]
+    async fn a_cross_origin_iframe_back_after_a_reattach_keeps_its_document() {
+        let cdp = TreeCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        assert_eq!(main_frame(&driver).await, "A");
+        let tree = |id: &str, loader: &str| json!({ "frame": { "id": id, "parentId": "A", "loaderId": loader, "url": "https://other.example/form" } });
+        driver.shared.merge_frame_tree(&tree("F", "L1"), Some("s1"), true, None);
+        driver.shared.merge_frame_tree(&tree("G", "L2"), Some("s2"), true, None);
+        let document = |id: &str| driver.shared.state.lock().unwrap().frames.get(&FrameId::from(id)).map(|e| e.frame.document);
+        let (f, g) = (document("F").unwrap(), document("G").unwrap());
+
+        reattach(&driver, &cdp, 1).await;
+        assert_eq!(document("F"), None);
+        driver.shared.merge_frame_tree(&tree("F", "L1"), Some("s3"), true, None);
+        driver.shared.merge_frame_tree(&tree("G", "L3"), Some("s4"), true, None);
+        assert_eq!(document("F"), Some(f));
+        assert_ne!(document("G"), Some(g));
     }
 
     /// A caller canceled at any step of catching up (a snapshot's deadline) leaves the reattach for the next caller.

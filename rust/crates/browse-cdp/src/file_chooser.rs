@@ -59,6 +59,7 @@ impl Shared {
         if current != Some(chooser.document) {
             return Err(DriverError::Stale);
         }
+        let attachment = self.attachment();
         let (context, document, session) = self.isolated_context(&chooser.frame).await?;
         if document != chooser.document {
             return Err(DriverError::Stale);
@@ -76,7 +77,7 @@ impl Shared {
         if object_id.is_empty() {
             return Err(DriverError::Protocol("Chrome could not resolve the file input behind the file chooser".into()));
         }
-        Ok(RemoteRef::new(chooser.frame.clone(), World::Isolated, document, object_id))
+        Ok(Shared::remote_ref(attachment, chooser.frame.clone(), World::Isolated, document, &object_id))
     }
 }
 
