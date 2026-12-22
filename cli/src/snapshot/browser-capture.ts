@@ -165,7 +165,10 @@ const captureSnapshotInBrowser = (
   if (!root) {
     return { entries: [], truncated: false, ...(rootNote ? { notes: [rootNote] } : {}) }
   }
-  if ((settings.rootRole && roleFor(root) !== settings.rootRole) || (settings.rootName && accessibleName(root) !== settings.rootName)) {
+  if (
+    settings.rootRole &&
+    (roleFor(root) !== settings.rootRole || (settings.rootName != null && identityNameFor(root, settings.rootRole) !== settings.rootName))
+  ) {
     throw new Error("Snapshot ref no longer identifies the captured element; call snapshot() again")
   }
   const nonTextInputTypes = new Set(["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"])
@@ -900,6 +903,8 @@ const captureSnapshotInBrowser = (
       const hit = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2)
       return hit === element ? undefined : label
     })()
+    // Keep empty names for roles checked by ref resolution. A plain contenteditable div's text is its value.
+    const checkName = identityName !== "" || interactiveRoles.has(role) || role === "listbox"
     const added = add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
@@ -909,7 +914,7 @@ const captureSnapshotInBrowser = (
       name,
       ...(unnamed ? { unnamed: true } : {}),
       ...(element === root ? { root: true } : {}),
-      ...(isInteractive && identityName && !labelProxy ? { identityName } : {}),
+      ...(isInteractive && checkName && !labelProxy ? { identityName } : {}),
       ...(labelProxy ? { selectorRole: "label" } : {}),
       ...(isInteractive ? { interactiveElement: labelProxy ?? element } : isFrame ? { frameElement: element } : {}),
       ...(details ? { details } : {}),

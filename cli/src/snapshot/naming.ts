@@ -42,14 +42,14 @@ export const snapshotNamingInBrowser = () => {
     return result
   }
   const explicitAriaName = (element: Element): string => {
-    const ariaLabel = element.getAttribute("aria-label")
-    if (ariaLabel) return normalize(ariaLabel)
     const labelledBy = element.getAttribute("aria-labelledby")
     if (labelledBy) {
       const rootNode = element.getRootNode() as Document | ShadowRoot
       const labelled = normalize(labelledBy.split(/\s+/).map((id) => (rootNode.getElementById?.(id) ?? document.getElementById(id))?.textContent ?? "").join(" "))
       if (labelled) return labelled
     }
+    const ariaLabel = element.getAttribute("aria-label")
+    if (ariaLabel) return normalize(ariaLabel)
     return ""
   }
   const titleName = (element: Element): string => normalize(element.getAttribute("title") ?? "")
@@ -158,6 +158,9 @@ export const snapshotNamingInBrowser = () => {
       const buttonValue = normalize(element.value || (element.type === "submit" ? "Submit" : element.type === "reset" ? "Reset" : ""))
       if (buttonValue) return buttonValue
     }
+    if (element instanceof HTMLInputElement && element.type === "image") {
+      return normalize(element.getAttribute("alt") ?? "") || titleName(element) || "Submit"
+    }
     const title = titleName(element)
     if (title) return title
     const placeholder = element.getAttribute("placeholder")
@@ -178,7 +181,8 @@ export const snapshotNamingInBrowser = () => {
       result = authorAccessibleName(element)
     } else {
       const alt = element.getAttribute("alt")
-      const raw = alt || safeText(element) || titleName(element) ||
+      const label = element instanceof HTMLButtonElement ? element.labels?.[0] : undefined
+      const raw = alt || safeText(element) || (label ? safeText(label) : "") || titleName(element) ||
         element.querySelector?.("[aria-label]")?.getAttribute("aria-label") ||
         element.querySelector?.("svg title")?.textContent ||
         ""
@@ -191,7 +195,7 @@ export const snapshotNamingInBrowser = () => {
     const explicit = element.getAttribute("role")
     if (explicit) return explicit
     if (/^H[1-6]$/.test(element.tagName)) return "heading"
-    if (element instanceof HTMLAnchorElement || (element.tagName.toLowerCase() === "a" && element.hasAttribute("href"))) return "link"
+    if (element.tagName.toLowerCase() === "a" && element.hasAttribute("href")) return "link"
     if (element instanceof HTMLButtonElement) return "button"
     if (element.tagName === "SUMMARY") return "summary"
     if (element instanceof HTMLTextAreaElement) return "textbox"
@@ -207,7 +211,7 @@ export const snapshotNamingInBrowser = () => {
         if (list?.tagName === "DATALIST") return "combobox"
       }
       if (element.type === "search") return "searchbox"
-      if (element.type === "button" || element.type === "submit" || element.type === "reset" || element.type === "file") return "button"
+      if (element.type === "button" || element.type === "submit" || element.type === "reset" || element.type === "image" || element.type === "file") return "button"
       return "textbox"
     }
     if (element instanceof HTMLDialogElement) return "dialog"
