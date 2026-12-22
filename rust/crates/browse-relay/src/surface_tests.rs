@@ -25,16 +25,33 @@ async fn the_client_name_decides_tools_and_instructions() {
     assert_eq!(names(get("/tools", "claude-code").await), ["status", "tabs"]);
     assert!(names(get("/tools", "opencode").await).contains(&"handoff".to_string()));
     let plain = get("/instructions", "opencode").await;
-    assert!(plain["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{plain}");
+    let plain_text = plain["instructions"].as_str().unwrap();
+    assert!(plain_text.contains("skill://browse/SKILL.md") && plain_text.contains("navigate"), "{plain}");
+    assert!(plain_text.len() < 400, "instructions stay short: {}", plain_text.len());
     let scripted = get("/instructions", "cursor").await;
-    assert!(scripted["instructions"].as_str().unwrap().contains("execute"), "{scripted}");
+    let scripted_text = scripted["instructions"].as_str().unwrap();
+    assert!(scripted_text.contains("skill://browse/SKILL.md") && scripted_text.contains("execute"), "{scripted}");
+    assert!(scripted_text.len() < 450, "execute instructions stay short: {}", scripted_text.len());
+    // Both surfaces share one rules file, so verification and auth guidance cannot drift apart.
+    let plain_skill = get("/skill", "opencode").await;
+    let plain_skill_text = plain_skill["skill"].as_str().unwrap();
+    let scripted_skill = get("/skill", "cursor").await;
+    let scripted_skill_text = scripted_skill["skill"].as_str().unwrap();
+    assert!(scripted_skill_text.contains("browse.navigate({ url, browser })"), "{scripted_skill}");
+    assert!(!scripted_skill_text.contains("page.goto(url, { browser })"), "{scripted_skill}");
+    for body in [plain_skill_text, scripted_skill_text] {
+        assert!(body.contains("## Page verification screens"), "{body}");
+        assert!(body.contains("Didn't clear, a hold you can't finish, or a second check"), "{body}");
+        assert!(body.contains("Complete logins and 2FA when you have credentials or codes"), "{body}");
+    }
     // Logins and 2FA are handed off only without credentials/codes: an unconditional rule blocks authorized vaults (e.g. Deadbolt).
-    for given in [&plain, &scripted] {
-        assert!(given["instructions"].as_str().unwrap().contains("Complete logins and 2FA yourself when you have the credentials or codes"), "{given}");
+    for given in [plain_text, scripted_text] {
+        assert!(given.to_ascii_lowercase().contains("complete logins and 2fa yourself when you have credentials or codes"), "{given}");
+        assert!(given.contains("close tabs you opened when done"), "{given}");
     }
     // A client that asks for its tools (`browse mcp --tools`) gets them whatever its name.
     assert!(names(ask("/tools", "codex", Some("plain")).await).contains(&"handoff".to_string()));
     assert_eq!(names(ask("/tools", "opencode", Some("execute")).await), ["status", "tabs"]);
     let asked = ask("/instructions", "codex", Some("plain")).await;
-    assert!(asked["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{asked}");
+    assert!(asked["instructions"].as_str().unwrap().contains("navigate"), "{asked}");
 }

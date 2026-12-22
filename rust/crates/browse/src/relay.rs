@@ -468,6 +468,18 @@ pub fn instructions(client: &str, requested: Option<&str>) -> String {
         .unwrap_or_else(|| browse_relay::surface::instructions(client, requested).to_string())
 }
 
+/// The MCP skill body for `client` (with the tools it asked for): the running relay's, else this build's, without
+/// starting a relay.
+pub fn skill(client: &str, requested: Option<&str>) -> String {
+    let running = match probe() {
+        Probe::Running(_) => authorized("GET", "/skill", &client_header(Some(client), requested), None, Some(Duration::from_secs(10))).ok(),
+        _ => None,
+    };
+    running
+        .and_then(|v| v["skill"].as_str().map(str::to_string))
+        .unwrap_or_else(|| browse_relay::surface::skill(client, requested).to_string())
+}
+
 /// The extension's state (`connected`, `pairingState`, `nextStep`, browsers, tabs) when a relay is running.
 /// `waiting` tells the relay an install is waiting for the extension to come.
 pub fn extension_status(waiting: bool) -> Option<Value> {
