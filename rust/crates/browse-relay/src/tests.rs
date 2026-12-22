@@ -1661,7 +1661,7 @@ async fn a_cancelled_call_stops() {
 
     let waiting = {
         let relay = relay.clone();
-        let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
+        let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30, "bogus": true }));
         tokio::spawn(async move { crate::serve::call_tool_keyed(&relay, call, None, Some("key-1".into())).await })
     };
     eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
@@ -1672,6 +1672,7 @@ async fn a_cancelled_call_stops() {
     assert_eq!((status, &cancelled["stopped"]), (200, &json!(true)), "{cancelled}");
     let stopped = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
     assert!(stopped.is_error && text(&stopped).contains("cancelled"), "{}", text(&stopped));
+    assert!(!text(&stopped).contains("Ignored:"), "{}", text(&stopped));
     eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
 
