@@ -9,8 +9,8 @@ use browse_core::ToolSpec;
 /// Short, always-in-context MCP instructions for clients without the Skills extension: points at
 /// `skill://browse/SKILL.md` (also served via `resources/read`) and keeps the minimum safety floor for clients that
 /// don't read MCP resources.
-const INSTRUCTIONS: &str = "browse drives the user's real browser. Read `skill://browse/SKILL.md` before acting. Open a tab with `navigate` (pass its `tab` to later calls), inspect with `snapshot`, try a visible page check once before `handoff`, and complete logins and 2FA yourself when you have credentials or codes.";
-const EXECUTE_INSTRUCTIONS: &str = "browse drives the user's real browser via `execute` (`page`, `snapshot()`, `ref()`, `handoff()`, `state`, `browse.<tool>()`). Read `skill://browse/SKILL.md` before calling it. Pass the returned `tab` between calls, try a visible page check once before `handoff()`, and complete logins and 2FA yourself when you have credentials or codes.";
+const INSTRUCTIONS: &str = "browse drives the user's real browser. Read `skill://browse/SKILL.md` before acting. Open a tab with `navigate` (pass its `tab` to later calls), inspect with `snapshot`, try a visible page check once before `handoff`, complete logins and 2FA yourself when you have credentials or codes, and close tabs you opened when done.";
+const EXECUTE_INSTRUCTIONS: &str = "browse drives the user's real browser via `execute` (`page`, `snapshot()`, `ref()`, `handoff()`, `state`, `browse.<tool>()`). Read `skill://browse/SKILL.md` before calling it. Pass the returned `tab` between calls, try a visible page check once before `handoff()`, complete logins and 2FA yourself when you have credentials or codes, and close tabs you opened when done.";
 const SKILL: &str = concat!(include_str!("skill-plain.md"), "\n", include_str!("skill-rules.md"));
 const EXECUTE_SKILL: &str = concat!(include_str!("skill-execute.md"), "\n", include_str!("skill-rules.md"));
 const EXECUTE: &str = "execute";

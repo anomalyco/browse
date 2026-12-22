@@ -47,6 +47,7 @@ async fn the_client_name_decides_tools_and_instructions() {
     // Logins and 2FA are handed off only without credentials/codes: an unconditional rule blocks authorized vaults (e.g. Deadbolt).
     for given in [plain_text, scripted_text] {
         assert!(given.to_ascii_lowercase().contains("complete logins and 2fa yourself when you have credentials or codes"), "{given}");
+        assert!(given.contains("close tabs you opened when done"), "{given}");
     }
     // A client that asks for its tools (`browse mcp --tools`) gets them whatever its name.
     assert!(names(ask("/tools", "codex", Some("plain")).await).contains(&"handoff".to_string()));
