@@ -198,6 +198,7 @@ pub struct Input<'a> {
     pub modifiers: Modifiers,
     bounded: bool,
     pressed: bool,
+    released: bool,
 }
 
 struct CancelButtonGuard<'b> {
@@ -234,7 +235,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false };
+        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
         let _ = input.release_abandoned().await;
         input
     }
@@ -305,6 +306,11 @@ impl<'a> Input<'a> {
     /// Whether a mouse button press was sent to the page.
     pub fn pressed(&self) -> bool {
         self.pressed
+    }
+
+    /// Whether a mouse release went out in this action, even if its answer never came back.
+    pub fn released(&self) -> bool {
+        self.released
     }
 
     /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
@@ -602,6 +608,7 @@ impl<'a> Input<'a> {
             click_count: click_count.max(1) as u32,
             modifiers: self.modifiers,
         };
+        self.released = true;
         let outcome = match Self::dispatch_on(page, bounded, move |d| async move { d.pointer(event).await }).await {
             // The release was delivered and the page closed its own tab in response (`window.close()` in a click
             // handler): the click happened. Chrome drops the command's answer with the tab; Firefox answers first.
@@ -947,6 +954,18 @@ impl<'a> Input<'a> {
     pub fn set_pointer(&mut self, point: Point) {
         self.state.pointer = Some(point);
     }
+}
+
+/// Another extension's popup (an autofill menu the click itself opened, say) can take the debugger while the release
+/// is in flight. The page may already have the click, so don't pass on advice to retry, which would click it twice.
+pub(crate) fn after_release(error: anyhow::Error, released: bool) -> anyhow::Error {
+    let message = error.to_string();
+    if !released || !(crate::navigation::is_protected_ui_error(&error) || message.contains(crate::snapshot::INTERRUPTED_COMMAND)) {
+        return error;
+    }
+    anyhow!(
+        "The click was sent, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back, so the page may already have handled it. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before clicking again: a blind retry could click twice."
+    )
 }
 
 fn shifted(key: &str) -> Option<String> {
