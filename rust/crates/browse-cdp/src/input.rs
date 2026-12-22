@@ -8,6 +8,10 @@ use browse_core::{DragOutcome, DriverResult, KeyEvent, Modifiers, MouseButton, P
 use crate::wire::map_cdp_error;
 use serde_json::{Value, json};
 
+/// A held-button move slower than this ends a drag's path early: hidden tabs where a field has had focus answer each
+/// move in ~1 s instead of a few ms, so a full path would outlast the call's timeout before the drop.
+const SLOW_DRAG_MOVE: Duration = Duration::from_millis(250);
+
 pub(crate) fn button_bit(button: MouseButton) -> i64 {
     match button {
         MouseButton::Left => 1,
@@ -338,7 +342,9 @@ impl crate::CdpTabDriver {
             from.0 + (to.0 - from.0).signum() * 5.0,
             from.1 + (to.1 - from.1).signum() * 5.0,
         );
+        let nudge_started = std::time::Instant::now();
         let nudge_res = self.pointer(PointerEvent::Move { x: nudge.0, y: nudge.1, modifiers }).await;
+        let mut slow = nudge_started.elapsed() > SLOW_DRAG_MOVE;
         if nudge_res.is_ok() {
             last = nudge;
             let mut rx = self.shared.drag_watch.subscribe();
@@ -358,10 +364,15 @@ impl crate::CdpTabDriver {
             nudge_res?;
             let data = self.shared.state.lock().unwrap().drag_data.take();
             for step in steps {
+                if slow {
+                    break;
+                }
                 if step.delay_ms > 0.0 {
                     tokio::time::sleep(Duration::from_micros((step.delay_ms * 1000.0) as u64)).await;
                 }
+                let started = std::time::Instant::now();
                 self.pointer(PointerEvent::Move { x: step.x, y: step.y, modifiers }).await?;
+                slow = started.elapsed() > SLOW_DRAG_MOVE;
                 last = (step.x, step.y);
             }
             self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
@@ -453,6 +464,7 @@ mod tests {
     enum DownMode { Fail, Pend, Gate, Ok }
 
     struct PointerCdp {
+        held_move_delay: std::sync::Mutex<Option<Duration>>,
         events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
         sent: std::sync::Mutex<Vec<Value>>,
         intercept_drags: std::sync::Mutex<Vec<bool>>,
@@ -466,6 +478,7 @@ mod tests {
     impl PointerCdp {
         fn driver(down_mode: DownMode) -> (std::sync::Arc<Self>, std::sync::Arc<crate::CdpTabDriver>) {
             let cdp = std::sync::Arc::new(Self {
+                held_move_delay: std::sync::Mutex::new(None),
                 events: tokio::sync::broadcast::channel(16).0,
                 sent: std::sync::Mutex::new(Vec::new()),
                 intercept_drags: std::sync::Mutex::new(Vec::new()),
@@ -492,6 +505,11 @@ mod tests {
                     && self.fail_move_after_down.swap(false, std::sync::atomic::Ordering::SeqCst)
                 {
                     return Err(crate::CdpError::Protocol("drag move failed".into()));
+                } else if params["type"] == "mouseMoved" && params["buttons"].as_i64().unwrap_or(0) != 0 {
+                    let delay = *self.held_move_delay.lock().unwrap();
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
                 } else if params["type"] == "mousePressed" {
                     self.down_sent.notify_waiters();
                     match self.down_mode {
@@ -596,5 +614,30 @@ mod tests {
         assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
         assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
         assert_move_unpressed(&cdp, &driver).await;
+    }
+
+    #[tokio::test]
+    async fn slow_held_moves_cut_the_drag_path_short_and_still_drop() {
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        *cdp.held_move_delay.lock().unwrap() = Some(SLOW_DRAG_MOVE + Duration::from_millis(50));
+        let steps: Vec<PointerStep> = (1..20).map(|i| PointerStep { x: 10.0 + i as f64 * 2.0, y: 20.0 + i as f64 * 2.0, delay_ms: 0.0 }).collect();
+        let started = std::time::Instant::now();
+        driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "drag took {:?}", started.elapsed());
+        {
+            let sent = cdp.sent.lock().unwrap();
+            let held = sent.iter().filter(|e| e["type"] == "mouseMoved" && e["buttons"] != 0).count();
+            assert_eq!(held, 2, "nudge and final move only");
+            let last_move = sent.iter().rev().find(|e| e["type"] == "mouseMoved").unwrap();
+            assert_eq!((&last_move["x"], &last_move["y"]), (&json!(50.0), &json!(60.0)));
+            assert_eq!(sent.last().unwrap()["type"], "mouseReleased");
+        }
+        assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
+
+        // Fast moves still walk the whole path.
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.unwrap();
+        let held = cdp.sent.lock().unwrap().iter().filter(|e| e["type"] == "mouseMoved" && e["buttons"] != 0).count();
+        assert_eq!(held, steps.len() + 2);
     }
 }
