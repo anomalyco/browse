@@ -68,9 +68,23 @@ pub fn labs(specs: Vec<ToolSpec>, on: impl Fn(&str) -> bool) -> Vec<ToolSpec> {
                         props.remove(arg);
                     }
             }
+            for (tool, action, lab) in crate::settings::LAB_ACTIONS {
+                if spec.name == tool && !on(lab) {
+                    without_action(&mut spec, action);
+                }
+            }
             spec
         })
         .collect()
+}
+
+/// Takes a Labs action out of a tool's `action` enum, and the description paragraph that starts with it.
+fn without_action(spec: &mut ToolSpec, action: &str) {
+    if let Some(values) = spec.input_schema.pointer_mut("/properties/action/enum").and_then(|v| v.as_array_mut()) {
+        values.retain(|v| v != action);
+    }
+    let lead = format!("`{action}`");
+    spec.description = spec.description.split("\n\n").filter(|p| !p.starts_with(&lead)).collect::<Vec<_>>().join("\n\n");
 }
 
 /// The MCP server instructions for a client.
@@ -96,6 +110,20 @@ mod tests {
         let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(labs(all(), |_| false)), ["navigate"]);
         assert_eq!(names(labs(all(), |lab| lab == "pdf")), ["navigate", "pdf"]);
+    }
+
+    #[test]
+    fn labs_actions_are_listed_only_when_on() {
+        let tabs = || {
+            let schema = json!({ "type": "object", "properties": { "action": { "type": "string", "enum": ["list", "new", "close", "restrict"] } } });
+            vec![ToolSpec { name: "tabs".into(), description: "List tabs.\n\n`restrict` narrows one.".into(), input_schema: schema, output_schema: None }]
+        };
+        let off = labs(tabs(), |_| false);
+        assert_eq!(off[0].input_schema["properties"]["action"]["enum"], json!(["list", "new", "close"]));
+        assert_eq!(off[0].description, "List tabs.");
+        let on = labs(tabs(), |lab| lab == "restrictTabs");
+        assert_eq!(on[0].input_schema["properties"]["action"]["enum"], json!(["list", "new", "close", "restrict"]));
+        assert_eq!(on[0].description, "List tabs.\n\n`restrict` narrows one.");
     }
 
     #[test]

@@ -48,7 +48,7 @@ struct TabsTool;
 impl Tool for TabsTool {
     fn spec(&self) -> ToolSpec {
         let mut properties = TabOptions::schema();
-        properties.insert("action".into(), json!({ "type": "string", "enum": ["list", "new", "close"], "description": "What to do. Defaults to list." }));
+        properties.insert("action".into(), json!({ "type": "string", "enum": ["list", "new", "close", "restrict"], "description": "What to do. Defaults to list." }));
         properties.insert("id".into(), json!({ "type": "string", "description": "new: an id you choose for the tab, like `work-mail` (lowercase letters, digits and dashes). Every tool takes it as `tab`. Opening with an id that already exists returns that tab without navigating it; the tab keeps the id while it stays open (a relay restart or extension reload keeps it, a browser restart loses it and the next open is a fresh tab). It closes when idle like every other agent tab unless opened with keepOpen." }));
         properties.insert("url".into(), json!({ "type": "string", "description": "new: the URL to open (else about:blank)." }));
         properties.insert("tab".into(), json!({ "type": ["integer", "string"], "description": "close: the tab to close: its numeric id, or a chosen id like `work-mail`." }));
@@ -57,13 +57,13 @@ impl Tool for TabsTool {
         properties.insert("idleMinutes".into(), json!({ "type": "number", "minimum": 0, "description": "close: only tabs no call used for this long. It narrows tab, tabs or group; it doesn't pick tabs on its own." }));
         ToolSpec {
             name: "tabs".into(),
-            description: "List, open or close tabs. Tabs are the handle every other tool takes as `tab`. `list` returns every agent tab and every tab the user lent (tab id, id when one was chosen, url, title, group, options, lent, lastUsed, busy, handoff, browser and window: the browser window it is in, to tell which tabs share one). `handoff` is there while a call in that tab waits on the user: it has the message shown to them and when it started (`startedAt`). An id or group from that list tells you which tabs you opened; use only those unless the user asks you to touch another. `new` opens a background tab (at `url`, else about:blank), waits for it to load and returns its `tab` id; `navigate` without `tab` does the same. Give it an `id` like `work-mail` to name the tab yourself: opening that id again returns the tab it already names, without navigating it, and the id lasts while the tab is open (a relay restart or extension reload keeps it; a browser restart loses it, and opening the id again is a fresh tab). Use it as `tab` in every tool. `keepOpen: true` keeps the tab until an agent or the user closes it, instead of idle cleanup. `close` needs explicit tabs: `tab`, `tabs` or a whole `group`; a lent tab is given back to the user instead of closed. Tabs open in the background and never take focus from the user; close the ones you opened when you're done.".into(),
+            description: "List, open or close tabs. Tabs are the handle every other tool takes as `tab`. `list` returns every agent tab and every tab the user lent (tab id, id when one was chosen, url, title, group, options, lent, lastUsed, busy, handoff, browser and window: the browser window it is in, to tell which tabs share one). `handoff` is there while a call in that tab waits on the user: it has the message shown to them and when it started (`startedAt`). An id or group from that list tells you which tabs you opened; use only those unless the user asks you to touch another. `new` opens a background tab (at `url`, else about:blank), waits for it to load and returns its `tab` id; `navigate` without `tab` does the same. Give it an `id` like `work-mail` to name the tab yourself: opening that id again returns the tab it already names, without navigating it, and the id lasts while the tab is open (a relay restart or extension reload keeps it; a browser restart loses it, and opening the id again is a fresh tab). Use it as `tab` in every tool. `keepOpen: true` keeps the tab until an agent or the user closes it, instead of idle cleanup. `close` needs explicit tabs: `tab`, `tabs` or a whole `group`; a lent tab is given back to the user instead of closed. Tabs open in the background and never take focus from the user; close the ones you opened when you're done.\n\n`restrict` narrows the sites an open tab may load, including a tab the user lent: pass `tab` and `allowedOrigins`. A tab without a list gets this one; a tab with a list only takes entries it already allows, never more. It is refused when the tab's current page is outside the new list, so setting it never moves the page. Afterwards every navigation in the tab is checked, the user's own included: a load outside the list is stopped, or sent to about:blank once it committed. The list lasts while the tab is open (a lent tab drops it when the user takes it back); tabs and popups it already opened keep theirs. Widening still means asking the user and opening a new tab with navigate.".into(),
             input_schema: object(Value::Object(properties), &[]),
             output_schema: Some(browse_core::output_schema(json!({ "tabs": { "type": "array", "description": "list: your tabs and the ones the user lent" }, "tab": { "type": "integer", "description": "new: the tab id" }, "browser": { "type": "string", "description": "new: the browser id" }, "url": { "type": "string" }, "title": { "type": "string" }, "window": { "type": "integer", "description": "the browser window the tab is in" }, "existed": { "type": "boolean" }, "closed": { "type": "array" } }), &[])),
         }
     }
 
-    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+    async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let relay = relay()?;
         let action = string(&args, "action").unwrap_or_else(|| "list".into());
         match action.as_str() {
@@ -142,9 +142,55 @@ impl Tool for TabsTool {
                 Ok(json_output(value))
             }
             "close" => close_tabs(&relay, &args).await,
+            "restrict" => restrict_tab(&relay, &ctx, &args).await,
+            other if relay.lab_on_anywhere(RESTRICT_LAB) => bail!("Unknown action {other:?}: use list, new, close or restrict"),
             other => bail!("Unknown action {other:?}: use list, new or close"),
         }
     }
+}
+
+/// The Labs feature `tabs restrict` belongs to (`crate::settings::LAB_ACTIONS`).
+const RESTRICT_LAB: &str = "restrictTabs";
+const RESTRICT_OFF: &str = "Narrowing an open tab's allowed sites is a browse Labs feature and it's off in this browser. The user can turn on \"Narrow an open tab's sites\" under labs on the browse extension's options page.";
+
+/// `tabs restrict`: gives an open tab a narrower allowlist (or a first one), never a wider one, and only when the
+/// page it shows now stays allowed.
+async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
+    let Some(raw) = args.get("tab").filter(|v| !v.is_null()) else { bail!("restrict needs the tab to narrow: pass tab") };
+    let tab = picked_tab(relay, raw)?;
+    relay.await_tab(tab).await;
+    relay.usable_tab(tab)?;
+    if !ctx.browser.lab_enabled(tab, RESTRICT_LAB).await {
+        bail!("{RESTRICT_OFF}");
+    }
+    let given = TabOptions::from_args(args)?.allowed_origins.unwrap_or_default();
+    let patterns = crate::domain::normalize_origin_patterns(&given).map_err(|e| anyhow!(e))?;
+    if patterns.is_empty() {
+        bail!("restrict needs allowedOrigins: the hosts or origins the tab may still load, like [\"example.com\"]");
+    }
+    let new_rules = crate::domain::parse_origin_patterns(&patterns).map_err(|e| anyhow!(e))?;
+    let current = relay.st().tabs.get(&tab).map(|t| t.options.clone()).context("The tab went away")?;
+    crate::domain::check_narrower(crate::observe::rules(&current).as_deref(), &new_rules).map_err(|e| anyhow!("browse didn't narrow tab {tab}: {e}"))?;
+    refresh_titles(relay).await;
+    let url = relay.st().tabs.get(&tab).map(|t| t.url.clone()).context("The tab went away")?;
+    if let crate::domain::UrlDecision::Refused(reason) = crate::domain::check_url(&url, &new_rules, false) {
+        bail!("browse didn't narrow tab {tab}: its current page is outside the new list ({reason}), and narrowing never navigates a page away. Include the page's site, or ask the user.");
+    }
+    {
+        let mut st = relay.st();
+        let entry = st.tabs.get_mut(&tab).context("The tab went away")?;
+        if entry.options.allowed_origins != current.allowed_origins {
+            bail!("Tab {tab}'s allowed origins changed while browse checked them. Try again.");
+        }
+        entry.options.allowed_origins = Some(patterns);
+    }
+    relay.note_call_tab(tab);
+    relay.schedule_persist();
+    let info = {
+        let st = relay.st();
+        relay.tab_info(&st, tab).context("The tab went away")?
+    };
+    Ok(json_output(serde_json::to_value(info)?))
 }
 
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.

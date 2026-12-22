@@ -386,7 +386,13 @@ impl Relay {
         if let Some(known) = st.reconnect_owners.get(target_id).filter(|k| k.browser == link.key) {
             return Some(PriorTab::from_known(known.clone()));
         }
-        let held = st.restorable.get(target_id).filter(|r| reclaim_held && !r.lent && r.browser_key == link.key)?;
+        let held = st.restorable.get(target_id).filter(|r| r.browser_key == link.key && (r.lent || reclaim_held))?;
+        if held.lent {
+            // Still the user's tab: it only keeps the allowlist an agent narrowed it to (`tabs restrict`), so a relay
+            // restart doesn't let it load any site again while it stays lent.
+            let options = TabOptions { allowed_origins: held.options.allowed_origins.clone(), ..TabOptions::default() };
+            return Some(PriorTab { options, created_at: held.created_at.clone(), ..PriorTab::new(Owner::User) });
+        }
         Some(PriorTab {
             owner: Owner::Relay,
             options: held.options.clone(),

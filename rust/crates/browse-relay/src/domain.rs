@@ -228,9 +228,53 @@ pub async fn check_navigation_url(raw: &str, rules: &[OriginRule]) -> UrlDecisio
     decision
 }
 
+/// Whether `old` lets through every URL `new` does. An exact host only fits under an exact host: under a wildcard it
+/// would also reach a private address the wildcard refuses, so a host a wildcard covers stays a wildcard.
+fn covers(old: &OriginRule, new: &OriginRule) -> bool {
+    let scheme = old.scheme.is_none() || old.scheme == new.scheme;
+    let port = old.port.is_none() || old.port == new.port;
+    let host = match (old.wildcard, new.wildcard) {
+        (false, false) => old.host == new.host,
+        (true, true) => new.host == old.host || new.host.ends_with(&format!(".{}", old.host)),
+        _ => false,
+    };
+    scheme && port && host
+}
+
+/// Checks that `new` only narrows `old` (no list at all allows everything); the error names what would widen it.
+pub fn check_narrower(old: Option<&[OriginRule]>, new: &[OriginRule]) -> Result<(), String> {
+    let Some(old) = old else { return Ok(()) };
+    let wider: Vec<&str> = new.iter().filter(|n| !old.iter().any(|o| covers(o, n))).map(|n| n.pattern.as_str()).collect();
+    if wider.is_empty() {
+        return Ok(());
+    }
+    let names = old.iter().map(|r| r.pattern.as_str()).collect::<Vec<_>>().join(", ");
+    Err(format!(
+        "{} would allow more than the tab's current allowed origins ({names}). A narrower list may only keep entries already allowed: an exact host needs that exact host in the list, and a host a wildcard covers stays a wildcard (*.app.example.com, which includes app.example.com).",
+        wider.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrowing() {
+        let old = rules(&["example.com", "*.github.com", "localhost"]);
+        assert!(check_narrower(None, &rules(&["anything.com"])).is_ok());
+        assert!(check_narrower(Some(&old), &rules(&["example.com"])).is_ok());
+        assert!(check_narrower(Some(&old), &rules(&["https://example.com", "*.api.github.com", "http://localhost:3000"])).is_ok());
+        assert!(check_narrower(Some(&old), &rules(&["*.github.com"])).is_ok());
+        assert!(check_narrower(Some(&old), &rules(&["evil.com"])).is_err());
+        assert!(check_narrower(Some(&old), &rules(&["*.example.com"])).is_err());
+        // An exact host under a wildcard would also reach a private address the wildcard refuses.
+        assert!(check_narrower(Some(&old), &rules(&["api.github.com"])).is_err());
+        let https = rules(&["https://example.com"]);
+        assert!(check_narrower(Some(&https), &rules(&["example.com"])).is_err());
+        assert!(check_narrower(Some(&https), &rules(&["http://example.com"])).is_err());
+        assert!(check_narrower(Some(&rules(&["localhost:3000"])), &rules(&["localhost"])).is_err());
+    }
 
     fn rules(patterns: &[&str]) -> Vec<OriginRule> {
         parse_origin_patterns(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap()
