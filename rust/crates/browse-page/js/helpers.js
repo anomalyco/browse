@@ -843,9 +843,11 @@
       for (const id of ids) this.uploads?.delete(id)
     },
     // The focused element, through shadow roots; true when it is `element` (or inside it, for a label's control).
-    isFocused(element) {
+    isFocused(element, requireDocumentFocus = false) {
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+      // A frame can retain its active element after the browser has moved focus elsewhere.
+      if (requireDocumentFocus) return active === element && document.hasFocus()
       return !!active && (active === element || element.contains(active))
     },
     activeElementIsEditable() {

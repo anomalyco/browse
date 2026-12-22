@@ -624,7 +624,7 @@ async fn fill_one(
                 {
                     input.click(at, "left", 1).await?;
                 }
-                let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+                let state = actions::prepare_fill(&c.page, input, &resolved.element, point, &kind, &text).await?;
                 match state.as_str() {
                     Some("needsinput") => {
                         // Input goes to whatever has focus: make sure that is the field.
