@@ -447,6 +447,50 @@ test("eviction injects the page script into a tab without it, and never waits on
   }
 })
 
+test("eviction reaches every frame of the tab, so a popup inside a cross-site frame goes too (#686)", async () => {
+  const tabsApi = stub.chrome.tabs as unknown as {
+    sendMessage: (id: number, message: unknown, options?: { frameId?: number }) => Promise<unknown>
+  }
+  const nav = (stub.chrome as unknown as { webNavigation: { getAllFrames: (details: unknown) => Promise<unknown> } }).webNavigation
+  const scripting = (stub.chrome as unknown as { scripting: { executeScript: (injection: unknown) => Promise<unknown> } }).scripting
+  const realTabsSend = tabsApi.sendMessage
+  const realFrames = nav.getAllFrames
+  const realExecute = scripting.executeScript
+  const injectedFrames: number[] = []
+  const asked: number[] = []
+  nav.getAllFrames = async () => [
+    { frameId: 0, url: "http://localhost/" },
+    { frameId: 7, url: "http://127.0.0.1/form" },
+    { frameId: 9, url: "chrome-extension://other/menu.html" },
+  ]
+  tabsApi.sendMessage = async (_id, _message, options) => {
+    const frameId = options?.frameId ?? -1
+    // The cross-site frame doesn't have the script until eviction injects it there.
+    if (frameId === 7 && !injectedFrames.includes(7)) throw new Error("Could not establish connection. Receiving end does not exist.")
+    asked.push(frameId)
+    return { removed: frameId === 7 ? 1 : 0 }
+  }
+  scripting.executeScript = async (injection) => {
+    injectedFrames.push(...((injection as { target: { frameIds?: number[] } }).target.frameIds ?? []))
+    return []
+  }
+  const { createRelayDebugger } = await import("../../src/background/agent-relay/debugger")
+  const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
+  const log = createAgentRelayLog()
+  const debuggerOps = createRelayDebugger({ log, relayTabs: new Set<number>(), pageStatuses: new Map(), notify: () => {}, forget: () => {}, send: () => {} })
+  const tab = await stub.chrome.tabs.create({ url: "http://localhost/" })
+  try {
+    expect(await debuggerOps.evictForeignFrames(tab.id!)).toBe(1)
+    expect(injectedFrames).toEqual([7])
+    // Another extension's own frame is never messaged; the page around it removes it.
+    expect(asked.sort()).toEqual([0, 7])
+  } finally {
+    tabsApi.sendMessage = realTabsSend
+    nav.getAllFrames = realFrames
+    scripting.executeScript = realExecute
+  }
+})
+
 test("a command the debugger detaches under reattaches transiently without evicting, preserves foreign UI on ATTACH_REFUSED, and only replays read-only commands (#586)", async () => {
   const debuggerApi = (stub.chrome as unknown as {
     debugger: {

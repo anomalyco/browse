@@ -8,25 +8,45 @@ import { DebuggerHub } from "./debugger-hub"
 
 const FILE = "content.js"
 
-/** Injects the page-status script into the tab's top frame; restricted pages (chrome://, the Web Store) refuse it. */
-async function inject(tabId: number) {
+/**
+ * Injects the page-status script into one frame of the tab, the top frame by default; restricted pages (chrome://,
+ * the Web Store, other extensions' frames) refuse it.
+ */
+async function inject(tabId: number, frameId = 0) {
   await chrome.scripting
-    .executeScript({ target: { tabId }, files: [FILE], injectImmediately: true })
+    .executeScript({ target: { tabId, frameIds: [frameId] }, files: [FILE], injectImmediately: true })
     .catch(() => undefined)
 }
 
 /**
- * Messages the tab's page-status script, injecting it first when the document doesn't have it yet. Pages that refuse
- * the script (about:blank, chrome://, the Web Store) get nothing: the caller keeps the status, and the script asks for
- * it ("page-status.ready") once the tab navigates to a page that takes the injection.
+ * Messages the page-status script in one frame of the tab (the top frame by default), injecting it first when the
+ * document doesn't have it yet. Pages that refuse the script (about:blank, chrome://, the Web Store) get nothing: the
+ * caller keeps the status, and the script asks for it ("page-status.ready") once the tab navigates to a page that
+ * takes the injection.
  */
-export async function send(tabId: number, message: object) {
+export async function send(tabId: number, message: object, frameId = 0) {
   try {
-    return await chrome.tabs.sendMessage(tabId, message)
+    return await chrome.tabs.sendMessage(tabId, message, { frameId })
   } catch {
-    await inject(tabId)
-    return await chrome.tabs.sendMessage(tabId, message).catch(() => undefined)
+    await inject(tabId, frameId)
+    return await chrome.tabs.sendMessage(tabId, message, { frameId }).catch(() => undefined)
   }
+}
+
+/**
+ * The tab's frames to reach for an eviction, top frame first. The top frame can't reach into a cross-site frame's
+ * document, so another extension's popup inside one is only found by the script running in that frame. Other
+ * extensions' own frames are skipped: they refuse the script, and eviction removes them from their parent.
+ */
+export async function frames(tabId: number): Promise<number[]> {
+  let all: chrome.webNavigation.GetAllFrameResultDetails[] | null | undefined
+  try {
+    all = await chrome.webNavigation.getAllFrames({ tabId })
+  } catch {
+    all = undefined
+  }
+  const ids = (all ?? []).filter((frame) => !frame.url.startsWith("chrome-extension://")).map((frame) => frame.frameId)
+  return [0, ...ids.filter((id) => id !== 0)]
 }
 
 /** Tabs whose page still has a status agents depend on, even when the debugger isn't attached to them. */

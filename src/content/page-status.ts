@@ -3,7 +3,8 @@
 // drop the debugger, are removed only on explicit relay eviction (press Escape or an autofill menu mid-fill/type):
 // doing it preemptively would abort passkey prompts or delete a page's own decoys. The background injects it (a classic
 // script: content scripts cannot import modules) only into the top frame of tabs agents use, again after
-// each navigation (src/background/page-scripts.ts).
+// each navigation (src/background/page-scripts.ts). An eviction also injects it into the tab's other frames, whose
+// documents the top frame can't reach when they are cross-site: there it only answers eviction, never shows the card.
 //
 // Pages must not be able to tell that agents use the tab, or to fake the user's answer: the script lives in
 // the extension's isolated world, adds nothing to the page's DOM until a handoff waits for the user, and then
@@ -25,6 +26,8 @@ let root: ShadowRoot | undefined
 /** The blue edge around the page while the card shows: a plain fixed element, not in the top layer. */
 let edge: HTMLElement | undefined
 let observer: MutationObserver | undefined
+/** A subframe copy only answers eviction: the card, and asking for the page status, belong to the top frame. */
+const subframe = typeof window !== "undefined" && window.top !== window
 
 // The background injects again after navigations; a document that already has the script keeps the first copy.
 if (!(globalThis as Loaded).__opencodeBrowserPageStatus) {
@@ -37,6 +40,7 @@ if (!(globalThis as Loaded).__opencodeBrowserPageStatus) {
       sendResponse({ removed: evictForeignFrames(document) })
       return
     }
+    if (subframe) return
     if (message.action === "page-status.clear") return clear()
     const status = "status" in message ? pageStatusFromJson(message.status) : undefined
     if (message.action !== "page-status.set" || !status) return
@@ -44,7 +48,7 @@ if (!(globalThis as Loaded).__opencodeBrowserPageStatus) {
     completing = undefined
     render()
   })
-  void chrome.runtime.sendMessage({ action: "page-status.ready" }).catch(() => undefined)
+  if (!subframe) void chrome.runtime.sendMessage({ action: "page-status.ready" }).catch(() => undefined)
 }
 
 // A recorded tab never shows the card (the background sends it without one, and a notification instead).
