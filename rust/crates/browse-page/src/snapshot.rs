@@ -1015,9 +1015,10 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         };
         let root_owner = if scope.frame == main_frame { None } else { Some((scope.frame.clone(), scope.owner_generation)) };
         let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
-        // A find snapshot shows part of the page: refs from an earlier snapshot of the same document stay usable, and
-        // stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
-        let merge = find.is_some() && refs.tab == Some(page.tab()) && refs.document == Some(document);
+        // A find or within snapshot shows part of the page: refs from an earlier snapshot of the same document stay
+        // usable, and stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
+        let partial = find.is_some() || scope.signature["kind"] != "page";
+        let merge = partial && refs.tab == Some(page.tab()) && refs.document == Some(document);
         if !merge {
             refs.selectors.clear();
         }

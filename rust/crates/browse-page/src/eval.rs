@@ -288,7 +288,8 @@ where
                         exception_text(&details, &expression)
                     );
                 }
-                bail!("{}", exception_text(&details, &expression));
+                let hint = main_world_hint(page, target, &details, &expression).await;
+                bail!("{}{}", exception_text(&details, &expression), hint.unwrap_or_default());
             }
             Ok(Evaluated::Json(value)) => value,
             Ok(_) => Value::Null,
@@ -304,6 +305,78 @@ where
         }
         return Ok(Outcome::Value(value.get("value").cloned().unwrap_or(Value::Null)));
     }
+}
+
+/// Names that are never the missing page global (`window.x.y` names `x`, not `window`).
+const NOT_GLOBALS: [&str; 6] = ["window", "globalThis", "self", "document", "this", "frames"];
+
+fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// The page globals an eval error may be missing: `X` of "X is not defined"; for "Cannot read properties of
+/// undefined (reading 'p')", each `X` the code reads `p` from as `X.p`, `X?.p` or `X["p"]` (`window.X.p` included);
+/// Firefox's "window.X is undefined" too. At most three, in order.
+pub fn missing_globals(details: &JsError, expression: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if identifier(name) && !NOT_GLOBALS.contains(&name) && !names.iter().any(|n| n == name) && names.len() < 3 {
+            names.push(name.to_string());
+        }
+    };
+    let message = details.message.as_str();
+    if details.name.as_deref() == Some("ReferenceError") {
+        // The message may start with the error's name, as Chromium's exception descriptions do.
+        let message = message.strip_prefix("Uncaught ").unwrap_or(message);
+        let message = message.strip_prefix("ReferenceError: ").unwrap_or(message);
+        if let Some(name) = message.strip_suffix(" is not defined") {
+            add(name.trim());
+        }
+        return names;
+    }
+    if details.name.as_deref() != Some("TypeError") {
+        return names;
+    }
+    let read = regex_lite::Regex::new(r"Cannot (?:read|set) properties of (?:undefined|null) \((?:reading|setting) '([^']+)'\)").unwrap();
+    if let Some(prop) = read.captures(message).map(|c| c[1].to_string()) {
+        let prop = regex_lite::escape(&prop);
+        let base = r"(?:^|[^\w$.])(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][\w$]*)\s*";
+        let uses = regex_lite::Regex::new(&format!(r#"{base}(?:\?\.\s*|\.\s*){prop}(?:[^\w$]|$)|{base}(?:\?\.)?\[\s*["'`]{prop}["'`]\s*\]"#)).unwrap();
+        for found in uses.captures_iter(expression) {
+            if let Some(name) = found.get(1).or_else(|| found.get(2)) {
+                add(name.as_str());
+            }
+        }
+    }
+    let firefox = regex_lite::Regex::new(r"(?:^|[\s,])(?:(?:window|globalThis|self)\.)?([A-Za-z_$][\w$]*) is (?:undefined|null)").unwrap();
+    if let Some(found) = firefox.captures(message) {
+        add(&found[1]);
+    }
+    names
+}
+
+/// For an eval in browse's isolated world that failed on a missing global: which of those the page's own world has
+/// (`name in globalThis`, which runs none of the page's code), as a hint to retry with world "main".
+async fn main_world_hint(page: &Arc<TabPage>, target: &Target, details: &JsError, expression: &str) -> Option<String> {
+    let world = match target {
+        Target::Element { handle } => &handle.world,
+        Target::Realm(realm) => &realm.world,
+    };
+    if !matches!(world, World::Isolated) {
+        return None;
+    }
+    let receiver = Receiver::Global(Realm { frame: FrameId::from(target.frame_id()), world: World::Main });
+    let mut found: Vec<String> = Vec::new();
+    for name in missing_globals(details, expression) {
+        let args = [DriverArg::Json(Value::String(name.clone()))];
+        let probe = page.call_driver(&receiver, "function (name) { return name in globalThis }", &args, call_options());
+        if let Ok(Ok(Ok(Evaluated::Json(Value::Bool(true))))) = tokio::time::timeout(Duration::from_secs(1), probe).await {
+            found.push(name);
+        }
+    }
+    let names = found.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    (!found.is_empty()).then(|| format!(". {names} {} in the page's own JavaScript, which eval's default isolated world can't see: run it again with world: \"main\"", if found.len() == 1 { "exists" } else { "exist" }))
 }
 
 pub fn exception_text(details: &JsError, expression: &str) -> String {
@@ -407,5 +480,20 @@ mod tests {
         assert!(!options.user_activation, "eval must not set userGesture: it would fake navigator.userActivation");
         assert!(options.await_promise);
         assert_eq!(options.returns, Returns::Json);
+    }
+
+    #[test]
+    fn missing_globals_come_from_the_error_and_the_code() {
+        let error = |name: &str, message: &str| JsError { name: Some(name.into()), message: message.into(), ..Default::default() };
+        let read = error("TypeError", "Cannot read properties of undefined (reading 'render')");
+        assert_eq!(missing_globals(&error("ReferenceError", "turnstile is not defined"), "turnstile.render()"), ["turnstile"]);
+        assert_eq!(missing_globals(&error("ReferenceError", "ReferenceError: turnstile is not defined"), "turnstile.render()"), ["turnstile"]);
+        assert_eq!(missing_globals(&read, "window.turnstile.render('#box', {})"), ["turnstile"]);
+        assert_eq!(missing_globals(&read, "grecaptcha?.render(); hcaptcha['render']()"), ["grecaptcha", "hcaptcha"]);
+        assert!(missing_globals(&read, "document.body.renderer.render()").is_empty(), "only a global read straight from the window");
+        assert!(missing_globals(&read, "window.render()").is_empty());
+        assert_eq!(missing_globals(&error("TypeError", "can't access property \"render\", window.turnstile is undefined"), "window.turnstile.render()"), ["turnstile"]);
+        assert!(missing_globals(&error("SyntaxError", "turnstile is not defined"), "x").is_empty());
+        assert!(missing_globals(&error("ReferenceError", "Cannot access 'a' before initialization"), "a").is_empty());
     }
 }

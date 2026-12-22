@@ -23,6 +23,7 @@ import {
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
   LABS_HOLD_KEY,
+  LABS_INPUT_FRAME_KEY,
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
   LABS_RESTRICT_TABS_KEY,
@@ -68,6 +69,7 @@ function Settings() {
   const [labsHold, setLabsHold] = createStored(LABS_HOLD_KEY, labToggle)
   const [labsStaleSnapshot, setLabsStaleSnapshot] = createStored(LABS_STALE_SNAPSHOT_KEY, labToggle)
   const [labsRestrictTabs, setLabsRestrictTabs] = createStored(LABS_RESTRICT_TABS_KEY, labToggle)
+  const [labsInputFrame, setLabsInputFrame] = createStored(LABS_INPUT_FRAME_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -285,6 +287,14 @@ function Settings() {
             onChange={(on) => setLabsRestrictTabs(on ? "on" : "off")}
           >
             Narrow an open tab's sites
+          </Switch>
+        </Row>
+        <Row
+          label="Iframe option for input tools"
+          description="Experimental. Agents can name the iframe an element is in when they click, fill, type, press, select or hover, the same way they already can when running JavaScript, instead of writing one long selector that steps into the iframe."
+        >
+          <Switch hideLabel checked={labsInputFrame() === "on"} onChange={(on) => setLabsInputFrame(on ? "on" : "off")}>
+            Iframe option for input tools
           </Switch>
         </Row>
       </Section>

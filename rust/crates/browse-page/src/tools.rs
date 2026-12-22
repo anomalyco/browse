@@ -60,6 +60,7 @@ impl Tool for PageTool {
             {
                 ctx.check_input(tab, self.name, self.name == "scroll").await?;
             }
+            let args = actions::frame_arg(&ctx, self.name, args).await?;
             (self.handler)(ctx, args).await
         })
         .await

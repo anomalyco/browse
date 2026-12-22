@@ -570,6 +570,34 @@
     isFrameOwner(element) {
       return element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
     },
+    // A selector for an <iframe> or <frame> in hints, checked to match only it the way browse's selectors read it: by
+    // id, title or name, else its position among the page's frames of that kind. null when none can be trusted.
+    frameSelector(element) {
+      const tag = element.localName
+      // A bare "frame" piece means "enter the frame" in a chain: never suggest one.
+      const base = tag === "frame" ? "css=frame" : tag
+      const only = (selector) => {
+        try {
+          const matches = this.queryAll(selector)
+          return matches.length === 1 && matches[0] === element
+        } catch {
+          return false
+        }
+      }
+      const candidates = []
+      if (element.id && /^[A-Za-z_][\w-]*$/.test(element.id)) candidates.push(`${tag}#${element.id}`)
+      for (const attribute of ["title", "name"]) {
+        const value = element.getAttribute(attribute)
+        if (value) candidates.push(`${tag}[${attribute}=${JSON.stringify(value)}]`)
+      }
+      let all = []
+      try {
+        all = this.queryAll(base)
+      } catch {}
+      const index = all.indexOf(element)
+      if (index >= 0) candidates.push(all.length === 1 ? base : `${base} >> nth=${index}`)
+      return candidates.find(only) ?? null
+    },
 
     // Actionability. "ok", "notconnected", or the first missing state: "visible", "enabled", "editable", "stable".
     async checkStates(element, states) {

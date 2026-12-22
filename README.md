@@ -327,6 +327,9 @@ extension from your browser to finish.
   your page. After that every navigation in the tab is checked, yours included: going to a site outside the list (a
   link you click, a form that redirects) is stopped, or sends the tab to a blank page, and what was on it can be lost. A
   lent tab keeps the list across a relay restart and drops it when you take it back. Widening still means a new tab.
+  **Iframe option for input tools** gives `click`, `fill`, `type`, `press`, `select` and `hover` the `frame` option
+  `eval` has (the selector of an `<iframe>`), so `fill` with `frame: 'iframe[title="Editor"]'` and `selector:
+  '.cm-content'` works like the chained selector `iframe[title="Editor"] >> frame >> .cm-content`. Refs don't need it.
   Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools
@@ -356,7 +359,11 @@ plain`), say for a client with its own code mode; `browse install` keeps the fla
 `click` and `fill` on text fields fail when something covers the target, naming what is on top, unless you pass `force: true`.
 A ref to one of several controls with the same name (a **Delete** button on every row) fails as stale when the list
 reuses its row for another item (a list that shifts the remaining items up after a delete), instead of acting on that
-item; take a new snapshot after an action that changes a list.
+item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
+leaves the refs of the earlier snapshot of the page working. A selector that matches nothing on the page but does
+inside an iframe fails naming that iframe and how to reach into it. An `eval` in its default isolated world that fails
+on a global the page defined (`turnstile is not defined`, or reading a property of it) says so and suggests
+`world: "main"`.
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>

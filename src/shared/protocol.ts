@@ -256,11 +256,13 @@ export const LABS_HOLD_KEY = "labsHold"
 export const LABS_STALE_SNAPSHOT_KEY = "labsStaleSnapshot"
 /** browse Labs: agents can narrow the allowed sites of a tab that is already open, a lent one included. */
 export const LABS_RESTRICT_TABS_KEY = "labsRestrictTabs"
+/** browse Labs: the input tools take eval's `frame` (the <iframe> a selector is in). */
+export const LABS_INPUT_FRAME_KEY = "labsInputFrame"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 
 /** The settings the relay applies, sent to it after pairing and whenever they change (the `settings` event). */
-export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle }; idleMinutes: number }
+export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle }; idleMinutes: number }
 
 /** Settings the relay's environment fixes, whatever the status page says (the relay's `relay.settings` answer). */
 export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput }
