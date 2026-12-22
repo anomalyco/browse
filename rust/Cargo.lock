@@ -245,6 +245,7 @@ dependencies = [
  "browse-core",
  "browse-ffext",
  "browse-page",
+ "browse-script",
  "bytes",
  "futures-util",
  "hmac",

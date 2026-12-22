@@ -666,7 +666,14 @@ impl Browser for RelayBrowser {
         {
             let st = self.0.st();
             if let Some(entry) = st.tabs.get(&tab) {
-                return Ok(entry.state.clone());
+                let (state, live) = (entry.state.clone(), !entry.closing);
+                drop(st);
+                // A call that starts by reading the tab's state (execute with `tab`) works in it from here on, so
+                // the tab stays busy even while the call waits before its first command.
+                if live {
+                    self.0.note_call_tab(tab);
+                }
+                return Ok(state);
             }
             if let Some(known) = st.reconnect_owners.values().find(|k| k.tab == tab) {
                 return Ok(known.state.clone());
