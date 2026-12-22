@@ -15,6 +15,7 @@ import {
   IDLE_MINUTES_KEY,
   LABS_HOLD_KEY,
   LABS_PDF_KEY,
+  LABS_STALE_SNAPSHOT_KEY,
   MUTE_TABS_KEY,
   humanInput,
   idleMinutesSetting,
@@ -181,16 +182,21 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   // The relay-side settings apply as soon as they change; the relay answers with what its environment fixes.
   const sendSettings = async () => {
     if (!ctx.open()) return
-    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, IDLE_MINUTES_KEY])
+    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, IDLE_MINUTES_KEY])
     const settings: RelaySettings = {
       humanInput: humanInput(stored[HUMAN_INPUT_KEY]),
-      labs: { pdf: labToggle(stored[LABS_PDF_KEY]), hold: labToggle(stored[LABS_HOLD_KEY]) },
+      labs: {
+        pdf: labToggle(stored[LABS_PDF_KEY]),
+        hold: labToggle(stored[LABS_HOLD_KEY]),
+        staleSnapshot: labToggle(stored[LABS_STALE_SNAPSHOT_KEY]),
+      },
       idleMinutes: idleMinutesSetting(stored[IDLE_MINUTES_KEY]),
     }
     ctx.log.add("settings", {
       humanInput: settings.humanInput,
       labsPdf: settings.labs.pdf,
       labsHold: settings.labs.hold,
+      labsStaleSnapshot: settings.labs.staleSnapshot,
       idleMinutes: settings.idleMinutes,
     })
     ctx.send({ method: "settings", params: settings })
@@ -443,7 +449,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (alarm.name === ALARM) void connect("alarm")
   })
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && (HUMAN_INPUT_KEY in changes || LABS_PDF_KEY in changes || LABS_HOLD_KEY in changes || IDLE_MINUTES_KEY in changes))
+    const relaySetting = [HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, IDLE_MINUTES_KEY].some((key) => key in changes)
+    if (area === "local" && relaySetting)
       void sendSettings()
     if (area === "local" && MUTE_TABS_KEY in changes)
       void TabCleanup.setMuted(muteTabs(changes[MUTE_TABS_KEY]?.newValue) === "on").catch(() => undefined)

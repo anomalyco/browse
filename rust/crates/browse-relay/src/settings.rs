@@ -6,8 +6,9 @@ use serde_json::{Map, Value, json};
 pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleMinutes", "humanInput", "muteTabs", "handoffNotifications"];
 
 /// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
-/// event). Their tools are left out of tool lists, and refuse, while off in every connected browser.
-pub const LABS: [&str; 2] = ["pdf", "hold"];
+/// event). Their tools are left out of tool lists, and refuse, while off in every connected browser. `staleSnapshot`
+/// has no tool or argument: with it on, a page tool that refuses a stale ref also returns a fresh snapshot.
+pub const LABS: [&str; 3] = ["pdf", "hold", "staleSnapshot"];
 
 /// Labs features that add an argument to a tool rather than a tool: (tool, argument, lab). Tool lists leave the
 /// argument out while the lab is off in every connected browser, and the tool refuses it.

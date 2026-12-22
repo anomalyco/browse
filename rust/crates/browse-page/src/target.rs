@@ -9,17 +9,20 @@ use serde_json::Value;
 
 /// Non-fatal target-absence outcomes used by `wait_for`: `Missing` means no element matches right now (keep polling
 /// for `visible`/`attached`, satisfied for `hidden`/`detached`); `DetachedFrame` means a captured ref's iframe is gone
-/// (satisfied for `hidden`/`detached`, fatal for `visible`/`attached`). Every other error propagates.
+/// (satisfied for `hidden`/`detached`, fatal for `visible`/`attached`); `Stale` is a snapshot ref whose element
+/// changed or went away (like `Missing` for `wait_for`; page tools can answer it with a fresh snapshot). Every other
+/// error propagates.
 #[derive(Debug)]
 pub(crate) enum TargetGone {
     Missing(String),
     DetachedFrame(String),
+    Stale(String),
 }
 
 impl std::fmt::Display for TargetGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TargetGone::Missing(message) | TargetGone::DetachedFrame(message) => f.write_str(message),
+            TargetGone::Missing(message) | TargetGone::DetachedFrame(message) | TargetGone::Stale(message) => f.write_str(message),
         }
     }
 }
@@ -28,6 +31,15 @@ impl std::error::Error for TargetGone {}
 
 fn missing(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(TargetGone::Missing(message.into()))
+}
+
+fn stale(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TargetGone::Stale(message.into()))
+}
+
+/// Whether an error is a snapshot ref that no longer matches the element it was taken from.
+pub(crate) fn is_stale_ref(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<TargetGone>(), Some(TargetGone::Stale(_)))
 }
 
 fn detached_frame(message: impl Into<String>) -> anyhow::Error {
@@ -254,7 +266,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                     let message = page
                         .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
                         .await?;
-                    return Err(missing(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
+                    return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
                 }
             }
         }
@@ -265,7 +277,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
             let message = page
                 .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
                 .await?;
-            return Err(missing(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
+            return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -295,7 +307,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
             ElementOr::Status(_) => {}
         }
         if Instant::now() >= deadline {
-            return Err(missing(format!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again")));
+            return Err(stale(format!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again")));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -469,5 +481,7 @@ mod tests {
         assert!(matches!(miss.downcast_ref::<TargetGone>(), Some(TargetGone::Missing(_))));
         let gone = detached_frame("iframe is gone");
         assert!(matches!(gone.downcast_ref::<TargetGone>(), Some(TargetGone::DetachedFrame(_))));
+        assert!(is_stale_ref(&stale("ref e1 is stale")));
+        assert!(!is_stale_ref(&miss) && !is_stale_ref(&gone) && !is_stale_ref(&err));
     }
 }

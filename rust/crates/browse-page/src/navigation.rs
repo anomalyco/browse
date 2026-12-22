@@ -421,7 +421,7 @@ async fn element_state(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, st
     let resolved = match resolved {
         Ok(resolved) => resolved,
         Err(error) => match error.downcast_ref::<target::TargetGone>() {
-            Some(target::TargetGone::Missing(_)) => return Ok(matches!(state, "hidden" | "detached")),
+            Some(target::TargetGone::Missing(_) | target::TargetGone::Stale(_)) => return Ok(matches!(state, "hidden" | "detached")),
             Some(target::TargetGone::DetachedFrame(_)) if matches!(state, "hidden" | "detached") => return Ok(true),
             _ => return Err(error),
         },

@@ -313,7 +313,10 @@ extension from your browser to finish.
   profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. **Press
   and hold** lets `click` keep the mouse button down for up to 30 seconds before letting go (`hold`, in
   milliseconds; in `execute`, Playwright's `delay` on a single click, ignored as before while it's off), for controls
-  that only act on a long press. Labs features only work in browsers that have the Chromium browse extension.
+  that only act on a long press. **Fresh snapshot on stale refs**: when the page changed and a ref no longer points at
+  the element it was taken from, the action still fails without touching it, but its error also carries a fresh snapshot
+  (only what changed, when it can compare with the last one), so the agent can retry with a current ref straight away.
+  Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools
 
