@@ -929,6 +929,16 @@ impl<'a> Input<'a> {
         Ok(())
     }
 
+    /// type's text: key by key, or with `insert` (execute's keyboard.insertText, not in type's schema) in one input
+    /// event and no key events, as Playwright does, so a page that moves the focus on input can't split it across fields.
+    pub async fn enter_text(&mut self, text: &str, delay_ms: f64, insert: bool) -> Result<()> {
+        match insert {
+            false => self.type_text(text, delay_ms).await,
+            true if text.is_empty() => Ok(()),
+            true => self.insert_text(text).await,
+        }
+    }
+
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
         let text = text.to_string();
         self.dispatch(move |d| async move { d.insert_text(&text).await }).await

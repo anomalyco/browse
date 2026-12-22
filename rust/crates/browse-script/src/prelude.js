@@ -709,7 +709,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     constructor(page) { pageOf.set(this, page) }
     press(key, options = {}) { return tool("press", pageOf.get(this)._args({ key })) }
     type(text, options = {}) { return tool("type", pageOf.get(this)._args({ text: String(text), delay: options.delay })) }
-    insertText(text) { return tool("type", pageOf.get(this)._args({ text: String(text) })) }
+    insertText(text) { return tool("type", pageOf.get(this)._args({ text: String(text), insert: true })) }
     down(key) { unsupported(`keyboard.down(${JSON.stringify(key)})`, 'press a combination instead: keyboard.press("Shift+ArrowDown")') }
     up(key) { unsupported(`keyboard.up(${JSON.stringify(key)})`, 'press a combination instead: keyboard.press("Shift+ArrowDown")') }
   }
