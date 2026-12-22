@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use browse_core::{Content, ToolCallRequest, ToolOutput};
 use serde_json::{Value, json};
 
+use crate::mcp_order::TabOrder;
 use crate::{VERSION, relay, update};
 
 /// The revision that needs no `initialize`: requests carry their own `_meta` envelope, and every result says
@@ -50,6 +51,8 @@ struct Running {
     calls: Mutex<HashMap<String, Pending>>,
     /// Active `events/stream` subscriptions, by their JSON-RPC id (as JSON text).
     streams: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Keeps calls for one tab in the order they arrived (crate::mcp_order).
+    order: Arc<TabOrder>,
 }
 
 struct Pending {
@@ -189,9 +192,21 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 let previous = running.calls.lock().unwrap().insert(id_key.clone(), Pending { key: key.clone(), cancelled: false });
                 if let Some(previous) = previous.filter(|p| !p.cancelled) {
                     cancel_relay(previous.key);
+                    running.order.wake();
                 }
+                // Taken here, on the reading thread, so calls for one tab keep the order they arrived in.
+                let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+                let mut ticket = running.order.enqueue(name, params.get("arguments").unwrap_or(&Value::Null));
                 std::thread::spawn(move || {
+                    if !ticket.wait(|| is_cancelled(&running, &id_key, &key)) {
+                        take_if_cancelled(&running, &id_key, &key);
+                        let mut count = running.count.lock().unwrap();
+                        *count -= 1;
+                        running.idle.notify_all();
+                        return;
+                    }
                     let mut result = call(&params, &client, &key, events_enabled);
+                    drop(ticket);
                     reply_call(&running, &id_key, &key, &out, || {
                         // Once per process: a notify-only install tells the agent about an update to pass on.
                         if let Some((summary, command)) = update::pending_notice()
@@ -621,7 +636,13 @@ fn cancel(running: &Running, request: &Value) {
     }
     if let Some(key) = cancel_call(running, &id) {
         cancel_relay(key);
+        running.order.wake();
     }
+}
+
+/// Whether the call was cancelled, or its id reused by a newer call.
+fn is_cancelled(running: &Running, id: &str, key: &str) -> bool {
+    running.calls.lock().unwrap().get(id).filter(|p| p.key == key).is_none_or(|p| p.cancelled)
 }
 
 fn cancel_call(running: &Running, id: &str) -> Option<String> {

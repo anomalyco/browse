@@ -26,6 +26,7 @@ mod install;
 mod jsonc;
 mod legacy;
 mod mcp;
+mod mcp_order;
 mod method;
 mod picker;
 mod protocol;
