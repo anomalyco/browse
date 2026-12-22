@@ -405,11 +405,18 @@ impl EscapePress {
                 return Ok(());
             }
         }
-        for _ in 0..self.count {
-            for key in &self.keys {
-                input.press(key).await?;
+        // Once any key's keyDown went out, a retry could press it twice: say so if another extension's popup cuts it off.
+        let before = input.keys_sent();
+        let pressed: Result<()> = async {
+            for _ in 0..self.count {
+                for key in &self.keys {
+                    input.press(key).await?;
+                }
             }
+            Ok(())
         }
+        .await;
+        pressed.map_err(|error| crate::input::after_sent(error, input.keys_sent() > before, crate::input::Sent::Key))?;
         out.insert("pressed".into(), json!(self.keys));
         Ok(())
     }

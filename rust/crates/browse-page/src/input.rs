@@ -199,6 +199,9 @@ pub struct Input<'a> {
     bounded: bool,
     pressed: bool,
     released: bool,
+    /// Acting keys sent in this action (a key acts on its keyDown), counted just before dispatch, so one cut off in
+    /// flight counts even if its answer never came back. Modifier keyDowns don't act and aren't counted.
+    keys_sent: u64,
 }
 
 struct CancelButtonGuard<'b> {
@@ -235,7 +238,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
+        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, keys_sent: 0 };
         let _ = input.release_abandoned().await;
         input
     }
@@ -311,6 +314,11 @@ impl<'a> Input<'a> {
     /// Whether a mouse release went out in this action, even if its answer never came back.
     pub fn released(&self) -> bool {
         self.released
+    }
+
+    /// How many acting keys were sent in this action, counted just before dispatch.
+    pub fn keys_sent(&self) -> u64 {
+        self.keys_sent
     }
 
     /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
@@ -792,6 +800,7 @@ impl<'a> Input<'a> {
             if self.human {
                 self.state.before_key().await;
             }
+            self.keys_sent += 1;
             return self.insert_text(combo).await;
         }
         let (modifiers, key) = parse_combo(combo, self.mac)?;
@@ -810,6 +819,8 @@ impl<'a> Input<'a> {
             def.text = upper;
         }
         let outcome = async {
+            // Counted before dispatch, as a click's release is: a popup can cut it off after the page already acted.
+            self.keys_sent += 1;
             self.key_down(&def).await?;
             if self.human {
                 self.state.before_key_up().await;
@@ -822,6 +833,14 @@ impl<'a> Input<'a> {
             let _ = self.key_up(modifier).await;
         }
         outcome
+    }
+
+    /// Presses a key whose second run could act twice (Enter on a button or a form). When another extension's popup
+    /// cuts it off after its keyDown went out, says the page may already have it instead of passing on retry advice.
+    pub async fn press_sent(&mut self, combo: &str) -> Result<()> {
+        let before = self.keys_sent;
+        let result = self.press(combo).await;
+        result.map_err(|error| after_sent(error, self.keys_sent > before, Sent::Key))
     }
 
     pub async fn type_text(&mut self, text: &str, delay_ms: f64) -> Result<()> {
@@ -914,9 +933,16 @@ impl<'a> Input<'a> {
             armed.store(true, std::sync::atomic::Ordering::Relaxed);
             raw_drag_fut.as_mut().poll(cx)
         }));
+        let mut dropped = false;
         let outcome = tokio::select! {
             biased;
-            result = drag_fut => result.map_err(crate::page::driver_error),
+            result = drag_fut => result.map_err(|error| match error {
+                browse_core::DriverError::AfterDrop(error) => {
+                    dropped = true;
+                    crate::page::driver_error(*error)
+                }
+                error => crate::page::driver_error(error),
+            }),
             _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
         };
         match outcome {
@@ -931,7 +957,7 @@ impl<'a> Input<'a> {
                 } else {
                     cancel_guard.state.pointer = Some(to);
                 }
-                Err(error)
+                Err(after_sent(error, dropped, Sent::Drop))
             }
         }
     }
@@ -956,15 +982,28 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Another extension's popup (an autofill menu the click itself opened, say) can take the debugger while the release
-/// is in flight. The page may already have the click, so don't pass on advice to retry, which would click it twice.
-pub(crate) fn after_release(error: anyhow::Error, released: bool) -> anyhow::Error {
+/// The input that acts on the page: a click's release, a key's keyDown, a drag's drop.
+#[derive(Clone, Copy)]
+pub(crate) enum Sent {
+    Click,
+    Key,
+    Drop,
+}
+
+/// Another extension's popup (an autofill menu the action itself opened, say) can take the debugger once the input
+/// that acts is in flight. The page may already have it, so don't pass on advice to retry, which would act twice.
+pub(crate) fn after_sent(error: anyhow::Error, sent: bool, what: Sent) -> anyhow::Error {
     let message = error.to_string();
-    if !released || !(crate::navigation::is_protected_ui_error(&error) || message.contains(crate::snapshot::INTERRUPTED_COMMAND)) {
+    if !sent || !(crate::navigation::is_protected_ui_error(&error) || message.contains(crate::snapshot::INTERRUPTED_COMMAND)) {
         return error;
     }
+    let (sent, again, twice) = match what {
+        Sent::Click => ("The click was sent", "clicking again", "click twice"),
+        Sent::Key => ("The key was sent", "pressing it again", "press it twice"),
+        Sent::Drop => ("The drop was sent", "dragging again", "drop twice"),
+    };
     anyhow!(
-        "The click was sent, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back, so the page may already have handled it. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before clicking again: a blind retry could click twice."
+        "{sent}, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back, so the page may already have handled it. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before {again}: a blind retry could {twice}."
     )
 }
 

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use browse_core::{DragOutcome, DriverResult, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver};
+use browse_core::{DragOutcome, DriverError, DriverResult, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver};
 
 use crate::wire::map_cdp_error;
 use serde_json::{Value, json};
@@ -360,6 +360,8 @@ impl crate::CdpTabDriver {
             .send("Input.setInterceptDrags", json!({ "enabled": false }), None)
             .await;
 
+        // Set once the drop goes out: past it, the page may already have handled the drop.
+        let mut dropping = false;
         let outcome: DriverResult<DragOutcome> = async {
             nudge_res?;
             let data = self.shared.state.lock().unwrap().drag_data.take();
@@ -380,6 +382,7 @@ impl crate::CdpTabDriver {
 
             if let Some(data) = data {
                 for kind in ["dragEnter", "dragOver", "drop"] {
+                    dropping = kind == "drop";
                     self.shared
                         .cdp
                         .send(
@@ -415,8 +418,10 @@ impl crate::CdpTabDriver {
 
         match (outcome, up_res) {
             (Ok(drag_outcome), Ok(())) => Ok(drag_outcome),
+            (Err(err), _) if dropping => Err(DriverError::AfterDrop(Box::new(err))),
             (Err(err), _) => Err(err),
-            (Ok(_), Err(err)) => Err(err),
+            // The release at the target is the drop for pages that drag with pointer events.
+            (Ok(_), Err(err)) => Err(DriverError::AfterDrop(Box::new(err))),
         }
     }
 }
@@ -611,6 +616,7 @@ mod tests {
         cdp.fail_move_after_down.store(true, std::sync::atomic::Ordering::SeqCst);
         let err = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await.unwrap_err();
         assert!(format!("{err:?}").contains("drag move failed"));
+        assert!(!matches!(err, DriverError::AfterDrop(_)), "cut off before the drop: {err:?}");
         assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
         assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
         assert_move_unpressed(&cdp, &driver).await;
@@ -639,5 +645,14 @@ mod tests {
         driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.unwrap();
         let held = cdp.sent.lock().unwrap().iter().filter(|e| e["type"] == "mouseMoved" && e["buttons"] != 0).count();
         assert_eq!(held, steps.len() + 2);
+    }
+
+    /// Issue #671: a pointer-events drag that fails on its release at the target may already have dropped.
+    #[tokio::test]
+    async fn drag_failing_on_the_release_at_the_target_reports_the_drop_went_out() {
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        cdp.fail_next_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await.unwrap_err();
+        assert!(matches!(&err, DriverError::AfterDrop(inner) if inner.to_string().contains("release failed")), "{err:?}");
     }
 }

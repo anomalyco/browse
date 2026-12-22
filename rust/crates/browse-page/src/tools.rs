@@ -427,7 +427,7 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             if let Some(label) = label.filter(|_| input.pressed()) {
                 out.insert("clicked".into(), label);
             }
-            clicked.map_err(|error| crate::input::after_release(error, input.released()))?;
+            clicked.map_err(|error| crate::input::after_sent(error, input.released(), crate::input::Sent::Click))?;
             actions::release_modifiers(input, &held).await?;
             Ok(())
         })
@@ -534,7 +534,7 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 }
             }
             if submit {
-                input.press("Enter").await?;
+                input.press_sent("Enter").await?;
             }
             out.insert("filled".into(), json!(filled));
             if submit {
@@ -752,7 +752,7 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
             browse_core::with_protected_ui_eviction(c.page.tab(), input.type_text(&text, delay)).await?;
             if submit {
-                input.press("Enter").await?;
+                input.press_sent("Enter").await?;
             }
             out.insert("typed".into(), json!(text.chars().count()));
             Ok(())
@@ -1948,8 +1948,9 @@ mod tests {
         redirect_mismatch: bool,
         /// Another extension's popup covers the page until the first helper call made with eviction armed.
         popup: std::sync::atomic::AtomicBool,
-        /// Another extension's popup takes the debugger on this mouse event ("down" or "up") and every one after it.
-        popup_on_pointer: Option<&'static str>,
+        /// Another extension's popup takes the debugger on this input event and every one after it: a mouse "down" or
+        /// "up", a "keydown" or "keyup", or a drag cut off before its drop ("drag") or after it ("drop").
+        popup_on: Option<&'static str>,
     }
 
     #[async_trait]
@@ -2087,7 +2088,7 @@ mod tests {
                 _ => return Ok(()),
             };
             let mut log = self.log.lock().unwrap();
-            let blocked = self.popup_on_pointer.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("pointer:{on}")));
+            let blocked = self.popup_on.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("pointer:{on}")));
             log.push((format!("pointer:{kind}"), false));
             if blocked {
                 return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
@@ -2095,7 +2096,14 @@ mod tests {
             Ok(())
         }
         async fn key(&self, event: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
-            self.log.lock().unwrap().push((format!("key:{}", event.key), browse_core::protected_ui_eviction_allowed(1)));
+            let kind = if event.down { "keydown" } else { "keyup" };
+            let mut log = self.log.lock().unwrap();
+            let blocked = self.popup_on.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("key{on}")));
+            log.push((format!("key:{}", event.key), browse_core::protected_ui_eviction_allowed(1)));
+            log.push((format!("key{kind}"), false));
+            if blocked {
+                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+            }
             Ok(())
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
@@ -2112,7 +2120,12 @@ mod tests {
             _: &[browse_core::PointerStep],
             _: browse_core::Modifiers,
         ) -> browse_core::DriverResult<DragOutcome> {
-            Ok(DragOutcome::NotDraggable)
+            let popup = || browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into());
+            match self.popup_on {
+                Some("drag") => Err(popup()),
+                Some("drop") => Err(browse_core::DriverError::AfterDrop(Box::new(popup()))),
+                _ => Ok(DragOutcome::NotDraggable),
+            }
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> { Ok(()) }
         async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
@@ -2138,7 +2151,7 @@ mod tests {
             protected_nav: false,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
-            popup_on_pointer: None,
+            popup_on: None,
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2180,7 +2193,7 @@ mod tests {
             protected_nav: false,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
-            popup_on_pointer: None,
+            popup_on: None,
         });
         let ctx_esc = ToolContext {
             browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
@@ -2206,7 +2219,7 @@ mod tests {
             protected_nav: true,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
-            popup_on_pointer: None,
+            popup_on: None,
         });
         let state = Arc::new(TabState::default());
         let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
@@ -2234,7 +2247,7 @@ mod tests {
             protected_nav: false,
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
-            popup_on_pointer: None,
+            popup_on: None,
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2268,7 +2281,7 @@ mod tests {
                 protected_nav: false,
                 redirect_mismatch: false,
                 popup: std::sync::atomic::AtomicBool::new(popup),
-                popup_on_pointer: None,
+                popup_on: None,
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let out = press_tool.call(ctx, args.clone()).await.unwrap();
@@ -2294,7 +2307,7 @@ mod tests {
                 protected_nav: true,
                 redirect_mismatch,
                 popup: std::sync::atomic::AtomicBool::new(false),
-                popup_on_pointer: None,
+                popup_on: None,
             });
             let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2331,7 +2344,7 @@ mod tests {
                 protected_nav: false,
                 redirect_mismatch: false,
                 popup: std::sync::atomic::AtomicBool::new(false),
-                popup_on_pointer: Some(on),
+                popup_on: Some(on),
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let text = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
@@ -2342,6 +2355,48 @@ mod tests {
             assert_eq!(entries.iter().filter(|(op, _)| op == "pointer:down").count(), 1, "{on}: pressed once: {entries:?}");
             assert_eq!(text.contains("may already have handled it"), landed, "{on}: {text}");
             assert_eq!(text.contains("is covering the page"), !landed, "{on}: the original message passes through: {text}");
+        }
+    }
+
+    /// Issue #671: press and drag, like click, must not suggest a plain retry once the input that acts went out (a
+    /// key's keyDown, a drag's drop) and another extension's popup cut them off; before that, the usual advice stays.
+    #[tokio::test]
+    async fn press_and_drag_cut_off_after_they_acted_do_not_suggest_a_retry() {
+        let all = tools();
+        let call = |name: &'static str, on: &'static str, args: Value| {
+            let tool = all.iter().find(|t| t.spec().name == name).unwrap().clone();
+            async move {
+                let driver = Arc::new(ProtectedFlowDriver {
+                    events: tokio::sync::broadcast::channel(16).0,
+                    log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                    protected_nav: false,
+                    redirect_mismatch: false,
+                    popup: std::sync::atomic::AtomicBool::new(false),
+                    popup_on: Some(on),
+                });
+                let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+                match tool.call(ctx, args).await {
+                    Ok(out) => text_of(&out),
+                    Err(error) => error.to_string(),
+                }
+            }
+        };
+        let press = json!({ "tab": 1, "key": "Enter" });
+        let drag = json!({ "tab": 1, "from": { "x": 10, "y": 10 }, "to": { "x": 50, "y": 90 } });
+        for (name, on, args, landed) in [
+            ("press", "keyup", press.clone(), true),
+            ("press", "keydown", press, true),
+            // A popup that blocks the Shift keyDown stops the press before the acting key goes out.
+            ("press", "keydown", json!({ "tab": 1, "key": "Shift+Enter" }), false),
+            ("drag", "drop", drag.clone(), true),
+            ("drag", "drag", drag, false),
+        ] {
+            let text = call(name, on, args).await;
+            assert_eq!(text.contains("may already have handled it"), landed, "{name} {on}: {text}");
+            assert_eq!(text.contains("is covering the page"), !landed, "{name} {on}: the original message passes through: {text}");
         }
     }
 }
