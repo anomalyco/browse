@@ -214,8 +214,9 @@ older installers: relative `url`s, flat target objects, and `release.version` be
     profile; an Azure identity with the **Artifact Signing Certificate Profile Signer** role (formerly Trusted Signing
     Certificate Profile Signer) on the account or profile and read access to the subscription; and a federated
     credential on that identity for this repository's `release` environment (issuer
-    `https://token.actions.githubusercontent.com`, subject `repo:anomalyco/browse:environment:release`, audience
-    `api://AzureADTokenExchange`). Then the six repository variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+    `https://token.actions.githubusercontent.com`, immutable subject
+    `repo:anomalyco@66570915/browse@1435849068:environment:release`, audience `api://AzureADTokenExchange`). Then the
+    six `release` environment (or repository) variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
     `AZURE_SUBSCRIPTION_ID`, `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_TRUSTED_SIGNING_ACCOUNT_NAME` and
     `AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE`, and `gh variable set WINDOWS_SIGNING --body true`: the sign-windows
     job signs every `browse.exe` in the Windows tarballs over OIDC (no secret), checks each signature and repacks them,

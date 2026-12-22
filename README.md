@@ -139,7 +139,7 @@ prints a one-time code (`XXXX-XXXX`, good for 10 minutes) and waits. Open **Exte
 The [Firefox WebExtension](firefox-ext/README.md) pairs with an open Firefox 140+ profile **without relaunching**
 or enabling remote debugging. In a normal session `navigator.webdriver` stays `false`.
 
-1. Once published, install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse).
+1. Install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/en-US/firefox/addon/opencode-browse/).
    For a temporary install, download the [dev zip](https://anoma.ly/release/browse/extension/dev/firefox), unzip it,
    then choose **Load Temporary Add-on…** at `about:debugging#/runtime/this-firefox` and select `manifest.json`.
    Temporary installs last until Firefox restarts.

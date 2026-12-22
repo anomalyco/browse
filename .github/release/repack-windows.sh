@@ -20,6 +20,7 @@ else
     foreach (\$file in \$files) {
       \$sig = Get-AuthenticodeSignature \$file.FullName
       if (\$sig.Status -ne 'Valid') { throw \"Invalid signature for \$(\$file.FullName): \$(\$sig.Status)\" }
+      if (-not \$sig.TimeStamperCertificate) { throw \"Missing RFC 3161 timestamp for \$(\$file.FullName)\" }
     }
     Write-Output \"verified \$(\$files.Count) signatures\"
   "
