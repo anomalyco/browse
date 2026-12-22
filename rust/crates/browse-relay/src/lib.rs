@@ -34,8 +34,8 @@ mod presentation;
 mod relay;
 mod serve;
 mod tabs;
-mod validate;
 mod tools;
+mod validate;
 mod watchdog;
 
 pub use browser::RelayBrowser;

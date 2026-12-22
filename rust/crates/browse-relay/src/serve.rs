@@ -817,12 +817,12 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let id = relay.next_call.fetch_add(1, Ordering::SeqCst);
     let mut arguments = if request.arguments.is_null() { json!({}) } else { request.arguments };
     // Wrong types and values fail before the tool runs; arguments the tool doesn't take are named if the call fails.
-    let schema = tool.spec().input_schema;
-    let problems = crate::validate::issues(&schema, &arguments);
-    if !problems.is_empty() {
-        return Ok(ToolOutput::error(crate::validate::invalid(&request.name, &problems, &schema, &arguments)));
-    }
-    let ignored = crate::validate::ignored(&request.name, &schema, &arguments);
+    let spec = tool.spec();
+    let declares_output = spec.output_schema.is_some();
+    let ignored = match crate::validate::arguments(spec, &arguments, |lab| relay.lab_on_anywhere(lab)) {
+        Ok(note) => note,
+        Err(message) => return Ok(ToolOutput::error(message)),
+    };
     // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
     let chosen = match resolve_tab_arguments(relay, &mut arguments) {
         Ok(chosen) => chosen,
@@ -848,7 +848,6 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let name = request.name.clone();
     let started = Instant::now();
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab, since: started });
-    let declares_output = tool.spec().output_schema.is_some();
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
         let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
@@ -887,7 +886,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let mut output = match outcome {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => ToolOutput::error(format!("{error:#}")),
-        Err(join) if join.is_cancelled() => {
+        Err(_) if cancelled => {
             rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = stopped.clone());
             ToolOutput::error(stopped.unwrap_or_else(|| "The call was stopped.".into()))
         }
@@ -910,7 +909,8 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
                 // The call failed: an argument it ignored is often the one it needed under another name.
                 if let Some(note) = ignored.filter(|_| !cancelled) {
                     match output.content.iter_mut().rev().find_map(|c| if let Content::Text { text } = c { Some(text) } else { None }) {
-                        Some(text) => text.push_str(&format!("\n{note}")),
+                        // A stale-ref error can end with a fresh snapshot. Keep the hint in its own paragraph.
+                        Some(text) => text.push_str(&format!("\n\n{note}")),
                         None => output.content.push(Content::Text { text: note }),
                     }
                 }

@@ -1,18 +1,36 @@
 //! Checks a tool call's arguments against the tool's input schema before it runs, and explains arguments a tool
 //! doesn't take when a call fails. Extra arguments alone never fail a call: tools ignore what they don't read.
-//! Missing required arguments are left to the tools, whose own messages say where to get them (`Pass `tab``).
+//! Missing required arguments are left to the tools, whose own messages say where to get them.
 
+use browse_core::ToolSpec;
 use serde_json::Value;
 
+/// Check against the schema the client sees. Hidden tools give their own Labs refusal.
+pub fn arguments(spec: ToolSpec, args: &Value, on: impl Fn(&str) -> bool) -> Result<Option<String>, String> {
+    let Some(spec) = crate::surface::labs(vec![spec], on).pop() else { return Ok(None) };
+    let mut schema = spec.input_schema;
+    // Tabs checks action names itself: it lists the enabled actions for a typo and explains how to enable restrict.
+    if spec.name == "tabs"
+        && let Some(action) = schema.pointer_mut("/properties/action").and_then(Value::as_object_mut)
+    {
+        action.remove("enum");
+    }
+    let problems = issues(&schema, args);
+    if !problems.is_empty() {
+        return Err(invalid(&spec.name, &problems, &schema, args));
+    }
+    Ok(ignored(&spec.name, &schema, args))
+}
+
 /// Problems with the arguments' types and allowed values, one `path: message` line each.
-pub fn issues(schema: &Value, arguments: &Value) -> Vec<String> {
+fn issues(schema: &Value, arguments: &Value) -> Vec<String> {
     let mut found = Vec::new();
     check(schema, arguments, "", &mut found);
     found
 }
 
 /// The error for a call whose arguments don't fit the schema, in the shape OpenCode uses for its own tools.
-pub fn invalid(tool: &str, issues: &[String], schema: &Value, arguments: &Value) -> String {
+fn invalid(tool: &str, issues: &[String], schema: &Value, arguments: &Value) -> String {
     let mut lines: Vec<String> = issues.iter().take(5).map(|issue| format!("- {issue}")).collect();
     if issues.len() > 5 {
         lines.push(format!("- ...and {} more", issues.len() - 5));
@@ -27,13 +45,21 @@ pub fn invalid(tool: &str, issues: &[String], schema: &Value, arguments: &Value)
 }
 
 /// Names the arguments the tool doesn't take, and the ones it does, or None when every argument is known.
-pub fn ignored(tool: &str, schema: &Value, arguments: &Value) -> Option<String> {
+fn ignored(tool: &str, schema: &Value, arguments: &Value) -> Option<String> {
     let properties = schema.get("properties").and_then(Value::as_object)?;
-    let unknown: Vec<&str> = arguments.as_object()?.keys().map(String::as_str).filter(|key| !properties.contains_key(*key)).collect();
+    // Hidden arguments are still read by the tool, which explains how to enable them.
+    let mut unknown: Vec<&str> = arguments
+        .as_object()?
+        .keys()
+        .map(String::as_str)
+        .filter(|&key| !properties.contains_key(key) && !crate::settings::LAB_ARGS.iter().any(|&(name, arg, _)| name == tool && arg == key))
+        .collect();
     if unknown.is_empty() {
         return None;
     }
-    let takes: Vec<&str> = properties.keys().map(String::as_str).collect();
+    let mut takes: Vec<&str> = properties.keys().map(String::as_str).collect();
+    unknown.sort_unstable();
+    takes.sort_unstable();
     Some(format!("Ignored: {} (not {tool} arguments). {tool} takes: {}.", unknown.join(", "), takes.join(", ")))
 }
 
@@ -170,13 +196,13 @@ mod tests {
         let mut sorted = found.clone();
         sorted.sort();
         let mut expected = vec![
-                "tab: expected integer or string, got true",
-                "ref: expected string, got 5",
-                "button: expected one of \"left\", \"right\", \"middle\", got \"top\"",
-                "count: expected integer, got 1.5",
-                "key: expected string or array of string, got 3",
-                "fields[0].ref: expected string, got 1",
-            ];
+            "tab: expected integer or string, got true",
+            "ref: expected string, got 5",
+            "button: expected one of \"left\", \"right\", \"middle\", got \"top\"",
+            "count: expected integer, got 1.5",
+            "key: expected string or array of string, got 3",
+            "fields[0].ref: expected string, got 1",
+        ];
         expected.sort();
         assert_eq!(sorted, expected);
         let text = invalid("click", &found, &schema(), &json!({ "tab": true, "foo": 1 }));
@@ -189,11 +215,7 @@ mod tests {
     #[test]
     fn ignored_names_only_unknown_keys() {
         assert_eq!(ignored("fill", &schema(), &json!({ "tab": 1, "ref": "e3" })), None);
-        let note = ignored("fill", &schema(), &json!({ "tab": 1, "ref": "e3", "text": "New York" })).unwrap();
-        let (head, takes) = note.split_once(" fill takes: ").unwrap();
-        assert_eq!(head, "Ignored: text (not fill arguments).");
-        let mut takes: Vec<&str> = takes.trim_end_matches('.').split(", ").collect();
-        takes.sort();
-        assert_eq!(takes, ["button", "count", "fields", "key", "ref", "tab", "value"]);
+        let note = ignored("fill", &schema(), &json!({ "tab": 1, "ref": "e3", "text": "New York", "extra": true })).unwrap();
+        assert_eq!(note, "Ignored: extra, text (not fill arguments). fill takes: button, count, fields, key, ref, tab, value.");
     }
 }
