@@ -266,6 +266,16 @@ impl Relay {
             owner = Owner::User;
             options = TabOptions::default();
         }
+        if is_reattached || already_attached {
+            // The extension may have kept its attachment (an "already attached" answer after a popup, or a worker
+            // restart), and Chrome doesn't announce the frames it already auto-attached there, so cross-origin
+            // iframes went missing. Turning auto-attach off detaches them; turning it on announces them again.
+            if let Err(RpcError::Timeout(message)) =
+                self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": false, "waitForDebuggerOnStart": false }), limit).await
+            {
+                bail!(message);
+            }
+        }
         self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
         let keep_open = options.keep_open;
         let committed_url = url.clone();
