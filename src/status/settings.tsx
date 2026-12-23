@@ -24,6 +24,7 @@ import {
   IDLE_MINUTES_KEY,
   LABS_HOLD_KEY,
   LABS_INPUT_FRAME_KEY,
+  LABS_KEY_LAYOUTS_KEY,
   LABS_PAGE_IN_RESULTS_KEY,
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
@@ -72,6 +73,7 @@ function Settings() {
   const [labsRestrictTabs, setLabsRestrictTabs] = createStored(LABS_RESTRICT_TABS_KEY, labToggle)
   const [labsInputFrame, setLabsInputFrame] = createStored(LABS_INPUT_FRAME_KEY, labToggle)
   const [labsPageInResults, setLabsPageInResults] = createStored(LABS_PAGE_IN_RESULTS_KEY, labToggle)
+  const [labsKeyLayouts, setLabsKeyLayouts] = createStored(LABS_KEY_LAYOUTS_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -305,6 +307,14 @@ function Settings() {
         >
           <Switch hideLabel checked={labsPageInResults() === "on"} onChange={(on) => setLabsPageInResults(on ? "on" : "off")}>
             Page with action results
+          </Switch>
+        </Row>
+        <Row
+          label="Type Cyrillic and Greek as keys"
+          description="Experimental. When agents type Russian, Ukrainian, Belarusian, Kazakh or Greek letters, each one is a key press on the key it has on that language's standard keyboard, like the English letters are, instead of text pasted in without key presses. Accented letters are still pasted in."
+        >
+          <Switch hideLabel checked={labsKeyLayouts() === "on"} onChange={(on) => setLabsKeyLayouts(on ? "on" : "off")}>
+            Type Cyrillic and Greek as keys
           </Switch>
         </Row>
       </Section>

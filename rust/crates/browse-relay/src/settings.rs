@@ -8,8 +8,9 @@ pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleM
 /// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
 /// event). Their tools are left out of tool lists, and refuse, while off in every connected browser. `staleSnapshot`
 /// has no tool or argument: with it on, a page tool that refuses a stale ref also returns a fresh snapshot. Nor has
-/// `pageInResults`: with it on, navigate and the input tools return `page`, and target errors end with the outline.
-pub const LABS: [&str; 6] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults"];
+/// `pageInResults`: with it on, navigate and the input tools return `page`, and target errors end with the outline. Nor
+/// has `keyLayouts`: with it on, typing sends Cyrillic and Greek letters as keys on their layout's keys.
+pub const LABS: [&str; 7] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts"];
 
 /// Labs features that add an argument to a tool rather than a tool: (tool, argument, lab). Tool lists leave the
 /// argument out while the lab is off in every connected browser, and the tool refuses it.

@@ -193,9 +193,11 @@ where
     c.page.ensure_no_dialog()?;
     let before = aftermath::before(&c.ctx, &c.page).await;
     let human = human_enabled(&c.ctx, &c.page).await;
+    let layouts = c.ctx.browser.lab_enabled(c.page.tab(), crate::input::LAYOUTS_LAB).await;
     let mut base = Map::new();
     let outcome = {
         let mut input = Input::new(&c.page, human).await;
+        input.set_layouts(layouts);
         let outcome = action(c, &mut input, &mut base).await;
         if outcome.as_ref().err().map(|e| e.downcast_ref::<Interrupted>().is_none()).unwrap_or(false) {
             input.reset().await;
@@ -479,10 +481,10 @@ struct Field {
 /// Maximum length for typing sensitive/login fills key-by-key instead of `insertText`.
 const MAX_TYPED_FILL_CHARS: usize = 64;
 
-fn is_typable_fill_text(text: &str) -> bool {
+fn is_typable_fill_text(text: &str, layouts: bool) -> bool {
     !text.is_empty()
-        && text.len() <= MAX_TYPED_FILL_CHARS
-        && text.chars().all(|c| c.is_ascii() && !c.is_ascii_control() && crate::input::char_definition(c).is_some())
+        && text.chars().count() <= MAX_TYPED_FILL_CHARS
+        && text.chars().all(|c| !c.is_control() && crate::input::char_definition_in(c, layouts).is_some())
 }
 
 fn parse_field(value: &Value) -> Result<Field> {
@@ -615,11 +617,12 @@ async fn fill_one(
             browse_core::with_protected_ui_eviction(c.page.tab(), async {
                 let label = target_label(&field.spec, &resolved.label);
                 let text = field.value.clone().unwrap_or_default();
-                // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
-                // keeping ordinary text fills fast (Input.insertText) and falling back for long/non-ASCII/control values.
+                // Type short printable values key-by-key into login/credential/OTP fields when human input is on (ASCII,
+                // plus Cyrillic and Greek with their Labs feature on), keeping ordinary text fills fast (Input.insertText)
+                // and falling back for long values, control characters and characters with no key.
                 let typed_fill = input.human()
                     && kind == "input"
-                    && is_typable_fill_text(&text)
+                    && is_typable_fill_text(&text, input.layouts())
                     && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
                 if typed_fill
                     && let Some(at) = point
@@ -1574,6 +1577,17 @@ mod tests {
         let text = text_of(&output);
         assert!(text.contains("CDP was used") && !text.contains("read-only"), "{text}");
         assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn login_fills_type_cyrillic_and_greek_only_with_their_lab_on() {
+        assert!(is_typable_fill_text("hunter2!", false));
+        assert!(!is_typable_fill_text("пароль", false));
+        assert!(is_typable_fill_text("Пароль1", true));
+        assert!(is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS), true), "the limit counts characters, not bytes");
+        assert!(!is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS + 1), true));
+        assert!(!is_typable_fill_text("café", true));
+        assert!(!is_typable_fill_text("a\nb", true));
     }
 
     /// The keyboard path finds the same option selectOptions would, and only when it names exactly one.
