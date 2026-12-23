@@ -312,24 +312,49 @@
     rememberRefs(refs, merge) {
       const kept = new Map()
       const keptRows = new Map()
+      const keptTwins = new Set()
       for (const [id, ref] of merge ? this.refElements ?? [] : []) {
+        // A ref that had lookalikes stays remembered even once its element is collected: it never falls back to them.
+        const twin = this.refTwins?.has(id)
+        if (twin) keptTwins.add(id)
         // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
-        if (!ref.deref()) continue
+        if (!twin && !ref.deref()) continue
         kept.set(id, ref)
         if (this.refRows?.has(id)) keptRows.set(id, this.refRows.get(id))
       }
       this.refElements = kept
       this.refRows = keptRows
+      this.refTwins = keptTwins
       // This snapshot's refs that share a role and name with another of its refs, by role and name.
       const lookalikes = new Map()
+      // Whether the page has more than one visible element with a ref's tag, role and name, so a snapshot scoped to part
+      // of the page (within, find) still knows its ref had lookalikes elsewhere. Counted once per tag and role, checking
+      // the role before the costlier visibility and name, and stopping at 2. Lookalikes inside shadow roots aren't seen.
+      const pageNames = new Map()
+      const naming = createNaming()
+      const hasPageTwin = (element, role, name) => {
+        const key = `${element.localName}\n${role}`
+        if (!pageNames.has(key)) {
+          const counts = new Map()
+          for (const other of document.querySelectorAll(element.localName)) {
+            if (naming.roleFor(other) !== role || hiddenFromAria(other)) continue
+            const otherName = naming.identityNameFor(other, role) ?? ""
+            counts.set(otherName, Math.min(2, (counts.get(otherName) ?? 0) + 1))
+          }
+          pageNames.set(key, counts)
+        }
+        return (pageNames.get(key).get(name ?? "") ?? 0) > 1
+      }
       for (const ref of refs) {
         this.refElements.delete(ref.id)
         this.refRows.delete(ref.id)
+        this.refTwins.delete(ref.id)
         try {
           const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
           if (matches.length !== 1) continue
           this.refElements.set(ref.id, new WeakRef(matches[0]))
           if (ref.role == null) continue
+          if (hasPageTwin(matches[0], ref.role, naming.identityNameFor(matches[0], ref.role))) this.refTwins.add(ref.id)
           const key = `${ref.role}\n${ref.name ?? ""}`
           if (!lookalikes.has(key)) lookalikes.set(key, [])
           lookalikes.get(key).push({ id: ref.id, element: matches[0] })
@@ -337,6 +362,7 @@
       }
       for (const group of lookalikes.values()) {
         if (group.length < 2) continue
+        for (const item of group) this.refTwins.add(item.id)
         const rows = lookalikeRows(group.map((item) => item.element))
         // Shared by the group's rows: what each row read at the snapshot.
         const texts = new Set(rows.filter(Boolean).map((row) => row.text))
@@ -345,6 +371,11 @@
         })
       }
       return this.refElements.size
+    },
+    // True when the ref's snapshot showed lookalikes of it (one "Delete" per row) and its element has left the page
+    // since. Any lookalike left is another item's, so the ref is gone rather than replaced.
+    refLostTwin(id, remembered) {
+      return Boolean(this.refTwins?.has(id)) && !remembered?.isConnected
     },
     // True when the page reused the remembered element of a lookalike ref for another item: the element left its row,
     // or its row now reads as another row of the group read at the snapshot (the items shifted, as in a list drawn by
@@ -369,6 +400,7 @@
         if (this.refMoved(id, remembered)) return "none"
         return hiddenFromAria(remembered) ? "hidden" : remembered
       }
+      if (this.refLostTwin(id, remembered)) return "none"
       const { sameRole, matches } = this.refMatches(role, name, selector)
       const preview = (list) => list.slice(0, 4).map((element) => {
         const elementRole = naming.roleFor(element)
@@ -400,8 +432,9 @@
       if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
         return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
       }
-      const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const was = `${role} ${quoted(name ?? "")}`
+      if (this.refLostTwin(id, remembered)) return `ref ${id} is stale: ${was} is gone; the page removed or re-rendered it; call snapshot again`
+      const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const current = bySelector.length === 1 ? bySelector[0] : undefined
       const change = current
         ? naming.roleFor(current) === role
