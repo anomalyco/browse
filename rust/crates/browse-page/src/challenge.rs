@@ -23,6 +23,7 @@ pub const PROBE_SELECTORS: &[&str] = &[
     "#main-iframe[src*='_Incapsula_Resource']",
     "#captcha-container awswaf-captcha", "awswaf-captcha", "#challenge-container",
     ".g-recaptcha", "iframe[src*='/recaptcha/'][title*='challenge']", ".h-captcha",
+    "#ddg-l10n-title", ".SmartCaptcha",
 ];
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -105,7 +106,21 @@ pub fn classify(probe: &Probe) -> Option<Detection> {
     if re("sorry, you have been blocked").is_match(&text) && (has("#cf-error-details") || text.contains("cloudflare")) {
         return d("cloudflare", "block", "text: Sorry, you have been blocked".into());
     }
-    let interstitial = re(r"^just a moment\b|^attention required! \| cloudflare|^checking your browser|^un instant|^einen moment").is_match(&title)
+    // DDoS-Guard, before Cloudflare: its English title also reads "Checking your browser".
+    if short(probe) {
+        if has("#ddg-l10n-title") {
+            return d("ddos-guard", "non-interactive", "element #ddg-l10n-title".into());
+        }
+        if let Some(src) = script(r"ddos-guard\.net/") {
+            return d("ddos-guard", "non-interactive", signal(format!("script {src}")));
+        }
+    }
+
+    // Localized "just a moment" titles are everyday phrases, so they only count on short pages.
+    let localized = short(probe)
+        && re(r"^(?:un instant|einen moment|un momento|um momento|un attimo|chwilę|bir dakika|один момент)(?:$|[\s.…!,])").is_match(&title);
+    let interstitial = re(r"^just a moment\b|^attention required! \| cloudflare|^checking your browser").is_match(&title)
+        || localized
         || has("#challenge-form")
         || has("#challenge-running")
         || has("#cf-challenge-running")
@@ -178,6 +193,18 @@ pub fn classify(probe: &Probe) -> Option<Detection> {
         }
         if host.starts_with("www.google.") && probe.url.contains("/sorry/") {
             return d("recaptcha", "interactive", "url: google.com/sorry".into());
+        }
+        // Yandex SmartCaptcha: the widget on a short page that asks for it, or Yandex's own /showcaptcha page.
+        let smartcaptcha = frame(r"^https://(?:smartcaptcha\.yandexcloud\.net|captcha-api\.yandex\.[a-z.]+)/");
+        let asks = wall || re("робот|капч|провер").is_match(&format!("{title}\n{text}"));
+        if let (Some(url), true) = (&smartcaptcha, asks) {
+            return d("smartcaptcha", "interactive", signal(format!("iframe {url}")));
+        }
+        if has(".SmartCaptcha") && asks {
+            return d("smartcaptcha", "interactive", "element .SmartCaptcha".into());
+        }
+        if re(r"(?:^|\.)yandex\.[a-z.]+$").is_match(&host) && probe.url.contains("/showcaptcha") {
+            return d("smartcaptcha", "interactive", "url: yandex /showcaptcha".into());
         }
     }
 
@@ -313,6 +340,46 @@ mod tests {
         let mut sorry = probe("Sorry", "unusual traffic");
         sorry.url = "https://www.google.com/sorry/index".into();
         assert_eq!(classify(&sorry).unwrap().signal, "url: google.com/sorry");
+    }
+
+    #[test]
+    fn ddos_guard_before_cloudflare() {
+        let mut page = probe("Checking your browser", "DDoS-Guard");
+        page.script_srcs.push("https://check.ddos-guard.net/check.js".into());
+        let found = classify(&page).unwrap();
+        assert_eq!((found.vendor, found.kind), ("ddos-guard", "non-interactive"));
+        let mut titled = probe("DDoS-Guard", "");
+        titled.selectors.push("#ddg-l10n-title".into());
+        assert_eq!(classify(&titled).unwrap().vendor, "ddos-guard");
+    }
+
+    #[test]
+    fn smartcaptcha() {
+        let mut page = probe("Вы не робот?", "Подтвердите, что запросы отправляли вы, а не робот");
+        page.frame_urls.push("https://smartcaptcha.yandexcloud.net/checkbox?sitekey=x".into());
+        let found = classify(&page).unwrap();
+        assert_eq!((found.vendor, found.kind), ("smartcaptcha", "interactive"));
+        let mut login = probe("Sign in", "Email Password");
+        login.frame_urls.push("https://smartcaptcha.yandexcloud.net/checkbox?sitekey=x".into());
+        assert!(classify(&login).is_none());
+        let mut show = probe("Ой!", "");
+        show.url = "https://market.yandex.ru/showcaptcha?retpath=x".into();
+        assert_eq!(classify(&show).unwrap().vendor, "smartcaptcha");
+        let mut other = probe("x", "");
+        other.url = "https://notyandex.example/showcaptcha".into();
+        assert!(classify(&other).is_none());
+    }
+
+    #[test]
+    fn localized_cloudflare_titles() {
+        for title in ["Un momento…", "Um momento…", "Un attimo…", "Chwilę…", "Bir dakika lütfen...", "Один момент…"] {
+            assert_eq!(classify(&probe(title, "")).map(|found| found.vendor), Some("cloudflare"), "{title}");
+        }
+        assert_eq!(classify(&probe("Einen Moment bitte...", "")).map(|found| found.vendor), Some("cloudflare"));
+        let article = "lorem ipsum ".repeat(200);
+        assert!(classify(&probe("Un momento histórico", &article)).is_none());
+        assert!(classify(&probe("Bir dakika", &article)).is_none());
+        assert!(classify(&probe("Un momentous day", "")).is_none());
     }
 
     #[test]
