@@ -12,14 +12,10 @@ import {
   FIREFOX_EXTENSION_ID,
   FIREFOX_MIN_VERSION,
 } from "../scripts/check-artifacts"
-import { buildHelpersBundle, packageFirefox } from "../scripts/package-firefox"
+import { buildHelpersBundle } from "../scripts/package-firefox"
+import { packageFirefox } from "../scripts/webextension"
 import { manifestVersionFields } from "../scripts/version"
-import {
-  formatPairingCode,
-  normalizePairingCode,
-  pairingCodeMaterial,
-  pairingProof,
-} from "../src/shared/pairing"
+import { formatPairingCode, normalizePairingCode, pairingCodeMaterial, pairingProof } from "../src/shared/pairing"
 import { createBackgroundController } from "../firefox-ext/src/background"
 import { deepActiveElement, handleKey, handlePointer, insertIntoEditable, resetInputState } from "../firefox-ext/src/content/input"
 import { createContentDispatcher } from "../firefox-ext/src/content/main"
@@ -32,11 +28,7 @@ import {
   hostnameLabel,
   parsePairBannerMode,
 } from "../firefox-ext/src/ui"
-import {
-  extensionRoute,
-  firefoxExtensionRoute,
-  firefoxHelperBundleVersion,
-} from "../src/shared/wire"
+import { extensionRoute, firefoxExtensionRoute, firefoxHelperBundleVersion } from "../src/shared/wire"
 
 const root = path.resolve(import.meta.dir, "..")
 const tempDirs: string[] = []
@@ -85,6 +77,9 @@ describe("Firefox WebExtension packaging, source archive, and reproducibility", 
 
     expect(await checkFirefoxZip(first.zip, first.version)).toEqual([])
     expect(await checkFirefoxSourceZip(first.sourceZip, first.version)).toEqual([])
+    const reviewer = JSON.parse(await $`unzip -p ${first.sourceZip} package.json`.quiet().text())
+    expect(reviewer.scripts["build:firefox"]).toBe("bun scripts/package-firefox.ts")
+    expect(reviewer.scripts["build:safari"]).toBeUndefined()
 
     // Reproducibility: two independent builds produce byte-identical install & source zips.
     expect(sha256(first.zip)).toBe(sha256(second.zip))

@@ -20,7 +20,7 @@ import {
   FIREFOX_EXTENSION_ID,
 } from "./check-artifacts.ts"
 import { packMain } from "./npm-package.ts"
-import { packageFirefox } from "./package-firefox.ts"
+import { packageFirefox } from "./webextension.ts"
 import { cargoLockMemberVersions, cargoWorkspaceVersion, manifestVersionFields, parseReleaseVersion } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")

@@ -7,6 +7,7 @@ use crate::browser::BrowserRef;
 use crate::protocol::{EXTENSION_ROUTE, FIREFOX_EXTENSION_ROUTE};
 
 const FF_ORIGIN: &str = "moz-extension://123e4567-e89b-12d3-a456-426614174000";
+const SAFARI_ORIGIN: &str = "safari-web-extension://123E4567-E89B-12D3-A456-426614174000";
 
 async fn connect_ff(port: u16, origin: Option<&str>) -> Result<Socket, u16> {
     let mut request = format!("ws://127.0.0.1:{port}{FIREFOX_EXTENSION_ROUTE}")
@@ -43,7 +44,11 @@ fn ff_hello(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>) -> Value
 }
 
 async fn pair_ff_with_code(port: u16, profile: &str, code: &str) -> (Socket, String, Value) {
-    let mut socket = connect_ff(port, Some(FF_ORIGIN)).await.expect("moz-extension origin accepted");
+    pair_webext(port, profile, code, FF_ORIGIN).await
+}
+
+async fn pair_webext(port: u16, profile: &str, code: &str, origin: &str) -> (Socket, String, Value) {
+    let mut socket = connect_ff(port, Some(origin)).await.expect("extension origin accepted");
     let nonce = b64url(&random_bytes::<32>());
     let secret = loop {
         if let Ok(key) = p256::SecretKey::from_slice(&random_bytes::<32>()) {
@@ -51,7 +56,13 @@ async fn pair_ff_with_code(port: u16, profile: &str, code: &str) -> (Socket, Str
         }
     };
     let pub_key = b64url(secret.public_key().to_encoded_point(false).as_bytes());
-    send(&mut socket, ff_hello(profile, "code", &nonce, Some(&pub_key))).await;
+    let mut hello = ff_hello(profile, "code", &nonce, Some(&pub_key));
+    if origin == SAFARI_ORIGIN {
+        hello["params"]["browser"] = json!("Safari");
+        hello["params"]["browserVersion"] = json!("27.2");
+        hello["params"]["capabilities"] = json!(["tab-release", "tab-windows", "keep-open", "ffext-helpers-v1"]);
+    }
+    send(&mut socket, hello).await;
 
     let challenge = next(&mut socket).await;
     assert_eq!(challenge["method"], "auth.challenge");
@@ -105,6 +116,34 @@ async fn pair_ff_with_token(port: u16, profile: &str, token: &str) -> (Socket, V
     assert_eq!(ready["type"], "event");
     assert_eq!(ready["event"], "relay.ready");
     (socket, ready)
+}
+
+#[tokio::test]
+async fn safari_requires_a_bare_uuid_origin_and_authenticated_pairing() {
+    let h = harness().await;
+    let port = h.handle.port();
+    for origin in [
+        "safari-web-extension://".to_string(),
+        "safari-web-extension://not-a-uuid".to_string(),
+        "safari-web-extension://123e4567-e89b-12d3-a456-42661417400z".to_string(),
+        format!("{SAFARI_ORIGIN}/"),
+        format!("{SAFARI_ORIGIN}.example.org"),
+        format!("{SAFARI_ORIGIN}:443"),
+    ] {
+        assert_eq!(connect_ff(port, Some(&origin)).await.unwrap_err(), 403);
+    }
+    let mut raw = connect_ff(port, Some(SAFARI_ORIGIN)).await.unwrap();
+    send(&mut raw, json!({ "id": 1, "method": "tabs.create" })).await;
+    assert_eq!(next(&mut raw).await["close"], 4002);
+    assert!(h.handle.relay.st().drivers.is_empty());
+
+    let code = pairing::mint_pairing_code(&h.paths, pairing::PAIRING_CODE_TTL_MS, None).unwrap();
+    let (_ws, _, ready) = pair_webext(port, "safari-profile", &code, SAFARI_ORIGIN).await;
+    let status = h.handle.relay.extension_status();
+    let browser = &status["browsers"][0];
+    assert_eq!(browser["protocol"], "firefox-webext");
+    assert_eq!(browser["version"], "27.2");
+    assert!(ready["params"]["browserName"].as_str().unwrap().starts_with("Safari"));
 }
 
 #[tokio::test]

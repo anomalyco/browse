@@ -80,14 +80,13 @@ pub fn validate_extension_origin(origin: Option<&str>, allowed: &HashSet<String>
     }
 }
 
-/// Firefox assigns every installed extension a per-profile random UUID origin (`moz-extension://<uuid>`), which
-/// cannot be derived from the gecko add-on id. Requiring that exact shape stops any webpage from upgrading the
-/// socket; the pairing handshake provides the real authentication against local processes.
+/// Firefox and Safari assign per-install UUID origins. Validate the exact shape here;
+/// the pairing handshake authenticates the extension against local processes.
 pub fn validate_firefox_extension_origin(origin: Option<&str>) -> Result<(), &'static str> {
     let Some(origin) = origin else {
         return Err("Extension WebSocket origin is required");
     };
-    let Some(uuid) = origin.strip_prefix("moz-extension://") else {
+    let Some(uuid) = origin.strip_prefix("moz-extension://").or_else(|| origin.strip_prefix("safari-web-extension://")) else {
         return Err("Extension WebSocket origin is not allowed");
     };
     if is_uuid(uuid) {

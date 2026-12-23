@@ -419,6 +419,7 @@ impl Drop for AttachLeaseGuard {
 pub struct FfExtTabDriver {
     pub(crate) shared: Arc<SharedTab>,
     observer_id: u64,
+    network_quiet: bool,
 }
 
 impl FfExtTabDriver {
@@ -504,7 +505,9 @@ impl FfExtTabDriver {
             return Err(DriverError::Closed(reason));
         }
 
-        let driver = Arc::new(Self { shared, observer_id: guard.disarm() });
+        // Older Firefox builds predate the flag and always observe requests.
+        let network_quiet = info["networkQuiet"].as_bool().unwrap_or(true);
+        let driver = Arc::new(Self { shared, observer_id: guard.disarm(), network_quiet });
         if let Err(err) = driver.refresh_frames().await {
             let _ = driver
                 .shared
@@ -890,6 +893,10 @@ impl TabDriver for FfExtTabDriver {
     }
 
     async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+        if !self.network_quiet {
+            self.shared.ensure_open()?;
+            return Err(DriverError::Unsupported("network_quiet"));
+        }
         let deadline = Instant::now() + max;
         if !max.is_zero() {
             // The extension watches requests only briefly after a commit; keep it watching for this whole wait.

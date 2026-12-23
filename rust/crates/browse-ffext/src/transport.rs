@@ -50,6 +50,8 @@ impl RpcError {
                 let msg = self.message.to_lowercase();
                 if msg.contains("background tab screenshot") {
                     DriverError::Unsupported("background tab screenshot")
+                } else if msg.contains("network capture") {
+                    DriverError::Unsupported("network capture")
                 } else if msg.contains("main world") {
                     DriverError::Unsupported("MAIN world execution")
                 } else if msg.contains("isolated eval") {

@@ -26,6 +26,10 @@ use crate::{EXPECTED_HELPERS_VERSION, FfExtBrowserDriver, FfExtTransport, HelloI
 
 type ClientWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+fn firefox(transport: Arc<FfExtTransport>) -> Arc<FfExtBrowserDriver> {
+    FfExtBrowserDriver::from_transport(transport, HelloInfo { browser: "Firefox".into(), version: "145.0".into() })
+}
+
 async fn ws_pair() -> (Arc<FfExtTransport>, ClientWs) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -146,10 +150,7 @@ async fn transport_close_flushes_close_frame_even_on_immediate_drop_and_send_is_
 #[tokio::test]
 async fn browser_driver_lifecycle_and_events() {
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport.clone(),
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport.clone());
     assert_eq!(driver.info().protocol, "firefox-webext");
     assert_eq!(driver.info().transport, "ws");
     assert_eq!(driver.version(), Some("145.0"));
@@ -201,10 +202,7 @@ async fn browser_driver_lifecycle_and_events() {
 async fn attach_rejects_closed_tab_mismatched_helpers_and_cleans_up_lease_on_cancel() {
     // 1. Tab closes while attach is in flight -> fails closed and detaches lease
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport,
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport);
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
         assert_eq!(attach["method"], "tabs.attach");
@@ -226,10 +224,7 @@ async fn attach_rejects_closed_tab_mismatched_helpers_and_cleans_up_lease_on_can
 
     // 2. Incompatible helpersVersion on attach is rejected with Unsupported and detaches lease
     let (transport2, mut peer2) = ws_pair().await;
-    let driver2 = FfExtBrowserDriver::from_transport(
-        transport2,
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver2 = firefox(transport2);
     let peer_task2 = tokio::spawn(async move {
         let attach = recv_json(&mut peer2).await;
         let lease_id = attach["params"]["leaseId"].as_str().unwrap().to_string();
@@ -251,10 +246,7 @@ async fn attach_rejects_closed_tab_mismatched_helpers_and_cleans_up_lease_on_can
 #[tokio::test]
 async fn p0_isolated_eval_is_refused_without_wire_send_while_packaged_ops_and_doctoken_work() {
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport,
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport);
 
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
@@ -430,12 +422,39 @@ async fn p0_isolated_eval_is_refused_without_wire_send_while_packaged_ops_and_do
 }
 
 #[tokio::test]
+async fn unsupported_network_never_arms_or_reconciles_an_absent_lease() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(transport, HelloInfo { browser: "Safari".into(), version: "27.2".into() });
+    assert_eq!(driver.info().name, "Safari WebExtension");
+    let task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": attach["id"], "result": { "networkQuiet": false } })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": frames["id"], "result": [{ "frameId": 0, "parentFrameId": -1 }] })).await;
+        for bodies in [true, false] {
+            let req = recv_json(&mut peer).await;
+            assert_eq!(req["method"], "tabs.captureNetwork");
+            assert_eq!(req["params"]["enabled"], true);
+            assert_eq!(req["params"]["bodies"], bodies);
+            let error = json!({ "code": "unsupported", "message": "network capture unavailable" });
+            send_json(&mut peer, json!({ "id": req["id"], "error": error })).await;
+        }
+        peer
+    });
+    let tab = driver.attach(&TargetId::from("5")).await.unwrap();
+    let quiet = tab.network_quiet(Duration::ZERO, Duration::from_secs(1), NetQuietDisarm::Always).await;
+    assert!(matches!(quiet, Err(DriverError::Unsupported("network_quiet"))));
+    for bodies in [true, false] {
+        let result = tab.capture().network(NetworkOptions { bodies: Some(bodies) }).await;
+        assert!(matches!(result, Err(DriverError::Unsupported("network capture"))));
+    }
+    let _peer = task.await.unwrap();
+}
+
+#[tokio::test]
 async fn p0_capture_bodies_false_and_mid_flight_cancellation_cleanup_and_disarm() {
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport,
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport);
 
     let enable_received = Arc::new(Notify::new());
     let enable_received_peer = enable_received.clone();
@@ -549,10 +568,7 @@ async fn p0_capture_bodies_false_and_mid_flight_cancellation_cleanup_and_disarm(
 #[tokio::test]
 async fn p1_honest_input_rejects_scaled_iframe_cross_frame_drag_and_cancelled_drag_and_screenshot_clip() {
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport,
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport);
 
     let png_bytes = solid_png(120, 80);
     let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
@@ -680,10 +696,7 @@ fn net_activity_ignores_static_assets_and_tracks_inflight() {
 #[tokio::test]
 async fn capture_burst_does_not_starve_tab_removed_control_events() {
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport,
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport);
 
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
@@ -714,10 +727,7 @@ async fn capture_burst_does_not_starve_tab_removed_control_events() {
 #[tokio::test]
 async fn lifecycle_events_apply_synchronously_before_stale_rpc_reply_and_missing_tokens_fail_closed() {
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport,
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport);
 
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;
@@ -796,10 +806,7 @@ async fn lifecycle_events_apply_synchronously_before_stale_rpc_reply_and_missing
 #[tokio::test]
 async fn capture_cleanup_closes_transport_when_disable_is_unacknowledged() {
     let (transport, mut peer) = ws_pair().await;
-    let driver = FfExtBrowserDriver::from_transport(
-        transport.clone(),
-        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
-    );
+    let driver = firefox(transport.clone());
 
     let peer_task = tokio::spawn(async move {
         let attach = recv_json(&mut peer).await;

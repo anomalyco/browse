@@ -174,6 +174,9 @@ Chrome (extension) and Firefox (WebExtension or BiDi) can be connected at the sa
 `newWindow`, `windowOf`, labelled tabs following their label's window, and `OPENCODE_BROWSER_AGENT_WINDOW=separate`
 (agent tabs in a window of their own) work in Firefox-family browsers too.
 
+**Safari on macOS (experimental):** [Build and pair the Safari Web Extension](SAFARI.md) to share an
+existing signed-in tab without relaunching Safari. Screenshots are unavailable.
+
 ### Browser on another computer
 
 When your agent runs on one machine and your browser on another (over Tailscale, say), browse runs next to the agent

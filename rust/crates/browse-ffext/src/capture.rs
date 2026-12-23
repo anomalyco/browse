@@ -227,7 +227,7 @@ impl CaptureDriver for FfExtTabDriver {
         {
             // Definite remote rejections never installed a lease; any uncertain failure (timeout/transport)
             // reconciles in a detached task before disarming the guard so cancellation cannot abandon it.
-            if matches!(err.code.as_str(), "refused" | "protocol" | "closed" | "disconnected") {
+            if matches!(err.code.as_str(), "unsupported" | "refused" | "protocol" | "closed" | "disconnected") {
                 enable_guard.armed = false;
                 self.shared.net_capture.lock().await.leases.remove(&lease_id);
             } else {

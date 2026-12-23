@@ -1,4 +1,4 @@
-//! Firefox WebExtension-only implementation of `browse_core::{BrowserDriver, TabDriver, CaptureDriver}`.
+//! Authenticated WebExtension implementation of `browse_core::{BrowserDriver, TabDriver, CaptureDriver}`.
 //!
 //! Uses zero `--remote-debugging-port` and zero `debugger` API. Speaks JSON RPC over an already-authenticated
 //! WebSocket established by `browse-relay`'s pairing handshake (`/firefox-extension`).
@@ -49,7 +49,7 @@ impl FfExtBrowserDriver {
         let version = (!hello.version.is_empty()).then_some(hello.version);
         let info = DriverInfo {
             id: "ffext+ws".into(),
-            name: "Firefox WebExtension".into(),
+            name: format!("{} WebExtension", hello.browser),
             protocol: "firefox-webext".into(),
             transport: "ws".into(),
             browser,
