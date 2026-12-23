@@ -385,7 +385,7 @@ on a global the page defined (`turnstile is not defined`, or reading a property 
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>
---help` shows a tool's options.
+--help` (or `-h`) shows a tool's options.
 
 ## How it works
 
