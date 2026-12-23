@@ -60,7 +60,7 @@ build-binaries  packs and checks the @opencode/browse-<target> tarballs (every t
         @opencode/browse with its platform package
 sign-macos      optional (repository variable MACOS_SIGNING=true): Developer ID signs the macOS binaries; skipped now
 sign-windows    optional (repository variable WINDOWS_SIGNING=true): Authenticode signs the Windows binaries (Azure
-        Trusted Signing; Smart App Control blocks an unsigned browse.exe); skipped now
+        Trusted Signing; Smart App Control blocks an unsigned browse.exe); on since 0.5.2
 attest  build provenance for all three zips and every tarball (Sigstore)
 publish-amo     optional on stable (AMO_PUBLISH=true): submit browse-firefox-<version>.zip and
         browse-firefox-source-<version>.zip for listed distribution; offline dry run on check
