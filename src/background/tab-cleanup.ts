@@ -451,6 +451,12 @@ export async function endCreate(id: string) {
   await updateCreating((list) => list.filter((entry) => entry.id !== id))
 }
 
+/** Chrome can report a just-created about:blank tab with an empty url and no pendingUrl yet. */
+function showsUrl(tab: chrome.tabs.Tab, url: string) {
+  if ([tab.url, tab.pendingUrl].includes(url)) return true
+  return url === "about:blank" && !tab.url && !tab.pendingUrl
+}
+
 /**
  * On a worker start: closes tabs a previous worker created for an agent but stopped before tracking. Such a tab is
  * newer than the tabs that existed when its creation began, in the background, opened by no tab, showing the URL it
@@ -471,13 +477,13 @@ export async function reconcileCreates(attached: (tabId: number) => boolean): Pr
         !taken.has(candidate.id) &&
         !candidate.active &&
         candidate.openerTabId === undefined &&
-        [candidate.url, candidate.pendingUrl].includes(entry.url) &&
+        showsUrl(candidate, entry.url) &&
+        // A tracked tab (keepOpen ones included) was reported to the relay; only an untracked one is an orphan, and
+        // keepOpen can't keep a tab whose id nobody ever received.
         !tracked.has(candidate.id) &&
         !attached(candidate.id),
     )
     if (tab?.id === undefined) continue
-    // A tab opened with keepOpen was made to be kept: never clean it up as an orphan.
-    if (entry.keepOpen) continue
     taken.add(tab.id)
     if (await closeAgentTab(tab.id).then(() => true, () => false)) closed.push({ tabId: tab.id, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
   }

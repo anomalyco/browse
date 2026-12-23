@@ -216,6 +216,7 @@ export function createRelayCommands(
         const keepOpen = params?.keepOpen === true
         ctx.log.add("tabs.create.start", { blank: url === "about:blank", active })
         const deadline = Date.now() + CREATE_BUDGET_MS
+        const began = performance.now()
         const creating = await TabCleanup.beginCreate(url, keepOpen)
         // Read once, before the tab exists: the mute agent tabs setting decides whether this one opens quiet.
         const muted = muteTabs((await chrome.storage.local.get(MUTE_TABS_KEY))[MUTE_TABS_KEY]) === "on"
@@ -235,6 +236,18 @@ export function createRelayCommands(
         if (tab.id === undefined) {
           void TabCleanup.endCreate(creating)
           throw new Error("Created tab has no id")
+        }
+        // An open that took longer than the budget may answer after the relay gave up on it, and then nobody would
+        // own the tab. Measured on the monotonic clock: a wall clock that jumps (sleep, a time sync) isn't a slow open.
+        if (performance.now() - began > CREATE_BUDGET_MS) {
+          const tabId = tab.id
+          ctx.log.add("tabs.create.late", { tabId })
+          // The marker stays when the close fails, so the next worker start closes the tab instead.
+          void TabCleanup.closeAgentTab(tabId).then(
+            () => TabCleanup.endCreate(creating),
+            () => undefined,
+          )
+          throw new Error(`Opening the tab took longer than ${CREATE_BUDGET_MS / 1000} s`)
         }
         ctx.log.add("tabs.create.window", {
           tabId: tab.id,
