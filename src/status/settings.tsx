@@ -47,6 +47,7 @@ import {
   type AgentRelayState,
   type AgentWindowPlacement,
   type AutoUpdateMode,
+  type RelayLab,
 } from "../shared/protocol"
 import { unpackedExtensionId } from "../agent-relay/protocol"
 import { cliUpdateText, describeStatus } from "./describe"
@@ -76,6 +77,8 @@ function Settings() {
   const [labsPageInResults, setLabsPageInResults] = createStored(LABS_PAGE_IN_RESULTS_KEY, labToggle)
   const [labsKeyLayouts, setLabsKeyLayouts] = createStored(LABS_KEY_LAYOUTS_KEY, labToggle)
   const [labsShiftEnter, setLabsShiftEnter] = createStored(LABS_SHIFT_ENTER_KEY, labToggle)
+  // A Labs feature OPENCODE_BROWSER_LABS turns on in the relay: shown on, and fixed.
+  const labFixed = (lab: RelayLab) => (state()?.overrides?.labs?.includes(lab) ? "OPENCODE_BROWSER_LABS" : undefined)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -246,8 +249,14 @@ function Settings() {
         <Row
           label="Save pages as PDF"
           description="Experimental. Lets agents save a tab as a PDF file, laid out as the browser prints it. Restart your agent after turning it on."
+          fixedBy={labFixed("pdf")}
         >
-          <Switch hideLabel checked={labsPdf() === "on"} onChange={(on) => setLabsPdf(on ? "on" : "off")}>
+          <Switch
+            hideLabel
+            disabled={labFixed("pdf") !== undefined}
+            checked={labFixed("pdf") !== undefined || labsPdf() === "on"}
+            onChange={(on) => setLabsPdf(on ? "on" : "off")}
+          >
             Save pages as PDF
           </Switch>
         </Row>
@@ -266,18 +275,26 @@ function Settings() {
         <Row
           label="Press and hold"
           description="Experimental. Lets agents keep the mouse button pressed for up to 30 seconds before letting go, for buttons that only act on a long press."
+          fixedBy={labFixed("hold")}
         >
-          <Switch hideLabel checked={labsHold() === "on"} onChange={(on) => setLabsHold(on ? "on" : "off")}>
+          <Switch
+            hideLabel
+            disabled={labFixed("hold") !== undefined}
+            checked={labFixed("hold") !== undefined || labsHold() === "on"}
+            onChange={(on) => setLabsHold(on ? "on" : "off")}
+          >
             Press and hold
           </Switch>
         </Row>
         <Row
           label="Fresh snapshot on stale refs"
           description="Experimental. When the page changed and an agent's ref no longer points at the same element, the failed action also returns a new snapshot, so the agent can retry without asking for one."
+          fixedBy={labFixed("staleSnapshot")}
         >
           <Switch
             hideLabel
-            checked={labsStaleSnapshot() === "on"}
+            disabled={labFixed("staleSnapshot") !== undefined}
+            checked={labFixed("staleSnapshot") !== undefined || labsStaleSnapshot() === "on"}
             onChange={(on) => setLabsStaleSnapshot(on ? "on" : "off")}
           >
             Fresh snapshot on stale refs
@@ -286,10 +303,12 @@ function Settings() {
         <Row
           label="Narrow an open tab's sites"
           description="Experimental. An agent can limit a tab that's already open, including one you lent, to fewer sites. It can only narrow the list, never widen it, and only when the page you're on is in it. After that, leaving the list is stopped or sends the tab to a blank page, even from your own click or a form that redirects, and what was on the page can be lost. A lent tab drops the list when you take it back."
+          fixedBy={labFixed("restrictTabs")}
         >
           <Switch
             hideLabel
-            checked={labsRestrictTabs() === "on"}
+            disabled={labFixed("restrictTabs") !== undefined}
+            checked={labFixed("restrictTabs") !== undefined || labsRestrictTabs() === "on"}
             onChange={(on) => setLabsRestrictTabs(on ? "on" : "off")}
           >
             Narrow an open tab's sites
@@ -298,32 +317,56 @@ function Settings() {
         <Row
           label="Iframe option for input tools"
           description="Experimental. Agents can name the iframe an element is in when they click, fill, type, press, select or hover, the same way they already can when running JavaScript, instead of writing one long selector that steps into the iframe."
+          fixedBy={labFixed("inputFrame")}
         >
-          <Switch hideLabel checked={labsInputFrame() === "on"} onChange={(on) => setLabsInputFrame(on ? "on" : "off")}>
+          <Switch
+            hideLabel
+            disabled={labFixed("inputFrame") !== undefined}
+            checked={labFixed("inputFrame") !== undefined || labsInputFrame() === "on"}
+            onChange={(on) => setLabsInputFrame(on ? "on" : "off")}
+          >
             Iframe option for input tools
           </Switch>
         </Row>
         <Row
           label="Page with action results"
           description="Experimental. After an agent opens a page, clicks, fills, types or hovers, it gets an outline of the page back (only what changed, when it saw the page before), and an action that can't find or reach its element says what's on the page instead. The agent needs fewer steps to look at the page. Tabs you lent, read-only tabs and tabs waiting on you are left out, and so are field values and what's inside iframes."
+          fixedBy={labFixed("pageInResults")}
         >
-          <Switch hideLabel checked={labsPageInResults() === "on"} onChange={(on) => setLabsPageInResults(on ? "on" : "off")}>
+          <Switch
+            hideLabel
+            disabled={labFixed("pageInResults") !== undefined}
+            checked={labFixed("pageInResults") !== undefined || labsPageInResults() === "on"}
+            onChange={(on) => setLabsPageInResults(on ? "on" : "off")}
+          >
             Page with action results
           </Switch>
         </Row>
         <Row
           label="Type Cyrillic and Greek as keys"
           description="Experimental. When agents type Russian, Ukrainian, Belarusian, Kazakh or Greek letters, each one is a key press on the key it has on that language's standard keyboard, like the English letters are, instead of text pasted in without key presses. Accented letters are still pasted in."
+          fixedBy={labFixed("keyLayouts")}
         >
-          <Switch hideLabel checked={labsKeyLayouts() === "on"} onChange={(on) => setLabsKeyLayouts(on ? "on" : "off")}>
+          <Switch
+            hideLabel
+            disabled={labFixed("keyLayouts") !== undefined}
+            checked={labFixed("keyLayouts") !== undefined || labsKeyLayouts() === "on"}
+            onChange={(on) => setLabsKeyLayouts(on ? "on" : "off")}
+          >
             Type Cyrillic and Greek as keys
           </Switch>
         </Row>
         <Row
           label="Shift+Enter for new lines"
           description="Experimental. Agents can ask to type each line break as Shift+Enter instead of Enter, so a message with several lines or paragraphs goes into a web chat as one draft instead of being sent at the first line."
+          fixedBy={labFixed("shiftEnter")}
         >
-          <Switch hideLabel checked={labsShiftEnter() === "on"} onChange={(on) => setLabsShiftEnter(on ? "on" : "off")}>
+          <Switch
+            hideLabel
+            disabled={labFixed("shiftEnter") !== undefined}
+            checked={labFixed("shiftEnter") !== undefined || labsShiftEnter() === "on"}
+            onChange={(on) => setLabsShiftEnter(on ? "on" : "off")}
+          >
             Shift+Enter for new lines
           </Switch>
         </Row>

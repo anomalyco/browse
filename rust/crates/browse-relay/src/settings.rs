@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleMinutes", "humanInput", "muteTabs", "handoffNotifications"];
 
 /// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
-/// event). Their tools are left out of tool lists, and refuse, while off in every connected browser. `staleSnapshot`
+/// event) or the relay's environment does (OPENCODE_BROWSER_LABS). Their tools are left out of tool lists, and refuse, while off in every connected browser. `staleSnapshot`
 /// has no tool or argument: with it on, a page tool that refuses a stale ref also returns a fresh snapshot. Nor has
 /// `pageInResults`: with it on, navigate and the input tools return `page`, and target errors end with the outline. Nor
 /// has `keyLayouts`: with it on, typing sends Cyrillic and Greek letters as keys on their layout's keys.
@@ -76,6 +76,36 @@ pub fn human_input_override() -> Option<bool> {
     (!value.is_empty()).then(|| !matches!(value.to_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
+/// Labs features the relay's environment turns on in every connected browser, whatever their options pages say:
+/// OPENCODE_BROWSER_LABS, a comma-separated list of `LABS` names (any case) or `all`. Unknown names are left out.
+pub fn labs_override() -> Vec<&'static str> {
+    std::env::var("OPENCODE_BROWSER_LABS").map(|raw| parse_labs(&raw).0).unwrap_or_default()
+}
+
+/// Splits an OPENCODE_BROWSER_LABS value into the known Labs features it names, in `LABS` order, and the unknown names.
+pub fn parse_labs(raw: &str) -> (Vec<&'static str>, Vec<String>) {
+    let names: Vec<&str> = raw.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    if names.iter().any(|n| n.eq_ignore_ascii_case("all")) {
+        let unknown = names.iter().filter(|n| !n.eq_ignore_ascii_case("all") && !LABS.iter().any(|lab| lab.eq_ignore_ascii_case(n))).map(|n| n.to_string()).collect();
+        return (LABS.to_vec(), unknown);
+    }
+    let known = LABS.iter().copied().filter(|lab| names.iter().any(|n| n.eq_ignore_ascii_case(lab))).collect();
+    let unknown = names.iter().filter(|n| !LABS.iter().any(|lab| lab.eq_ignore_ascii_case(n))).map(|n| n.to_string()).collect();
+    (known, unknown)
+}
+
+/// Logs the Labs environment once at start: what it turns on, and the names it ignores.
+pub fn log_labs_override() {
+    let Ok(raw) = std::env::var("OPENCODE_BROWSER_LABS") else { return };
+    let (known, unknown) = parse_labs(&raw);
+    if !known.is_empty() {
+        crate::rlog!("settings.labs.env", labs = known.join(","));
+    }
+    if !unknown.is_empty() {
+        crate::rlog!("settings.labs.env.unknown", ignored = unknown.join(","), known = LABS.join(","));
+    }
+}
+
 /// The settings the relay's environment fixes: key -> (variable, value).
 pub fn overrides() -> Vec<(&'static str, &'static str, String)> {
     let mut out = Vec::new();
@@ -96,6 +126,10 @@ pub fn extension_overrides() -> Value {
     }
     if let Some(human) = human_input_override() {
         map.insert("humanInput".into(), if human { "on" } else { "off" }.into());
+    }
+    let labs = labs_override();
+    if !labs.is_empty() {
+        map.insert("labs".into(), labs.into());
     }
     Value::Object(map)
 }
@@ -282,5 +316,13 @@ mod tests {
         // Only exactly "on" mutes; any other value the extension might send reads as off, as in the extension.
         let odd = from_extension(&json!({ "settings": { "muteTabs": "sometimes" } })).unwrap();
         assert_eq!(lookup(&odd, "muteTabs"), "off", "only on is on");
+    }
+
+    #[test]
+    fn parses_the_labs_environment() {
+        assert_eq!(parse_labs("hold, staleSnapshot,inputframe,,pageInResults"), (vec!["hold", "staleSnapshot", "inputFrame", "pageInResults"], vec![]));
+        assert_eq!(parse_labs("pdf,nope"), (vec!["pdf"], vec!["nope".to_string()]));
+        assert_eq!(parse_labs("ALL,typo"), (LABS.to_vec(), vec!["typo".to_string()]));
+        assert_eq!(parse_labs(" "), (vec![], vec![]));
     }
 }

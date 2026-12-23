@@ -271,7 +271,10 @@ export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" :
 export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle; pageInResults: LabToggle; keyLayouts: LabToggle; shiftEnter: LabToggle }; idleMinutes: number }
 
 /** Settings the relay's environment fixes, whatever the status page says (the relay's `relay.settings` answer). */
-export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput }
+export type RelayLab = keyof RelaySettings["labs"]
+export const RELAY_LABS: readonly RelayLab[] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts", "shiftEnter"]
+/** What the relay's environment fixes; `labs` are the Labs features OPENCODE_BROWSER_LABS turns on. */
+export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput; labs?: RelayLab[] }
 
 export const STATUS_PORT = "opencode-browser.status"
 
