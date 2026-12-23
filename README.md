@@ -506,8 +506,8 @@ variables:
   version can't talk to the new relay. Restart the agent.
 - Windows says "An Application Control policy has blocked this file" (or npm reports `spawn UNKNOWN`): Smart App
   Control blocks a `browse.exe` without an Authenticode signature, and every install method runs the same binary.
-  Releases are unsigned until Windows signing is turned on ([#317](https://github.com/anomalyco/browse/issues/317)),
-  so browse doesn't run on a computer with Smart App Control enforced.
+  Releases before 0.5.2 are unsigned, so they don't run on a computer with Smart App Control enforced; 0.5.2 and later
+  are signed, so install browse again to get a signed copy.
 
 ## Development
 
