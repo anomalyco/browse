@@ -97,3 +97,26 @@ async fn snapshot_groups_slotted_text_where_it_renders() {
     assert!(snapshot.starts_with(&format!("{note}\n")), "{snapshot}");
     assert!(snapshot.contains("button \"Go\""), "{snapshot}");
 }
+
+/// An iframe holding only plain text gets the text note under its line instead of looking empty; one with lines of
+/// its own doesn't (#708).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_notes_text_in_an_iframe_with_no_lines() {
+    let Some(h) = Harness::start(false).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    h.server.page("/status", r#"<!doctype html><div>Order 4711 has shipped</div>"#);
+    h.server.page("/details", r#"<!doctype html><h2>Details</h2><div>Packed in Berlin</div>"#);
+    let url = h.server.page("/order", r#"<!doctype html><title>Order</title><h1>Order</h1><iframe src="/status"></iframe><iframe src="/details"></iframe>"#);
+    h.ok("navigate", json!({ "url": url })).await;
+    h.ok("wait_for", json!({ "text": "Details" })).await;
+    let snapshot = h.ok("snapshot", json!({})).await;
+    let lines: Vec<&str> = snapshot.lines().collect();
+    // The first iframe is the plain-text one.
+    let frame = lines.iter().position(|l| l.contains("- iframe")).expect("iframe line");
+    let note = lines.get(frame + 1).copied().unwrap_or_default();
+    assert!(note.trim_start().starts_with("- ... 1 visible text block is not shown"), "{snapshot}");
+    assert_eq!(snapshot.matches("visible text block").count(), 1, "{snapshot}");
+    assert!(snapshot.contains("heading \"Details\""), "{snapshot}");
+}
