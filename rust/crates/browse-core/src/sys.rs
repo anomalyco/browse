@@ -24,7 +24,7 @@ pub fn process_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         if pid == 0 {
             return false;
@@ -32,7 +32,9 @@ pub fn process_alive(pid: u32) -> bool {
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return false;
+                // Access denied means the process exists but we may not open it (e.g. an elevated or other-session
+                // client seen from a medium-integrity relay), like EPERM on Unix.
+                return GetLastError() == ERROR_ACCESS_DENIED;
             }
             let mut code = 0u32;
             let ok = GetExitCodeProcess(handle, &mut code) != 0;
