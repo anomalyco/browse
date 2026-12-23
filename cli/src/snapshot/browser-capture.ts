@@ -971,9 +971,10 @@ const captureSnapshotInBrowser = (
   )
   // Text in plain divs and spans gets no line. Say how much visible text that leaves out, so a snapshot with no
   // match for some text isn't read as the page not having it. A truncated or controls-only snapshot already says
-  // it isn't the whole page.
+  // it isn't the whole page. A child frame's notes are printed only when it has no lines, where the note is all that
+  // says the frame isn't empty; one with lines skips the walk.
   const textNote = (() => {
-    if (settings.discardNotes || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
+    if ((settings.discardNotes && selected.length > 0) || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"])
     const isInline = (element: Element): boolean => {
       const display = styleOf(element).display

@@ -133,7 +133,8 @@ struct Settings {
     report_root_fallback: bool,
     /// Every candidate in page order instead of the first maxItems, for find to match over.
     find_all: bool,
-    /// A child frame's notes are never printed, so its capture skips the text note's walk and geometry reads.
+    /// A child frame's notes are printed only when it has no lines, so a capture with lines skips the text note's walk
+    /// and geometry reads.
     discard_notes: bool,
 }
 
@@ -922,6 +923,12 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                 *remaining -= 1;
                 if let Some(nested) = node.children.get(&index) {
                     emit(nested, indent + child.depths[index] as usize + 1, entries, frame_objects, remaining, omitted, refs, max_items);
+                }
+            }
+            // A frame with no lines of its own would read as empty; its text note says it isn't (#708).
+            if node.capture.entries.is_empty() {
+                for note in &node.capture.notes {
+                    entries.push(RenderedEntry { prefix: format!("{indentation}- ... {note}"), ..Default::default() });
                 }
             }
             if node.capture.truncated && *remaining > 0 {

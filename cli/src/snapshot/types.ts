@@ -125,8 +125,8 @@ export type SnapshotCaptureSettings = {
    */
   readonly findAll?: boolean
   /**
-   * Set for a child frame's capture, whose notes are never printed: skip the text note's walk and its geometry
-   * reads. The document a snapshot targets, a `within` frame included, keeps its notes.
+   * Set for a child frame's capture, whose notes are printed only when it has no lines: skip the text note's walk and
+   * its geometry reads when it has some. The document a snapshot targets, a `within` frame included, keeps its notes.
    */
   readonly discardNotes?: boolean
 }
