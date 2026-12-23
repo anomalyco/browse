@@ -51,6 +51,9 @@
   }
   // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
   const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
+  // Input types filled via keyboard input (matches injected-script.js kInputTypesToTypeInto, excluding "number"
+  // which reports its own kind so synthetic-value drivers keep atomic insertText).
+  const textInputTypes = new Set(["", "email", "password", "search", "tel", "text", "url"])
   const nextFrame = (timeout = 120) => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
     let frame
@@ -590,8 +593,8 @@
       if (element instanceof HTMLSelectElement) return element.multiple ? "select-multiple" : "select"
       if (element instanceof HTMLInputElement) {
         const type = element.type.toLowerCase()
-        if (type === "checkbox" || type === "radio" || type === "file") return type
-        return "input"
+        if (type === "checkbox" || type === "radio" || type === "file" || type === "number") return type
+        return textInputTypes.has(type) ? "text-input" : "other"
       }
       if (element instanceof HTMLTextAreaElement) return "textarea"
       if (element instanceof HTMLElement && element.isContentEditable) return "contenteditable"
@@ -778,16 +781,6 @@
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
     },
-    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email and OTP fields.
-    isLoginField(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
-      if (!(target instanceof HTMLInputElement)) return false
-      const type = target.type.toLowerCase()
-      if (type === "password" || type === "email") return true
-      if (type !== "" && type !== "text" && type !== "tel" && type !== "search" && type !== "url" && type !== "number") return false
-      const auto = (target.autocomplete || "").toLowerCase()
-      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || auto.includes("password")
-    },
     optionLabels(element) {
       const select = this.inj.retarget(element, "follow-label")
       if (!(select instanceof HTMLSelectElement)) return []
@@ -875,13 +868,14 @@
     uploadAbort(ids) {
       for (const id of ids) this.uploads?.delete(id)
     },
-    // The focused element, through shadow roots; true when it is `element` (or inside it, for a label's control).
+    // The focused element, through shadow roots; true when it is `element` (or inside it, or a label's control).
     isFocused(element, requireDocumentFocus = false) {
+      const target = element instanceof HTMLLabelElement && element.control ? element.control : element
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
       // A frame can retain its active element after the browser has moved focus elsewhere.
-      if (requireDocumentFocus) return active === element && document.hasFocus()
-      return !!active && (active === element || element.contains(active))
+      if (requireDocumentFocus) return active === target && document.hasFocus()
+      return !!active && (active === target || target.contains(active))
     },
     activeElementIsEditable() {
       let active = document.activeElement

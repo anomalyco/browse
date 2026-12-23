@@ -128,6 +128,24 @@ function loadHelpers(
     }
   }
   class FakeTextArea {}
+  class FakeSelect {
+    multiple: boolean
+    constructor(multiple = false) {
+      this.multiple = multiple
+    }
+  }
+  class FakeHTMLElement {
+    isContentEditable: boolean
+    constructor(isContentEditable = false) {
+      this.isContentEditable = isContentEditable
+    }
+  }
+  class FakeLabel {
+    control: unknown
+    constructor(control: unknown) {
+      this.control = control
+    }
+  }
   const factory = new Function(
     "window",
     "document",
@@ -140,6 +158,9 @@ function loadHelpers(
     "MutationObserver",
     "HTMLInputElement",
     "HTMLTextAreaElement",
+    "HTMLSelectElement",
+    "HTMLElement",
+    "HTMLLabelElement",
     "requestAnimationFrame",
     "globalThis",
     `return (${src})`,
@@ -156,6 +177,9 @@ function loadHelpers(
     FakeMutationObserver,
     FakeInput,
     FakeTextArea,
+    FakeSelect,
+    FakeHTMLElement,
+    FakeLabel,
     (cb: () => void) => {
       rafCalled++
       return setTimeout(cb, 16)
@@ -174,7 +198,7 @@ function loadHelpers(
     checkStates: (el: FakeEl & { isConnected: boolean }, states: string[]) => Promise<string>
     capture: (settings: Record<string, unknown>) => { epoch: number; needsSettle?: boolean }
     domQuiet: (quietMs: number, maxMs: number) => Promise<{ epoch: number; hidden?: boolean; scripts?: boolean }>
-    isLoginField: (el: unknown) => boolean
+    kind: (el: unknown) => string
     isFocused: (el: unknown, requireDocumentFocus?: boolean) => boolean
     isTextEntry: (el: unknown) => boolean
   }
@@ -188,6 +212,9 @@ function loadHelpers(
     body,
     FakeInput,
     FakeTextArea,
+    FakeSelect,
+    FakeHTMLElement,
+    FakeLabel,
     getIoCalled: () => ioCalled,
     getRafCalled: () => rafCalled,
     getRafCancelled: () => rafCancelled,
@@ -320,18 +347,30 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(helpers.isFocused(editor, true)).toBe(true)
   })
 
-  test("isLoginField matches password, email, and login/OTP autocomplete while skipping ordinary text and non-text inputs", () => {
-    const { helpers, FakeInput } = loadHelpers("visible")
-    expect(helpers.isLoginField(new FakeInput("password"))).toBe(true)
-    expect(helpers.isLoginField(new FakeInput("email"))).toBe(true)
-    expect(helpers.isLoginField(new FakeInput("text", "username"))).toBe(true)
-    expect(helpers.isLoginField(new FakeInput("text", "one-time-code"))).toBe(true)
-    expect(helpers.isLoginField(new FakeInput("text", "current-password"))).toBe(true)
-    expect(helpers.isLoginField(new FakeInput("text", "new-password"))).toBe(true)
-    expect(helpers.isLoginField(new FakeInput("text", "off"))).toBe(false)
-    expect(helpers.isLoginField(new FakeInput("search"))).toBe(false)
-    expect(helpers.isLoginField(new FakeInput("date", "one-time-code"))).toBe(false)
-    expect(helpers.isLoginField({ tagName: "TEXTAREA" })).toBe(false)
+  test("kind classifies typable text inputs, number, checkboxes/radios/files, and value-set/non-text inputs", () => {
+    const { helpers, fakeDocument, FakeInput, FakeTextArea, FakeSelect, FakeHTMLElement, FakeLabel } = loadHelpers("visible")
+    for (const type of ["", "text", "search", "email", "password", "tel", "TEL", "url"]) {
+      expect(helpers.kind(new FakeInput(type))).toBe("text-input")
+    }
+    for (const type of ["checkbox", "radio", "file", "number"]) {
+      expect(helpers.kind(new FakeInput(type))).toBe(type)
+    }
+    for (const type of ["date", "time", "datetime-local", "month", "week", "color", "range", "button", "submit", "reset", "image", "hidden"]) {
+      expect(helpers.kind(new FakeInput(type))).toBe("other")
+    }
+    expect(helpers.kind(new FakeTextArea())).toBe("textarea")
+    expect(helpers.kind(new FakeSelect(false))).toBe("select")
+    expect(helpers.kind(new FakeSelect(true))).toBe("select-multiple")
+    expect(helpers.kind(new FakeHTMLElement(true))).toBe("contenteditable")
+    expect(helpers.kind(new FakeHTMLElement(false))).toBe("other")
+    const tel = Object.assign(new FakeInput("tel"), { contains: () => false })
+    const telLabel = new FakeLabel(tel)
+    expect(helpers.kind(telLabel)).toBe("text-input")
+    expect(helpers.kind(new FakeLabel(new FakeInput("date")))).toBe("other")
+    Object.assign(fakeDocument, { activeElement: tel })
+    expect(helpers.isFocused(telLabel)).toBe(true)
+    Object.assign(fakeDocument, { activeElement: {} })
+    expect(helpers.isFocused(telLabel)).toBe(false)
   })
 
   test("isTextEntry is true for fields a person clicks into, false for controls a click would activate", () => {

@@ -877,6 +877,10 @@ impl TabDriver for FfExtTabDriver {
         Err(DriverError::Unsupported("dialog handling"))
     }
 
+    fn native_keyboard(&self) -> bool {
+        false
+    }
+
     fn reports_dialogs(&self) -> bool {
         false
     }

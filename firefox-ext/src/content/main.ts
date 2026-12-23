@@ -51,7 +51,6 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "isChecked",
   "isFocused",
   "isFrameOwner",
-  "isLoginField",
   "isSecret",
   "isTextEntry",
   "kind",
