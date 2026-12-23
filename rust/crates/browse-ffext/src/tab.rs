@@ -90,6 +90,14 @@ fn remove_descendants(
     direct
 }
 
+/// A late `about:blank` event (e.g. a leftover initial blank navigation) must not clobber a real
+/// document that has already committed unless `about:blank` is itself the pending navigation target.
+fn is_stale_about_blank(url: &str, st: &TabState, top: &FrameId) -> bool {
+    url.eq_ignore_ascii_case("about:blank")
+        && st.frames.get(top).is_some_and(|f| !f.url.eq_ignore_ascii_case("about:blank"))
+        && !st.pending_nav.as_ref().is_some_and(|(_, target)| target.eq_ignore_ascii_case("about:blank"))
+}
+
 impl SharedTab {
     pub(crate) fn frame_id(&self, raw_frame_id: i64) -> FrameId {
         FrameId::from(format!("{}:{raw_frame_id}", self.tab_id))
@@ -192,31 +200,51 @@ impl SharedTab {
                 let parent = (raw_parent >= 0).then(|| self.frame_id(raw_parent));
                 let mut attached = None;
                 let navigation;
+                let stale;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.frame_epoch = st.frame_epoch.wrapping_add(1);
-                    if !st.frames.contains_key(&fid) {
-                        let frame = Frame {
-                            id: fid.clone(),
-                            parent,
-                            url: url.clone(),
-                            name: String::new(),
-                            document: DocumentId::next(),
-                        };
-                        st.frames.insert(fid.clone(), frame.clone());
-                        attached = Some(frame);
-                    }
-                    navigation = if raw_fid == 0 {
-                        st.pending_nav.as_ref().and_then(|(id, target)| {
-                            if url.eq_ignore_ascii_case("about:blank") && !target.eq_ignore_ascii_case("about:blank") {
-                                None
-                            } else {
-                                Some(id.clone())
-                            }
-                        })
+                    stale = raw_fid == 0 && is_stale_about_blank(&url, &st, &self.top);
+                    if stale {
+                        navigation = None;
                     } else {
-                        None
-                    };
+                        st.frame_epoch = st.frame_epoch.wrapping_add(1);
+                        if !st.frames.contains_key(&fid) {
+                            let frame = Frame {
+                                id: fid.clone(),
+                                parent,
+                                url: url.clone(),
+                                name: String::new(),
+                                document: DocumentId::next(),
+                            };
+                            st.frames.insert(fid.clone(), frame.clone());
+                            attached = Some(frame);
+                        }
+                        navigation = if raw_fid == 0 {
+                            st.pending_nav.as_ref().and_then(|(id, target)| {
+                                if url.eq_ignore_ascii_case("about:blank") && !target.eq_ignore_ascii_case("about:blank") {
+                                    None
+                                } else {
+                                    Some(id.clone())
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                    }
+                }
+                if raw_fid == 0 {
+                    crate::log_event(
+                        "nav.started",
+                        &[
+                            ("tabId", json!(self.tab_id)),
+                            ("url", json!(url.as_str())),
+                            ("navigationId", json!(navigation.is_some())),
+                            ("staleAboutBlank", json!(stale)),
+                        ],
+                    );
+                }
+                if stale {
+                    return;
                 }
                 if let Some(frame) = attached {
                     let _ = self.events.send(PageEvent::FrameAttached(frame));
@@ -229,6 +257,20 @@ impl SharedTab {
                 let url = ev.params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                 let fid = self.frame_id(raw_fid);
                 let parent = (raw_parent >= 0).then(|| self.frame_id(raw_parent));
+                if raw_fid == 0
+                    && is_stale_about_blank(&url, &self.state.lock().unwrap_or_else(|p| p.into_inner()), &self.top)
+                {
+                    crate::log_event(
+                        "nav.committed",
+                        &[
+                            ("tabId", json!(self.tab_id)),
+                            ("url", json!(url.as_str())),
+                            ("navigationId", json!(false)),
+                            ("staleAboutBlank", json!(true)),
+                        ],
+                    );
+                    return;
+                }
                 let doc = DocumentId::next();
                 let mut attached = None;
                 let detached;
@@ -266,6 +308,17 @@ impl SharedTab {
                         navigation = None;
                     }
                 }
+                if raw_fid == 0 {
+                    crate::log_event(
+                        "nav.committed",
+                        &[
+                            ("tabId", json!(self.tab_id)),
+                            ("url", json!(url.as_str())),
+                            ("navigationId", json!(navigation.is_some())),
+                            ("staleAboutBlank", json!(false)),
+                        ],
+                    );
+                }
                 for child in detached {
                     let _ = self.events.send(PageEvent::FrameDetached(child));
                 }
@@ -291,10 +344,25 @@ impl SharedTab {
                 } else {
                     LoadState::Load
                 };
-                let doc = {
+                let (doc, pending_nav) = {
                     let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.frames.get(&fid).map(|f| f.document).unwrap_or_else(DocumentId::next)
+                    (
+                        st.frames.get(&fid).map(|f| f.document).unwrap_or_else(DocumentId::next),
+                        st.pending_nav.is_some(),
+                    )
                 };
+                if raw_fid == 0 && ev.event == "nav.completed" {
+                    let url = ev.params.get("url").and_then(Value::as_str).unwrap_or("");
+                    crate::log_event(
+                        "nav.completed",
+                        &[
+                            ("tabId", json!(self.tab_id)),
+                            ("url", json!(url)),
+                            ("navigationId", json!(pending_nav)),
+                            ("staleAboutBlank", json!(false)),
+                        ],
+                    );
+                }
                 let _ = self.events.send(PageEvent::Loaded { frame: fid, document: doc, state });
             }
             "nav.urlChanged" => {
@@ -315,16 +383,30 @@ impl SharedTab {
                 // restarting and committing the same navigation in the target content process. Process swaps are
                 // invisible to the harness, so never clear pending_nav on NS_BINDING_ABORTED.
                 let fission_binding_abort = error.contains("2152398850") || error.contains("NS_BINDING_ABORTED");
-                if fission_binding_abort {
-                    return;
-                }
+                let mut stale = false;
                 if raw_fid == 0 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if !(url.eq_ignore_ascii_case("about:blank")
-                        && st.pending_nav.as_ref().is_some_and(|(_, target)| !target.eq_ignore_ascii_case("about:blank")))
+                    stale = is_stale_about_blank(url, &st, &self.top);
+                    let pending_nav = st.pending_nav.is_some();
+                    if !stale
+                        && !fission_binding_abort
+                        && !(url.eq_ignore_ascii_case("about:blank")
+                            && st.pending_nav.as_ref().is_some_and(|(_, target)| !target.eq_ignore_ascii_case("about:blank")))
                     {
                         st.pending_nav = None;
                     }
+                    crate::log_event(
+                        "nav.aborted",
+                        &[
+                            ("tabId", json!(self.tab_id)),
+                            ("url", json!(url)),
+                            ("navigationId", json!(pending_nav)),
+                            ("staleAboutBlank", json!(stale)),
+                        ],
+                    );
+                }
+                if fission_binding_abort || stale {
+                    return;
                 }
                 let _ = self.events.send(PageEvent::NavigationAborted { frame: self.frame_id(raw_fid) });
             }

@@ -52,9 +52,10 @@ async function buildApp(extension: string) {
   await $`xcrun safari-web-extension-packager ${extension} --project-location ${output} --app-name ${app} --bundle-identifier ${bundle} --macos-only --swift --no-open --no-prompt --force`
   // Xcode 27 substitutes the product name for the last segment of the app ID
   // but keeps the requested prefix for both the appex and ViewController.
-  const settings = path.join(project, "project.xcproj")
+  const xcproj = path.join(project, "project.xcproj")
+  const settings = (await Bun.file(xcproj).exists()) ? xcproj : path.join(project, "project.pbxproj")
   const config = await Bun.file(settings).text()
-  await Bun.write(settings, config.replace('"ly.anoma.browse.BrowseSafari"', `"${bundle}"`))
+  await Bun.write(settings, config.replaceAll("ly.anoma.browse.BrowseSafari", bundle))
   await $`xcodebuild -quiet -project ${project} -scheme ${app} -configuration Debug -destination "platform=macOS,arch=${process.arch === "arm64" ? "arm64" : "x86_64"}" -derivedDataPath ${derived} CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build`
 
   const built = path.join(derived, "Build/Products/Debug", `${app}.app`)

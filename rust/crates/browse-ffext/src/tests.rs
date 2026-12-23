@@ -891,6 +891,67 @@ async fn initial_about_blank_commit_does_not_consume_pending_navigation() {
 }
 
 #[tokio::test]
+async fn late_about_blank_commit_is_ignored_after_target_commit() {
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport,
+        HelloInfo { browser: "Firefox".into(), version: "162.0".into() },
+    );
+
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({ "id": attach["id"], "result": { "tabId": 97, "windowId": 1, "url": "about:blank" } })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "about:blank", "docToken": "d0" }]
+        })).await;
+        let nav = recv_json(&mut peer).await;
+        assert_eq!(nav["method"], "tabs.navigate");
+        assert_eq!(nav["params"]["url"], "https://example.com/");
+        send_json(&mut peer, json!({ "id": nav["id"], "result": { "ok": true } })).await;
+
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.committed", "params": { "tabId": 97, "frameId": 0, "parentFrameId": -1, "url": "https://example.com/" } })).await;
+        // A stale/late about:blank commit must not replace the committed target document.
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.committed", "params": { "tabId": 97, "frameId": 0, "parentFrameId": -1, "url": "about:blank" } })).await;
+        send_json(&mut peer, json!({ "type": "event", "event": "nav.completed", "params": { "tabId": 97, "frameId": 0, "url": "https://example.com/" } })).await;
+
+        let frames = recv_json(&mut peer).await;
+        assert_eq!(frames["method"], "tabs.frames");
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://example.com/", "docToken": "d0" }]
+        })).await;
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("97")).await.unwrap();
+    let mut events = tab.events();
+    let nav_id = tab.navigate("https://example.com/", None).await.unwrap().expect("nav_id");
+
+    let mut commits = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+        let loaded = matches!(ev, PageEvent::Loaded { state: browse_core::LoadState::Load, .. });
+        if let PageEvent::Committed { url, navigation, .. } = ev {
+            commits.push((url, navigation));
+        }
+        if loaded {
+            break;
+        }
+    }
+    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+        if let PageEvent::Committed { url, navigation, .. } = ev {
+            commits.push((url, navigation));
+        }
+    }
+    assert_eq!(commits, vec![("https://example.com/".to_string(), Some(nav_id))]);
+    let frames = tab.frames().await.unwrap();
+    assert_eq!(frames[0].url, "https://example.com/");
+    let _peer = peer_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn fission_binding_aborted_does_not_clear_pending_navigation() {
     let (transport, mut peer) = ws_pair().await;
     let driver = FfExtBrowserDriver::from_transport(

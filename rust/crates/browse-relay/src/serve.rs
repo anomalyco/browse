@@ -173,6 +173,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
     let paths = options.paths.clone();
     crate::host::tune_allocator();
     crate::log::set_path(paths.relay_log());
+    browse_ffext::set_event_logger(crate::log::relay_log);
     crate::secrets::remove_stored_secrets(&paths);
     let configured = options.port.unwrap_or_else(port::configured_port);
     let pinned = options.port.is_some() || port::pinned();

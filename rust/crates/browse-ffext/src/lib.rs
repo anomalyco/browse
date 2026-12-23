@@ -27,6 +27,21 @@ use tokio::sync::broadcast;
 pub use tab::FfExtTabDriver;
 pub use transport::{ExtEvent, FfExtTransport, HelloInfo, RpcError};
 
+pub type EventLogger = fn(&str, &[(&str, Value)]);
+
+static EVENT_LOGGER: std::sync::OnceLock<EventLogger> = std::sync::OnceLock::new();
+
+/// Installs the host logger for top-frame WebExtension navigation diagnostics.
+pub fn set_event_logger(logger: EventLogger) {
+    let _ = EVENT_LOGGER.set(logger);
+}
+
+pub(crate) fn log_event(event: &str, fields: &[(&str, Value)]) {
+    if let Some(logger) = EVENT_LOGGER.get() {
+        logger(event, fields);
+    }
+}
+
 /// Unsupported payload when the extension advertises a different helper bundle version.
 pub(crate) const HELPER_BUNDLE_UNSUPPORTED: &str =
     "the helper bundle version of this Firefox add-on (update or reload the add-on)";
