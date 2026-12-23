@@ -240,7 +240,7 @@ enum ParseResult {
     Call(ParsedCall),
 }
 
-/// Turns a tool's argv into its arguments. `--help` asks for the help text instead of a call.
+/// Turns a tool's argv into its arguments. `--help` or `-h` asks for the help text instead of a call.
 fn parse(spec: &ToolSpec, args: &[String]) -> anyhow::Result<ParseResult> {
     let name = spec.name.as_str();
     let properties = properties(spec);
@@ -256,6 +256,10 @@ fn parse(spec: &ToolSpec, args: &[String]) -> anyhow::Result<ParseResult> {
     while i < args.len() {
         let arg = &args[i];
         i += 1;
+        // `-h` asks for help as `--help` does; a value after an option (`--text -h`) was already taken below.
+        if arg == "-h" {
+            return Ok(ParseResult::Help);
+        }
         let Some(flag) = arg.strip_prefix("--").filter(|f| !f.is_empty()) else {
             positional.push(arg.clone());
             continue;
@@ -520,6 +524,16 @@ mod tests {
         let tabs = spec(json!({ "properties": { "action": { "enum": ["list", "new", "close"] }, "url": {} }, "required": [] }));
         assert_eq!(slot(&tabs, &Map::new(), "close").as_deref(), Some("action"));
         assert!(looks_like_ref("f1a5") && looks_like_ref("e3") && !looks_like_ref("example") && !looks_like_ref("e"));
+    }
+
+    #[test]
+    fn dash_h_asks_for_help_unless_it_is_an_option_value() {
+        let words = |w: &[&str]| w.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        for args in [&["-h"][..], &["--help"], &["https://example.com", "-h"], &["--readOnly", "-h"]] {
+            assert!(matches!(parse(&navigate(), &words(args)).unwrap(), ParseResult::Help), "{args:?}");
+        }
+        assert!(matches!(parse(&snapshot(), &words(&["-h"])).unwrap(), ParseResult::Help));
+        assert_eq!(parse_arguments(&navigate(), &["--url", "-h"]).unwrap()["url"], json!("-h"));
     }
 
     #[test]
