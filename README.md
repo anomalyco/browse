@@ -306,7 +306,10 @@ extension from your browser to finish.
   Chrome, so a browser on this computer that says it is Chrome is named Helium (`helium-macbook`) when Helium has
   browse and no other browser here that could say "Chrome" does. When browse can't tell, a browser already named
   Helium keeps its name and id. A Chrome browse can't see (a custom profile folder, say) next to Helium may be
-  named Helium too: set a name for it in the extension's settings.
+  named Helium too: set a name for it in the extension's settings. Yandex Browser is named Yandex (`yandex-macbook`).
+  Vivaldi tells sites and extensions it is Chrome unless you turn on its own brand (Settings > Network > User Agent
+  Brand Masking, "Append Vivaldi Brand"); with it on, it is named Vivaldi, otherwise set a name in the extension's
+  settings.
 - **Settings** (the extension's options page, applied right away): where agent tabs open (your window or their own),
   grouping (one shared group, one per task, or none), whether browse collapses agent groups by itself or leaves them
   as you set them (a handoff still opens its group so you can find the tab), when idle tabs close (10, 30, 60 minutes

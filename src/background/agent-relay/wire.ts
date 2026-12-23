@@ -85,11 +85,25 @@ export const INTERRUPTED_COMMAND =
 export const NAVIGATE_DETACHED = "Navigation detached the debugger; the tab is at "
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."
 
-/** The browser's own name for the relay to name it by: Chrome, Edge, Brave, Opera or Chromium. */
-export function browserBrand(): string {
-  const brands = (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.map((entry) => entry.brand) ?? []
+/**
+ * The browser's own name for the relay to name it by: Yandex, Vivaldi, Edge, Brave, Opera, Chrome or Chromium.
+ * Yandex sends "YaBrowser" (some builds also "Yandex") next to Chromium. Vivaldi sends Chrome's brand unless its user
+ * opts in to its own, which it then appends to the masked one ("Google Chrome" or "Microsoft Edge"), so the brands
+ * of browsers that may sit behind another's come first. The user agent's own tokens are a fallback.
+ */
+export function browserBrand(
+  brands: string[] = (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.map((entry) => entry.brand) ?? [],
+  userAgent: string = navigator.userAgent ?? "",
+): string {
+  const behind: [string, string][] = [["YaBrowser", "Yandex"], ["Yandex", "Yandex"], ["Vivaldi", "Vivaldi"]]
+  const tokens: [RegExp, string][] = [[/\bYaBrowser\//, "Yandex"], [/\bVivaldi\//, "Vivaldi"]]
   const known: [string, string][] = [["Microsoft Edge", "Edge"], ["Brave", "Brave"], ["Opera", "Opera"], ["Google Chrome", "Chrome"], ["Chromium", "Chromium"]]
-  return known.find(([brand]) => brands.includes(brand))?.[1] ?? "Chrome"
+  return (
+    behind.find(([brand]) => brands.includes(brand))?.[1] ??
+    tokens.find(([token]) => token.test(userAgent))?.[1] ??
+    known.find(([brand]) => brands.includes(brand))?.[1] ??
+    "Chrome"
+  )
 }
 
 /** The name set on the status page, if any. */

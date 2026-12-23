@@ -537,7 +537,8 @@ pub(crate) async fn local_brand(relay: &Relay, peer: &SocketAddr, hello: &Value)
 }
 
 /// From the names of the browsers here with browse enabled: Helium when it's the only one that could say "Chrome".
-/// Only Helium is known to send Chrome's brand; Edge, Brave, Opera and Chromium send their own. A Chrome the list
+/// Edge, Brave, Opera and Chromium send their own brand. Helium sends Chrome's, and so does Vivaldi unless its user
+/// opts in to its own, so Vivaldi isn't one of them (Yandex sends its own but isn't in the list). A Chrome the list
 /// can't see (a custom profile folder, say) next to Helium is named Helium too; a name set in settings fixes that.
 pub(crate) fn helium_among(installed: &[String]) -> Brand {
     const OWN_BRAND: [&str; 4] = ["Microsoft Edge", "Brave", "Opera", "Chromium"];
