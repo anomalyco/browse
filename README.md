@@ -286,7 +286,8 @@ extension from your browser to finish.
   dismissed only a few times before browse stops and reports it, so you can take over. An `Escape` that dismisses such
   a popup isn't passed on to the page, so a form in the page's own dialog stays open. When a click itself opens such a
   popup (by focusing a field) before browse hears back, `click` says the page may already have the click, so the agent
-  checks the page instead of clicking again.
+  checks the page instead of clicking again. `press` (and `fill` or `type` with `submit`) does the same once a key went
+  out, and `drag` once its drop went out; a drag cut off before its drop keeps the usual dismiss-and-retry advice.
 - **Uploads.** Large files, or sites that reject copied files, work when the browser is on the same computer and the
   extension has "Allow access to file URLs" turned on in the browser's extensions page (browse → Details): that lets
   the extension read files on this computer, and browse only hands it files from its file roots. Otherwise browse

@@ -202,6 +202,10 @@ pub enum DriverError {
     NoDialog,
     #[error("{0}")]
     Protocol(String),
+    /// A drag failed after its drop went out (the HTML `drop` event, or the release at the target), so the page may
+    /// already have handled the drop. Wraps the error that cut it off.
+    #[error("{0}")]
+    AfterDrop(Box<DriverError>),
 }
 
 pub type DriverResult<T> = std::result::Result<T, DriverError>;
