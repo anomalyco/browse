@@ -13,6 +13,7 @@ mod eval;
 pub mod human;
 pub mod input;
 mod navigation;
+mod outline;
 pub mod packaged;
 pub mod page;
 mod schemas;
@@ -26,6 +27,7 @@ mod tools;
 mod upload;
 mod webmcp;
 
+pub use outline::{MISS_HEADING, in_script, split as split_page_outline};
 pub use page::{Element, TabPage};
 pub use scripts::{helpers as helpers_source, install_injected as install_injected_source, parse_install_injected_frame_seq};
 pub use tools::tools;

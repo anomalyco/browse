@@ -899,7 +899,8 @@ async fn run_async(ctx: ToolContext, tools: Arc<HashMap<String, Arc<dyn Tool>>>,
                     }
                 }
             }
-            let output = tool.call(ctx, args).await.map_err(|e| format!("{e:#}"))?;
+            // Results inside a script carry no `page`; a target error still ends with the outline (Labs).
+            let output = browse_page::in_script(tool.call(ctx, args)).await.map_err(|e| format!("{e:#}"))?;
             let text = output.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
             if output.is_error {
                 return Err(if text.is_empty() { format!("{name} failed") } else { text });

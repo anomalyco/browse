@@ -97,6 +97,19 @@ pub struct Options {
     pub timeout_ms: u64,
     pub frames: bool,
     pub aria: bool,
+    /// A read for a tool result's `page` (Labs `pageInResults`), not a snapshot call. See [PageRead].
+    pub page: PageRead,
+}
+
+/// How a `page` read differs from a snapshot: it never replaces the diff/delta baseline or forgets refs (its own
+/// refs merge into the registry), shows no field values, and with `Changes` returns only the lines that changed
+/// since the last outline the agent saw (empty when nothing did).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageRead {
+    #[default]
+    Off,
+    Changes,
+    Full,
 }
 
 impl Options {
@@ -115,6 +128,7 @@ impl Options {
             timeout_ms: args.get("timeout").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS).max(100),
             frames: args.get("frames").and_then(Value::as_bool).unwrap_or(true),
             aria: args.get("mode").and_then(Value::as_str) == Some("aria"),
+            page: PageRead::Off,
         }
     }
 }
@@ -312,7 +326,7 @@ pub fn diff_entries(previous: &[RenderedEntry], current: &[RenderedEntry]) -> Ve
 /// The changed lines of a diff, and how many entries were added, removed and unchanged. A changed table row is
 /// preceded by its table's header row, unmarked, when the header itself didn't change, so its values keep their
 /// column names.
-fn diff_lines(previous: &[RenderedEntry], current: &[RenderedEntry]) -> (Vec<String>, usize, usize, usize) {
+pub(crate) fn diff_lines(previous: &[RenderedEntry], current: &[RenderedEntry]) -> (Vec<String>, usize, usize, usize) {
     let ops = diff_entries(previous, current);
     let prefixes = |entries: &[RenderedEntry]| entries.iter().map(|e| e.prefix.clone()).collect::<Vec<_>>();
     let (prev, curr) = (prefixes(previous), prefixes(current));
@@ -874,6 +888,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     let is_pdf = capture.entries.len() <= 2
         && scope.frame == main_frame
         && matches!(tokio::time::timeout(Duration::from_secs(1), page.call_value(&main_frame, "frameInfo", vec![], false)).await, Ok(Ok(info)) if info["contentType"] == "application/pdf");
+    let page_read = options.page != PageRead::Off;
     // The registry lock never lives across an await.
     let (rendered, lines, found, compatible_previous, use_diff, remember, merge) = {
         let mut refs_guard = tab_state.refs.lock().unwrap();
@@ -964,6 +979,11 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             entries.push(RenderedEntry { prefix: frame_skip_note(omitted, "maxItems reached"), ..Default::default() });
         }
 
+        if page_read {
+            for entry in &mut entries {
+                entry.details = entry.details.take().map(|d| crate::outline::without_values(&d)).filter(|d| !d.is_empty());
+            }
+        }
         // Refs carry over from the latest snapshot of this tab even if its options differed; diffing uses the
         // separate baseline, which find snapshots do not replace.
         let latest_previous = refs.latest.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
@@ -1024,7 +1044,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
         // A find or within snapshot shows part of the page: refs from an earlier snapshot of the same document stay
         // usable, and stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
-        let partial = find.is_some() || scope.signature["kind"] != "page";
+        let partial = find.is_some() || scope.signature["kind"] != "page" || page_read;
         let merge = partial && refs.tab == Some(page.tab()) && refs.document == Some(document);
         if !merge {
             refs.selectors.clear();
@@ -1044,14 +1064,28 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         }
         refs.tab = Some(page.tab());
         refs.document = Some(document);
-        refs.aria = None;
         let use_diff = options.diff || (options.delta && compatible_previous.is_some());
-        // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline.
+        // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline. A page read
+        // becomes the last outline shown instead, leaving the baseline (and aria refs) as they were.
         let latest = Baseline { tab: page.tab(), document, signature, entries: rendered.clone() };
         refs.latest = Some(latest.clone());
-        if !settings.expand_navigation {
-            refs.baseline = Some(latest);
-        }
+        let compatible_previous = if page_read {
+            let shown = refs
+                .page_last
+                .as_ref()
+                .or(refs.baseline.as_ref())
+                .filter(|p| p.tab == page.tab() && p.document == document && crate::outline::same_view(&p.signature, &latest.signature))
+                .cloned();
+            refs.page_last = Some(latest);
+            shown.filter(|_| options.page == PageRead::Changes)
+        } else {
+            refs.aria = None;
+            if !settings.expand_navigation {
+                refs.baseline = Some(latest);
+                refs.page_last = None;
+            }
+            compatible_previous
+        };
         (rendered, lines, found, compatible_previous, use_diff, remember, merge)
     };
     for (frame, list) in remember {
@@ -1059,6 +1093,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list), v(merge)], injected)).await;
     }
 
+    if page_read {
+        return Ok(crate::outline::render(&capture.notes, &lines, compatible_previous.map(|p| p.entries), &rendered));
+    }
     if !use_diff {
         let mut notes = capture.notes.clone();
         if is_pdf {

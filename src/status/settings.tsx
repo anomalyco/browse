@@ -24,6 +24,7 @@ import {
   IDLE_MINUTES_KEY,
   LABS_HOLD_KEY,
   LABS_INPUT_FRAME_KEY,
+  LABS_PAGE_IN_RESULTS_KEY,
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
   LABS_RESTRICT_TABS_KEY,
@@ -70,6 +71,7 @@ function Settings() {
   const [labsStaleSnapshot, setLabsStaleSnapshot] = createStored(LABS_STALE_SNAPSHOT_KEY, labToggle)
   const [labsRestrictTabs, setLabsRestrictTabs] = createStored(LABS_RESTRICT_TABS_KEY, labToggle)
   const [labsInputFrame, setLabsInputFrame] = createStored(LABS_INPUT_FRAME_KEY, labToggle)
+  const [labsPageInResults, setLabsPageInResults] = createStored(LABS_PAGE_IN_RESULTS_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -295,6 +297,14 @@ function Settings() {
         >
           <Switch hideLabel checked={labsInputFrame() === "on"} onChange={(on) => setLabsInputFrame(on ? "on" : "off")}>
             Iframe option for input tools
+          </Switch>
+        </Row>
+        <Row
+          label="Page with action results"
+          description="Experimental. After an agent opens a page, clicks, fills, types or hovers, it gets an outline of the page back (only what changed, when it saw the page before), and an action that can't find or reach its element says what's on the page instead. The agent needs fewer steps to look at the page. Tabs you lent, read-only tabs and tabs waiting on you are left out, and so are field values and what's inside iframes."
+        >
+          <Switch hideLabel checked={labsPageInResults() === "on"} onChange={(on) => setLabsPageInResults(on ? "on" : "off")}>
+            Page with action results
           </Switch>
         </Row>
       </Section>

@@ -187,7 +187,11 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
             clip(text, MAX_RESULT_CHARS)
         } else {
             let message = report["error"].as_str().unwrap_or("execute failed");
-            clip(message, 3_000)
+            // The page's outline after a target error (Labs) is cut to its own size already.
+            match browse_page::split_page_outline(message) {
+                Some((error, page)) => with_outline_last(error, page),
+                None => clip(message, 3_000),
+            }
         }
     } else {
         "Error: execute ended without a result".into()
@@ -231,6 +235,14 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
     let mut content = vec![Content::Text { text: parts.join("\n\n") }];
     content.extend(attached_images);
     ToolOutput { content, is_error, structured_content: None }
+}
+
+/// A script error whose message ends with the page's outline: the error and its stack frames (which the script
+/// engine put after the message), then the outline.
+fn with_outline_last(error: &str, page: &str) -> String {
+    let (frames, outline): (Vec<&str>, Vec<&str>) = page.split('\n').partition(|line| line.starts_with("    ") && line.contains("execute.js:"));
+    let head = if frames.is_empty() { error.to_string() } else { format!("{error}\n{}", frames.join("\n")) };
+    clip(&head, 3_000) + &outline.join("\n")
 }
 
 fn aftermath_line(after: &host::Aftermath) -> Option<String> {

@@ -44,6 +44,9 @@ pub struct RefRegistry {
     pub selectors: HashMap<String, RefTarget>,
     pub latest: Option<Baseline>,
     pub baseline: Option<Baseline>,
+    /// The last outline a tool result carried as `page` (the Labs feature `pageInResults`), until a snapshot
+    /// replaces `baseline`: the next `page` shows what changed since whichever of the two came last.
+    pub page_last: Option<Baseline>,
     pub next_ref: u64,
     pub frame_keys: HashMap<String, String>,
     pub next_frame_key: u64,

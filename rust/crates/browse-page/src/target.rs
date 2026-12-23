@@ -42,6 +42,29 @@ pub(crate) fn is_stale_ref(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<TargetGone>(), Some(TargetGone::Stale(_)))
 }
 
+/// An element an action couldn't use: several match, it's covered, hidden or disabled past the timeout, or a ref
+/// is unknown after a page change. Shows its message as is; it only marks the error as one about the target.
+#[derive(Debug)]
+pub(crate) struct TargetMiss(String);
+
+impl std::fmt::Display for TargetMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TargetMiss {}
+
+pub(crate) fn miss(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TargetMiss(message.into()))
+}
+
+/// Whether an error is about the target of a call (no match, several matches, covered, hidden, stale), which the
+/// page's outline helps with.
+pub(crate) fn is_target_miss(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<TargetGone>().is_some() || error.downcast_ref::<TargetMiss>().is_some()
+}
+
 fn detached_frame(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(TargetGone::DetachedFrame(message.into()))
 }
@@ -184,10 +207,10 @@ fn selector_error(selector: &str, status: &str) -> Option<anyhow::Error> {
     let rest = status.strip_prefix("multiple:")?;
     let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
     let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-    Some(anyhow!(
+    Some(miss(format!(
         "Selector {selector:?} matches {count} elements; it must match one. Make it more specific (a role and name, an id, or `>> nth=0` for the first):\n{}",
         shown.join("\n")
-    ))
+    )))
 }
 
 /// Resolves a ref or selector, waiting for it to appear.
@@ -214,12 +237,12 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
             if let Some(tab) = refs.tab {
                 bail!("Snapshot ref {id} belongs to tab {tab}; call snapshot on this tab, or pass tab: {tab}");
             }
-            bail!("Unknown snapshot ref: {id}; call snapshot to get current refs");
+            return Err(miss(format!("Unknown snapshot ref: {id}; call snapshot to get current refs")));
         }
         if refs.document != page.frame(&page.main_frame()).map(|f| f.generation) {
-            bail!("Snapshot refs are stale after a page change; call snapshot again");
+            return Err(miss("Snapshot refs are stale after a page change; call snapshot again"));
         }
-        refs.selectors.get(&normalized).cloned().ok_or_else(|| anyhow!("Unknown snapshot ref: {id}; call snapshot to get current refs"))?
+        refs.selectors.get(&normalized).cloned().ok_or_else(|| miss(format!("Unknown snapshot ref: {id}; call snapshot to get current refs")))?
     };
     let frame = match &target.frame {
         Some((frame, generation)) => {
@@ -248,12 +271,12 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 let rest = &status["multiple:".len()..];
                 let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
                 let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-                bail!(
+                return Err(miss(format!(
                     "Ref {id} ({} {:?}) now matches {count} elements, so browse can't tell which one it was; call snapshot again for fresh refs, or use a more specific selector:\n{}",
                     target.role,
                     target.name.clone().unwrap_or_default(),
                     shown.join("\n")
-                );
+                )));
             }
             ElementOr::Status(status) if status == "hidden" => {
                 hidden = true;
@@ -581,5 +604,9 @@ mod tests {
         assert!(matches!(gone.downcast_ref::<TargetGone>(), Some(TargetGone::DetachedFrame(_))));
         assert!(is_stale_ref(&stale("ref e1 is stale")));
         assert!(!is_stale_ref(&miss) && !is_stale_ref(&gone) && !is_stale_ref(&err));
+        // Several matches is about the target too, unlike an error from elsewhere.
+        assert!(is_target_miss(&miss) && is_target_miss(&gone) && is_target_miss(&err) && is_target_miss(&super::miss("covered")));
+        assert!(!is_target_miss(&anyhow!("the browser went away")));
+        assert_eq!(super::miss("Selector \"a\" matches 2 elements").to_string(), "Selector \"a\" matches 2 elements");
     }
 }
