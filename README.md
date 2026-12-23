@@ -345,6 +345,8 @@ extension from your browser to finish.
   key each has on that language's standard layout (`а` on the key of `f`, `ς` on the key of `w`; uppercase with Shift),
   with key events and, with human-like input on, key timings, instead of inserted text. `press` takes `Shift+а`, and
   human-like `fill` types short Cyrillic and Greek login values key by key. Accented letters are still inserted text.
+  **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
+  instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
   Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools

@@ -745,14 +745,14 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let submit = bool_arg(&args, "submit");
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
+            input.set_shift_enter(actions::shift_enter_arg(&c.ctx, &args).await?);
             if Spec::from_args(&args).is_some() {
                 if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
                     out.insert("target".into(), target);
                 }
             } else {
-                // Require a live non-evicting probe before arming eviction so a bare `type` on a cached page
-                // cannot evict a pre-existing prompt whose detach event hasn't arrived yet; `call_value`
-                // automatically refreshes a stale isolated world after on-demand recovery.
+                // A live non-evicting probe first, so a bare `type` on a cached page can't evict a prompt whose detach
+                // event hasn't arrived yet; `call_value` refreshes a stale isolated world after on-demand recovery.
                 let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
             browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await?;

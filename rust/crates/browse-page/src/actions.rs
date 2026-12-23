@@ -395,6 +395,20 @@ pub(crate) async fn hold_arg(ctx: &browse_core::ToolContext, args: &Value, count
     }
 }
 
+/// The Labs feature `shiftEnter` on type belongs to (`browse_relay::settings::LAB_ARGS`).
+pub(crate) const SHIFT_ENTER_LAB: &str = "shiftEnter";
+const SHIFT_ENTER_OFF: &str = "shiftEnter on type is a browse Labs feature and it's off in this browser. The user can turn on \"Shift+Enter for new lines\" under labs on the browse extension's options page. Until then, type each line and press \"Shift+Enter\" between them.";
+
+/// type's `shiftEnter`: newlines become Shift+Enter instead of Enter, refused while its Labs feature is off.
+pub(crate) async fn shift_enter_arg(ctx: &browse_core::ToolContext, args: &Value) -> Result<bool> {
+    match args.get("shiftEnter") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if ctx.browser.lab_enabled(browse_core::require_tab(args)?, SHIFT_ENTER_LAB).await => Ok(true),
+        Some(Value::Bool(true)) => bail!("{SHIFT_ENTER_OFF}"),
+        Some(_) => bail!("shiftEnter must be true or false"),
+    }
+}
+
 /// The Labs feature `frame` on the input tools belongs to (`browse_relay::settings::LAB_ARGS`).
 pub(crate) const FRAME_LAB: &str = "inputFrame";
 /// The input tools that take `frame` with that lab on.
