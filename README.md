@@ -360,8 +360,8 @@ plain`), say for a client with its own code mode; `browse install` keeps the fla
 
 `click` and `fill` on text fields fail when something covers the target, naming what is on top, unless you pass `force: true`.
 A ref to one of several controls with the same name (a **Delete** button on every row) fails as stale when the list
-reuses its row for another item (a list that shifts the remaining items up after a delete), instead of acting on that
-item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
+reuses its row for another item (a list that shifts the remaining items up after a delete), or when the page removes
+its row, instead of acting on another item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
 leaves the refs of the earlier snapshot of the page working. A selector that matches nothing on the page but does
 inside an iframe fails naming that iframe and how to reach into it. An `eval` in its default isolated world that fails
 on a global the page defined (`turnstile is not defined`, or reading a property of it) says so and suggests

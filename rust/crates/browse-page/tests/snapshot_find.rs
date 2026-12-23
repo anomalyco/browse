@@ -223,3 +223,27 @@ async fn a_row_reused_for_another_item_makes_its_ref_stale() {
     assert!(err.contains("stale") && err.contains("reused its row"), "{err}");
     assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows B C\"", "C was deleted through B's ref");
 }
+
+const REMOVED_ROWS: &str = r#"<!doctype html><title>Rows</title><main>
+<div>A <button onclick="this.parentElement.remove()">Delete</button></div>
+<div>B <button onclick="document.title = 'deleted B'">Delete</button></div>
+</main>"#;
+
+/// A ref to one of a list's lookalike "Delete" buttons goes stale when the page removes its row, instead of clicking
+/// the one lookalike left, which is another item's. That holds for a full snapshot and for a snapshot that showed only
+/// the ref's row (within), where the other row's button was never a ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_row_does_not_hand_its_ref_to_the_last_lookalike() {
+    let h = harness!(false);
+    let url = h.server.page("/removed-rows", REMOVED_ROWS);
+    for args in [json!({}), json!({ "within": "main > div:first-child" })] {
+        h.ok("navigate", json!({ "url": url })).await;
+        let snapshot = h.ok("snapshot", args.clone()).await;
+        let first = ref_of(&snapshot, r#"button "Delete""#);
+        h.json("click", json!({ "ref": first })).await;
+        assert_eq!(h.ok("eval", json!({ "expression": "document.querySelectorAll('button').length" })).await, "1", "{args}: {snapshot}");
+        let err = h.err("click", json!({ "ref": first })).await;
+        assert!(err.contains("stale") && err.contains("is gone"), "{args}: {err}");
+        assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows\"", "{args}: B was deleted through A's ref");
+    }
+}
