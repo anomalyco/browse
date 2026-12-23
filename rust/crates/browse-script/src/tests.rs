@@ -842,3 +842,17 @@ async fn script_tool_calls_see_the_callers_task_locals() {
     assert!(!output.is_error, "{text}");
     assert!(text.contains(r#"{"caller":42,"pages":1}"#), "{text}");
 }
+
+#[tokio::test]
+async fn a_target_error_keeps_the_page_outline_whole_and_last() {
+    // The outline a target error ends with (Labs) is cut to its own size: the script's 3,000-character cap on errors
+    // applies to the message and its stack frames, and the outline comes after them.
+    let outline = (0..60).map(|i| format!("- button \"Item {i}\" [ref=e{i}]")).collect::<Vec<_>>().join("\n");
+    let message = format!("No element matches selector \"#go\"{}{outline}", browse_page::MISS_HEADING);
+    let code = format!("await browse.fail({{ message: {} }})", serde_json::to_string(&message).unwrap());
+    let text = err(&code).await;
+    assert!(text.contains("No element matches selector"), "{text}");
+    assert!(text.ends_with("[ref=e59]"), "{text}");
+    let (head, _) = text.split_once("The page now").unwrap();
+    assert!(head.contains("execute.js:"), "{text}");
+}

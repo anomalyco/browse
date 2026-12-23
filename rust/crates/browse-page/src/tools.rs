@@ -65,9 +65,12 @@ impl Tool for PageTool {
         })
         .await
         {
-            Ok(Ok(output)) => Ok(output),
+            Ok(Ok(output)) => Ok(crate::outline::with_page(&hint_ctx, self.name, &call_args, output).await),
             Ok(Err(error)) => {
-                let fresh = crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await;
+                let fresh = match crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await {
+                    Some(fresh) => Some(fresh),
+                    None => crate::outline::on_miss(&hint_ctx, &call_args, &error).await,
+                };
                 Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await + fresh.as_deref().unwrap_or("")))
             }
             Err(_) => Ok(ToolOutput::error(page::overall_timeout(&hint_ctx, tab.as_ref(), self.name, limit).await)),

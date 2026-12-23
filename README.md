@@ -332,6 +332,14 @@ extension from your browser to finish.
   **Iframe option for input tools** gives `click`, `fill`, `type`, `press`, `select` and `hover` the `frame` option
   `eval` has (the selector of an `<iframe>`), so `fill` with `frame: 'iframe[title="Editor"]'` and `selector:
   '.cm-content'` works like the chained selector `iframe[title="Editor"] >> frame >> .cm-content`. Refs don't need it.
+  **Page with action results**: `navigate`, `click`, `fill`, `type`, `press`, `select`, `hover`, `drag` and `upload`
+  return `page`, the page's outline with refs for a new document, or else only the lines that changed since the last
+  outline the agent saw (left out when nothing changed), so the agent doesn't need a `snapshot` after them. An error
+  about the target (no element matches, several match, something covers it, it stays hidden or disabled, a stale ref)
+  ends with the page's outline, in `execute` too (results inside a script carry no `page`). Refs keep their element
+  and new elements get new refs; `snapshot` with `diff` or `delta` still compares with the last snapshot. The read
+  gets 300 ms after an action and 1 second after a navigation (past that, `page` says so), is cut at 3,000
+  characters, and leaves out field values and what's inside iframes. Lent, read-only and handed-off tabs get none.
   Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools
