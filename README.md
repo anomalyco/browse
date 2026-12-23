@@ -392,7 +392,7 @@ Everything is a CLI too: `browse navigate https://example.com` prints the new ta
 </picture>
 
 The agent starts `browse mcp`, a small stdio proxy, which starts the relay on demand and forwards each call to it on
-`127.0.0.1:19988` (or the next free port from 19990–19997 when another program holds it). The extension connects to
+`127.0.0.1:19988` (or the next free port from 19990–19997 when another program, or another user's browse on the same computer, holds it). The extension connects to
 the relay over a WebSocket and runs its commands in your browser through `chrome.debugger`.
 
 - **The relay** (`browse serve`, in `rust/`) keeps agent tabs, handoffs, recordings and network captures, drives
@@ -492,8 +492,8 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 - "The browser isn't answering" while the computer is very busy: raise `OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS` and
   `OPENCODE_BROWSER_PING_TIMEOUT_MS`.
 - Logs: `~/.local/state/browse/logs/relay.log`.
-- Another program's server on port 19988: browse takes the next free port from 19990–19997 and the extension finds it
-  there. A port held by something that doesn't answer HTTP stops it; stop that program or set `OPENCODE_BROWSER_PORT`.
+- Another program's server on port 19988, or another user's browse relay on the same computer: browse takes the next
+  free port from 19990–19997 and the extension finds it there. A port held by something that doesn't answer HTTP stops it; stop that program or set `OPENCODE_BROWSER_PORT`.
 - The extension says it's not paired, or the relay refused it: run `browse install` again, or `browse pair` and enter
   the code in the extension's options.
 - An agent says browse was updated and its MCP server must restart: an MCP server started before an update to this

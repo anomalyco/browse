@@ -1,6 +1,8 @@
 //! Where the relay listens (cli/src/relay/port.ts). The configured port is OPENCODE_BROWSER_PORT, else 19988; state
 //! kept by port stays on the configured port. An unpinned relay whose port another program holds steps to the next
 //! free browse port and records the one it bound in <state>/relays/<configured>/relay.json, which clients resolve.
+//! A browse relay that turns this install's token away (another OS user's on the same machine) counts as another
+//! program's: it can't serve this install, so an unpinned relay steps past it too.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -83,6 +85,19 @@ pub async fn probe(port: u16, timeout: Duration) -> PortOwner {
     }
 }
 
+/// A relay's answer that turns the token away (serve.rs).
+pub fn refuses(status: u16, body: &[u8]) -> bool {
+    status == 401 && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|b| b["code"] == "unauthorized")
+}
+
+/// Whether the browse relay on `port` turns this install's token away: it belongs to another OS user (or another
+/// install) sharing this machine's loopback. Any other answer, or none, keeps it counted as this install's.
+pub async fn refuses_token(paths: &Paths, port: u16, timeout: Duration) -> bool {
+    let Ok(token) = crate::secrets::relay_token(paths) else { return false };
+    let auth = format!("Bearer {token}");
+    crate::client::request(port, "GET", "/instructions", &[("Authorization", auth.as_str())], None, timeout).await.is_ok_and(|r| refuses(r.status, &r.body))
+}
+
 async fn can_bind(host: IpAddr, port: u16) -> bool {
     match tokio::net::TcpListener::bind((host, port)).await {
         Ok(_) => true,
@@ -99,7 +114,8 @@ fn in_use(host: IpAddr, port: u16) -> anyhow::Error {
 }
 
 /// The listen port: a pinned port as is; otherwise refuse to run beside a live recorded relay, then the first free
-/// candidate. A candidate held by a browse relay, or by something that isn't HTTP, stops the start.
+/// candidate. A candidate held by this install's browse relay, or by something that isn't HTTP, stops the start; one
+/// held by a browse relay that refuses this install's token is skipped like another program's.
 pub async fn choose_port(paths: &Paths, configured: u16, pinned: bool, host: IpAddr, candidates: Option<Vec<u16>>) -> anyhow::Result<u16> {
     if pinned {
         return Ok(configured);
@@ -122,6 +138,7 @@ pub async fn choose_port(paths: &Paths, configured: u16, pinned: bool, host: IpA
         }
         match probe(*port, timeout).await {
             PortOwner::Other => continue,
+            PortOwner::Browse if refuses_token(paths, *port, timeout).await => continue,
             _ => return Err(in_use(host, *port)),
         }
     }
@@ -129,4 +146,64 @@ pub async fn choose_port(paths: &Paths, configured: u16, pinned: bool, host: IpA
         "browse relay ports {} are all in use. Set OPENCODE_BROWSER_PORT to a free port, or stop the program holding them.",
         ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::paths::Paths;
+
+    /// A browse relay's open /version on a loopback port; every other route answers `status` with `code`.
+    async fn fake_relay(status: u16, code: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0u8; 2048];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let (status, body) = if request.starts_with("GET /version ") {
+                    (200, serde_json::json!({ "version": "0.5.2", "buildId": "x", "instanceId": "theirs", "startedAt": "2026-12-01T00:00:00.000Z", "pid": 1, "managed": true, "shutdownProtocol": 2 }))
+                } else {
+                    (status, serde_json::json!({ "error": "no", "code": code }))
+                };
+                let body = body.to_string();
+                let reply = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    fn scratch(name: &str) -> Paths {
+        Paths::rooted(std::env::temp_dir().join(format!("browse-relay-{name}-{}", browse_core::rand::random_hex(6))))
+    }
+
+    /// Another OS user's relay on 19988 refuses this install's token: an unpinned relay takes the next candidate.
+    #[tokio::test]
+    async fn a_relay_refusing_this_token_is_skipped() {
+        let held = fake_relay(401, "unauthorized").await;
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let paths = scratch("other-user");
+        let host = std::net::IpAddr::from([127, 0, 0, 1]);
+        assert_eq!(super::probe(held, Duration::from_secs(2)).await, super::PortOwner::Browse);
+        assert!(super::refuses_token(&paths, held, Duration::from_secs(2)).await);
+        assert_eq!(super::choose_port(&paths, held, false, host, Some(vec![held, free])).await.unwrap(), free);
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    /// This install's own relay (it takes the token) still stops a second one from starting.
+    #[tokio::test]
+    async fn a_relay_taking_this_token_stops_the_start() {
+        let held = fake_relay(200, "ok").await;
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let paths = scratch("same-user");
+        let host = std::net::IpAddr::from([127, 0, 0, 1]);
+        assert!(!super::refuses_token(&paths, held, Duration::from_secs(2)).await);
+        assert!(super::choose_port(&paths, held, false, host, Some(vec![held, free])).await.is_err());
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
 }

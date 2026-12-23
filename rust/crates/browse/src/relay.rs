@@ -44,8 +44,28 @@ pub(crate) fn answer_at(endpoint: &str, timeout: Duration) -> Result<Answer, htt
 /// the relay it verified.
 pub(crate) fn probe_endpoint() -> (String, Probe) {
     let endpoint = relay_api::endpoint();
-    let probe = probe_at(&endpoint);
+    let probe = match probe_at(&endpoint) {
+        // Another OS user's relay on the default port answers /version like ours but turns this install's token away:
+        // it can't serve us, so it counts as another program's and an unpinned relay starts on a fallback port.
+        Probe::Running(version) if !crate::legacy::is_legacy(&version) && !recorded(&version) && refuses_token(&endpoint) => Probe::Foreign(format!(
+            "port {} is in use by another user's browse relay, so this one can't use it. Pick another port for browse with OPENCODE_BROWSER_PORT (set it where your agent starts, then restart the agent)",
+            endpoint.rsplit(':').next().unwrap_or("")
+        )),
+        probe => probe,
+    };
     (endpoint, probe)
+}
+
+/// Whether `version` is the relay this install's relay.json records: it is ours without asking.
+fn recorded(version: &Value) -> bool {
+    browse_relay::port::read_relay_state(&relay_api::paths(), browse_relay::port::configured_port()).is_some_and(|state| version["instanceId"] == state.instance_id.as_str())
+}
+
+/// Whether the relay at `endpoint` turns this install's token away (browse_relay::port::refuses_token).
+fn refuses_token(endpoint: &str) -> bool {
+    let Some(token) = relay_api::token() else { return false };
+    let auth = format!("Bearer {token}");
+    matches!(http::request(endpoint, "GET", "/instructions", &[("Authorization", auth.as_str())], None, Some(Duration::from_secs(5))), Ok(response) if browse_relay::port::refuses(response.status, &response.body))
 }
 
 pub fn probe() -> Probe {
