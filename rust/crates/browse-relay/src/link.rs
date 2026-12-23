@@ -240,8 +240,9 @@ impl Link {
         *self.human_input.lock().unwrap()
     }
 
+    /// Whether this browser has the Labs feature `lab` on: from its options page, or OPENCODE_BROWSER_LABS on the relay.
     pub fn lab_enabled(&self, lab: &str) -> bool {
-        self.labs.lock().unwrap().contains(lab)
+        self.labs.lock().unwrap().contains(lab) || crate::settings::labs_override().contains(&lab)
     }
 
     pub fn idle_ttl(&self) -> Option<Option<Duration>> {

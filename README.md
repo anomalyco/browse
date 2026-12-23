@@ -347,7 +347,8 @@ extension from your browser to finish.
   human-like `fill` types short Cyrillic and Greek login values key by key. Accented letters are still inserted text.
   **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
   instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
-  Labs features only work in browsers that have the Chromium browse extension.
+  Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options
+  page isn't practical (headless, Docker, systemd), `OPENCODE_BROWSER_LABS` on the relay turns them on instead.
 
 ## Tools
 
@@ -472,6 +473,7 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 | `OPENCODE_BROWSER_FILE_ROOTS` | More folders tools may read and write (path-list separated). Keep them, and the folders inside them that tools write to, not group/world-writable (`chmod go-w`); a shared one needs the sticky bit, like `/tmp` |
 | `OPENCODE_BROWSER_AGENT_WINDOW=separate` | Open agent tabs in a separate window (`current`: in yours), overriding the options page; labelled tabs no longer follow their label's window |
 | `OPENCODE_BROWSER_HUMAN_INPUT=0` | Send input at full speed; overrides the options page |
+| `OPENCODE_BROWSER_LABS=hold,inputFrame` | Turn on these Labs features in every connected browser, whatever its options page says (`all`: every one). Names: `pdf`, `hold`, `staleSnapshot`, `restrictTabs`, `inputFrame`, `pageInResults`, `keyLayouts`, `shiftEnter`; unknown names are logged in the relay log and ignored. The options page shows them on and fixed |
 | `OPENCODE_BROWSER_IDLE_TAB_TTL_MS=600000` | Idle close time for tabs in browsers browse drives directly, or an extension too old to have the setting (`0`: never). Agent and lent tabs in the extension follow the idle close setting |
 | `OPENCODE_BROWSER_AUTO_UPDATE=notify` | Only tell about new versions (`off`: check, but never install or tell; `on`: install them, the default) |
 | `OPENCODE_BROWSER_CHALLENGE_WAIT_MS=15000` | How long to wait for a bot check the browser clears by itself |
