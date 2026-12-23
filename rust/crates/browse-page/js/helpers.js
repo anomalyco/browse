@@ -778,15 +778,16 @@
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
     },
-    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email and OTP fields.
+    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email, phone and OTP fields.
     isLoginField(element) {
       const target = this.inj.retarget(element, "follow-label") || element
       if (!(target instanceof HTMLInputElement)) return false
       const type = target.type.toLowerCase()
-      if (type === "password" || type === "email") return true
-      if (type !== "" && type !== "text" && type !== "tel" && type !== "search" && type !== "url" && type !== "number") return false
+      // Phone masks expect a key event per digit.
+      if (type === "password" || type === "email" || type === "tel") return true
+      if (type !== "" && type !== "text" && type !== "search" && type !== "url" && type !== "number") return false
       const auto = (target.autocomplete || "").toLowerCase()
-      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || auto.includes("password")
+      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || /(^|\s)tel(-national|-local)?(\s|$)/.test(auto) || auto.includes("password")
     },
     optionLabels(element) {
       const select = this.inj.retarget(element, "follow-label")

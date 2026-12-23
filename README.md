@@ -408,8 +408,9 @@ the relay over a WebSocket and runs its commands in your browser through `chrome
   WebExtension drives only explicitly opened or shared tabs via standard WebExtension APIs with no debugging port.
 - **Quiet in the page.** browse doesn't enable the CDP domains pages can detect, runs its own code in isolated worlds
   and leaves no globals behind. Input moves like a person: curved mouse paths, paced typing, gliding scroll (turn
-  *Human-like input* off for full speed). This makes an agent hard to spot, not impossible: the browser shows its
-  "started debugging" bar while the debugger is attached.
+  *Human-like input* off for full speed). `fill` types short values into sign-in fields (username, email, phone,
+  password, one-time code) key by key and inserts other text at once. This makes an agent hard to spot, not
+  impossible: the browser shows its "started debugging" bar while the debugger is attached.
 
 Permissions: `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `scripting` (to add the handoff card only to tabs
 agents use), `webNavigation` (to keep popups agents open with their other tabs), `webRequest` (observe only: to see

@@ -320,7 +320,7 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(helpers.isFocused(editor, true)).toBe(true)
   })
 
-  test("isLoginField matches password, email, and login/OTP autocomplete while skipping ordinary text and non-text inputs", () => {
+  test("isLoginField matches password, email, phone, and login/OTP autocomplete while skipping ordinary text and non-text inputs", () => {
     const { helpers, FakeInput } = loadHelpers("visible")
     expect(helpers.isLoginField(new FakeInput("password"))).toBe(true)
     expect(helpers.isLoginField(new FakeInput("email"))).toBe(true)
@@ -328,6 +328,11 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(helpers.isLoginField(new FakeInput("text", "one-time-code"))).toBe(true)
     expect(helpers.isLoginField(new FakeInput("text", "current-password"))).toBe(true)
     expect(helpers.isLoginField(new FakeInput("text", "new-password"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("tel"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "tel"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "section-login tel-national"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("", "tel-local"))).toBe(true)
+    expect(helpers.isLoginField(new FakeInput("text", "tel-extension"))).toBe(false)
     expect(helpers.isLoginField(new FakeInput("text", "off"))).toBe(false)
     expect(helpers.isLoginField(new FakeInput("search"))).toBe(false)
     expect(helpers.isLoginField(new FakeInput("date", "one-time-code"))).toBe(false)
