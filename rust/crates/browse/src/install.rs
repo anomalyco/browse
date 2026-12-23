@@ -515,7 +515,7 @@ pub fn uninstall(args: &[String]) -> anyhow::Result<i32> {
         Ok(true) => println!("✓ Stopped the relay"),
         Ok(false) => {}
         Err(error) => {
-            println!("! {error:#}. Stop it yourself (it exits once no agent uses it).");
+            println!("! {error:#}. Stop the browse relay process yourself; it keeps running until it's stopped.");
             status = 1;
         }
     }

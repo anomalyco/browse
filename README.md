@@ -462,7 +462,8 @@ to steer it, and that other programs on your computer may try to use the relay.
   toolbar button finishes a handoff, so a page can't fake it.
 
 Escape hatches, set in the environment you start your agent from. The relay inherits `OPENCODE_BROWSER_*` variables
-when it starts: it stops after 30 minutes without use, or run `browse restart` from a shell with the same variables:
+when it starts and keeps them until it stops; after changing one, run `browse restart` from a shell with the same
+variables:
 
 | Variable | Effect |
 | --- | --- |
