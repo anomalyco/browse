@@ -28,6 +28,7 @@ mod legacy;
 mod mcp;
 mod mcp_order;
 mod method;
+mod peer_browser;
 mod picker;
 mod protocol;
 mod relay;

@@ -85,11 +85,37 @@ export const INTERRUPTED_COMMAND =
 export const NAVIGATE_DETACHED = "Navigation detached the debugger; the tab is at "
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."
 
-/** The browser's own name for the relay to name it by: Chrome, Edge, Brave, Opera or Chromium. */
-export function browserBrand(): string {
-  const brands = (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.map((entry) => entry.brand) ?? []
-  const known: [string, string][] = [["Microsoft Edge", "Edge"], ["Brave", "Brave"], ["Opera", "Opera"], ["Google Chrome", "Chrome"], ["Chromium", "Chromium"]]
-  return known.find(([brand]) => brands.includes(brand))?.[1] ?? "Chrome"
+type ClientHints = { userAgentData?: { brands?: readonly { brand: string }[] } }
+
+const grease = /(?:^|[^a-z])not[^a-z]+a[^a-z]+brand(?:$|[^a-z])/i
+const genericProduct = /^(Mozilla|AppleWebKit|Chrome|Chromium|Safari|Mobile|Version|Edg|OPR|CriOS|FxiOS|HeadlessChrome)$/i
+
+/** A fork can advertise its own product alongside the engine, in either client hints or the legacy UA. */
+export function browserBrand(
+  brands: readonly string[] = typeof navigator !== "undefined" ? (navigator as Navigator & ClientHints).userAgentData?.brands?.map((b) => b.brand) ?? [] : [],
+  userAgent = typeof navigator !== "undefined" ? navigator.userAgent ?? "" : "",
+): string {
+  const hints = brands
+    .map((brand) => brand.trim())
+    .filter((brand) => brand && !grease.test(brand))
+    .map((brand) => brand.replace(/^(Google|Microsoft)\s+/, "").replace(/\s+Browser$/, ""))
+  const specific = hints.find((brand) => brand !== "Chrome" && brand !== "Chromium")
+  if (specific) return specific
+
+  // User-agent comments can contain product-like strings (and nested comments).
+  let depth = 0
+  let products = ""
+  for (const char of userAgent) {
+    if (char === "(") {
+      if (!depth) products += " "
+      depth++
+    } else if (char === ")" && depth) depth--
+    else if (!depth) products += char
+  }
+  for (const [, product] of products.matchAll(/(?:^|\s)([\w.+-]+)\/[^\s]+/g)) {
+    if (!genericProduct.test(product)) return product
+  }
+  return hints.includes("Chromium") && !hints.includes("Chrome") ? "Chromium" : "Chrome"
 }
 
 /** The name set on the status page, if any. */

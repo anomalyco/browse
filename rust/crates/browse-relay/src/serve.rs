@@ -51,9 +51,8 @@ pub struct ServeOptions {
     /// Where to look for Firefox-family apps, for `nextStep`. The default looks at this computer, except in this
     /// crate's tests and with OPENCODE_BROWSER_FIREFOX_DISCOVERY=0.
     pub firefox: Option<crate::firefox::Discovery>,
-    /// The Chrome-family browsers here with browse enabled, to name a local browser that says it is Chrome (Helium
-    /// does, on purpose). None: the extension's word is kept.
-    pub installed: Option<crate::relay::InstalledBrowsers>,
+    /// Resolves a local browser from its connection. None keeps the extension's advertised brand.
+    pub peer_browser: Option<crate::relay::PeerBrowser>,
     /// Names a local browser after its profile when the user turned on the Labs feature. None: never.
     pub profile_names: Option<crate::relay::ProfileNames>,
 }
@@ -73,7 +72,7 @@ impl Default for ServeOptions {
             auto_update: None,
             port_candidates: None,
             firefox: default_firefox(),
-            installed: None,
+            peer_browser: None,
             profile_names: None,
         }
     }
@@ -190,7 +189,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
         build_id: options.build_id.clone(),
         auto_update: options.auto_update.clone(),
         firefox: options.firefox.clone(),
-        installed: options.installed.clone(),
+        peer_browser: options.peer_browser.clone(),
         profile_names: options.profile_names.clone(),
     })?;
     *relay.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = tools;

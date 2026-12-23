@@ -963,8 +963,8 @@ pub struct Relay {
     pub finished: AtomicBool,
     /// Where to look for Firefox-family apps for `nextStep`; None looks nowhere (tests).
     pub firefox: Option<crate::firefox::Discovery>,
-    /// The Chrome-family browsers here with browse enabled, to name a browser that only says it is Chrome.
-    pub installed: Option<InstalledBrowsers>,
+    /// Identifies the local browser by its connection to the relay.
+    pub peer_browser: Option<PeerBrowser>,
     /// The name of the local browser profile a browse key belongs to (the Labs "profile names" feature).
     pub profile_names: Option<ProfileNames>,
     /// When the relay last tried to attach each recorded Firefox profile, by driver key.
@@ -989,15 +989,14 @@ pub struct RelayConfig {
     pub auto_update: Option<AutoUpdateStatus>,
     /// Where to look for Firefox-family apps (`crate::firefox::Discovery::system()`); None looks nowhere.
     pub firefox: Option<crate::firefox::Discovery>,
-    /// The Chrome-family browsers here with browse enabled; None looks nowhere.
-    pub installed: Option<InstalledBrowsers>,
+    /// Identifies the local browser by its connection to the relay.
+    pub peer_browser: Option<PeerBrowser>,
     /// Looks up the name of the local profile a browse key belongs to; None looks nowhere.
     pub profile_names: Option<ProfileNames>,
 }
 
-/// Names of the Chrome-family browsers on this computer with a profile that has browse enabled ("Google Chrome",
-/// "Helium"), from the `browse` binary's browser list.
-pub type InstalledBrowsers = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// Looks up the owner of the connection from the peer address to the relay's listening port.
+pub type PeerBrowser = Arc<dyn Fn(std::net::SocketAddr, u16) -> Option<String> + Send + Sync>;
 
 /// The name of the Chrome-family profile on this computer whose browse extension holds the hello's `profileId`, as
 /// the browser shows it ("Work"), from the `browse` binary's browser list.
@@ -1079,7 +1078,7 @@ impl Relay {
             heartbeat: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             firefox: config.firefox,
-            installed: config.installed,
+            peer_browser: config.peer_browser,
             profile_names: config.profile_names,
             auto_attached: Mutex::new(HashMap::new()),
             firefox_busy: Mutex::new(Vec::new()),

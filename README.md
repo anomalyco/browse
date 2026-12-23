@@ -302,11 +302,9 @@ extension from your browser to finish.
   is reconnecting, browse waits briefly. If it stays offline, opening a tab fails and browse lists the connected
   browsers. Pass `browser` to choose another browser for one tab, or run `browse set browser none` to clear the
   default. Existing tabs stay in their original browser.
-  The id comes from the browser's name or the name set in the extension's settings. Helium tells extensions it is
-  Chrome, so a browser on this computer that says it is Chrome is named Helium (`helium-macbook`) when Helium has
-  browse and no other browser here that could say "Chrome" does. When browse can't tell, a browser already named
-  Helium keeps its name and id. A Chrome browse can't see (a custom profile folder, say) next to Helium may be
-  named Helium too: set a name for it in the extension's settings.
+  The id comes from the browser's name. For local Chromium browsers, browse uses the executable that opened
+  the connection. For remote browsers or when it can't inspect the process, browse uses the advertised brand.
+  A name you set in the extension's settings always wins.
 - **Settings** (the extension's options page, applied right away): where agent tabs open (your window or their own),
   grouping (one shared group, one per task, or none), whether browse collapses agent groups by itself or leaves them
   as you set them (a handoff still opens its group so you can find the tab), when idle tabs close (10, 30, 60 minutes

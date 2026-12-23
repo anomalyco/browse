@@ -705,7 +705,7 @@ fn retaking_the_state_lock_panics_instead_of_deadlocking() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None, profile_names: None,
+        peer_browser: None, profile_names: None,
     })
     .unwrap();
     let held = relay.st();
@@ -727,7 +727,7 @@ fn the_state_lock_can_be_taken_again_once_released() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None, profile_names: None,
+        peer_browser: None, profile_names: None,
     };
     let one = crate::relay::Relay::new(config(paths.clone())).unwrap();
     let two = crate::relay::Relay::new(config(paths.clone())).unwrap();
@@ -755,7 +755,7 @@ fn an_address_never_replaces_a_known_browser_name() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None, profile_names: None,
+        peer_browser: None, profile_names: None,
     })
     .unwrap();
     let mut st = relay.st();
@@ -939,7 +939,7 @@ fn a_persist_queued_after_the_final_one_does_nothing() {
         build_id: String::new(),
         auto_update: None,
         firefox: None,
-        installed: None, profile_names: None,
+        peer_browser: None, profile_names: None,
     })
     .unwrap();
     relay.persist_now();
@@ -2033,72 +2033,73 @@ async fn chosen_ids_are_unique_across_two_browsers_and_new_takes_the_browser_opt
 }
 
 #[test]
-fn a_chrome_hello_is_named_helium_only_when_helium_is_the_one_that_could_send_it() {
-    use crate::handshake::{Brand, helium_among};
-    let brand = |list: &[&str]| helium_among(&list.iter().map(|name| name.to_string()).collect::<Vec<_>>());
-    // Helium says it is Google Chrome; with no other browser here that says so, it's Helium.
-    assert_eq!(brand(&["Helium"]), Brand::Is("Helium".into()));
-    assert_eq!(brand(&["Helium", "Helium", "Microsoft Edge", "Chromium"]), Brand::Is("Helium".into()));
-    // No Helium: the hello's word stands, whichever other browsers are here.
-    assert_eq!(brand(&["Vivaldi"]), Brand::Hello);
-    assert_eq!(brand(&["Brave"]), Brand::Hello);
-    assert_eq!(brand(&[]), Brand::Hello);
-    // Helium and another browser that may say "Chrome": can't tell.
-    assert_eq!(brand(&["Google Chrome", "Helium"]), Brand::Unsure);
-    assert_eq!(brand(&["Google Chrome Beta", "Helium"]), Brand::Unsure);
-    assert_eq!(brand(&["Helium", "Vivaldi"]), Brand::Unsure);
+fn advertised_brands_are_bounded_display_names() {
+    use crate::handshake::said;
+    assert_eq!(said(&json!({ "browser": "  Vi\u{0}valdi   Beta \n" })), "Vivaldi Beta");
+    assert_eq!(said(&json!({ "browser": "é".repeat(60) })), "é".repeat(40));
+    assert_eq!(said(&json!({ "browser": " \n\t" })), "Browser");
+    assert_eq!(said(&json!({})), "Browser");
 }
 
 #[test]
-fn an_unsure_brand_keeps_a_browser_named_helium() {
+fn only_generic_brands_reuse_the_previous_local_label_on_a_miss() {
     use crate::handshake::{Brand, browser_label};
-    assert_eq!(browser_label(&Brand::Unsure, "Chrome", Some("Helium on box"), "box"), "Helium");
-    assert_eq!(browser_label(&Brand::Unsure, "Chrome", Some("Chrome on box"), "box"), "Chrome");
-    assert_eq!(browser_label(&Brand::Unsure, "Chrome", Some("Work"), "box"), "Chrome", "a name cleared in settings isn't kept");
-    assert_eq!(browser_label(&Brand::Unsure, "Chrome", None, "box"), "Chrome");
+    for hello in ["Chrome", "Chromium", "Browser"] {
+        assert_eq!(browser_label(&Brand::Unsure, hello, Some("Vivaldi on box"), "box"), "Vivaldi");
+        for previous in [Some("Work"), Some("Helium on other"), Some(" on box"), None] {
+            assert_eq!(browser_label(&Brand::Unsure, hello, previous, "box"), hello);
+        }
+    }
+    assert_eq!(browser_label(&Brand::Unsure, "Brave", Some("Helium on box"), "box"), "Brave");
     assert_eq!(browser_label(&Brand::Is("Helium".into()), "Chrome", Some("Chrome on box"), "box"), "Helium");
-    assert_eq!(browser_label(&Brand::Hello, "Brave", Some("Helium on box"), "box"), "Brave");
+    assert_eq!(browser_label(&Brand::Hello, "Chrome", Some("Helium on box"), "box"), "Chrome");
 }
 
 #[tokio::test]
-async fn only_a_local_unnamed_chrome_hello_is_looked_up() {
+async fn only_local_unnamed_connections_use_the_client_process() {
     use crate::handshake::{Brand, browser_label, local_brand};
-    let relay_with = |paths: &Paths, installed: crate::relay::InstalledBrowsers| {
-        crate::relay::Relay::new(crate::relay::RelayConfig {
-            paths: paths.clone(),
-            configured_port: 0,
-            port: 0,
-            host: "127.0.0.1".into(),
-            version: "0".into(),
-            build_id: String::new(),
-            auto_update: None,
-            firefox: None,
-            installed: Some(installed), profile_names: None,
-        })
-        .unwrap()
-    };
+    let local = "127.0.0.1:1234".parse().unwrap();
+    let remote = "192.0.2.1:1234".parse().unwrap();
+    let hello = json!({ "params": { "browser": "Edge" } });
+    let named = json!({ "params": { "browser": "Chrome", "name": "Work" } });
+    let h = harness().await;
+    assert_eq!(local_brand(&h.handle.relay, &local, &hello).await, Brand::Hello);
     let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-brand-{}", browse_core::rand::random_hex(6))));
-    let relay = relay_with(&paths, Arc::new(|| vec!["Helium".to_string()]));
-    let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let remote: std::net::SocketAddr = "192.0.2.1:1".parse().unwrap();
-    let hello = |params: Value| json!({ "method": "hello", "params": params });
-    assert_eq!(local_brand(&relay, &local, &hello(json!({ "browser": "Chrome" }))).await, Brand::Is("Helium".into()));
-    assert_eq!(local_brand(&relay, &local, &hello(json!({ "browser": "Chrome", "name": "Work" }))).await, Brand::Hello, "its own name");
-    assert_eq!(local_brand(&relay, &remote, &hello(json!({ "browser": "Chrome" }))).await, Brand::Hello, "another computer");
-    assert_eq!(local_brand(&relay, &local, &hello(json!({ "browser": "Brave" }))).await, Brand::Hello, "not Chrome");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let options = ServeOptions {
+        port: Some(0),
+        paths: paths.clone(),
+        peer_browser: Some(Arc::new(move |peer, port| {
+            calls.lock().unwrap().push((peer, port));
+            match peer.port() {
+                1234 => Some(" Vi\u{0}valdi    Beta ".into()),
+                1235 => Some("\t ".into()),
+                1236 => None,
+                _ => panic!("process lookup failed"),
+            }
+        })),
+        ..ServeOptions::default()
+    };
+    let h = Harness { handle: start(options, crate::tools()).await.unwrap(), paths };
+    let relay = &h.handle.relay;
+    assert_eq!(local_brand(relay, &local, &named).await, Brand::Hello);
+    assert_eq!(local_brand(relay, &remote, &hello).await, Brand::Hello);
+    assert_eq!(local_brand(relay, &local, &hello).await, Brand::Is("Vivaldi Beta".into()));
+    assert_ne!(h.handle.port(), 0);
+    assert_eq!(*seen.lock().unwrap(), [(local, h.handle.port())]);
 
-    // A lookup that fails is unsure, and a browser already named Helium keeps its name and id.
-    let failing = relay_with(&paths, Arc::new(|| panic!("the browser list could not be read")));
-    let brand = local_brand(&failing, &local, &hello(json!({ "browser": "Chrome" }))).await;
-    assert_eq!(brand, Brand::Unsure);
-    let mut st = failing.st();
-    let first = st.identify(&paths, "k", "Helium on box", false);
+    let chrome = json!({ "params": { "browser": "Chrome" } });
+    for port in [1235, 1236, 1237] {
+        let peer = std::net::SocketAddr::new(local.ip(), port);
+        assert_eq!(local_brand(relay, &peer, &chrome).await, Brand::Unsure);
+    }
+    let mut st = relay.st();
+    let first = st.identify(&h.paths, "k", "Helium on box", false);
     let previous = st.known.get("k").map(|known| known.name.clone());
-    let label = browser_label(&brand, "Chrome", previous.as_deref(), "box");
-    assert_eq!(st.identify(&paths, "k", &format!("{label} on box"), false), first);
+    let label = browser_label(&Brand::Unsure, "Chrome", previous.as_deref(), "box");
+    assert_eq!(st.identify(&h.paths, "k", &format!("{label} on box"), false), first);
     assert_eq!(first.0, "helium-box");
-    drop(st);
-    let _ = std::fs::remove_dir_all(&paths.data);
 }
 
 #[tokio::test]

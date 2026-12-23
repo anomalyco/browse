@@ -52,7 +52,7 @@ pub fn run() -> anyhow::Result<i32> {
         version: VERSION.into(),
         build_id: BUILD_ID.into(),
         auto_update: Some(Arc::new(update::status_json)),
-        installed: Some(Arc::new(browsers::with_extension)),
+        peer_browser: Some(Arc::new(crate::peer_browser::lookup)),
         profile_names: Some(Arc::new(browsers::profile_name)),
         ..ServeOptions::default()
     };

@@ -300,9 +300,9 @@ impl Handshake {
         let params = &hello["params"];
         let local = crate::origins::is_local_peer(&self.peer);
         let named: String = str_field(params, "name").map(str::trim).unwrap_or("").chars().take(60).collect();
-        let said = str_field(params, "browser").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("Browser");
+        let said = said(params);
         let previous = relay.st().known.get(&key).map(|known| known.name.clone());
-        let browser = browser_label(&brand, said, previous.as_deref(), &computer.0);
+        let browser = browser_label(&brand, &said, previous.as_deref(), &computer.0);
         let (name, fallback) = match (named.is_empty(), profile) {
             (false, _) => (named, false),
             (true, Some(profile)) => (profile_label(browser, &profile), false),
@@ -482,7 +482,7 @@ where
     }
 }
 
-/// How long the name of another computer may take to look up.
+/// Bound each name lookup during the handshake.
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The computer a browser runs on (cli/src/relay/browser-links.ts computerName): this machine's hostname for a
@@ -506,45 +506,34 @@ async fn computer_name(peer: SocketAddr) -> (String, bool) {
     }
 }
 
-/// What the relay makes of the browser a hello names (`local_brand`).
+/// The browser advertised by the extension, used when the process can't be identified.
+pub(crate) fn said(params: &Value) -> String {
+    str_field(params, "browser").and_then(protocol::browser_brand).unwrap_or_else(|| "Browser".into())
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Brand {
-    /// The hello's own word.
     Hello,
-    /// This browser instead.
     Is(String),
-    /// Can't tell (the lookup failed, or Helium and another browser that says "Chrome" both have browse): keep the
-    /// name this browser already had if it was Helium's, else the hello's word.
+    /// A transient lookup failure shouldn't undo a previous identification.
     Unsure,
 }
 
-/// Helium tells extensions it is Google Chrome, on purpose, so a hello's "Chrome" may be Helium. For a browser on
-/// this computer with no name of its own, the browsers here with browse enabled settle it (`helium_among`).
+/// Only the local, unnamed Chromium connection needs a process lookup.
 pub(crate) async fn local_brand(relay: &Relay, peer: &SocketAddr, hello: &Value) -> Brand {
-    let params = &hello["params"];
-    let named = str_field(params, "name").is_some_and(|name| !name.trim().is_empty());
-    if named || str_field(params, "browser").map(str::trim) != Some("Chrome") || !crate::origins::is_local_peer(peer) {
+    let named = str_field(&hello["params"], "name").is_some_and(|name| !name.trim().is_empty());
+    if named || !crate::origins::is_local_peer(peer) {
         return Brand::Hello;
     }
-    let Some(installed) = relay.installed.clone() else { return Brand::Hello };
-    match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::task::spawn_blocking(move || installed())).await {
-        Ok(Ok(names)) => helium_among(&names),
+    let Some(lookup) = relay.peer_browser.clone() else { return Brand::Hello };
+    let (peer, port) = (*peer, relay.port);
+    match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::task::spawn_blocking(move || lookup(peer, port))).await {
+        Ok(Ok(raw)) => raw.as_deref().and_then(protocol::browser_brand).map_or(Brand::Unsure, Brand::Is),
         _ => {
             rlog!("extension.brand_lookup_failed");
             Brand::Unsure
         }
     }
-}
-
-/// From the names of the browsers here with browse enabled: Helium when it's the only one that could say "Chrome".
-/// Only Helium is known to send Chrome's brand; Edge, Brave, Opera and Chromium send their own. A Chrome the list
-/// can't see (a custom profile folder, say) next to Helium is named Helium too; a name set in settings fixes that.
-pub(crate) fn helium_among(installed: &[String]) -> Brand {
-    const OWN_BRAND: [&str; 4] = ["Microsoft Edge", "Brave", "Opera", "Chromium"];
-    if !installed.iter().any(|name| name == "Helium") {
-        return Brand::Hello;
-    }
-    if installed.iter().all(|name| name == "Helium" || OWN_BRAND.contains(&name.as_str())) { Brand::Is("Helium".into()) } else { Brand::Unsure }
 }
 
 /// The Labs feature that names a local browser after its profile; the extension says in its hello that it's on.
@@ -583,11 +572,14 @@ pub(crate) fn profile_label(browser: &str, profile: &str) -> String {
 }
 
 /// The browser half of "<browser> on <computer>": `previous` is the name this browser's key already has.
-pub(crate) fn browser_label<'a>(brand: &'a Brand, hello: &'a str, previous: Option<&str>, computer: &str) -> &'a str {
+pub(crate) fn browser_label<'a>(brand: &'a Brand, hello: &'a str, previous: Option<&'a str>, computer: &str) -> &'a str {
     match brand {
         Brand::Hello => hello,
         Brand::Is(name) => name,
-        Brand::Unsure if previous == Some(format!("Helium on {computer}").as_str()) => "Helium",
+        Brand::Unsure if matches!(hello, "Chrome" | "Chromium" | "Browser") => previous
+            .and_then(|name| name.strip_suffix(&format!(" on {computer}")))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(hello),
         Brand::Unsure => hello,
     }
 }
@@ -615,7 +607,7 @@ mod tests {
             build_id: String::new(),
             auto_update: None,
             firefox: None,
-            installed: None,
+            peer_browser: None,
             profile_names: Some(Arc::new(|key: &str| (key == "key-work").then(|| " Work\n".to_string()))),
         })
         .unwrap();

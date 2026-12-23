@@ -6,6 +6,15 @@ pub fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+/// A display brand can come from an executable path or a browser's hello.
+pub fn browser_brand(raw: &str) -> Option<String> {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let compact = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut name: String = compact.chars().take(40).collect();
+    name.truncate(name.trim_end().len());
+    (!name.is_empty()).then_some(name)
+}
+
 /// Origin and path only: query strings and fragments can carry tokens.
 pub fn short_url(raw: &str) -> String {
     match url::Url::parse(raw) {
