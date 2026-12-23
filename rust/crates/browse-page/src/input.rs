@@ -37,6 +37,11 @@ fn def(key: &str, code: &str, text: &str) -> KeyDef {
 
 /// A US keyboard layout key (pure DOM key/code/text).
 pub fn key_definition(name: &str) -> Option<KeyDef> {
+    key_definition_in(name, false)
+}
+
+/// [key_definition], with Cyrillic and Greek letters on their physical keys when `layouts` is on (Labs).
+pub fn key_definition_in(name: &str, layouts: bool) -> Option<KeyDef> {
     let named = match name {
         "Enter" | "Return" => Some(def("Enter", "Enter", "\r")),
         "Tab" => Some(def("Tab", "Tab", "")),
@@ -86,12 +91,119 @@ pub fn key_definition(name: &str) -> Option<KeyDef> {
     if chars.next().is_some() {
         return None;
     }
-    char_definition(c).map(|(def, _)| def)
+    char_definition_in(c, layouts).map(|(def, _)| def)
+}
+
+/// The Labs feature that types Cyrillic and Greek letters as keys instead of inserting them.
+pub(crate) const LAYOUTS_LAB: &str = "keyLayouts";
+
+/// Lowercase letters of layouts that give each letter its own key: Cyrillic JCUKEN (Russian, with the Ukrainian,
+/// Belarusian and Kazakh letters) and monotonic Greek. Uppercase is the same key with Shift. Accented letters need
+/// dead keys or AltGr, which differ between layouts, so they stay inserted text.
+const LAYOUT_LETTERS: &[(char, &str)] = &[
+    ('ё', "Backquote"),
+    ('й', "KeyQ"),
+    ('ц', "KeyW"),
+    ('у', "KeyE"),
+    ('к', "KeyR"),
+    ('е', "KeyT"),
+    ('н', "KeyY"),
+    ('г', "KeyU"),
+    ('ш', "KeyI"),
+    ('щ', "KeyO"),
+    ('з', "KeyP"),
+    ('х', "BracketLeft"),
+    ('ъ', "BracketRight"),
+    ('ф', "KeyA"),
+    ('ы', "KeyS"),
+    ('в', "KeyD"),
+    ('а', "KeyF"),
+    ('п', "KeyG"),
+    ('р', "KeyH"),
+    ('о', "KeyJ"),
+    ('л', "KeyK"),
+    ('д', "KeyL"),
+    ('ж', "Semicolon"),
+    ('э', "Quote"),
+    ('я', "KeyZ"),
+    ('ч', "KeyX"),
+    ('с', "KeyC"),
+    ('м', "KeyV"),
+    ('и', "KeyB"),
+    ('т', "KeyN"),
+    ('ь', "KeyM"),
+    ('б', "Comma"),
+    ('ю', "Period"),
+    // Ukrainian and Belarusian.
+    ('і', "KeyS"),
+    ('ї', "BracketRight"),
+    ('є', "Quote"),
+    ('ґ', "IntlBackslash"),
+    ('ў', "KeyO"),
+    // Kazakh, on the digit row.
+    ('ә', "Digit2"),
+    ('ң', "Digit4"),
+    ('ғ', "Digit5"),
+    ('ү', "Digit8"),
+    ('ұ', "Digit9"),
+    ('қ', "Digit0"),
+    ('ө', "Minus"),
+    ('һ', "Equal"),
+    // Greek; final sigma has its own key, and its uppercase is Σ on σ's key.
+    ('ς', "KeyW"),
+    ('ε', "KeyE"),
+    ('ρ', "KeyR"),
+    ('τ', "KeyT"),
+    ('υ', "KeyY"),
+    ('θ', "KeyU"),
+    ('ι', "KeyI"),
+    ('ο', "KeyO"),
+    ('π', "KeyP"),
+    ('α', "KeyA"),
+    ('σ', "KeyS"),
+    ('δ', "KeyD"),
+    ('φ', "KeyF"),
+    ('γ', "KeyG"),
+    ('η', "KeyH"),
+    ('ξ', "KeyJ"),
+    ('κ', "KeyK"),
+    ('λ', "KeyL"),
+    ('ζ', "KeyZ"),
+    ('χ', "KeyX"),
+    ('ψ', "KeyC"),
+    ('ω', "KeyV"),
+    ('β', "KeyB"),
+    ('ν', "KeyN"),
+    ('μ', "KeyM"),
+];
+
+/// The physical key of a Cyrillic or Greek letter and whether it needs Shift.
+fn layout_letter(c: char) -> Option<(&'static str, bool)> {
+    let find = |c: char| LAYOUT_LETTERS.iter().find(|(letter, _)| *letter == c).map(|(_, code)| *code);
+    if let Some(code) = find(c) {
+        return Some((code, false));
+    }
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) if l != c => find(l).map(|code| (code, true)),
+        _ => None,
+    }
 }
 
 /// The key for a typed character and whether it needs Shift.
 pub fn char_definition(c: char) -> Option<(KeyDef, bool)> {
+    char_definition_in(c, false)
+}
+
+/// [char_definition], with Cyrillic and Greek letters on their physical keys when `layouts` is on (Labs).
+pub fn char_definition_in(c: char, layouts: bool) -> Option<(KeyDef, bool)> {
     let s = c.to_string();
+    if layouts
+        && !c.is_ascii()
+        && let Some((code, shift)) = layout_letter(c)
+    {
+        return Some((def(&s, code, &s), shift));
+    }
     if c.is_ascii_lowercase() {
         let upper = c.to_ascii_uppercase();
         return Some((def(&s, &format!("Key{upper}"), &s), false));
@@ -147,6 +259,11 @@ pub fn modifier_flag(key: &str) -> Modifiers {
 
 /// Splits "Control+Shift+K" into modifiers and the key; "ControlOrMeta" is Meta on macOS.
 pub fn parse_combo(combo: &str, mac: bool) -> Result<(Vec<String>, String)> {
+    parse_combo_in(combo, mac, false)
+}
+
+/// [parse_combo], taking Cyrillic and Greek letters as keys when `layouts` is on (Labs).
+pub fn parse_combo_in(combo: &str, mac: bool, layouts: bool) -> Result<(Vec<String>, String)> {
     let combo = combo.trim();
     if combo.is_empty() {
         bail!("Empty key");
@@ -182,7 +299,7 @@ pub fn parse_combo(combo: &str, mac: bool) -> Result<(Vec<String>, String)> {
         "ControlOrMeta" => if mac { "Meta".into() } else { "Control".into() },
         _ => key,
     };
-    if key_definition(&key).is_none() {
+    if key_definition_in(&key, layouts).is_none() {
         bail!("Unknown key {key:?}. Use a character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, F5");
     }
     Ok((modifiers, key))
@@ -194,6 +311,7 @@ pub struct Input<'a> {
     state: MutexGuard<'a, InputState>,
     human: bool,
     mac: bool,
+    layouts: bool,
     viewport: Option<(f64, f64)>,
     pub modifiers: Modifiers,
     bounded: bool,
@@ -235,7 +353,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
+        let mut input = Input { page, state, human, mac, layouts: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
         let _ = input.release_abandoned().await;
         input
     }
@@ -354,6 +472,15 @@ impl<'a> Input<'a> {
 
     pub fn human(&self) -> bool {
         self.human
+    }
+
+    /// Types Cyrillic and Greek letters as keys on their layout's physical keys (Labs), instead of inserting them.
+    pub fn set_layouts(&mut self, layouts: bool) {
+        self.layouts = layouts;
+    }
+
+    pub fn layouts(&self) -> bool {
+        self.layouts
     }
 
     pub fn mac(&self) -> bool {
@@ -847,25 +974,25 @@ impl<'a> Input<'a> {
     pub async fn press(&mut self, combo: &str) -> Result<()> {
         let mut chars = combo.chars();
         if let (Some(c), None) = (chars.next(), chars.next())
-            && char_definition(c).is_none()
-            && key_definition(combo).is_none()
+            && char_definition_in(c, self.layouts).is_none()
+            && key_definition_in(combo, self.layouts).is_none()
         {
             if self.human {
                 self.state.before_key().await;
             }
             return self.insert_text(combo).await;
         }
-        let (modifiers, key) = parse_combo(combo, self.mac)?;
+        let (modifiers, key) = parse_combo_in(combo, self.mac, self.layouts)?;
         let mut held = Vec::new();
         for modifier in &modifiers {
             let def = key_definition(modifier).unwrap();
             self.key_down(&def).await?;
             held.push(def);
         }
-        let mut def = key_definition(&key).unwrap();
+        let mut def = key_definition_in(&key, self.layouts).unwrap();
         if self.modifiers.contains(Modifiers::SHIFT)
             && def.key.chars().count() == 1
-            && let Some(upper) = shifted(&def.key)
+            && let Some(upper) = shifted(&def)
         {
             def.key = upper.clone();
             def.text = upper;
@@ -898,7 +1025,7 @@ impl<'a> Input<'a> {
     /// Types a run of characters, holding Shift down across neighbouring shifted keys as a person does.
     async fn type_run(&mut self, text: &str, delay_ms: f64, shift: &mut Option<KeyDef>) -> Result<()> {
         for c in text.chars() {
-            match char_definition(c) {
+            match char_definition_in(c, self.layouts) {
                 Some((def, needs_shift)) => {
                     if needs_shift && shift.is_none() && !self.modifiers.contains(Modifiers::SHIFT) {
                         let held = shift_definition(self.human);
@@ -1049,12 +1176,19 @@ pub(crate) fn after_release(error: anyhow::Error, released: bool) -> anyhow::Err
     )
 }
 
-fn shifted(key: &str) -> Option<String> {
-    let c = key.chars().next()?;
+/// What a letter key types with Shift held: its uppercase, when that's on the same key (not `ς`, whose `Σ` is on `σ`'s).
+fn shifted(key: &KeyDef) -> Option<String> {
+    let c = key.key.chars().next()?;
     if c.is_ascii_lowercase() {
         return Some(c.to_ascii_uppercase().to_string());
     }
-    None
+    let (code, false) = layout_letter(c)? else { return None };
+    let mut upper = c.to_uppercase();
+    let upper = match (upper.next(), upper.next()) {
+        (Some(u), None) if u != c => u,
+        _ => return None,
+    };
+    (code == key.code && layout_letter(upper) == Some((code, true))).then(|| upper.to_string())
 }
 
 /// The Shift key a run of shifted characters holds: people use either hand; without human input, the left one.
@@ -1095,6 +1229,37 @@ mod tests {
         assert_eq!(char_definition('é'), None);
         assert_eq!(key_definition("F5").unwrap().code, "F5");
         assert_eq!(key_definition("Enter").unwrap().text, "\r");
+    }
+
+    #[test]
+    fn cyrillic_and_greek_letters_map_to_their_keys_only_with_the_lab_on() {
+        for c in ['а', 'Ж', 'ς', 'ґ'] {
+            assert_eq!(char_definition(c), None, "{c} stays inserted text with the lab off");
+        }
+        let key = |c: char| char_definition_in(c, true).map(|(def, shift)| (def.code, def.key, def.text, shift));
+        assert_eq!(key('а'), Some(("KeyF".into(), "а".into(), "а".into(), false)));
+        assert_eq!(key('А'), Some(("KeyF".into(), "А".into(), "А".into(), true)));
+        assert_eq!(key('ж'), Some(("Semicolon".into(), "ж".into(), "ж".into(), false)));
+        assert_eq!(key('ґ').unwrap().0, "IntlBackslash");
+        assert_eq!(key('Ў').unwrap().0, "KeyO");
+        assert_eq!(key('Ә'), Some(("Digit2".into(), "Ә".into(), "Ә".into(), true)));
+        assert_eq!(key('ς'), Some(("KeyW".into(), "ς".into(), "ς".into(), false)));
+        assert_eq!(key('Σ'), Some(("KeyS".into(), "Σ".into(), "Σ".into(), true)));
+        assert_eq!(key('é'), None);
+        assert_eq!(key('ά'), None);
+        assert_eq!(key('a').unwrap().0, "KeyA");
+        assert!(parse_combo("Shift+а", false).is_err());
+        assert_eq!(parse_combo_in("Shift+а", false, true).unwrap().1, "а");
+    }
+
+    #[test]
+    fn shift_uppercases_a_letter_on_the_same_key() {
+        let key = |name: &str| key_definition_in(name, true).unwrap();
+        assert_eq!(shifted(&key("a")).as_deref(), Some("A"));
+        assert_eq!(shifted(&key("а")).as_deref(), Some("А"));
+        assert_eq!(shifted(&key("σ")).as_deref(), Some("Σ"));
+        assert_eq!(shifted(&key("ς")), None, "Σ is on σ's key");
+        assert_eq!(shifted(&key("1")), None);
     }
 
     #[derive(Clone, Copy)]

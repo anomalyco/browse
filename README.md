@@ -340,6 +340,11 @@ extension from your browser to finish.
   and new elements get new refs; `snapshot` with `diff` or `delta` still compares with the last snapshot. The read
   gets 300 ms after an action and 1 second after a navigation (past that, `page` says so), is cut at 3,000
   characters, and leaves out field values and what's inside iframes. Lent, read-only and handed-off tabs get none.
+  **Type Cyrillic and Greek as keys**: `type`, `press` and key-by-key `fill` send Cyrillic letters (Russian, plus
+  Ukrainian `і ї є ґ`, Belarusian `ў` and Kazakh `ә ң ғ ү ұ қ ө һ`) and monotonic Greek letters as key presses on the
+  key each has on that language's standard layout (`а` on the key of `f`, `ς` on the key of `w`; uppercase with Shift),
+  with key events and, with human-like input on, key timings, instead of inserted text. `press` takes `Shift+а`, and
+  human-like `fill` types short Cyrillic and Greek login values key by key. Accented letters are still inserted text.
   Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools

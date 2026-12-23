@@ -1,6 +1,7 @@
 //! CDP input translation: maps DOM `KeyEvent` / `PointerEvent` to CDP `Input.dispatchKeyEvent` /
 //! `Input.dispatchMouseEvent` parameters (Windows virtual key codes, key location, macOS editing commands).
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use browse_core::{DragOutcome, DriverResult, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver};
@@ -73,6 +74,7 @@ pub(crate) fn windows_vk(code: &str, key: &str) -> (i64, i64) {
         "Comma" => Some((188, 0)),
         "Period" => Some((190, 0)),
         "Slash" => Some((191, 0)),
+        "IntlBackslash" => Some((226, 0)),
         _ => None,
     };
     if let Some(pair) = named {
@@ -125,12 +127,26 @@ fn mac_command(modifiers: Modifiers, code: &str) -> Option<&'static str> {
     })
 }
 
-/// The character a US-layout physical key produces without Shift, for CDP `unmodifiedText`.
-fn unmodified_text<'a>(code: &str, text: &'a str) -> &'a str {
+/// The character a physical key produces without Shift, for CDP `unmodifiedText`: the US layout's for ASCII text, and
+/// the lowercase letter for a letter of another layout (Cyrillic `А` on `KeyF` is `а`, not `f`).
+fn unmodified_text<'a>(code: &str, text: &'a str) -> Cow<'a, str> {
     if text.is_empty() {
-        return "";
+        return Cow::Borrowed("");
     }
-    match code {
+    if !text.is_ascii() {
+        let mut chars = text.chars();
+        return match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_alphabetic() => {
+                let mut lower = c.to_lowercase();
+                match (lower.next(), lower.next()) {
+                    (Some(l), None) => Cow::Owned(l.to_string()),
+                    _ => Cow::Borrowed(text),
+                }
+            }
+            _ => Cow::Borrowed(text),
+        };
+    }
+    Cow::Borrowed(match code {
         "KeyA" => "a",
         "KeyB" => "b",
         "KeyC" => "c",
@@ -179,7 +195,7 @@ fn unmodified_text<'a>(code: &str, text: &'a str) -> &'a str {
         "Period" => ".",
         "Slash" => "/",
         _ => text,
-    }
+    })
 }
 
 pub(crate) fn key_event_params(event: &KeyEvent) -> Value {
@@ -458,6 +474,18 @@ mod tests {
         assert_eq!(ctrl_a["type"], "rawKeyDown");
         assert_eq!(ctrl_a["text"], "");
         assert_eq!(ctrl_a["unmodifiedText"], "");
+    }
+
+    #[test]
+    fn letters_of_other_layouts_send_their_own_unmodified_text() {
+        let upper_a = key_down("А", "KeyF", "А", Modifiers::SHIFT);
+        assert_eq!(upper_a["unmodifiedText"], "а");
+        assert_eq!(upper_a["windowsVirtualKeyCode"], 70);
+        let sigma = key_down("ς", "KeyW", "ς", Modifiers::NONE);
+        assert_eq!(sigma["unmodifiedText"], "ς");
+        let ghe = key_down("ґ", "IntlBackslash", "ґ", Modifiers::NONE);
+        assert_eq!(ghe["unmodifiedText"], "ґ");
+        assert_eq!(ghe["windowsVirtualKeyCode"], 226);
     }
 
     #[derive(Clone, Copy)]
