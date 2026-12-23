@@ -262,11 +262,13 @@ export const LABS_INPUT_FRAME_KEY = "labsInputFrame"
 export const LABS_PAGE_IN_RESULTS_KEY = "labsPageInResults"
 /** browse Labs: typing sends Cyrillic and Greek letters as keys on their layout's keys instead of inserting them. */
 export const LABS_KEY_LAYOUTS_KEY = "labsKeyLayouts"
+/** browse Labs: type takes shiftEnter, which types newlines as Shift+Enter so web chats don't send on the first line. */
+export const LABS_SHIFT_ENTER_KEY = "labsShiftEnter"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 
 /** The settings the relay applies, sent to it after pairing and whenever they change (the `settings` event). */
-export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle; pageInResults: LabToggle; keyLayouts: LabToggle }; idleMinutes: number }
+export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle; pageInResults: LabToggle; keyLayouts: LabToggle; shiftEnter: LabToggle }; idleMinutes: number }
 
 /** Settings the relay's environment fixes, whatever the status page says (the relay's `relay.settings` answer). */
 export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput }

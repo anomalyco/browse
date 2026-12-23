@@ -19,6 +19,7 @@ import {
   LABS_PAGE_IN_RESULTS_KEY,
   LABS_PDF_KEY,
   LABS_RESTRICT_TABS_KEY,
+  LABS_SHIFT_ENTER_KEY,
   LABS_STALE_SNAPSHOT_KEY,
   MUTE_TABS_KEY,
   humanInput,
@@ -186,7 +187,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   // The relay-side settings apply as soon as they change; the relay answers with what its environment fixes.
   const sendSettings = async () => {
     if (!ctx.open()) return
-    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, LABS_RESTRICT_TABS_KEY, LABS_INPUT_FRAME_KEY, LABS_PAGE_IN_RESULTS_KEY, LABS_KEY_LAYOUTS_KEY, IDLE_MINUTES_KEY])
+    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, LABS_RESTRICT_TABS_KEY, LABS_INPUT_FRAME_KEY, LABS_PAGE_IN_RESULTS_KEY, LABS_KEY_LAYOUTS_KEY, LABS_SHIFT_ENTER_KEY, IDLE_MINUTES_KEY])
     const settings: RelaySettings = {
       humanInput: humanInput(stored[HUMAN_INPUT_KEY]),
       labs: {
@@ -197,6 +198,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
         inputFrame: labToggle(stored[LABS_INPUT_FRAME_KEY]),
         pageInResults: labToggle(stored[LABS_PAGE_IN_RESULTS_KEY]),
         keyLayouts: labToggle(stored[LABS_KEY_LAYOUTS_KEY]),
+        shiftEnter: labToggle(stored[LABS_SHIFT_ENTER_KEY]),
       },
       idleMinutes: idleMinutesSetting(stored[IDLE_MINUTES_KEY]),
     }
@@ -209,6 +211,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       labsInputFrame: settings.labs.inputFrame,
       labsPageInResults: settings.labs.pageInResults,
       labsKeyLayouts: settings.labs.keyLayouts,
+      labsShiftEnter: settings.labs.shiftEnter,
       idleMinutes: settings.idleMinutes,
     })
     ctx.send({ method: "settings", params: settings })
@@ -461,7 +464,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (alarm.name === ALARM) void connect("alarm")
   })
   chrome.storage.onChanged.addListener((changes, area) => {
-    const relaySetting = [HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, LABS_RESTRICT_TABS_KEY, LABS_INPUT_FRAME_KEY, LABS_PAGE_IN_RESULTS_KEY, LABS_KEY_LAYOUTS_KEY, IDLE_MINUTES_KEY].some((key) => key in changes)
+    const relaySetting = [HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, LABS_RESTRICT_TABS_KEY, LABS_INPUT_FRAME_KEY, LABS_PAGE_IN_RESULTS_KEY, LABS_KEY_LAYOUTS_KEY, LABS_SHIFT_ENTER_KEY, IDLE_MINUTES_KEY].some((key) => key in changes)
     if (area === "local" && relaySetting)
       void sendSettings()
     if (area === "local" && MUTE_TABS_KEY in changes)

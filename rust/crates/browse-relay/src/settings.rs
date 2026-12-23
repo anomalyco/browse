@@ -10,12 +10,13 @@ pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleM
 /// has no tool or argument: with it on, a page tool that refuses a stale ref also returns a fresh snapshot. Nor has
 /// `pageInResults`: with it on, navigate and the input tools return `page`, and target errors end with the outline. Nor
 /// has `keyLayouts`: with it on, typing sends Cyrillic and Greek letters as keys on their layout's keys.
-pub const LABS: [&str; 7] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts"];
+pub const LABS: [&str; 8] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts", "shiftEnter"];
 
 /// Labs features that add an argument to a tool rather than a tool: (tool, argument, lab). Tool lists leave the
 /// argument out while the lab is off in every connected browser, and the tool refuses it.
-pub const LAB_ARGS: [(&str, &str, &str); 7] = [
+pub const LAB_ARGS: [(&str, &str, &str); 8] = [
     ("click", "hold", "hold"),
+    ("type", "shiftEnter", "shiftEnter"),
     ("click", "frame", "inputFrame"),
     ("fill", "frame", "inputFrame"),
     ("type", "frame", "inputFrame"),

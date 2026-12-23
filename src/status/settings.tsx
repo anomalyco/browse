@@ -29,6 +29,7 @@ import {
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
   LABS_RESTRICT_TABS_KEY,
+  LABS_SHIFT_ENTER_KEY,
   LABS_STALE_SNAPSHOT_KEY,
   MUTE_TABS_KEY,
   agentGroupCollapse,
@@ -74,6 +75,7 @@ function Settings() {
   const [labsInputFrame, setLabsInputFrame] = createStored(LABS_INPUT_FRAME_KEY, labToggle)
   const [labsPageInResults, setLabsPageInResults] = createStored(LABS_PAGE_IN_RESULTS_KEY, labToggle)
   const [labsKeyLayouts, setLabsKeyLayouts] = createStored(LABS_KEY_LAYOUTS_KEY, labToggle)
+  const [labsShiftEnter, setLabsShiftEnter] = createStored(LABS_SHIFT_ENTER_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -315,6 +317,14 @@ function Settings() {
         >
           <Switch hideLabel checked={labsKeyLayouts() === "on"} onChange={(on) => setLabsKeyLayouts(on ? "on" : "off")}>
             Type Cyrillic and Greek as keys
+          </Switch>
+        </Row>
+        <Row
+          label="Shift+Enter for new lines"
+          description="Experimental. Agents can ask to type each line break as Shift+Enter instead of Enter, so a message with several lines or paragraphs goes into a web chat as one draft instead of being sent at the first line."
+        >
+          <Switch hideLabel checked={labsShiftEnter() === "on"} onChange={(on) => setLabsShiftEnter(on ? "on" : "off")}>
+            Shift+Enter for new lines
           </Switch>
         </Row>
       </Section>

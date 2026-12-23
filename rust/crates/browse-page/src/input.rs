@@ -312,6 +312,7 @@ pub struct Input<'a> {
     human: bool,
     mac: bool,
     layouts: bool,
+    shift_enter: bool,
     viewport: Option<(f64, f64)>,
     pub modifiers: Modifiers,
     bounded: bool,
@@ -353,7 +354,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, layouts: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
+        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
         let _ = input.release_abandoned().await;
         input
     }
@@ -481,6 +482,11 @@ impl<'a> Input<'a> {
 
     pub fn layouts(&self) -> bool {
         self.layouts
+    }
+
+    /// Types newlines as Shift+Enter (Labs), the line break web chats take without sending the message.
+    pub fn set_shift_enter(&mut self, shift_enter: bool) {
+        self.shift_enter = shift_enter;
     }
 
     pub fn mac(&self) -> bool {
@@ -1027,6 +1033,7 @@ impl<'a> Input<'a> {
         for c in text.chars() {
             match char_definition_in(c, self.layouts) {
                 Some((def, needs_shift)) => {
+                    let needs_shift = needs_shift || (self.shift_enter && def.key == "Enter");
                     if needs_shift && shift.is_none() && !self.modifiers.contains(Modifiers::SHIFT) {
                         let held = shift_definition(self.human);
                         self.key_down(&held).await?;
@@ -1400,6 +1407,24 @@ mod tests {
         assert_eq!(codes, [shift, "KeyA", "KeyA", "Slash", "Slash", shift, "KeyB", "KeyB"]);
         let downs: Vec<bool> = keys.iter().map(|key| key.down).collect();
         assert_eq!(downs, [true, true, false, true, false, false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn newlines_are_shift_enter_only_when_asked() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.type_text("a\n", 0.0).await.unwrap();
+        assert!(tab.keys.lock().unwrap().iter().all(|key| key.modifiers == Modifiers::NONE), "a plain Enter by default");
+        tab.keys.lock().unwrap().clear();
+        input.set_shift_enter(true);
+        input.type_text("a\n\nb", 0.0).await.unwrap();
+        let keys = tab.keys.lock().unwrap();
+        let codes: Vec<&str> = keys.iter().map(|key| key.code.as_str()).collect();
+        let shift = codes[2];
+        assert!(matches!(shift, "ShiftLeft" | "ShiftRight"), "{codes:?}");
+        assert_eq!(codes, ["KeyA", "KeyA", shift, "Enter", "Enter", "Enter", "Enter", shift, "KeyB", "KeyB"]);
+        assert!(keys.iter().filter(|key| key.code == "Enter").all(|key| key.modifiers.contains(Modifiers::SHIFT)));
+        assert_eq!(keys[9].modifiers, Modifiers::NONE, "Shift is up after the line breaks");
     }
 
     #[tokio::test]

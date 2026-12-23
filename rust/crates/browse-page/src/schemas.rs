@@ -131,6 +131,7 @@ pub(crate) fn type_schema() -> Value {
             "text": { "type": "string" },
             "delay": { "type": "number", "description": "Extra milliseconds between keys." },
             "submit": { "type": "boolean" },
+            "shiftEnter": { "type": "boolean", "description": "Labs: type each newline in text as Shift+Enter instead of Enter, a line break in web chats and rich-text editors that send on Enter." },
             "timeout": { "type": "integer" },
         })))),
         &["text"],
