@@ -719,7 +719,9 @@ impl Relay {
         let tabs: HashSet<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
         self.stop_calls_where(&format!("{} was disconnected from browse while this ran, so it was stopped.", entry.name), |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
         if quit {
-            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(5), entry.driver.quit()).await {
+            // BiDi can spend 5s on browser.close, then 2s each on unsubscribe and session.end.
+            let timeout = Duration::from_secs(10);
+            if let Err(error) = tokio::time::timeout(timeout, entry.driver.quit()).await.unwrap_or(Err(DriverError::Timeout(timeout))) {
                 rlog!("driver.quit_failed", browser = entry.id.clone(), error = error.to_string());
                 let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
             }

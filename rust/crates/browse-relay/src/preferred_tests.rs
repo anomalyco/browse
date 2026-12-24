@@ -588,3 +588,31 @@ async fn preferred_firefox_auto_attaches_even_while_chrome_is_connected() {
     assert!(seen.lock().unwrap().iter().any(|method| method == "session.new"));
     assert!(other_seen.lock().unwrap().is_empty(), "only the requested profile should attach");
 }
+
+#[tokio::test]
+async fn the_default_browser_waits_for_a_paired_chrome_during_cold_start() {
+    use self::drivers_tests::{FakeBrowser, register};
+
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    crate::pairing::issue_browser_token(&h.paths, "profile-direct-cold", None, None).unwrap();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let waiting = relay.clone();
+    let call = tokio::spawn(async move { matches!(waiting.target_for(None).await, Ok(BrowserRef::Extension(_))) });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!call.is_finished(), "a paired Chrome is expected back during the cold start");
+    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-direct-cold").await;
+    let (_seen, events) = fake_extension(socket, 900);
+    events.send(json!({ "method": "ready" })).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(10), call).await.unwrap().unwrap(), "the default is the Chrome it waited for");
+
+    // Past the cold start, with no Chrome expected, the direct browser answers at once.
+    let later = harness().await;
+    crate::pairing::issue_browser_token(&later.paths, "profile-direct-late", None, None).unwrap();
+    later.handle.relay.set_age_for_test(Duration::from_secs(36));
+    register(&later.handle.relay, &FakeBrowser::new()).await;
+    let started = std::time::Instant::now();
+    assert!(matches!(later.handle.relay.target_for(None).await, Ok(BrowserRef::Direct(_))));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}

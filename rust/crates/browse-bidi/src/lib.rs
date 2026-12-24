@@ -306,16 +306,23 @@ impl BrowserDriver for BiDiBrowserDriver {
         BiDiBrowserDriver::shutdown(self).await;
     }
 
-    /// `browser.close` (Firefox closes every window and exits; it may drop the connection before answering), then
-    /// the session ends.
+    /// Firefox may close the connection before answering. Once it accepts the quit, let it exit without racing
+    /// it with more session commands.
     async fn quit(&self) -> DriverResult<()> {
-        let closed = tokio::time::timeout(Duration::from_secs(2), self.transport.send("browser.close", json!({}))).await;
+        let timeout = Duration::from_secs(5);
+        let error = match tokio::time::timeout(timeout, self.transport.send("browser.close", json!({}))).await {
+            Ok(Ok(_)) | Ok(Err(BiDiError::Closed)) => {
+                self.subscription.lock().unwrap().take();
+                if let Some(client) = &self.client {
+                    client.mark_ended();
+                }
+                return Ok(());
+            }
+            Ok(Err(error)) => map_error(error),
+            Err(_) => DriverError::Timeout(timeout),
+        };
         self.shutdown().await;
-        match closed {
-            Ok(Ok(_)) | Ok(Err(BiDiError::Closed)) => Ok(()),
-            Ok(Err(error)) => Err(map_error(error)),
-            Err(_) => Err(DriverError::Timeout(Duration::from_secs(2))),
-        }
+        Err(error)
     }
 }
 

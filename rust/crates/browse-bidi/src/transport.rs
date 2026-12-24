@@ -235,6 +235,12 @@ impl BiDiClient {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// After `browser.close`, suppress both `session.end` and commands from tabs being dropped.
+    pub(crate) fn mark_ended(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
     /// Ends the session so the browser accepts a new client. Idempotent.
     pub async fn shutdown(&self) {
         if self.ended.swap(true, Ordering::SeqCst) || self.is_closed() {
@@ -335,6 +341,22 @@ pub fn map_error(error: BiDiError) -> DriverError {
         _ if message.is_empty() => DriverError::Protocol(code),
         _ => DriverError::Protocol(format!("{code}: {message}")),
     }
+}
+
+/// An open session whose outgoing commands (including any from Drop) the test can inspect.
+#[cfg(test)]
+pub(crate) fn recording_client() -> (Arc<BiDiClient>, mpsc::UnboundedReceiver<Message>) {
+    let (out, messages) = mpsc::unbounded_channel();
+    let client = BiDiClient {
+        out,
+        pending: Arc::default(),
+        next: AtomicU64::new(1),
+        events: Arc::default(),
+        closed: Arc::default(),
+        ended: AtomicBool::new(false),
+        capabilities: Value::Null,
+    };
+    (Arc::new(client), messages)
 }
 
 #[cfg(test)]
