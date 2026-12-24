@@ -85,11 +85,25 @@ export const INTERRUPTED_COMMAND =
 export const NAVIGATE_DETACHED = "Navigation detached the debugger; the tab is at "
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."
 
-/** The browser's own name for the relay to name it by: Chrome, Edge, Brave, Opera or Chromium. */
-export function browserBrand(): string {
-  const brands = (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.map((entry) => entry.brand) ?? []
-  const known: [string, string][] = [["Microsoft Edge", "Edge"], ["Brave", "Brave"], ["Opera", "Opera"], ["Google Chrome", "Chrome"], ["Chromium", "Chromium"]]
-  return known.find(([brand]) => brands.includes(brand))?.[1] ?? "Chrome"
+const GREASE_BRAND = /(?:^|[^a-z])not[^a-z]+a[^a-z]+brand(?:$|[^a-z])/i
+const GENERIC_UA = new Set(["Mozilla", "AppleWebKit", "Chrome", "Chromium", "Safari", "Mobile", "Version", "Edg", "OPR", "CriOS", "FxiOS", "HeadlessChrome"])
+const BRAND_ALIAS: Record<string, string> = { "Google Chrome": "Chrome", "Microsoft Edge": "Edge" }
+
+/** The browser's own name for the relay to name it by, from UA-CH brands or extra UA tokens. */
+export function browserBrand(
+  brands: readonly string[] = (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.map((entry) => entry.brand) ?? [],
+  userAgent: string = typeof navigator !== "undefined" ? navigator.userAgent ?? "" : "",
+): string {
+  const clean = brands
+    .map((brand) => brand.replace(/\p{Cc}/gu, "").trim().replace(/ Browser$/, ""))
+    .filter((brand) => brand && !GREASE_BRAND.test(brand))
+    .map((brand) => BRAND_ALIAS[brand] ?? brand)
+  const specific = clean.find((brand) => brand !== "Chrome" && brand !== "Chromium")
+  if (specific) return specific.slice(0, 40)
+  for (const [, token] of userAgent.replace(/\([^)]*\)/g, " ").matchAll(/([A-Za-z][A-Za-z0-9_-]*)\//g)) {
+    if (!GENERIC_UA.has(token)) return token.slice(0, 40)
+  }
+  return clean.includes("Chrome") ? "Chrome" : clean.includes("Chromium") ? "Chromium" : "Chrome"
 }
 
 /** The name set on the status page, if any. */
