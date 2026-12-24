@@ -160,13 +160,15 @@ impl FfExtTransport {
                     break;
                 }
             }
+            drop(outgoing_rx);
             let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await;
         });
         Self::from_split(outgoing_tx, stream, writer)
     }
 
     /// Takes ownership of an already-split WebSocket (outgoing channel, incoming stream, and writer task)
-    /// once the relay's pairing handshake has succeeded.
+    /// once the relay's pairing handshake has succeeded. The writer must drop its receiver when it stops: that closes
+    /// the transport even while the extension keeps sending.
     pub fn from_split<S>(
         outgoing: mpsc::UnboundedSender<Message>,
         mut stream: SplitStream<WebSocketStream<S>>,
@@ -177,6 +179,8 @@ impl FfExtTransport {
     {
         let (control_tx, _) = broadcast::channel(CONTROL_CHANNEL_CAP);
         let (capture_tx, _) = broadcast::channel(CAPTURE_CHANNEL_CAP);
+        // The reader watches the writer through this; it is aborted on close and drop, so it never keeps the writer up.
+        let writable = outgoing.clone();
         let transport = Arc::new(Self {
             outgoing: Mutex::new(Some(outgoing)),
             pending: Mutex::new(PendingState { closed: false, map: HashMap::new() }),
@@ -195,7 +199,12 @@ impl FfExtTransport {
 
         let read_transport = transport.clone();
         let reader = tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
+            loop {
+                let next = tokio::select! {
+                    next = stream.next() => next,
+                    _ = writable.closed() => break,
+                };
+                let Some(msg) = next else { break };
                 let text = match msg {
                     Ok(Message::Text(text)) => text,
                     Ok(Message::Close(_)) | Err(_) => break,

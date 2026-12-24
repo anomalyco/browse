@@ -369,6 +369,8 @@ where
                 break;
             }
         }
+        // Closes the channel now, so the read loop drops the link even while the extension keeps sending.
+        drop(outgoing);
         let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
     });
     let mut lookup = Some(tokio::spawn(computer_name(peer)));
@@ -394,6 +396,11 @@ where
             }
             _ = async { link.as_ref().expect("checked").closing.notified().await }, if link.is_some() => {
                 close_reason = "closed by the relay".into();
+                break;
+            }
+            // The writer stopped (a send failed or stalled): the relay can no longer reach this browser.
+            _ = out.closed() => {
+                close_reason = "send failed".into();
                 break;
             }
         };
