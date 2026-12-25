@@ -352,19 +352,19 @@ impl Relay {
     /// Whether `tab` should currently hold `Emulation.setFocusEmulationEnabled(true)` on this `focus_lock` instance.
     fn focus_desired(st: &State, tab: i64, lock: &Arc<tokio::sync::Mutex<()>>) -> Option<bool> {
         let ext = st.tabs.get(&tab)?.extension()?;
-        if !Arc::ptr_eq(&ext.focus_lock, lock) || ext.debugger_detached {
+        if !Arc::ptr_eq(&ext.focus_lock, lock) || !ext.attach.is_attached() {
             return None;
         }
-        Some(ext.focused && !st.handoffs.contains_key(&tab))
+        Some(ext.attach.is_focused() && !st.handoffs.contains_key(&tab))
     }
 
-    /// Drops `ext.focused` under an existing lock and returns the tab's focus lock if Chromium needs `enabled: false`.
+    /// Drops focus emulation under an existing lock and returns the tab's focus lock if Chromium needs `enabled: false`.
     fn clear_focus(st: &mut State, tab: i64, all: bool) -> Option<Arc<tokio::sync::Mutex<()>>> {
         match st.tabs.get_mut(&tab) {
             Some(t) if all || !(t.options.keep_visible && t.owner == Owner::Relay) => {
-                let ext = t.extension_mut().filter(|e| e.focused)?;
-                ext.focused = false;
-                let lock = (!ext.debugger_detached).then(|| ext.focus_lock.clone());
+                let ext = t.extension_mut().filter(|e| e.attach.is_focused())?;
+                ext.apply_attach(crate::relay::AttachEvent::SetFocused(false));
+                let lock = ext.attach.is_attached().then(|| ext.focus_lock.clone());
                 t.touch();
                 lock
             }
@@ -393,8 +393,8 @@ impl Relay {
             let busy = st.tab_busy(tab);
             let waiting = st.handoffs.contains_key(&tab);
             match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-                Some(ext) if busy && !waiting && !ext.focused && !ext.debugger_detached => {
-                    ext.focused = true;
+                Some(ext) if busy && !waiting && ext.attach.is_attached() && !ext.attach.is_focused() => {
+                    ext.apply_attach(crate::relay::AttachEvent::SetFocused(true));
                     Some(ext.focus_lock.clone())
                 }
                 _ => None,
@@ -778,7 +778,7 @@ impl Relay {
             let handoff = st.handoffs.get(&tab).map(Handoff::info);
             let entry = st.tabs.get(&tab);
             let url = entry.map(|t| t.url.clone()).unwrap_or_default();
-            let detached = entry.and_then(crate::relay::Tab::extension).is_some_and(|e| e.debugger_detached);
+            let detached = entry.and_then(crate::relay::Tab::extension).is_some_and(|e| e.attach.is_detached());
             (tab, url, handoff, detached)
         };
         if self.is_direct_tab(tab) {

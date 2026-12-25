@@ -239,8 +239,7 @@ pub(crate) fn key_event_params(event: &KeyEvent) -> Value {
 
 impl crate::CdpTabDriver {
     async fn send_mouse(&self, params: Value) -> DriverResult<()> {
-        self.shared
-            .cdp
+        self.cdp
             .send("Input.dispatchMouseEvent", params, None)
             .await
             .map_err(map_cdp_error)?;
@@ -396,8 +395,7 @@ impl crate::CdpTabDriver {
 
             if let Some(data) = data {
                 for kind in ["dragEnter", "dragOver", "drop"] {
-                    self.shared
-                        .cdp
+                    self.cdp
                         .send(
                             "Input.dispatchDragEvent",
                             json!({

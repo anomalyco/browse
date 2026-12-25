@@ -311,7 +311,7 @@ async fn passkey_prompt_on_idle_tab_is_preserved_fails_fast_and_handoff_reattach
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| e.debugger_detached && e.protected_ui)
+            .is_some_and(|e| e.attach.is_detached() && e.attach.is_protected_ui())
     })
     .await;
 
@@ -357,7 +357,7 @@ async fn passkey_prompt_on_idle_tab_is_preserved_fails_fast_and_handoff_reattach
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| !e.debugger_detached && !e.protected_ui),
+            .is_some_and(|e| !e.attach.is_detached() && !e.attach.is_protected_ui()),
         "reattach_after_handoff restored attached state"
     );
 }
@@ -394,7 +394,7 @@ async fn post_handoff_passkey_prompt_is_preserved_and_on_demand_reattach_recover
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| e.debugger_detached && e.protected_ui)
+            .is_some_and(|e| e.attach.is_detached() && e.attach.is_protected_ui())
     })
     .await;
     assert_eq!(mock.lock().unwrap().evictions, 0, "post-handoff passkey prompt must not be evicted");
@@ -412,7 +412,7 @@ async fn post_handoff_passkey_prompt_is_preserved_and_on_demand_reattach_recover
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| !e.debugger_detached && !e.protected_ui)
+            .is_some_and(|e| !e.attach.is_detached() && !e.attach.is_protected_ui())
     );
 }
 
@@ -438,7 +438,7 @@ async fn press_escape_explicitly_evicts_while_other_keys_readonly_and_handoff_do
     }
     eventually("both tabs blocked", || {
         [tab, ro_tab].iter().all(|t| {
-            relay.st().tabs.get(t).and_then(|entry| entry.extension()).is_some_and(|e| e.debugger_detached && e.protected_ui)
+            relay.st().tabs.get(t).and_then(|entry| entry.extension()).is_some_and(|e| e.attach.is_detached() && e.attach.is_protected_ui())
         })
     })
     .await;
@@ -482,14 +482,13 @@ async fn press_escape_explicitly_evicts_while_other_keys_readonly_and_handoff_do
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| !e.debugger_detached && !e.protected_ui)
+            .is_some_and(|e| !e.attach.is_detached() && !e.attach.is_protected_ui())
     );
-    assert!(!browse_core::protected_ui_eviction_allowed(tab));
 }
 
 /// Issue #586: pre-existing passkey prompt blocks `fill` and `type` WITHOUT evicting; an active
-/// `allow_protected_ui_eviction` scope (used mid-`fill`/`type` after initial resolve) evicts an autofill detach,
-/// keeps `evict_depth` balanced across reattach, and stops evicting once dropped (before `submit: true`).
+/// `EvictionBudget` view (used mid-`fill`/`type` after initial resolve) evicts an autofill detach,
+/// stays valid across reattach, and stops evicting once dropped (before `submit: true`).
 #[tokio::test]
 async fn preexisting_prompt_blocks_fill_and_type_while_scoped_eviction_handles_mid_input_autofill() {
     let mock = SharedMock::default();
@@ -512,7 +511,7 @@ async fn preexisting_prompt_blocks_fill_and_type_while_scoped_eviction_handles_m
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| e.debugger_detached && e.protected_ui)
+            .is_some_and(|e| e.attach.is_detached() && e.attach.is_protected_ui())
     })
     .await;
 
@@ -532,24 +531,22 @@ async fn preexisting_prompt_blocks_fill_and_type_while_scoped_eviction_handles_m
     let cdp = browser.cdp(tab).await.unwrap();
     cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
 
-    // Simulate mid-fill autofill detach while an explicit task-local eviction scope is held:
+    // Simulate mid-fill autofill detach while an explicit EvictionBudget-scoped CDP view is held:
     // 1. Non-replayable Runtime.callFunctionOn triggers evict_and_reattach and returns INTERRUPTED_COMMAND (so fill retries).
-    // 2. Task-local eviction stays active across setup_tab until the future exits.
-    // 3. After the scope exits (before submit: true presses Enter), a passkey prompt on Enter is NOT evicted.
-    browse_core::with_protected_ui_eviction(tab, async {
+    // 2. The scoped view stays valid across setup_tab until dropped; the plain `cdp` never evicts.
+    {
+        let budget = browse_core::EvictionBudget::new(tab);
+        let scoped = cdp.with_eviction(budget.clone()).unwrap();
         mock.lock().unwrap().detach_on_next_call = 1;
-        let err = cdp.send("Runtime.callFunctionOn", json!({}), None).await.unwrap_err();
+        let err = scoped.send("Runtime.callFunctionOn", json!({}), None).await.unwrap_err();
         assert!(
             err.to_string().contains("was cut off when another extension's UI took the debugger"),
             "mid-fill detach should return INTERRUPTED_COMMAND after evict_and_reattach: {err}"
         );
         assert_eq!(mock.lock().unwrap().evictions, 1, "autofill popup was explicitly evicted");
-        assert!(browse_core::protected_ui_eviction_allowed(tab));
-        // Retried call succeeds immediately.
-        cdp.send("Runtime.callFunctionOn", json!({}), None).await.unwrap();
-    })
-    .await;
-    assert!(!browse_core::protected_ui_eviction_allowed(tab));
+        assert!(budget.allows(tab));
+        scoped.send("Runtime.callFunctionOn", json!({}), None).await.unwrap();
+    }
 
     // Scope exited (as before `submit: true` presses Enter): a passkey prompt now is NOT evicted!
     mock.lock().unwrap().command_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
@@ -558,10 +555,10 @@ async fn preexisting_prompt_blocks_fill_and_type_while_scoped_eviction_handles_m
     assert_eq!(mock.lock().unwrap().evictions, 1, "post-scope Enter must not evict passkey prompt");
 }
 
-/// Eviction authorization is lexically scoped via `tokio::task_local!`, isolating concurrent futures on the same
-/// tab even without `serve::CALL` (e.g. `Promise.all` inside `execute`).
+/// Eviction authorization is carried on an explicit `EvictionBudget` handle, isolating concurrent futures on the
+/// same tab (e.g. `Promise.all` inside `execute`) and rejecting a budget issued for a different tab.
 #[tokio::test]
-async fn task_local_eviction_isolates_concurrent_execute_futures_on_same_tab() {
+async fn eviction_budget_isolates_concurrent_execute_futures_on_same_tab() {
     let mock = SharedMock::default();
     let (h, _seen, _events) = connected_protected("profile-586-scope", 850, mock.clone()).await;
     let browser = h.handle.browser();
@@ -569,28 +566,22 @@ async fn task_local_eviction_isolates_concurrent_execute_futures_on_same_tab() {
     let other_tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let cdp = browser.cdp(tab).await.unwrap();
     let other_cdp = browser.cdp(other_tab).await.unwrap();
+    let budget = browse_core::EvictionBudget::new(tab);
+    assert!(other_cdp.with_eviction(budget.clone()).is_none(), "tab A budget must not scope tab B");
 
-    // Pause a command inside an eviction scope while a concurrent sibling future (no serve::CALL, like `execute`'s
-    // Promise.all) runs on the SAME tab and another runs on a DIFFERENT tab: neither inherits eviction authorization.
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     mock.lock().unwrap().eval_gate = Some((entered_tx, release_rx));
-    let cdp_evict = cdp.clone();
+    let cdp_evict = cdp.with_eviction(budget).unwrap();
     let cdp_sibling = cdp.clone();
     let mock_sibling = mock.clone();
     let (evict_res, sibling_res) = tokio::join!(
-        browse_core::with_protected_ui_eviction(tab, async move {
-            cdp_evict.send("Runtime.evaluate", json!({ "expression": "1" }), None).await
-        }),
+        async move { cdp_evict.send("Runtime.evaluate", json!({ "expression": "1" }), None).await },
         async move {
             entered_rx.await.unwrap();
             mock_sibling.lock().unwrap().command_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
             let sibling_err = cdp_sibling.send("Runtime.evaluate", json!({ "expression": "2" }), None).await.unwrap_err();
-            let other_err = browse_core::with_protected_ui_eviction(tab, async {
-                other_cdp.send("Runtime.evaluate", json!({ "expression": "3" }), None).await
-            })
-            .await
-            .unwrap_err();
+            let other_err = other_cdp.send("Runtime.evaluate", json!({ "expression": "3" }), None).await.unwrap_err();
             assert_eq!(mock_sibling.lock().unwrap().evictions, 0, "neither sibling nor other tab may evict");
             let _ = release_tx.send(());
             (sibling_err, other_err)
@@ -613,11 +604,8 @@ async fn mid_input_detach_with_attach_refusal_does_not_duplicate_keystroke() {
 
     mock.lock().unwrap().detach_on_next_key =
         Some("Detached while handling command. (Cannot access a chrome-extension:// URL of different extension)".into());
-    let err = browse_core::with_protected_ui_eviction(tab, async {
-        cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a" }), None).await
-    })
-    .await
-    .unwrap_err();
+    let scoped = cdp.with_eviction(browse_core::EvictionBudget::new(tab)).unwrap();
+    let err = scoped.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "a" }), None).await.unwrap_err();
     assert!(err.to_string().contains("was cut off when another extension's UI took the debugger"), "{err}");
     assert_eq!(mock.lock().unwrap().evictions, 1, "autofill popup was evicted");
     assert_eq!(mock.lock().unwrap().key_dispatches, 1, "interrupted keystroke must never be replayed");
@@ -640,7 +628,7 @@ async fn detached_tab_read_during_handoff_returns_protected_ui_without_panicking
             "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
         }))
         .unwrap();
-    eventually("tab detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)).await;
+    eventually("tab detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())).await;
 
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Approve passkey", Duration::from_secs(30)).await });
@@ -675,7 +663,7 @@ async fn deferred_recovery_enforces_domain_allowlist() {
             "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
         }))
         .unwrap();
-    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)).await;
+    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())).await;
 
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Sign in", Duration::from_secs(30)).await });
@@ -714,7 +702,7 @@ async fn cancelled_reattach_after_handoff_does_not_strand_detached_tab() {
             "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
         }))
         .unwrap();
-    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)).await;
+    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())).await;
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -729,12 +717,12 @@ async fn cancelled_reattach_after_handoff_does_not_strand_detached_tab() {
     let _ = release_tx.send(());
 
     assert!(
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached),
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached()),
         "debugger_detached must remain true if reattach_after_handoff is cancelled mid-setup"
     );
     // Next command recovers cleanly on demand.
     cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
-    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_detached()));
 }
 
 /// Blocker 7: `navigate` without `tab` preserves the newly opened tab (never closes it) when a passkey prompt
@@ -799,7 +787,7 @@ async fn allowed_origins_enforced_on_navigate_detached_and_detached_reattach() {
             "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
         }))
         .unwrap();
-    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)).await;
+    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())).await;
     mock.lock().unwrap().target_url = Some("https://evil.example/redirected".into());
     let err = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap_err();
     assert!(err.to_string().contains("Domain allowlist"), "expected allowlist error, got: {err}");
@@ -833,7 +821,7 @@ async fn renewed_debugger_during_handoff_reenables_cdp_domains_after_continue() 
         }))
         .unwrap();
     eventually("marked detached during handoff", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())
     })
     .await;
     assert_eq!(seen.cdp("Page.enable").len(), page_enables_before, "must not run setup while handoff waits");
@@ -842,7 +830,7 @@ async fn renewed_debugger_during_handoff_reenables_cdp_domains_after_continue() 
     assert_eq!(handoff.await.unwrap().unwrap().outcome, "continued");
     assert!(seen.cdp("Page.enable").len() > page_enables_before, "Page.enable must run after Continue");
     assert!(seen.cdp("Target.setAutoAttach").len() > auto_attaches_before, "Target.setAutoAttach must run after Continue");
-    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_detached()));
 }
 
 /// Fix 2 (Bug #2): background `reattach` serializes on `reattach_lock` with `evict_and_reattach` so a failing
@@ -873,10 +861,10 @@ async fn background_reattach_serializes_with_evict_and_reattach() {
     entered_rx.await.unwrap();
 
     // Start evicting command while background reattach holds reattach_lock: must wait, then evict cleanly.
-    let cdp_evict = cdp.clone();
-    let evict_task = tokio::spawn(browse_core::with_protected_ui_eviction(tab, async move {
+    let cdp_evict = cdp.with_eviction(browse_core::EvictionBudget::new(tab)).unwrap();
+    let evict_task = tokio::spawn(async move {
         cdp_evict.send("Runtime.evaluate", json!({ "expression": "1" }), None).await
-    }));
+    });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(mock.lock().unwrap().evictions, 0, "evict must wait behind reattach_lock");
 
@@ -890,7 +878,7 @@ async fn background_reattach_serializes_with_evict_and_reattach() {
             .tabs
             .get(&tab)
             .and_then(|t| t.extension())
-            .is_some_and(|e| !e.debugger_detached && !e.protected_ui),
+            .is_some_and(|e| !e.attach.is_detached() && !e.attach.is_protected_ui()),
         "healthy attachment after eviction must not be clobbered"
     );
 }
@@ -911,7 +899,7 @@ async fn show_handoff_tab_focuses_detached_passkey_handoff() {
             "params": { "tabId": tab, "reason": "target_closed", "blocked": true, "protectedUi": true }
         }))
         .unwrap();
-    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)).await;
+    eventually("detached", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())).await;
 
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Approve passkey", Duration::from_secs(30)).await });
@@ -951,7 +939,7 @@ async fn stale_already_attached_retries_debugger_attach_cleanly() {
         .unwrap();
     eventually("reattached after back-to-back detach", || {
         !mock.lock().unwrap().detached_until_attach
-            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached)
+            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_detached())
     })
     .await;
     assert_eq!(seen.commands("debugger.attach").len(), attaches_before + 1);
@@ -971,7 +959,7 @@ async fn stale_already_attached_retries_debugger_attach_cleanly() {
     eventually("first retry attached then blocked on Page.enable", || {
         seen.commands("debugger.attach").len() == attaches_before + 1
             && mock.lock().unwrap().page_enable_once.is_none()
-            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui && e.reattaching)
+            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_protected_ui() && e.attach.is_reattaching())
     })
     .await;
     mock.lock().unwrap().detached_until_attach = true;
@@ -988,7 +976,7 @@ async fn stale_already_attached_retries_debugger_attach_cleanly() {
                 .tabs
                 .get(&tab)
                 .and_then(|t| t.extension())
-                .is_some_and(|e| !e.debugger_detached && !e.protected_ui)
+                .is_some_and(|e| !e.attach.is_detached() && !e.attach.is_protected_ui())
     })
     .await;
     assert_eq!(seen.commands("debugger.attach").len(), attaches_before + 2);

@@ -293,6 +293,7 @@ fn map(error: CdpError) -> DriverError {
         CdpError::Detached(message) => DriverError::Closed(CloseReason::Detached(message)),
         CdpError::Timeout(ms) => DriverError::Timeout(Duration::from_millis(ms)),
         CdpError::ProtectedUi { message, interrupted } => DriverError::ProtectedUi { message, interrupted },
+        CdpError::Unattachable(message) => DriverError::Unattachable(message),
         CdpError::Interrupted { message, reattached } => DriverError::Interrupted { message, reattached },
         CdpError::Protocol(message) => DriverError::Protocol(message),
     }

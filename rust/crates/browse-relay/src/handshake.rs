@@ -953,7 +953,7 @@ mod tests {
             assert!(st.is_current_link(&link2));
             assert_eq!(st.tabs.get(&tab).map(|t| t.target_id.as_str()), Some("T10-v2"), "stale link1 must not remove link2's restored tab");
             let ext = st.tabs.get(&tab).and_then(Tab::extension).expect("extension tab");
-            assert!(!ext.debugger_detached && !ext.protected_ui && !ext.reattaching, "stale debugger_detached must not mutate link2's restored tab");
+            assert!(!ext.attach.is_detached() && !ext.attach.is_protected_ui() && !ext.attach.is_reattaching(), "stale debugger_detached must not mutate link2's restored tab");
             assert!(st.tombstones.contains_key("T-keep"), "stale link_ready must not clear link2's tombstones");
             assert!(st.reconnect_owners.contains_key("T-pending"), "stale link_ready must not clear link2's reconnect_owners");
             assert!(st.restorable.contains_key("T20") && st.local_tab_for(&link2, 20).is_some(), "stale queue_inventory must not release seeded tab 20");

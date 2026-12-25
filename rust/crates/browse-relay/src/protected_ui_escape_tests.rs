@@ -16,7 +16,7 @@ async fn blocked_tab(profile: &str, next_tab: i64, mock: SharedMock) -> (Harness
         }))
         .unwrap();
     eventually("tab blocked", || {
-        relay.st().tabs.get(&tab).and_then(|entry| entry.extension()).is_some_and(|e| e.debugger_detached && e.protected_ui)
+        relay.st().tabs.get(&tab).and_then(|entry| entry.extension()).is_some_and(|e| e.attach.is_detached() && e.attach.is_protected_ui())
     })
     .await;
     (h, seen, tab)
@@ -102,7 +102,7 @@ async fn nav_detached_ignored_outside_top_level_page_navigate() {
     let st = relay.st();
     let entry = st.tabs.get(&tab).unwrap();
     assert_eq!(entry.url, initial_url);
-    assert!(!entry.extension().unwrap().protected_ui);
+    assert!(!entry.extension().unwrap().attach.is_protected_ui());
 }
 
 #[tokio::test]
@@ -112,16 +112,64 @@ async fn failed_eviction_after_interrupted_command_stays_interrupted() {
     let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let cdp = h.handle.browser().cdp(tab).await.unwrap();
     mock.lock().unwrap().detach_on_next_key = Some("Detached while handling command.".into());
-    let err = browse_core::with_protected_ui_eviction(tab, async {
-        for _ in 0..browse_core::PROTECTED_UI_EVICTION_LIMIT {
-            assert!(browse_core::take_protected_ui_eviction(tab));
-        }
-        cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "Enter" }), None).await
-    })
-    .await
-    .unwrap_err();
+    let budget = browse_core::EvictionBudget::new(tab);
+    for _ in 0..browse_core::PROTECTED_UI_EVICTION_LIMIT {
+        assert!(budget.take(tab));
+    }
+    let scoped = cdp.with_eviction(budget).unwrap();
+    let err = scoped
+        .send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "Enter" }), None)
+        .await
+        .unwrap_err();
     assert!(matches!(err, browse_cdp::CdpError::ProtectedUi { interrupted: true, .. }), "{err:?}");
     let text = err.to_string().to_ascii_lowercase();
     assert!(text.contains("may already have run"), "{text}");
     assert!(!text.contains("retry") && !text.contains("try again"), "{text}");
+}
+
+#[tokio::test]
+async fn cached_tab_page_after_press_escape_does_not_retain_eviction() {
+    let mock = SharedMock::default();
+    let (h, _seen, tab) = blocked_tab("profile-649-cache", 987, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let esc = call_page_tool(&relay, "press", json!({ "tab": tab, "key": "Escape" })).await;
+    assert!(!esc.is_error, "{}", output_text(&esc));
+    assert_eq!(mock.lock().unwrap().evictions, 1);
+
+    // A later popup during a non-Escape press on the same cached TabPage must NOT be evicted.
+    mock.lock().unwrap().command_refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+    let enter = call_page_tool(&relay, "press", json!({ "tab": tab, "key": "Enter" })).await;
+    assert!(enter.is_error, "{}", output_text(&enter));
+    assert_eq!(mock.lock().unwrap().evictions, 1, "cached TabPage must not retain eviction");
+}
+
+#[tokio::test]
+async fn navigate_rescues_detached_protected_ui_tab_with_uninitialized_page() {
+    let mock = SharedMock::default();
+    let (h, seen, tab) = blocked_tab("profile-670-nav", 988, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let focus_before = seen.cdp("Emulation.setFocusEmulationEnabled").len();
+
+    let out = call_page_tool(&relay, "navigate", json!({ "tab": tab, "url": "https://safe.example/escape" })).await;
+    assert!(!out.is_error, "{}", output_text(&out));
+    let navs = seen.cdp("Page.navigate");
+    assert!(
+        navs.iter().any(|v| v["params"]["params"]["url"] == "https://safe.example/escape"),
+        "expected Page.navigate to reach extension fallback, got {navs:?}"
+    );
+    assert_eq!(seen.cdp("Emulation.setFocusEmulationEnabled").len(), focus_before, "no focus emulation while detached");
+    assert_eq!(mock.lock().unwrap().evictions, 0, "navigate rescue must not evict");
+    assert!(
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached()),
+        "fallback Page.navigate must keep AttachState::Detached until setup_tab runs"
+    );
+
+    // Child-frame Page.navigate must NOT bypass try_reattach_now while detached.
+    let cdp = h.handle.browser().cdp(tab).await.unwrap();
+    let child_err = cdp
+        .send("Page.navigate", json!({ "url": "https://safe.example/child", "frameId": "f1" }), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(child_err, browse_cdp::CdpError::ProtectedUi { .. }), "{child_err:?}");
+    assert_eq!(seen.cdp("Page.navigate").len(), navs.len());
 }

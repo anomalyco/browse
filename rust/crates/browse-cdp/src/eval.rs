@@ -5,7 +5,7 @@ use std::time::Duration;
 use browse_core::{Arg, CallOptions, CloseReason, DocumentId, DriverError, DriverResult, Eval, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
 use serde_json::{Value, json};
 
-use crate::CdpError;
+use crate::{Cdp, CdpError};
 use crate::wire::map_cdp_error;
 use crate::{CdpTabDriver, Shared, str_of};
 
@@ -66,7 +66,7 @@ impl Shared {
         Ok(object_id)
     }
 
-    pub(crate) async fn isolated_context(&self, frame: &FrameId) -> DriverResult<(i64, DocumentId, Option<String>)> {
+    pub(crate) async fn isolated_context(&self, cdp: &dyn Cdp, frame: &FrameId) -> DriverResult<(i64, DocumentId, Option<String>)> {
         {
             let st = self.state.lock().unwrap();
             let entry = st.frames.get(frame).ok_or(DriverError::Stale)?;
@@ -85,8 +85,7 @@ impl Shared {
             }
             (doc, entry.session.clone())
         };
-        let created = self
-            .cdp
+        let created = cdp
             .send(
                 "Page.createIsolatedWorld",
                 json!({
@@ -101,7 +100,7 @@ impl Shared {
             // The frame the driver knew is gone (a navigation or reattach it missed): catch up so a retry finds the
             // current one.
             Err(CdpError::Protocol(message)) if session.is_none() && (message.contains("No frame with given id") || message.contains("Frame with the given id was not found")) => {
-                let _ = self.reconcile_frame_tree().await;
+                let _ = self.reconcile_frame_tree(cdp).await;
                 return Err(DriverError::Stale);
             }
             Err(error) => return Err(map_eval_error(error, session.as_deref())),
@@ -137,10 +136,9 @@ impl Shared {
         });
     }
 
-    pub(crate) async fn main_world_document_object(&self, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {
-        let (ctx, doc, session) = self.isolated_context(frame).await?;
-        let doc_res = self
-            .cdp
+    pub(crate) async fn main_world_document_object(&self, cdp: &dyn Cdp, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {
+        let (ctx, doc, session) = self.isolated_context(cdp, frame).await?;
+        let doc_res = cdp
             .send(
                 "Runtime.evaluate",
                 json!({ "expression": "document", "contextId": ctx, "generatePreview": false }),
@@ -152,8 +150,7 @@ impl Shared {
         if iso_id.is_empty() {
             return Err(DriverError::Stale);
         }
-        let described = self
-            .cdp
+        let described = cdp
             .send("DOM.describeNode", json!({ "objectId": iso_id }), session.as_deref())
             .await
             .map_err(|e| map_eval_error(e, session.as_deref()));
@@ -162,8 +159,7 @@ impl Shared {
         let backend = described["node"]["backendNodeId"]
             .as_i64()
             .ok_or_else(|| DriverError::Protocol("Chrome did not describe the frame document".into()))?;
-        let resolved = self
-            .cdp
+        let resolved = cdp
             .send("DOM.resolveNode", json!({ "backendNodeId": backend }), session.as_deref())
             .await
             .map_err(|e| map_eval_error(e, session.as_deref()))?;
@@ -177,12 +173,12 @@ impl Shared {
 
 impl CdpTabDriver {
     pub(crate) async fn eval_expression(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval {
-        self.shared.ensure_page_enabled().await?;
+        self.shared.ensure_page_enabled(self.cdp.as_ref()).await?;
         let return_by_value = opts.returns == Returns::Json;
         let attachment = self.shared.attachment();
         match realm.world {
             World::Isolated => {
-                let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
+                let (ctx, doc, session) = self.shared.isolated_context(self.cdp.as_ref(), &realm.frame).await?;
                 let mut params = json!({
                     "expression": expression,
                     "contextId": ctx,
@@ -195,7 +191,6 @@ impl CdpTabDriver {
                     params["userGesture"] = json!(true);
                 }
                 let result = self
-                    .shared
                     .cdp
                     .send("Runtime.evaluate", params, session.as_deref())
                     .await
@@ -209,7 +204,7 @@ impl CdpTabDriver {
                 Ok(parse_eval_result(&result, attachment, &realm.frame, World::Isolated, doc, return_by_value))
             }
             World::Main => {
-                let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
+                let (doc_obj, doc, session) = self.shared.main_world_document_object(self.cdp.as_ref(), &realm.frame).await?;
                 let declaration = format!("function () {{ return ({expression}); }}");
                 let mut params = json!({
                     "functionDeclaration": declaration,
@@ -223,7 +218,6 @@ impl CdpTabDriver {
                     params["userGesture"] = json!(true);
                 }
                 let result = self
-                    .shared
                     .cdp
                     .send("Runtime.callFunctionOn", params, session.as_deref())
                     .await
@@ -236,7 +230,7 @@ impl CdpTabDriver {
     }
 
     pub(crate) async fn call_function(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval {
-        self.shared.ensure_page_enabled().await?;
+        self.shared.ensure_page_enabled(self.cdp.as_ref()).await?;
         let return_by_value = opts.returns == Returns::Json;
         let attachment = self.shared.attachment();
         let encoded_args: Vec<Value> = args
@@ -269,12 +263,12 @@ impl CdpTabDriver {
             }
             Receiver::Global(realm) => match realm.world {
                 World::Isolated => {
-                    let (ctx, doc, session) = self.shared.isolated_context(&realm.frame).await?;
+                    let (ctx, doc, session) = self.shared.isolated_context(self.cdp.as_ref(), &realm.frame).await?;
                     params["executionContextId"] = json!(ctx);
                     (realm.frame.clone(), World::Isolated, doc, session, None)
                 }
                 World::Main => {
-                    let (doc_obj, doc, session) = self.shared.main_world_document_object(&realm.frame).await?;
+                    let (doc_obj, doc, session) = self.shared.main_world_document_object(self.cdp.as_ref(), &realm.frame).await?;
                     params["objectId"] = json!(doc_obj);
                     (realm.frame.clone(), World::Main, doc, session, Some(doc_obj))
                 }
@@ -282,7 +276,6 @@ impl CdpTabDriver {
         };
 
         let result = self
-            .shared
             .cdp
             .send("Runtime.callFunctionOn", params, session.as_deref())
             .await
@@ -331,7 +324,6 @@ impl CdpTabDriver {
         let object_id = self.shared.object_id(node)?;
         let session = self.shared.session_for(&node.frame);
         let described = self
-            .shared
             .cdp
             .send("DOM.describeNode", json!({ "objectId": object_id }), session.as_deref())
             .await
@@ -343,13 +335,12 @@ impl CdpTabDriver {
         let doc = match world {
             World::Main => self.shared.document_for(&node.frame),
             World::Isolated => {
-                let (ctx, doc, _) = self.shared.isolated_context(&node.frame).await?;
+                let (ctx, doc, _) = self.shared.isolated_context(self.cdp.as_ref(), &node.frame).await?;
                 params["executionContextId"] = json!(ctx);
                 doc
             }
         };
         let resolved = self
-            .shared
             .cdp
             .send("DOM.resolveNode", params, session.as_deref())
             .await
@@ -373,7 +364,6 @@ impl CdpTabDriver {
             (parent, parent_entry.session.clone())
         };
         let owner = self
-            .shared
             .cdp
             .send(
                 "DOM.getFrameOwner",
@@ -385,9 +375,8 @@ impl CdpTabDriver {
         let backend = owner["backendNodeId"]
             .as_i64()
             .ok_or_else(|| DriverError::Protocol("Chrome did not report the iframe element".into()))?;
-        let (ctx, doc, _) = self.shared.isolated_context(&parent).await?;
+        let (ctx, doc, _) = self.shared.isolated_context(self.cdp.as_ref(), &parent).await?;
         let resolved = self
-            .shared
             .cdp
             .send(
                 "DOM.resolveNode",
@@ -407,7 +396,6 @@ impl CdpTabDriver {
         let object_id = self.shared.object_id(node)?;
         let session = self.shared.session_for(&node.frame);
         let described = self
-            .shared
             .cdp
             .send("DOM.describeNode", json!({ "objectId": object_id }), session.as_deref())
             .await
