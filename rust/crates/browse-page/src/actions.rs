@@ -455,7 +455,7 @@ pub fn point_arg(args: &Value) -> Option<Point> {
 }
 
 /// The Labs feature `hold` on click belongs to (`browse_relay::settings::LAB_ARGS`).
-pub(crate) const HOLD_LAB: &str = "hold";
+pub(crate) const HOLD_LAB: &str = browse_core::features_gen::LAB_HOLD;
 /// Longest press `hold` takes, in milliseconds.
 pub(crate) const MAX_HOLD_MS: u64 = 30_000;
 const HOLD_OFF: &str = "Press and hold is a browse Labs feature and it's off in this browser. The user can turn on \"Press and hold\" under labs on the browse extension's options page.";
@@ -491,7 +491,7 @@ pub(crate) async fn hold_arg(ctx: &browse_core::ToolContext, args: &Value, count
 }
 
 /// The Labs feature `shiftEnter` on type belongs to (`browse_relay::settings::LAB_ARGS`).
-pub(crate) const SHIFT_ENTER_LAB: &str = "shiftEnter";
+pub(crate) const SHIFT_ENTER_LAB: &str = browse_core::features_gen::LAB_SHIFT_ENTER;
 const SHIFT_ENTER_OFF: &str = "shiftEnter on type is a browse Labs feature and it's off in this browser. The user can turn on \"Shift+Enter for new lines\" under labs on the browse extension's options page. Until then, type each line and press \"Shift+Enter\" between them.";
 
 /// type's `shiftEnter`: newlines become Shift+Enter instead of Enter, refused while its Labs feature is off.
@@ -505,7 +505,7 @@ pub(crate) async fn shift_enter_arg(ctx: &browse_core::ToolContext, args: &Value
 }
 
 /// The Labs feature `frame` on the input tools belongs to (`browse_relay::settings::LAB_ARGS`).
-pub(crate) const FRAME_LAB: &str = "inputFrame";
+pub(crate) const FRAME_LAB: &str = browse_core::features_gen::LAB_INPUT_FRAME;
 /// The input tools that take `frame` with that lab on.
 const FRAME_TOOLS: [&str; 6] = ["click", "fill", "type", "press", "select", "hover"];
 const FRAME_OFF: &str = "frame on input tools is a browse Labs feature and it's off in this browser. The user can turn on \"Iframe option for input tools\" under labs on the browse extension's options page. Until then, chain the selector instead: `iframe[title=\"Pay\"] >> frame >> role=button[name=\"Pay\"]`, or use a ref from snapshot.";

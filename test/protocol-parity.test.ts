@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { protocolParityProblems } from "../scripts/release-check"
-import { protocolTableProblems, protocolTargets } from "../scripts/gen-tables"
+import { parseFeatures, protocolTableProblems, protocolTargets } from "../scripts/gen-tables"
 import { taggedError, wireErrorOf } from "../src/shared/wire"
 import {
   classifyChromeDebuggerError,
@@ -12,6 +12,8 @@ import {
   tagChromeDebuggerError,
   tagChromeTabError,
 } from "../src/background/agent-relay/wire"
+import { UserSettings } from "../src/background/user-settings"
+import { agentSettings, labs, relayLabs } from "../src/shared/features.gen"
 import { wireErrorCodes } from "../src/shared/protocol.gen"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -25,6 +27,113 @@ describe("extension and Rust relay protocol parity", () => {
   test("protocol.json error codes match generated WireErrorCode table", async () => {
     const spec = JSON.parse(await readFile(path.join(root, "protocol.json"), "utf8")) as { errors: string[] }
     expect<readonly string[]>(wireErrorCodes).toEqual(spec.errors)
+  })
+
+  test("features.json tables separate handshake labs from relay labs and match settings", async () => {
+    const spec = JSON.parse(await readFile(path.join(root, "features.json"), "utf8")) as {
+      labs: Array<{ id: string; scope: string }>
+      settings: Array<{ id: string }>
+    }
+    expect<string[]>(labs.map((lab) => lab.id)).toEqual(spec.labs.map((lab) => lab.id))
+    expect(labs.some((lab) => lab.id === "profileNames")).toBe(true)
+    expect<string[]>(relayLabs.map((lab) => lab.id)).not.toContain("profileNames")
+    expect<string[]>(relayLabs.map((lab) => lab.id)).toEqual(spec.labs.filter((lab) => lab.scope === "relay").map((lab) => lab.id))
+    expect<string[]>(agentSettings.map((setting) => setting.id)).toEqual(spec.settings.map((setting) => setting.id))
+  })
+
+  test("LAB_ARGS preserves original ordering independently of labs UI order", async () => {
+    const labIds = labs.map((lab) => lab.id)
+    expect(labIds.indexOf("inputFrame")).toBeLessThan(labIds.indexOf("shiftEnter"))
+
+    const rust = (await readFile(path.join(root, "rust/crates/browse-core/src/features_gen.rs"), "utf8")).replaceAll("\r\n", "\n")
+    const match = rust.match(/pub const LAB_ARGS: \[[^\]]+\] = \[\n([\s\S]*?)\n\];/)
+    expect(match).not.toBeNull()
+    const entries = match![1]!.split("\n").map((line) => line.trim().replace(/,$/, ""))
+    expect(entries).toEqual([
+      '("click", "hold", "hold")',
+      '("type", "shiftEnter", "shiftEnter")',
+      '("click", "frame", "inputFrame")',
+      '("fill", "frame", "inputFrame")',
+      '("type", "frame", "inputFrame")',
+      '("press", "frame", "inputFrame")',
+      '("select", "frame", "inputFrame")',
+      '("hover", "frame", "inputFrame")',
+    ])
+  })
+
+  test("parseFeatures rejects malformed gates, duplicates, unsafe keys, and unknown fields", async () => {
+    const base = JSON.parse(await readFile(path.join(root, "features.json"), "utf8"))
+    const clone = () => structuredClone(base)
+    expect(() => parseFeatures(clone())).not.toThrow()
+
+    // Malformed gate tuples (including strings that would otherwise destructure to single chars).
+    for (const bad of ["click", ["click"], ["click", "hold"], ["click", "hold", "hold", "extra"], ["", "hold", "hold"], [1, "hold", "hold"]]) {
+      const spec = clone()
+      spec.gates.args = [bad]
+      expect(() => parseFeatures(spec)).toThrow()
+    }
+    for (const bad of ["pdf", ["pdf"], ["pdf", "pdf", "extra"], ["pdf", 1]]) {
+      const spec = clone()
+      spec.gates.tools = [bad]
+      expect(() => parseFeatures(spec)).toThrow()
+    }
+    const badAction = clone()
+    badAction.gates.actions = ["tabs"]
+    expect(() => parseFeatures(badAction)).toThrow()
+
+    // Duplicate gates and non-relay / unknown lab references.
+    const dupTool = clone()
+    dupTool.gates.tools.push(["pdf", "hold"])
+    expect(() => parseFeatures(dupTool)).toThrow("duplicate tool gate")
+
+    const dupArg = clone()
+    dupArg.gates.args.push(["click", "hold", "inputFrame"])
+    expect(() => parseFeatures(dupArg)).toThrow("duplicate arg gate")
+
+    const dupAction = clone()
+    dupAction.gates.actions.push(["tabs", "restrict", "hold"])
+    expect(() => parseFeatures(dupAction)).toThrow("duplicate action gate")
+
+    const nonRelay = clone()
+    nonRelay.gates.args.push(["click", "other", "profileNames"])
+    expect(() => parseFeatures(nonRelay)).toThrow("non-relay lab profileNames")
+
+    const unknownLab = clone()
+    unknownLab.gates.args.push(["click", "other", "missingLab"])
+    expect(() => parseFeatures(unknownLab)).toThrow("unknown lab")
+
+    // Prototype-sensitive and invalid identifiers for storage keys and ids.
+    for (const unsafe of ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "bad-key", ""]) {
+      const badLabKey = clone()
+      badLabKey.labs[0].key = unsafe
+      expect(() => parseFeatures(badLabKey)).toThrow("unsafe or invalid storage key")
+
+      const badSettingKey = clone()
+      badSettingKey.settings[0].key = unsafe
+      expect(() => parseFeatures(badSettingKey)).toThrow("unsafe or invalid storage key")
+
+      const badLabId = clone()
+      badLabId.labs[0].id = unsafe
+      expect(() => parseFeatures(badLabId)).toThrow("unsafe or invalid lab id")
+
+      const badSettingId = clone()
+      badSettingId.settings[0].id = unsafe
+      expect(() => parseFeatures(badSettingId)).toThrow("unsafe or invalid setting id")
+    }
+
+    // Dead / unexpected metadata fields are rejected rather than silently ignored.
+    const extraSetting = clone()
+    extraSetting.settings[0].env = "OPENCODE_BROWSER_AGENT_WINDOW"
+    expect(() => parseFeatures(extraSetting)).toThrow('unexpected field "env"')
+
+    const extraLab = clone()
+    extraLab.labs[0].args = ["click"]
+    expect(() => parseFeatures(extraLab)).toThrow('unexpected field "args"')
+  })
+
+  test("UserSettings.write rejects prototype keys as unknown settings", async () => {
+    await expect(UserSettings.write({ toString: "x" })).rejects.toThrow("Unknown setting: toString")
+    await expect(UserSettings.write({ constructor: "x" })).rejects.toThrow("Unknown setting: constructor")
   })
 
   test("errorReply defaults untagged rejections to protocol and preserves origin-tagged codes", () => {
@@ -104,7 +213,16 @@ describe("extension and Rust relay protocol parity", () => {
 
       const first = targets[0]!
       await writeFile(path.join(tmp, first.rel), "// stale\r\n", "utf8")
-      expect(await protocolTableProblems(tmp)).toHaveLength(1)
+      const staleProtocol = await protocolTableProblems(tmp)
+      expect(staleProtocol).toHaveLength(1)
+      expect(staleProtocol[0]).toContain("protocol.json")
+
+      await writeFile(path.join(tmp, first.rel), first.content, "utf8")
+      const featuresTarget = targets.find((t) => t.source === "features.json")!
+      await writeFile(path.join(tmp, featuresTarget.rel), "// stale\r\n", "utf8")
+      const staleFeatures = await protocolTableProblems(tmp)
+      expect(staleFeatures).toHaveLength(1)
+      expect(staleFeatures[0]).toContain("features.json")
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }

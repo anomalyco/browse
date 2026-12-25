@@ -96,7 +96,7 @@ pub fn key_definition_in(name: &str, layouts: bool) -> Option<KeyDef> {
 }
 
 /// The Labs feature that types Cyrillic and Greek letters as keys instead of inserting them.
-pub(crate) const LAYOUTS_LAB: &str = "keyLayouts";
+pub(crate) const LAYOUTS_LAB: &str = browse_core::features_gen::LAB_KEY_LAYOUTS;
 
 /// Lowercase letters of layouts that give each letter its own key: Cyrillic JCUKEN (Russian, with the Ukrainian,
 /// Belarusian and Kazakh letters) and monotonic Greek. Uppercase is the same key with Shift. Accented letters need

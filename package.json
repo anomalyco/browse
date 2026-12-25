@@ -15,6 +15,7 @@
     "test": "bun test ./test && cd cli && bun test",
     "test:firefox-e2e": "bun stress/firefox-webext-e2e.ts",
     "gen:protocol": "bun scripts/gen-tables.ts",
+    "gen:tables": "bun scripts/gen-tables.ts",
     "package": "bun scripts/package.ts",
     "release": "bun scripts/release.ts",
     "release:check": "bun scripts/release-check.ts"
