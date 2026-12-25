@@ -146,7 +146,7 @@ impl Relay {
                 st.browser_tab(tab)
             };
             if let Some((link, local)) = link {
-                link.reject_tab(local, &format!("Target crashed: tab {tab}"));
+                link.reject_tab(local, crate::link::CloseCause::TargetCrashed, &format!("Target crashed: tab {tab}"));
             }
             self.refresh_presentation(tab, false);
         }

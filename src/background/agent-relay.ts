@@ -32,6 +32,12 @@ import {
   type AutoUpdateMode,
   type RelaySettings,
 } from "../shared/protocol"
+import {
+  closeCodeConflict,
+  closeCodeHelloOrLiveness,
+  closeCodeIncompatible,
+  closeCodePairingFailed,
+} from "../shared/wire"
 import { createRelayCommands } from "./agent-relay/commands"
 import { emptyRelayInfo, initialRelayState, relaySnapshot, type RelayContext } from "./agent-relay/context"
 import { createRelayDebugger } from "./agent-relay/debugger"
@@ -356,7 +362,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       else
         void handshake.verify(current, event.data).catch((error: unknown) => {
           ctx.log.add("pairing.error", { error: text(error) })
-          current.close(4006, "Relay failed pairing")
+          current.close(closeCodePairingFailed, "Relay failed pairing")
         })
     }
     current.onclose = (event) => {
@@ -382,10 +388,10 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       ctx.info = emptyRelayInfo()
       // Only a refusal (4006) during pairing counts; a relay that wasn't there yet gets the same try next time.
       handshake.onCloseRefusal(current, event.code)
-      if (event.code === 4002 && event.reason === "Extension hello required") {
+      if (event.code === closeCodeHelloOrLiveness && event.reason === "Extension hello required") {
         ctx.pairing.skew = "update-cli"
         setStatus("incompatible")
-      } else if (event.code === 4003) {
+      } else if (event.code === closeCodeIncompatible) {
         // A newer relay names the side that's behind: "Extension protocol incompatible: extension-newer".
         ctx.pairing.skew = /extension-newer/.test(event.reason)
           ? "update-cli"
@@ -398,8 +404,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
             /* Missing or incomplete build: keep the manual step. */
           })
       } else if (presenceOnly) setStatus("unpaired")
-      else if (event.code === 4004) setStatus("conflict")
-      else if (event.code === 4006) setStatus("untrusted")
+      else if (event.code === closeCodeConflict) setStatus("conflict")
+      else if (event.code === closeCodePairingFailed) setStatus("untrusted")
       // A missing relay is normal until an agent's browse tools (or the browse CLI) start one.
       else setStatus(openedAt === undefined ? "offline" : "connecting")
       handshake.settle(mine)

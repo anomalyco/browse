@@ -499,18 +499,16 @@ fn format_near_misses(found: &NearMisses, place: &str, current_ref: impl Fn(&str
 /// Whether an input call was cut off in a way that's worth one more try: the page re-rendered under it, or another
 /// extension's UI (an autofill menu) took the debugger and browse is back.
 pub(crate) fn is_input_interrupt(error: &anyhow::Error) -> bool {
-    crate::page::is_stale(error)
-        || error.to_string().contains("navigated or re-rendered")
-        || error.to_string().contains(crate::snapshot::INTERRUPTED_COMMAND)
+    crate::page::is_stale(error) || crate::page::is_reattached_interrupt(error)
 }
 
 /// Whether `error` says the element's iframe went missing, as a cross-origin iframe does for a moment when browse
 /// attaches to the page again.
 fn lost_frame(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
-    matches!(error.downcast_ref::<TargetGone>(), Some(TargetGone::DetachedFrame(_)))
-        || message.contains("frame is gone")
-        || message.contains("iframe's document is not available")
+    error.chain().any(|e| {
+        matches!(e.downcast_ref::<TargetGone>(), Some(TargetGone::DetachedFrame(_)))
+            || e.downcast_ref::<crate::page::FrameUnavailable>().is_some()
+    })
 }
 
 /// How long a retry waits for a snapshot ref's iframe to come back after browse attached to the page again.
@@ -608,5 +606,16 @@ mod tests {
         assert!(is_target_miss(&miss) && is_target_miss(&gone) && is_target_miss(&err) && is_target_miss(&super::miss("covered")));
         assert!(!is_target_miss(&anyhow!("the browser went away")));
         assert_eq!(super::miss("Selector \"a\" matches 2 elements").to_string(), "Selector \"a\" matches 2 elements");
+    }
+
+    #[test]
+    fn lost_frame_matches_only_typed_errors() {
+        for raw in ["The frame is gone", "The iframe's document is not available"] {
+            let proto = anyhow::Error::new(browse_core::DriverError::Protocol(raw.into()));
+            assert!(!lost_frame(&proto), "{raw}");
+            let typed = anyhow::Error::new(crate::page::FrameUnavailable(raw)).context("outer");
+            assert!(lost_frame(&typed), "{raw}");
+        }
+        assert!(lost_frame(&detached_frame("iframe is gone").context("outer")));
     }
 }

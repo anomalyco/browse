@@ -74,6 +74,11 @@ function page(items: string[]) {
     .replace("__NAMING__", "() => ({ roleFor: (el) => el.role, identityNameFor: (el) => el.name })")
     .replace("__CAPTURE__", "() => ({})")
   const helpers = new Function("document", "getComputedStyle", `return (${src})`)(document, () => ({})) as {
+    inj?: {
+      retarget: (el: unknown, mode: string) => unknown
+      fill: (el: unknown, value: string) => string
+    }
+    fill: (el: unknown, value: string, selectOnly?: boolean) => string
     rememberRefs: (refs: unknown[], merge: boolean) => number
     refResolve: (id: string, role: string, name: string, selector: string) => unknown
     refStale: (id: string, role: string, name: string, selector: string) => string
@@ -111,5 +116,32 @@ describe("helpers.js lookalike refs", () => {
     expect(helpers.refResolve("e1", "button", "Delete", "#b0")).toBe(rows[0].button)
     expect(helpers.refResolve("e2", "button", "Delete", "#b1")).toBe(rows[1].button)
     expect(helpers.refResolve("e9", "button", "Save", "#save")).toBe(save)
+  })
+
+  test("fill with selectOnly refuses value-setting inputs without mutating them", () => {
+    const { helpers } = page([])
+    const calls: Array<[unknown, string]> = []
+    helpers.inj = {
+      retarget: (el) => el,
+      fill: (el, value) => {
+        calls.push([el, value])
+        return "done"
+      },
+    }
+    const date = { nodeName: "INPUT", type: "date", value: "" }
+    expect(helpers.fill(date, "2026-12-24", true)).toBe("needsvalue")
+    expect(date.value).toBe("")
+    expect(calls).toHaveLength(0)
+
+    expect(helpers.fill(null, "2026-12-24", true)).toBe("error:notconnected")
+    expect(calls).toHaveLength(0)
+
+    const text = { nodeName: "INPUT", type: "text", value: "" }
+    expect(helpers.fill(text, "hi", true)).toBe("done")
+    expect(helpers.fill(date, "2026-12-24")).toBe("done")
+    expect(calls).toEqual([
+      [text, "hi"],
+      [date, "2026-12-24"],
+    ])
   })
 })

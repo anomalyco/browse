@@ -791,12 +791,12 @@ impl Relay {
         } else {
             match self.debugger(tab, None, "Page.bringToFront", json!({}), Some(Duration::from_secs(5))).await {
                 Ok(_) => Ok(()),
-                Err(crate::link::RpcError::ProtectedUi { .. }) => self.ext_tab(tab, "tabs.focus", json!({})).await.map(|_| ()),
-                Err(crate::link::RpcError::Remote(ref m))
-                    if m.contains("not attached") || m.contains("Detached while handling command") =>
-                {
-                    self.ext_tab(tab, "tabs.focus", json!({})).await.map(|_| ())
-                }
+                Err(crate::link::RpcError::Wire {
+                    kind: browse_core::WireError::ProtectedUi { .. }
+                        | browse_core::WireError::NotAttached
+                        | browse_core::WireError::Detached { .. },
+                    ..
+                }) => self.ext_tab(tab, "tabs.focus", json!({})).await.map(|_| ()),
                 Err(error) => Err(error),
             }
         };

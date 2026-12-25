@@ -2,6 +2,7 @@ import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { autoUpdateMode, BROWSER_NAME_KEY, relayInstallMethods, type RelayAutoUpdate, type RelayUpdateFailure } from "../../shared/protocol"
 import type { createAgentRelayLog } from "./log"
 import type { ecdhKeyPair, PairingCode } from "../../shared/pairing"
+import { taggedError, wireErrorOf, type WireErrorPayload } from "../../shared/wire"
 export {
   BACKOFF_BASE,
   BACKOFF_CAP,
@@ -9,6 +10,9 @@ export {
   CLOSE_CODES,
   CONNECT_TIMEOUT,
   retryDelay,
+  taggedError,
+  wireErrorOf,
+  type WireErrorPayload,
 } from "../../shared/wire"
 
 export type AgentRelayLog = ReturnType<typeof createAgentRelayLog>
@@ -70,11 +74,6 @@ export const KEEPALIVE = 20_000
 export const STABLE_AFTER = 5_000
 /** CDP commands are frequent; only slow or failed ones go to the log. */
 export const SLOW_CDP = 2_000
-// Another extension's frame in the page (1Password, LastPass, Bitwarden) makes Chrome refuse commands or
-// drop the debugger; evicting the frame and re-attaching recovers.
-export const FOREIGN_FRAME = /Cannot access a chrome-extension:\/\/ URL|Debugger is not attached to the tab/i
-// A page blocked by another extension or by Chrome (an error page) drops the debugger in the middle of Page.navigate.
-export const DETACHED_COMMAND = /Detached while handling command/i
 /**
  * Follows the method of a command the debugger detached under, which browse attached again but didn't send twice: it
  * may have run. A caller whose command only reads the page can retry it (INTERRUPTED_COMMAND in snapshot.rs).
@@ -185,6 +184,53 @@ export async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | 
 
 export function text(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Maps a raw Chrome `chrome.debugger` API error string into a structured `WireErrorPayload` when recognized. */
+export function classifyChromeDebuggerError(message: string): WireErrorPayload | undefined {
+  const trimmed = message.trim()
+  if (/^cannot access a chrome-extension:\/\//i.test(trimmed)) return { code: "protected_ui" }
+  if (/^cannot attach to this target\b|^cannot access contents of\b/i.test(trimmed)) return { code: "unattachable" }
+  if (/^no tab with (?:given )?id\b|^invalid tab id\b/i.test(trimmed)) return { code: "missing_tab" }
+  if (/^(?:another debugger is )?already attached\b/i.test(trimmed)) return { code: "already_attached", ours: false }
+  if (/^another debugger (?:is attached|\(devtools)/i.test(trimmed)) return { code: "foreign_debugger" }
+  if (/^debugger is not attached(?: to the tab\b|\.?$)/i.test(trimmed)) return { code: "not_attached" }
+  if (/^detached while handling command\.?$/i.test(trimmed)) return { code: "detached", interrupted: true }
+  if (/^target crashed(?:$|\.|[:\s])/i.test(trimmed)) return { code: "crashed" }
+  return undefined
+}
+
+/** Maps a raw Chrome `chrome.tabs` API error string into a structured `WireErrorPayload` when recognized. */
+export function classifyChromeTabError(message: string): WireErrorPayload | undefined {
+  const trimmed = message.trim()
+  if (/^no tab with (?:given )?id\b|^invalid tab id\b/i.test(trimmed)) return { code: "missing_tab" }
+  if (/^cannot access a chrome-extension:\/\//i.test(trimmed)) return { code: "protected_ui" }
+  if (/^cannot access contents of\b/i.test(trimmed)) return { code: "unattachable" }
+  return undefined
+}
+
+function tagChromeError(error: unknown, classify: (message: string) => WireErrorPayload | undefined): Error {
+  if (wireErrorOf(error) && error instanceof Error) return error
+  const message = text(error)
+  const payload = classify(message)
+  return payload ? taggedError(message, payload) : error instanceof Error ? error : new Error(message)
+}
+
+export function tagChromeDebuggerError(error: unknown): Error {
+  return tagChromeError(error, classifyChromeDebuggerError)
+}
+
+export function tagChromeTabError(error: unknown): Error {
+  return tagChromeError(error, classifyChromeTabError)
+}
+
+export type ErrorReply = { id: number; error: string; err: JsonObject }
+
+/** Builds a v3 RPC error reply: always keeps `error` as a readable string alongside sibling `err` (defaulting to `protocol`). */
+export function errorReply(id: number, error: unknown, fallback?: WireErrorPayload): ErrorReply {
+  const message = text(error)
+  const err: WireErrorPayload = wireErrorOf(error) ?? fallback ?? { code: "protocol", message }
+  return { id, error: message, err: err as unknown as JsonObject }
 }
 
 export function number(params: JsonObject | undefined, key: string) {

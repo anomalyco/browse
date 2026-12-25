@@ -1,5 +1,7 @@
 export * as ToolbarNotice from "./toolbar-notice"
 
+import { internalSchemes, storeHosts } from "../shared/protocol.gen"
+
 // A toolbar click that can't attach says why with the system notification handoffs use. The page can't carry the
 // message: the pages this happens on (the Web Store, chrome://, file pages without file access) refuse the page script
 // a card would need. A click while the relay is connected always goes through, because the relay may still hold the
@@ -19,8 +21,9 @@ const MESSAGES: Record<Blocked, string> = {
 }
 
 /** Documents `chrome.debugger` refuses: browser internals, other extensions, and the Chrome Web Store. */
-const INTERNAL = /^(?:chrome|chrome-untrusted|chrome-extension|chrome-search|devtools|edge|brave|opera|vivaldi):/i
-const STORE = /^https:\/\/(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore)(?:[/?#]|$)/i
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+const INTERNAL = new RegExp(`^(?:${internalSchemes.map(escapeRegex).join("|")}):`, "i")
+const STORE = new RegExp(`^https:\\/\\/(?:${storeHosts.map(escapeRegex).join("|")})(?:[/?#]|$)`, "i")
 /** browse's own pages aren't a page an agent could use, but "browse can't use this page" would be confusing there. */
 const OWN = chrome.runtime.getURL("")
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use browse_core::{Arg as DriverArg, DragOutcome, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Arg as DriverArg, Delivery, DragOutcome, SideEffect, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Map, Value, json};
 
 use crate::actions::{self, PointerOptions};
@@ -266,16 +266,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         let mut out = Map::new();
         out.insert("tab".into(), json!(info.tab));
         out.insert("url".into(), json!(c.page.main_url()));
-        let main = c.page.main_frame();
-        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            Ok(Ok(info)) => {
-                out.insert("title".into(), info["title"].clone());
-            }
-            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
-                out.insert("warning".into(), json!(error.to_string()));
-            }
-            _ => {}
-        }
+        aftermath::read_title(&c.page, &mut out).await;
         c.page.release().await;
         return Ok(output(out));
     }
@@ -307,7 +298,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             let mut out = Map::new();
             out.insert("tab".into(), json!(info.tab));
             out.insert("url".into(), json!(live.url));
-            out.insert("warning".into(), json!(error.to_string()));
+            out.insert("warning".into(), json!(navigation::observation_warning(&error)));
             Ok(output(out))
         }
         Err(error) => {
@@ -363,16 +354,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     let mut extra = extra;
     // While a navigation is pending Chrome holds commands for the page until it commits; don't wait on it.
     if c.page.dialog().is_none() && !extra.contains_key("title") && !extra.contains_key("warning") && c.page.pending_navigation().is_none() {
-        let main = c.page.main_frame();
-        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            Ok(Ok(info)) => {
-                extra.insert("title".into(), info["title"].clone());
-            }
-            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
-                extra.insert("warning".into(), json!(error.to_string()));
-            }
-            _ => {}
-        }
+        aftermath::read_title(&c.page, &mut extra).await;
     }
     if let Some(warning) = out.remove("warning") {
         extra.entry("warning").or_insert(warning);
@@ -491,17 +473,27 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             // pressing Enter so a passkey prompt opened by form submission is preserved.
             let mut armed = false;
             for field in &fields {
-                let (mut typed, attachment) = (false, c.page.attachment());
-                let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
-                // Another extension's autofill menu can take focus and the debugger; once browse is back, retry, but
-                // only if no text was typed yet: the page may already have it, and typing it again fires a second input.
-                if let Err(error) = &result && !typed && target::retry_after_interrupt(&c.page, &c.tab_state, &field.spec, error, attachment).await {
-                    result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
-                    result = result.map_err(|error| if typed { error } else { target::interrupt_error(&c.page, &field.spec.label(), error, attachment) });
-                } else if let Err(error) = &result && typed && error.to_string().contains(snapshot::INTERRUPTED_COMMAND) {
-                    let label = field.spec.label();
-                    result = Err(anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying."));
+                let (mut typed, mut retried, attachment) = (false, false, c.page.attachment());
+                let mut phase = input.phase(SideEffect::Fill);
+                let res = fill_one_scoped(c, &mut phase, field, timeout, force, &mut armed, &mut typed).await;
+                let mut delivery = phase.finish(res);
+                // Retry after an autofill interrupt only before any text or click was dispatched for this field.
+                if let Delivery::NotSent(error) = &delivery && !typed && target::retry_after_interrupt(&c.page, &c.tab_state, &field.spec, error, attachment).await {
+                    retried = true;
+                    let mut phase = input.phase(SideEffect::Fill);
+                    let res = fill_one_scoped(c, &mut phase, field, timeout, force, &mut armed, &mut typed).await;
+                    delivery = phase.finish(res);
                 }
+                let result = match delivery {
+                    Delivery::Acked(done) => Ok(done),
+                    Delivery::NotSent(e) => {
+                        let label = field.spec.label();
+                        let any_prior = !filled.is_empty() || input.dispatched();
+                        let e = if retried && !typed && !any_prior { target::interrupt_error(&c.page, &label, e, attachment) } else { e };
+                        Err(actions::finish_fill_error(e, &label, typed, false, any_prior))
+                    }
+                    Delivery::Uncertain { err, .. } => Err(actions::finish_fill_error(err, &field.spec.label(), typed, true, !filled.is_empty())),
+                };
                 match result {
                     Ok(done) => filled.push(done),
                     Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
@@ -512,9 +504,7 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     Err(error) => return Err(error),
                 }
             }
-            if submit {
-                input.press("Enter").await?;
-            }
+            if submit { actions::submit_enter(input, !filled.is_empty(), browse_core::SideEffect::Fill).await?; }
             out.insert("filled".into(), json!(filled));
             if submit {
                 out.insert("submitted".into(), json!(true));
@@ -569,8 +559,11 @@ async fn fill_one(
         }
         "select" | "select-multiple" => {
             let value = field.value.as_ref().ok_or_else(|| anyhow!("{} is a select; pass the option's value or label as value", label))?;
-            let selected = select_options(c, &resolved.element, &[json!({ "valueOrLabel": value })], timeout).await?;
-            Ok(json!({ "target": label, "selected": selected }))
+            let selected = select_options(c, &resolved.element, &[json!({ "valueOrLabel": value })], timeout).await;
+            if selected.is_ok() || selected.as_ref().is_err_and(crate::input::may_have_run) {
+                input.mark_dispatched();
+            }
+            Ok(json!({ "target": label, "selected": selected? }))
         }
         "file" => bail!("{} is a file input; use upload", label),
         _ => {
@@ -586,11 +579,11 @@ async fn fill_one(
             browse_core::with_protected_ui_eviction(c.page.tab(), async {
                 let label = target_label(&field.spec, &resolved.label);
                 let text = field.value.clone().unwrap_or_default();
-                // Type short printable values key-by-key into single-line text inputs when human input is on (re-checking
-                // kind on the fresh element after ensure_reachable; old Firefox bundles return "input" and fail closed).
+                // Always re-read kind on the fresh element after ensure_reachable so both human typing and
+                // prepare_fill's DOM-mutation check see its current type (non-string / old "input" fail closed).
+                let kind = c.page.call_element(&resolved.element, "kind", vec![], false).await?.as_str().unwrap_or_default().to_string();
                 let is_typed_kind = |k: &str| k == "text-input" || (k == "number" && c.page.driver().native_keyboard());
-                let typed_fill = input.human() && is_typed_kind(&kind) && is_typable_fill_text(&text, input.layouts())
-                    && c.page.call_element(&resolved.element, "kind", vec![], false).await.ok().and_then(|v| v.as_str().map(is_typed_kind)).unwrap_or(false);
+                let typed_fill = input.human() && is_typed_kind(&kind) && is_typable_fill_text(&text, input.layouts());
                 if typed_fill
                     && let Some(at) = point
                     && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
@@ -604,15 +597,16 @@ async fn fill_one(
                         if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
                             bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
                         }
-                        // From here on the page may receive trusted input, so the field must not be filled twice.
                         *typed = true;
-                        if text.is_empty() {
-                            input.press("Delete").await?;
+                        let mut phase = input.phase(SideEffect::Fill);
+                        let res = if text.is_empty() {
+                            phase.press("Delete").await
                         } else if typed_fill {
-                            input.type_text(&text, 0.0).await?;
+                            phase.type_text(&text, 0.0).await
                         } else {
-                            input.insert_text(&text).await?;
-                        }
+                            phase.insert_text(&text).await
+                        };
+                        phase.finish(res).into_result()?;
                     }
                     Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
                     _ => {}
@@ -693,16 +687,23 @@ async fn focus_target_with_retry(
     arm_after_resolve: bool,
 ) -> Result<Option<Value>> {
     let mut armed = false;
-    match focus_target(c, input, args, arm_after_resolve, Some(&mut armed)).await {
-        Err(error) if allow_retry && (!arm_after_resolve || armed) && target::is_input_interrupt(&error) => {
-            if arm_after_resolve {
-                browse_core::with_protected_ui_eviction(c.page.tab(), focus_target(c, input, args, false, None)).await
-            } else {
-                focus_target(c, input, args, false, None).await
-            }
-        }
-        result => result,
+    let mut phase = input.phase(SideEffect::Click);
+    let res = focus_target(c, &mut phase, args, arm_after_resolve, Some(&mut armed)).await;
+    let mut delivery = phase.finish(res);
+    if let Delivery::NotSent(error) = &delivery && allow_retry && (!arm_after_resolve || armed) && target::is_input_interrupt(error) {
+        let mut phase = input.phase(SideEffect::Click);
+        let res = if arm_after_resolve {
+            browse_core::with_protected_ui_eviction(c.page.tab(), focus_target(c, &mut phase, args, false, None)).await
+        } else {
+            focus_target(c, &mut phase, args, false, None).await
+        };
+        delivery = phase.finish(res);
     }
+    let delivery = match delivery {
+        Delivery::NotSent(err) if input.dispatched() => Delivery::Uncertain { err, effect: SideEffect::Click },
+        other => other,
+    };
+    crate::input::after_dispatch(delivery)
 }
 
 async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
@@ -722,10 +723,7 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 // event hasn't arrived yet; `call_value` refreshes a stale isolated world after on-demand recovery.
                 let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
-            browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await?;
-            if submit {
-                input.press("Enter").await?;
-            }
+            actions::type_and_submit(c.page.tab(), input, &text, delay, bool_arg(&args, "insert"), submit).await?;
             out.insert("typed".into(), json!(text.chars().count()));
             Ok(())
         })
@@ -1013,7 +1011,8 @@ async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 }
                 None => to_point.unwrap(),
             };
-            let outcome = input.drag(from, to, steps).await?;
+            let dragged = input.drag(from, to, steps).await;
+            let outcome = input.finish(dragged, browse_core::SideEffect::Drag)?;
             if outcome == DragOutcome::Dropped {
                 out.insert("html5".into(), json!(true));
             }
@@ -1748,8 +1747,8 @@ mod tests {
             _: (f64, f64),
             _: &[browse_core::PointerStep],
             _: browse_core::Modifiers,
-        ) -> browse_core::DriverResult<browse_core::DragOutcome> {
-            Ok(browse_core::DragOutcome::NotDraggable)
+        ) -> browse_core::DragDelivery {
+            browse_core::DragDelivery::Acked(DragOutcome::NotDraggable)
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
             Ok(())
@@ -1946,6 +1945,11 @@ mod tests {
         popup_on_pointer: Option<&'static str>,
         /// The first helper call or mouse event ("down", "up") of this name fails as cut off by another extension's UI.
         cut_off: std::sync::Mutex<Option<&'static str>>,
+        fail_locate: bool,
+        key_mode: Option<&'static str>,
+        drag_mode: Option<&'static str>,
+        second_kind: Option<&'static str>,
+        fill_needsvalue: bool,
     }
 
     impl ProtectedFlowDriver {
@@ -2010,7 +2014,7 @@ mod tests {
                 return Ok(Ok(browse_core::Evaluated::Json(json!("MacIntel"))));
             }
             if self.protected_nav {
-                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+                return Err(browse_core::DriverError::ProtectedUi { message: "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into(), interrupted: false });
             }
             Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
                 realm.frame.clone(),
@@ -2023,7 +2027,7 @@ mod tests {
             &self,
             _: &browse_core::Receiver,
             decl: &str,
-            _: &[browse_core::Arg],
+            args: &[browse_core::Arg],
             _: browse_core::CallOptions,
         ) -> browse_core::Eval {
             let allowed = browse_core::protected_ui_eviction_allowed(1);
@@ -2037,10 +2041,13 @@ mod tests {
                 .unwrap_or("call");
             self.log.lock().unwrap().push((op.to_string(), allowed));
             if self.cut_off(op) {
-                return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+                return Err(browse_core::DriverError::Interrupted {
+                    message: format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND),
+                    reattached: true,
+                });
             }
             if self.protected_nav && op == "frameInfo" {
-                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+                return Err(browse_core::DriverError::ProtectedUi { message: "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into(), interrupted: false });
             }
             let el = || {
                 browse_core::Evaluated::Node(browse_core::RemoteRef::new(
@@ -2051,22 +2058,39 @@ mod tests {
                 ))
             };
             match op {
+                "query" if self.fail_locate => Err(browse_core::DriverError::ProtectedUi { message: "Another extension's popup is covering the page in tab 1. Press Escape, then retry.".into(), interrupted: false }),
                 "query" => Ok(Ok(el())),
                 "describe" => Ok(Ok(browse_core::Evaluated::Json(json!({ "role": "textbox", "name": "Email" })))),
-                "kind" => Ok(Ok(browse_core::Evaluated::Json(json!("text-input")))),
+                "kind" => {
+                    let seen = self.log.lock().unwrap().iter().filter(|(o, _)| o == "kind").count();
+                    let k = if seen >= 2 { self.second_kind.unwrap_or("text-input") } else { "text-input" };
+                    Ok(Ok(browse_core::Evaluated::Json(json!(k))))
+                }
                 "checkStates" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
                 "point" | "scrollAndPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true, "x": 10.0, "y": 10.0 })))),
                 "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
                 "focusForTyping" => {
                     if self.interrupt_first_focus.swap(false, Ordering::SeqCst) {
-                        return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+                        return Err(browse_core::DriverError::Interrupted { message: format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND), reattached: true });
                     }
                     Ok(Ok(browse_core::Evaluated::Json(json!("ok"))))
                 }
                 "isFocused" => Ok(Ok(browse_core::Evaluated::Json(json!(true)))),
                 "fill" => {
+                    // `encode_call` packs helper arguments as a JSON-encoded spec array in `args[0]`.
+                    let select_only = matches!(
+                        args.first(),
+                        Some(browse_core::Arg::Json(Value::String(raw)))
+                            if serde_json::from_str::<Value>(raw)
+                                .ok()
+                                .and_then(|spec| spec.get(2)?.get("v")?.as_bool())
+                                == Some(true)
+                    );
+                    if self.fill_needsvalue && select_only {
+                        return Ok(Ok(browse_core::Evaluated::Json(json!("needsvalue"))));
+                    }
                     if self.interrupt_first_fill.swap(false, Ordering::SeqCst) {
-                        return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+                        return Err(browse_core::DriverError::Interrupted { message: format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND), reattached: true });
                     }
                     Ok(Ok(browse_core::Evaluated::Json(json!("needsinput"))))
                 }
@@ -2096,21 +2120,57 @@ mod tests {
             let blocked = self.popup_on_pointer.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("pointer:{on}")));
             log.push((format!("pointer:{kind}"), false));
             if self.cut_off(kind) {
-                return Err(browse_core::DriverError::Protocol(format!("Input.dispatchMouseEvent {}", snapshot::INTERRUPTED_COMMAND)));
+                return Err(browse_core::DriverError::Interrupted {
+                    message: format!("Input.dispatchMouseEvent {}", snapshot::INTERRUPTED_COMMAND),
+                    reattached: true,
+                });
             }
             if blocked {
-                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+                return Err(browse_core::DriverError::ProtectedUi { message: "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into(), interrupted: false });
             }
             Ok(())
         }
         async fn key(&self, event: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+            const POPUP: &str = "Another extension's popup is covering the page in tab 1. Press Escape, then retry.";
             self.log.lock().unwrap().push((format!("key:{}", event.key), browse_core::protected_ui_eviction_allowed(1)));
-            Ok(())
+            match (self.key_mode, event.down, event.key.as_str()) {
+                (Some("down-popup"), true, _)
+                | (Some("up-popup"), false, _)
+                | (Some("modifier-up-popup"), false, "Shift")
+                | (Some("enter-down-popup"), true, "Enter")
+                | (Some("enter-up-popup"), false, "Enter")
+                | (Some("second-char-popup"), true, "b") => Err(browse_core::DriverError::ProtectedUi { message: POPUP.into(), interrupted: false }),
+                (Some("down-interrupted"), true, _) => {
+                    Err(browse_core::DriverError::Interrupted { message: format!("Input.dispatchKeyEvent {}", snapshot::INTERRUPTED_COMMAND), reattached: true })
+                }
+                (Some("down-detach"), true, _) => {
+                    Err(browse_core::DriverError::Interrupted { message: "Command was cut off when the debugger detached.".into(), reattached: false })
+                }
+                (Some("down-timeout"), true, _) => Err(browse_core::DriverError::Timeout(Duration::from_secs(1))),
+                (Some("down-closed"), true, _) => Err(browse_core::DriverError::Closed(browse_core::CloseReason::BrowserDisconnected)),
+                _ => Ok(()),
+            }
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
+            const POPUP: &str = "Another extension's popup is covering the page in tab 1. Press Escape, then retry.";
             self.log.lock().unwrap().push((format!("insert:{text}"), browse_core::protected_ui_eviction_allowed(1)));
+            match self.key_mode {
+                Some("insert-interrupted") => {
+                    return Err(browse_core::DriverError::ProtectedUi {
+                        message: format!(
+                            "Command {} and may already have run. Another extension's popup is covering the page in tab 1.",
+                            snapshot::INTERRUPTED_COMMAND
+                        ),
+                        interrupted: true,
+                    });
+                }
+                Some("insert-popup") => return Err(browse_core::DriverError::ProtectedUi { message: POPUP.into(), interrupted: false }),
+                Some("insert-timeout") => return Err(browse_core::DriverError::Timeout(Duration::from_secs(1))),
+                Some("insert-closed") => return Err(browse_core::DriverError::Closed(browse_core::CloseReason::BrowserDisconnected)),
+                _ => {}
+            }
             if self.interrupt_first_insert.swap(false, Ordering::SeqCst) {
-                return Err(browse_core::DriverError::Protocol(format!("Input.insertText {}", snapshot::INTERRUPTED_COMMAND)));
+                return Err(browse_core::DriverError::Interrupted { message: format!("Input.insertText {}", snapshot::INTERRUPTED_COMMAND), reattached: true });
             }
             Ok(())
         }
@@ -2120,8 +2180,20 @@ mod tests {
             _: (f64, f64),
             _: &[browse_core::PointerStep],
             _: browse_core::Modifiers,
-        ) -> browse_core::DriverResult<DragOutcome> {
-            Ok(DragOutcome::NotDraggable)
+        ) -> browse_core::DragDelivery {
+            const POPUP: &str = "Another extension's popup is covering the page in tab 1. Press Escape, then retry.";
+            match self.drag_mode {
+                Some("pre-down-popup") => browse_core::DragDelivery::NotSent(browse_core::DriverError::ProtectedUi { message: POPUP.into(), interrupted: false }),
+                Some("post-down-popup") => browse_core::DragDelivery::Uncertain {
+                    err: browse_core::DriverError::ProtectedUi { message: POPUP.into(), interrupted: false },
+                    button_may_be_held: true,
+                },
+                Some("down-interrupted") => browse_core::DragDelivery::Uncertain {
+                    err: browse_core::DriverError::Interrupted { message: "Input.dispatchMouseEvent cut off.".into(), reattached: false },
+                    button_may_be_held: true,
+                },
+                _ => browse_core::DragDelivery::Acked(DragOutcome::NotDraggable),
+            }
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> { Ok(()) }
         async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
@@ -2149,6 +2221,11 @@ mod tests {
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
             cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: None,
+            fill_needsvalue: false,
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2200,6 +2277,11 @@ mod tests {
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
             cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: None,
+            fill_needsvalue: false,
         });
         let ctx_esc = ToolContext {
             browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
@@ -2227,6 +2309,11 @@ mod tests {
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
             cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: None,
+            fill_needsvalue: false,
         });
         let state = Arc::new(TabState::default());
         let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
@@ -2256,6 +2343,11 @@ mod tests {
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
             cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: None,
+            fill_needsvalue: false,
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2291,6 +2383,11 @@ mod tests {
                 popup: std::sync::atomic::AtomicBool::new(popup),
                 popup_on_pointer: None,
                 cut_off: Default::default(),
+                fail_locate: false,
+                key_mode: None,
+                drag_mode: None,
+                second_kind: None,
+                fill_needsvalue: false,
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let out = press_tool.call(ctx, args.clone()).await.unwrap();
@@ -2318,6 +2415,11 @@ mod tests {
                 popup: std::sync::atomic::AtomicBool::new(false),
                 popup_on_pointer: None,
                 cut_off: Default::default(),
+                fail_locate: false,
+                key_mode: None,
+                drag_mode: None,
+                second_kind: None,
+                fill_needsvalue: false,
             });
             let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2356,6 +2458,11 @@ mod tests {
                 popup: std::sync::atomic::AtomicBool::new(false),
                 popup_on_pointer: Some(on),
                 cut_off: Default::default(),
+                fail_locate: false,
+                key_mode: None,
+                drag_mode: None,
+                second_kind: None,
+                fill_needsvalue: false,
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let text = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
@@ -2388,6 +2495,11 @@ mod tests {
                 popup: std::sync::atomic::AtomicBool::new(false),
                 popup_on_pointer: None,
                 cut_off: std::sync::Mutex::new(Some(op)),
+                fail_locate: false,
+                key_mode: None,
+                drag_mode: None,
+                second_kind: None,
+                fill_needsvalue: false,
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver: driver.clone(), state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let (text, is_error) = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
@@ -2457,7 +2569,7 @@ mod tests {
             }
             async fn key(&self, e: browse_core::KeyEvent) -> browse_core::DriverResult<()> { self.inner.key(e).await }
             async fn insert_text(&self, t: &str) -> browse_core::DriverResult<()> { self.inner.insert_text(t).await }
-            async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DriverResult<DragOutcome> { self.inner.drag(a, b, s, m).await }
+            async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DragDelivery { self.inner.drag(a, b, s, m).await }
             async fn answer_dialog(&self, a: bool, t: Option<&str>) -> browse_core::DriverResult<()> { self.inner.answer_dialog(a, t).await }
             async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { self.inner.viewport().await }
             async fn screenshot(&self, s: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { self.inner.screenshot(s).await }
@@ -2505,6 +2617,11 @@ mod tests {
                     popup: std::sync::atomic::AtomicBool::new(false),
                     popup_on_pointer: None,
                     cut_off: Default::default(),
+                    fail_locate: false,
+                    key_mode: None,
+                    drag_mode: None,
+                    second_kind: None,
+                    fill_needsvalue: false,
                 },
                 kinds,
                 kind_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -2527,5 +2644,248 @@ mod tests {
             assert_eq!(ops.iter().any(|op| op.starts_with("key:")), want_keys, "{name}: keys: {ops:?}");
             assert_eq!(ops.iter().any(|op| op.starts_with("insert:")), want_insert, "{name}: insert: {ops:?}");
         }
+    }
+
+    /// Issue #671: input cut off after dispatch (including modifier release, partial typing, submit Enter key-up,
+    /// bare detach, and post-down drag) must emit an uncertain-delivery message without advising a retry, while
+    /// pre-dispatch refusals (including pre-down drag refusal) pass the original message through.
+    #[tokio::test]
+    async fn input_cut_off_after_dispatch_does_not_suggest_retry() {
+        let make_ctx = |key_mode, fail_locate, drag_mode| {
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: None,
+                cut_off: Default::default(),
+                fail_locate,
+                key_mode,
+                drag_mode,
+                second_kind: None,
+                fill_needsvalue: false,
+            });
+            ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() }
+        };
+        let all = tools();
+        let find = |name: &str| all.iter().find(|t| t.spec().name == name).unwrap().clone();
+        let press_tool = find("press");
+        let click_tool = find("click");
+        let drag_tool = find("drag");
+        let fill_tool = find("fill");
+        let type_tool = find("type");
+
+        for (label, tool, args, key_mode, fail_locate, drag_mode, uncertain) in [
+            ("press down-popup", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-popup"), false, None, false),
+            ("press up-popup", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("up-popup"), false, None, true),
+            ("press down-interrupted", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-interrupted"), false, None, true),
+            ("press down-detach", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-detach"), false, None, true),
+            ("press down-timeout", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-timeout"), false, None, true),
+            ("press down-closed", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-closed"), false, None, true),
+            ("press insert-popup", &press_tool, json!({ "tab": 1, "key": "é" }), Some("insert-popup"), false, None, false),
+            ("press insert-interrupted", &press_tool, json!({ "tab": 1, "key": "é" }), Some("insert-interrupted"), false, None, true),
+            ("press insert-timeout", &press_tool, json!({ "tab": 1, "key": "é" }), Some("insert-timeout"), false, None, true),
+            ("press insert-closed", &press_tool, json!({ "tab": 1, "key": "é" }), Some("insert-closed"), false, None, true),
+            ("press second-key-popup", &press_tool, json!({ "tab": 1, "key": ["Tab", "Enter"] }), Some("enter-down-popup"), false, None, true),
+            ("click modifier-up-popup", &click_tool, json!({ "tab": 1, "selector": "#ok", "modifiers": ["Shift"] }), Some("modifier-up-popup"), false, None, true),
+            ("drag locate-popup", &drag_tool, json!({ "tab": 1, "from": { "selector": "#a" }, "to": { "selector": "#b" } }), None, true, None, false),
+            ("drag pre-down-popup", &drag_tool, json!({ "tab": 1, "from": { "selector": "#a" }, "to": { "selector": "#b" } }), None, false, Some("pre-down-popup"), false),
+            ("drag post-down-popup", &drag_tool, json!({ "tab": 1, "from": { "selector": "#a" }, "to": { "selector": "#b" } }), None, false, Some("post-down-popup"), true),
+            ("drag down-interrupted", &drag_tool, json!({ "tab": 1, "from": { "selector": "#a" }, "to": { "selector": "#b" } }), None, false, Some("down-interrupted"), true),
+            ("type partial-popup", &type_tool, json!({ "tab": 1, "selector": "#email", "text": "ab" }), Some("second-char-popup"), false, None, true),
+            ("type submit-up-popup", &type_tool, json!({ "tab": 1, "selector": "#email", "text": "a", "submit": true }), Some("enter-up-popup"), false, None, true),
+            ("fill submit-up-popup", &fill_tool, json!({ "tab": 1, "selector": "#email", "value": "a", "submit": true }), Some("enter-up-popup"), false, None, true),
+            ("fill submit-down-popup", &fill_tool, json!({ "tab": 1, "selector": "#email", "value": "a", "submit": true }), Some("enter-down-popup"), false, None, true),
+        ] {
+            let text = match tool.call(make_ctx(key_mode, fail_locate, drag_mode), args).await {
+                Ok(out) => text_of(&out),
+                Err(error) => error.to_string(),
+            };
+            assert_eq!(text.contains("may already have handled it"), uncertain, "{label}: {text}");
+            let lower = text.to_ascii_lowercase();
+            if uncertain {
+                assert!(!lower.contains("retry") && !lower.contains("try again"), "{label}: {text}");
+            } else {
+                assert!(text.contains("is covering the page"), "{label}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_does_not_replay_when_kind_changes_to_dom_mutating() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+            protected_nav: false,
+            redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
+            cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: Some("other"),
+            fill_needsvalue: false,
+        });
+        let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+        let fill_tool = tools().into_iter().find(|t| t.spec().name == "fill").unwrap();
+        let out = fill_tool.call(ctx, json!({ "tab": 1, "selector": "#date", "value": "2026-12-24" })).await.unwrap();
+        assert!(out.is_error, "{}", text_of(&out));
+        let text = text_of(&out);
+        assert!(text.contains("may already have handled it"), "{text}");
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("retry") && !lower.contains("try again"), "{text}");
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries.iter().filter(|(op, _)| op == "fill").count(), 1, "DOM-mutating fill must not replay: {entries:?}");
+    }
+
+    #[test]
+    fn protocol_error_text_never_triggers_typed_interrupt_or_protected_ui() {
+        for raw in [
+            format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND),
+            "Another extension's popup is covering the page in tab 1.".into(),
+            "The page navigated or re-rendered while browse was reading it; try again.".into(),
+        ] {
+            let err = anyhow::Error::new(browse_core::DriverError::Protocol(raw.clone()));
+            assert!(!target::is_input_interrupt(&err), "{raw}");
+            assert!(!crate::input::is_interrupted(&err), "{raw}");
+            assert!(!navigation::is_protected_ui_error(&err), "{raw}");
+        }
+        let detached = anyhow::Error::new(browse_core::DriverError::Interrupted { message: "cut off".into(), reattached: false });
+        assert!(crate::input::is_interrupted(&detached));
+        assert!(!target::is_input_interrupt(&detached));
+    }
+
+    #[tokio::test]
+    async fn fill_does_not_replay_when_input_flips_type_before_fill() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+            protected_nav: false,
+            redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
+            cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: None,
+            fill_needsvalue: true,
+        });
+        let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+        let fill_tool = tools().into_iter().find(|t| t.spec().name == "fill").unwrap();
+        let out = fill_tool.call(ctx, json!({ "tab": 1, "selector": "#date", "value": "2026-12-24" })).await.unwrap();
+        assert!(out.is_error, "{}", text_of(&out));
+        let text = text_of(&out);
+        assert!(text.contains("may already have handled it"), "{text}");
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("retry") && !lower.contains("try again"), "{text}");
+        let entries = log.lock().unwrap().clone();
+        // Exactly 2 calls: the selectOnly probe ("needsvalue") and the single interrupted value-setting fill.
+        assert_eq!(entries.iter().filter(|(op, _)| op == "fill").count(), 2, "must not replay after needsvalue: {entries:?}");
+    }
+
+    #[tokio::test]
+    async fn retry_after_interrupt_ignores_protocol_frame_text_after_reattach() {
+        let driver = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: Arc::new(std::sync::Mutex::new(Vec::new())),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+            protected_nav: false,
+            redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
+            cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: None,
+            fill_needsvalue: false,
+        });
+        let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+        let c = open_tab(&ctx, 1).await.unwrap();
+        let old_attachment = c.page.attachment().wrapping_add(1);
+        let spec = Spec::Selector("#x".into());
+        for raw in ["The frame is gone", "The iframe's document is not available"] {
+            let proto = anyhow::Error::new(browse_core::DriverError::Protocol(raw.into()));
+            assert!(!target::retry_after_interrupt(&c.page, &c.tab_state, &spec, &proto, old_attachment).await, "{raw}");
+            let typed = anyhow::Error::new(crate::page::FrameUnavailable(raw));
+            assert!(target::retry_after_interrupt(&c.page, &c.tab_state, &spec, &typed, old_attachment).await, "{raw}");
+        }
+        let gone = anyhow::Error::new(target::TargetGone::DetachedFrame("iframe is gone".into()));
+        assert!(target::retry_after_interrupt(&c.page, &c.tab_state, &spec, &gone, old_attachment).await);
+    }
+
+    #[tokio::test]
+    async fn first_key_popup_after_prior_dispatch_does_not_suggest_retry() {
+        let make_ctx = |key_mode| {
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: None,
+                cut_off: Default::default(),
+                fail_locate: false,
+                key_mode: Some(key_mode),
+                drag_mode: None,
+                second_kind: None,
+                fill_needsvalue: false,
+            });
+            ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() }
+        };
+
+        // Sequential focus click -> type first-key popup refusal.
+        let c = open_tab(&make_ctx("down-popup"), 1).await.unwrap();
+        let mut input = Input::new(&c.page, false).await;
+        input.mark_dispatched();
+        let err = actions::type_and_submit(c.page.tab(), &mut input, "a", 0.0, false, false).await.unwrap_err().to_string();
+        assert!(err.contains("may already have handled it"), "{err}");
+        let lower = err.to_ascii_lowercase();
+        assert!(!lower.contains("retry") && !lower.contains("try again"), "{err}");
+
+        // Sequential focus click -> press first-key popup refusal.
+        let c = open_tab(&make_ctx("down-popup"), 1).await.unwrap();
+        let mut input = Input::new(&c.page, false).await;
+        input.mark_dispatched();
+        let (keys, _evicted) = actions::EscapePress::new(vec!["Enter".into()], 1, &json!({ "selector": "#email" }));
+        let mut out = Map::new();
+        let err = keys.press(&c.page, &mut input, &mut out).await.unwrap_err().to_string();
+        assert!(err.contains("may already have handled it"), "{err}");
+        let lower = err.to_ascii_lowercase();
+        assert!(!lower.contains("retry") && !lower.contains("try again"), "{err}");
+
+        // Nested fill: prior focus click / Select All inside the outer field phase -> insert popup refusal.
+        let c = open_tab(&make_ctx("insert-popup"), 1).await.unwrap();
+        let mut input = Input::new(&c.page, false).await;
+        let field = parse_field(&json!({ "selector": "#email", "value": "a" })).unwrap();
+        let (mut armed, mut typed) = (false, false);
+        let mut outer = input.phase(SideEffect::Fill);
+        outer.mark_dispatched();
+        let res = fill_one_scoped(&c, &mut outer, &field, Duration::from_secs(1), false, &mut armed, &mut typed).await;
+        let delivery = outer.finish(res);
+        assert!(matches!(delivery, Delivery::Uncertain { effect: SideEffect::Fill, .. }), "{delivery:?}");
+        let err = crate::input::after_dispatch(delivery).unwrap_err().to_string();
+        assert!(err.contains("may already have handled it"), "{err}");
+        let lower = err.to_ascii_lowercase();
+        assert!(!lower.contains("retry") && !lower.contains("try again"), "{err}");
     }
 }

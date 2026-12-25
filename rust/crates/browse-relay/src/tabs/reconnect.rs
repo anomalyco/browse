@@ -4,10 +4,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use browse_core::WireError;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::link::{Link, RpcError};
+use crate::link::{CloseCause, Link, RpcError};
 use crate::protocol::CAPABILITY_TAB_RELEASE;
 use crate::relay::{KnownOwner, Owner, Relay, State, Tab};
 use crate::rlog;
@@ -99,18 +100,20 @@ pub(super) fn check_reconnect_publish(
 /// Whether a reconnect or inventory setup error is transient so retained ownership should be kept.
 pub(super) fn is_transient_reconnect_error(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<RpcError>() {
-        Some(RpcError::NotConnected(_) | RpcError::Timeout(_) | RpcError::ProtectedUi { .. }) => true,
-        Some(RpcError::Closed(message)) => !message.contains("Target closed") && !message.contains("crashed"),
-        Some(RpcError::Remote(message)) => {
-            let lower = message.to_ascii_lowercase();
-            crate::relay::protected_ui_error(message)
-                || lower.contains("detached while handling command")
-                || lower.contains("debugger is not attached")
-                || lower.contains("already attached")
-                || lower.contains("another debugger")
-                || lower.contains("was cut off when another extension's ui took the debugger")
-        }
-        Some(RpcError::Unattachable(_)) | None => false,
+        Some(RpcError::NotConnected(_) | RpcError::Timeout { .. }) => true,
+        Some(RpcError::Closed { cause, .. }) => *cause == CloseCause::Disconnected,
+        Some(RpcError::Wire { kind, .. }) => matches!(
+            kind,
+            WireError::ProtectedUi { .. }
+                | WireError::Detached { .. }
+                | WireError::NotAttached
+                | WireError::AlreadyAttached { .. }
+                | WireError::ForeignDebugger
+                | WireError::Timeout { .. }
+                | WireError::Disconnected
+                | WireError::Overloaded
+        ),
+        None => false,
     }
 }
 
@@ -159,7 +162,7 @@ impl Relay {
                         }
                         break;
                     }
-                    Err(error) if attempt == 2 || error.to_string().contains("did not answer") => {
+                    Err(error) if attempt == 2 || matches!(error.downcast_ref::<RpcError>(), Some(RpcError::Timeout { .. })) => {
                         rlog!("extension.inventory.failed", tabId = tab, error = error.to_string());
                         // Too late for the reconciliation (the browser is already ready): let the tab go here.
                         if link.is_ready() {
@@ -393,7 +396,7 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::{LinkInfo, Timeouts};
+    use crate::link::{ErrorOrigin, LinkInfo, Timeouts};
     use crate::paths::Paths;
     use crate::relay::RelayConfig;
     use browse_core::ws::{OUTBOUND_CAPACITY, WRITE_TIMEOUT, WsActor, WsEvents};
@@ -469,30 +472,30 @@ mod tests {
     #[test]
     fn classifies_transient_vs_definitive_reconnect_errors() {
         let transient = [
-            anyhow::Error::from(RpcError::Timeout("timed out".into())),
+            anyhow::Error::from(RpcError::Timeout { message: "timed out".into(), ms: None }),
             anyhow::Error::from(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into())),
-            anyhow::Error::from(RpcError::Closed("browse extension send queue is full".into())),
-            anyhow::Error::from(RpcError::Closed("Extension disconnected".into())),
-            anyhow::Error::from(RpcError::protected_ui("blocked".into())),
-            anyhow::Error::from(RpcError::protected_ui_interrupted("blocked".into())),
-            anyhow::Error::from(RpcError::Remote("Cannot access a chrome-extension:// URL of different extension".into())),
-            anyhow::Error::from(RpcError::Remote("Detached while handling command".into())),
-            anyhow::Error::from(RpcError::Remote("Debugger is not attached to the tab with id: 41.".into())),
-            anyhow::Error::from(RpcError::Remote("Another debugger is already attached".into())),
-            anyhow::Error::from(RpcError::Remote("Page.enable was cut off when another extension's UI took the debugger; browse is attached again".into())),
+            anyhow::Error::from(RpcError::Wire { message: "browse extension send queue is full".into(), kind: WireError::Overloaded, origin: ErrorOrigin::Relay }),
+            anyhow::Error::from(RpcError::Closed { message: "Extension disconnected".into(), cause: CloseCause::Disconnected, interrupted: true }),
+            anyhow::Error::from(RpcError::protected_ui("blocked".into(), false)),
+            anyhow::Error::from(RpcError::protected_ui("blocked".into(), true)),
+            anyhow::Error::from(RpcError::from_wire("Cannot access a chrome-extension:// URL of different extension", None)),
+            anyhow::Error::from(RpcError::from_wire("Detached while handling command", None)),
+            anyhow::Error::from(RpcError::from_wire("Debugger is not attached to the tab with id: 41.", None)),
+            anyhow::Error::from(RpcError::from_wire("Another debugger is already attached", None)),
+            anyhow::Error::from(RpcError::from_wire("Page.enable was cut off when another extension's UI took the debugger; browse is attached again", None)),
         ];
         for err in &transient {
             assert!(is_transient_reconnect_error(err), "expected transient: {err}");
         }
 
         let definitive = [
-            anyhow::Error::from(RpcError::Closed("Target closed: tab 1 no longer exists".into())),
-            anyhow::Error::from(RpcError::Closed("Target crashed: tab 1".into())),
-            anyhow::Error::from(RpcError::Unattachable("stuck on error page".into())),
-            anyhow::Error::from(RpcError::Remote("Cannot attach to this target".into())),
-            anyhow::Error::from(RpcError::Remote("No tab with given id 1".into())),
-            anyhow::Error::from(RpcError::Remote("Cannot access a chrome:// URL".into())),
-            anyhow::Error::from(RpcError::Remote("Node is not attached to a document".into())),
+            anyhow::Error::from(RpcError::Closed { message: "Target closed: tab 1 no longer exists".into(), cause: CloseCause::TargetClosed, interrupted: true }),
+            anyhow::Error::from(RpcError::Closed { message: "Target crashed: tab 1".into(), cause: CloseCause::TargetCrashed, interrupted: true }),
+            anyhow::Error::from(RpcError::unattachable("stuck on error page".into(), false)),
+            anyhow::Error::from(RpcError::from_wire("Cannot attach to this target", None)),
+            anyhow::Error::from(RpcError::from_wire("No tab with given id 1", None)),
+            anyhow::Error::from(RpcError::from_wire("Cannot access a chrome:// URL", None)),
+            anyhow::Error::from(RpcError::from_wire("Node is not attached to a document", None)),
             anyhow::anyhow!("Tab 1 shows another page now"),
             anyhow::Error::from(ReconnectCancelled(1)),
         ];
@@ -512,7 +515,7 @@ mod tests {
         for _ in 0..=OUTBOUND_CAPACITY {
             link.send_raw(&filler);
         }
-        let full_err = Err(RpcError::Closed("browse extension send queue is full".into()));
+        let full_err = Err(RpcError::Wire { message: "browse extension send queue is full".into(), kind: WireError::Overloaded, origin: ErrorOrigin::Relay });
         assert_eq!(link.call("tabs.get", json!({}), None).await, full_err);
 
         {

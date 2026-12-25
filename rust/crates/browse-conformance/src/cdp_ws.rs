@@ -87,7 +87,7 @@ impl WsConnection {
         if let Some(id) = value.get("id").and_then(Value::as_i64) {
             let Some(tx) = self.pending.lock().unwrap().remove(&id) else { return };
             let result = match value.get("error") {
-                Some(error) => Err(CdpError::Protocol(
+                Some(error) => Err(CdpError::from_raw(
                     error.get("message").and_then(Value::as_str).unwrap_or("protocol error").to_string(),
                 )),
                 None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
@@ -290,7 +290,10 @@ fn map(error: CdpError) -> DriverError {
     match error {
         CdpError::Disconnected => DriverError::Closed(CloseReason::BrowserDisconnected),
         CdpError::TargetClosed => DriverError::Closed(CloseReason::Closed),
+        CdpError::Detached(message) => DriverError::Closed(CloseReason::Detached(message)),
         CdpError::Timeout(ms) => DriverError::Timeout(Duration::from_millis(ms)),
+        CdpError::ProtectedUi { message, interrupted } => DriverError::ProtectedUi { message, interrupted },
+        CdpError::Interrupted { message, reattached } => DriverError::Interrupted { message, reattached },
         CdpError::Protocol(message) => DriverError::Protocol(message),
     }
 }
@@ -334,7 +337,7 @@ impl BrowserDriver for CdpWsBrowserDriver {
         }
         match closed {
             Ok(_) => Ok(()),
-            Err(CdpError::Protocol(message)) if message.contains("No target with given id") => Ok(()),
+            Err(CdpError::Detached(message) | CdpError::Protocol(message)) if message.contains("No target with given id") => Ok(()),
             Err(error) => Err(map(error)),
         }
     }

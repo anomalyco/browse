@@ -918,7 +918,7 @@ mod tests {
             async fn pointer(&self, _: PointerEvent) -> DriverResult<()> { Ok(()) }
             async fn key(&self, _: KeyEvent) -> DriverResult<()> { Ok(()) }
             async fn insert_text(&self, _: &str) -> DriverResult<()> { Ok(()) }
-            async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> DriverResult<DragOutcome> { Ok(DragOutcome::Dropped) }
+            async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> browse_core::DragDelivery { browse_core::DragDelivery::Acked(DragOutcome::Dropped) }
             async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> { Ok(()) }
             async fn viewport(&self) -> DriverResult<Viewport> { Err(DriverError::Unsupported("vp")) }
             async fn screenshot(&self, _: Screenshot) -> DriverResult<Image> { Err(DriverError::Unsupported("ss")) }

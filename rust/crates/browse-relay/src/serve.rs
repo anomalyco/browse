@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use crate::browser::RelayBrowser;
 use crate::paths::Paths;
 use crate::port::{self, RelayState};
-use crate::protocol::{EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME};
+use crate::protocol::{CLOSE_PAIRING_FAILED, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME};
 use crate::relay::{AutoUpdateStatus, InFlight, Relay, RelayConfig};
 use crate::rlog;
 use crate::secrets::secrets_equal;
@@ -615,7 +615,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             let Some(key) = body["key"].as_str() else { return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": "key is required", "code": "invalid-request" }))) };
             let links: Vec<_> = relay.st().links.iter().filter(|l| l.key == key).cloned().collect();
             for link in &links {
-                link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
+                link.close(CLOSE_PAIRING_FAILED, "Pairing revoked: run `pair` and enter the code to pair again");
             }
             let dropped_ffext = crate::ffext::revoke(&relay, key).await;
             json_response(StatusCode::OK, &json!({ "dropped": !links.is_empty() || dropped_ffext }))
@@ -1080,7 +1080,7 @@ async fn housekeeping(relay: Arc<Relay>) {
             let revoked: Vec<_> = relay.st().links.iter().filter(|l| !legacy && !pairings.contains_key(&l.key)).cloned().collect();
             for link in revoked {
                 rlog!("extension.revoked", browser = link.id.clone());
-                link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
+                link.close(CLOSE_PAIRING_FAILED, "Pairing revoked: run `pair` and enter the code to pair again");
             }
             crate::ffext::drop_revoked(&relay, &pairings).await;
             let links: Vec<_> = relay.st().links.iter().filter(|l| (l.connected() || l.unresponsive()) && !l.ping_pending()).cloned().collect();

@@ -23,8 +23,7 @@ export {
 } from "../shared/wire"
 import { isJsonObject, type JsonObject } from "../shared/wire"
 
-export const unpackedExtensionId = "afeafocngkodbmaipcngoamamfmekgfo"
-export const unpackedReloadAdvice = "Reload browse on your browser's extensions page (↻)."
+export { unpackedExtensionId, unpackedReloadAdvice } from "../shared/protocol.gen"
 // A close reason, not an RPC. Older workers just see extension-older; newer workers verify the build locally.
 export const checkoutReloadPrefix = "Extension protocol incompatible: extension-older; reload "
 

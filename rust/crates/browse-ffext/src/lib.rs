@@ -11,6 +11,8 @@ mod tab;
 mod transport;
 
 #[cfg(test)]
+mod input_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -32,7 +34,7 @@ pub(crate) const HELPER_BUNDLE_UNSUPPORTED: &str =
     "the helper bundle version of this Firefox add-on (update or reload the add-on)";
 
 /// Expected packaged helper bundle version advertised by the Firefox extension.
-pub const EXPECTED_HELPERS_VERSION: &str = "ffext-helpers-v1";
+pub const EXPECTED_HELPERS_VERSION: &str = browse_core::protocol_gen::CAPABILITY_FFEXT_HELPERS;
 
 pub struct FfExtBrowserDriver {
     info: DriverInfo,

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use browse_core::protocol_gen::{STORE_HOSTS, WEB_SCHEMES};
 use browse_core::{DriverError, LoadState, NavigationErrorKind, NavigationId};
 use serde_json::Value;
 
@@ -52,8 +53,6 @@ impl std::fmt::Display for WaitUntil {
         f.write_str(self.name())
     }
 }
-
-const WEB_SCHEMES: &[&str] = &["http", "https", "about", "data", "blob", "file", "view-source"];
 
 /// `example.com` → `https://example.com`, `localhost:3000` / `:3000` → `http://localhost:3000`. Anything with a
 /// scheme (`https:`, `mailto:`, `about:`, …) is left alone; only a bare host[:port][/path] gets one.
@@ -104,7 +103,17 @@ fn ready_state_matches(state: &str, target: LoadState) -> bool {
 }
 
 pub(crate) fn is_protected_ui_error(error: &anyhow::Error) -> bool {
-    error.to_string().contains("Another extension's popup")
+    error.chain().any(|e| matches!(e.downcast_ref::<DriverError>(), Some(DriverError::ProtectedUi { .. })))
+}
+
+/// Renders a post-action/post-navigation protected-UI observation failure as a warning without telling
+/// the caller to repeat the already-completed action or navigation.
+pub(crate) fn observation_warning(error: &anyhow::Error) -> String {
+    let detail = browse_core::wire_error::replace_retry_clauses(
+        &error.to_string(),
+        ", then inspect or snapshot the page before taking another action",
+    );
+    format!("Could not inspect the page afterward (do not repeat the action or navigation before checking the page): {detail}")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,8 +313,16 @@ fn is_web_store(url: &str) -> bool {
     }
     let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     let host = host.to_ascii_lowercase();
-    host == "chromewebstore.google.com"
-        || (host == "chrome.google.com" && path.strip_prefix("/webstore").is_some_and(|r| r.is_empty() || r.starts_with(['/', '?', '#'])))
+    STORE_HOSTS.iter().any(|entry| match entry.split_once('/') {
+        None => host == *entry,
+        Some((entry_host, entry_path)) => {
+            host == entry_host
+                && path
+                    .strip_prefix('/')
+                    .and_then(|p| p.strip_prefix(entry_path))
+                    .is_some_and(|r| r.is_empty() || r.starts_with(['/', '?', '#']))
+        }
+    })
 }
 
 pub async fn history(page: &Arc<TabPage>, delta: i64, wait: WaitUntil, timeout: Duration) -> Result<Option<NavResult>> {

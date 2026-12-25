@@ -15,6 +15,9 @@ import {
 } from "./pairing"
 import {
   CLOSE_CODES,
+  closeCodeIncompatible,
+  closeCodePairingFailed,
+  closeCodeReplaced,
   closeCodeUserDisconnect,
   CONNECT_TIMEOUT,
   decodeJsonMessage,
@@ -245,7 +248,7 @@ export function classifyCloseOutcome(input: {
   readonly credential?: PairingCredential
 }): CloseDisposition {
   const { code, reason, wasTrusted, credential } = input
-  if (code === 4006) {
+  if (code === closeCodePairingFailed) {
     if (credential?.kind === "code" && !wasTrusted) {
       return {
         status: "refused",
@@ -263,19 +266,19 @@ export function classifyCloseOutcome(input: {
       markTokenRefused: true,
     }
   }
-  if (code === 4001) {
+  if (code === closeCodeReplaced) {
     return {
       status: "replaced",
-      error: reason || CLOSE_CODES[4001]!,
+      error: reason || CLOSE_CODES[closeCodeReplaced]!,
       shouldReconnect: false,
       spendCode: false,
       markTokenRefused: false,
     }
   }
-  if (code === 4003) {
+  if (code === closeCodeIncompatible) {
     return {
       status: "incompatible",
-      error: reason || CLOSE_CODES[4003]!,
+      error: reason || CLOSE_CODES[closeCodeIncompatible]!,
       shouldReconnect: false,
       spendCode: false,
       markTokenRefused: false,
@@ -531,7 +534,7 @@ export function createRelayConnection(deps: RelayConnectionDeps) {
       setStatus("refused", reason)
       if (ws.readyState === WebSocket.OPEN) {
         try {
-          ws.close(4006, reason)
+          ws.close(closeCodePairingFailed, reason)
         } catch {}
       }
     }

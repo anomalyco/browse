@@ -10,7 +10,7 @@ import { existsSync } from "node:fs"
 import { readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
-import * as extensionProtocol from "../src/agent-relay/protocol.ts"
+import { publicStoreId } from "../src/shared/protocol.gen.ts"
 import {
   checkFirefoxSourceZip,
   checkFirefoxZip,
@@ -19,6 +19,7 @@ import {
   checkStoreZip,
   FIREFOX_EXTENSION_ID,
 } from "./check-artifacts.ts"
+import { protocolTableProblems } from "./gen-tables.ts"
 import { packMain } from "./npm-package.ts"
 import { packageFirefox } from "./package-firefox.ts"
 import { cargoLockMemberVersions, cargoWorkspaceVersion, manifestVersionFields, parseReleaseVersion } from "./version.ts"
@@ -57,46 +58,9 @@ export async function versionProblems(options: { tag?: string; requireChangelog?
   return { version: cli, problems }
 }
 
-const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
-  ["extensionProtocolVersion", extensionProtocol.extensionProtocolVersion, "EXTENSION_PROTOCOL_VERSION"],
-  ["extensionCapabilityTabRelease", extensionProtocol.extensionCapabilityTabRelease, "CAPABILITY_TAB_RELEASE"],
-  ["extensionCapabilityTabWindows", extensionProtocol.extensionCapabilityTabWindows, "CAPABILITY_TAB_WINDOWS"],
-  ["extensionCapabilityKeepOpen", extensionProtocol.extensionCapabilityKeepOpen, "CAPABILITY_KEEP_OPEN"],
-  ["extensionCapabilityTabPages", extensionProtocol.extensionCapabilityTabPages, "CAPABILITY_TAB_PAGES"],
-  ["extensionCapabilityNetQuiet", extensionProtocol.extensionCapabilityNetQuiet, "CAPABILITY_NET_QUIET"],
-  ["unpackedExtensionId", extensionProtocol.unpackedExtensionId, "UNPACKED_EXTENSION_ID"],
-  ["unpackedReloadAdvice", extensionProtocol.unpackedReloadAdvice, "UNPACKED_RELOAD_ADVICE"],
-  ["defaultRelayPort", extensionProtocol.defaultRelayPort, "DEFAULT_PORT"],
-  ["relayFallbackPorts", extensionProtocol.relayFallbackPorts, "FALLBACK_PORTS"],
-  ["extensionRoute", extensionProtocol.extensionRoute, "EXTENSION_ROUTE"],
-  ["firefoxExtensionRoute", extensionProtocol.firefoxExtensionRoute, "FIREFOX_EXTENSION_ROUTE"],
-  ["extensionCapabilityFfextHelpers", extensionProtocol.extensionCapabilityFfextHelpers, "CAPABILITY_FFEXT_HELPERS"],
-  ["closeCodeUserDisconnect", extensionProtocol.closeCodeUserDisconnect, "CLOSE_USER_DISCONNECT"],
-  ["firefoxExtensionId", FIREFOX_EXTENSION_ID, "FIREFOX_EXTENSION_ID"],
-]
-
-/** Verifies the extension's TypeScript protocol matches the Rust relay and never imports legacy `cli/` sources. */
+/** Verifies generated Rust/TypeScript protocol tables match protocol.json and src/ never imports legacy `cli/` sources. */
 export async function protocolParityProblems(): Promise<string[]> {
-  const problems: string[] = []
-  const rs = await readFile(path.join(root, "rust", "crates", "browse-relay", "src", "protocol.rs"), "utf8")
-
-  for (const [tsName, tsValue, rsName] of PROTOCOL_PARITY) {
-    const match = new RegExp(`pub const ${rsName}\\s*:[^=]+=\\s*([\\s\\S]*?);`).exec(rs)
-    if (!match) {
-      problems.push(`protocol constant missing in Rust: ${rsName}`)
-      continue
-    }
-    let rsValue: unknown
-    try {
-      rsValue = JSON.parse(match[1]!)
-    } catch {
-      problems.push(`protocol constant ${rsName} is not a plain literal: ${match[1]!.trim()}`)
-      continue
-    }
-    if (JSON.stringify(tsValue) !== JSON.stringify(rsValue)) {
-      problems.push(`protocol mismatch: ${tsName}=${JSON.stringify(tsValue)} vs ${rsName}=${JSON.stringify(rsValue)}`)
-    }
-  }
+  const problems = await protocolTableProblems()
 
   const srcDir = path.join(root, "src")
   for await (const rel of new Bun.Glob("**/*.{ts,tsx}").scan(srcDir)) {
@@ -124,11 +88,10 @@ if (import.meta.main) {
   console.log(`✓ version ${version} agrees across cli/package.json, package.json, public/manifest.json, firefox-ext/manifest.json and the Rust workspace${values.tag ? ` and ${values.tag}` : ""}`)
   if (values["versions-only"]) process.exit(0)
   const dev = parseReleaseVersion(version).channel === "dev"
-  // The Rust CLI has the public store item built in (rust/crates/browse-relay/src/protocol.rs PUBLIC_STORE_ID), where
-  // the TypeScript CLI took it from OPENCODE_BROWSER_STORE_ID (the CWS_ITEM_ID repository variable) at build time.
+  // The Rust CLI has the public store item built in (protocol.json storeId), where the TypeScript CLI took it
+  // from OPENCODE_BROWSER_STORE_ID (the CWS_ITEM_ID repository variable) at build time.
   const storeId = process.env.OPENCODE_BROWSER_STORE_ID?.trim()
-  const builtIn = /PUBLIC_STORE_ID: &str = "([a-p]{32})"/.exec(await readFile(path.join(root, "rust", "crates", "browse-relay", "src", "protocol.rs"), "utf8"))?.[1]
-  if (storeId && storeId !== builtIn) fail([`OPENCODE_BROWSER_STORE_ID is ${storeId}, but the Rust CLI points installs at ${String(builtIn)} (PUBLIC_STORE_ID)`])
+  if (storeId && storeId !== publicStoreId) fail([`OPENCODE_BROWSER_STORE_ID is ${storeId}, but the Rust CLI points installs at ${publicStoreId} (PUBLIC_STORE_ID)`])
 
   // The stress harness's hooks must never be built into a release (vite.config.ts).
   if (process.env.OPENCODE_BROWSER_TEST_HOOKS === "1") fail(["OPENCODE_BROWSER_TEST_HOOKS=1 is set; unset it, test hooks never ship"])

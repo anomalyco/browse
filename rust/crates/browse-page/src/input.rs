@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use browse_core::{
-    DragOutcome, DriverError, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver,
+    Delivery, DragDelivery, DragOutcome, DriverError, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, SideEffect,
+    TabDriver,
 };
 use tokio::sync::MutexGuard;
 
@@ -318,6 +319,58 @@ pub struct Input<'a> {
     bounded: bool,
     pressed: bool,
     released: bool,
+    /// Monotonic count of side-effecting dispatches (accepted or cut off mid-flight) on this `Input`.
+    dispatches: u64,
+}
+
+/// Scoped input step tracking phase-local dispatches without clearing cumulative `Input` delivery state.
+pub(crate) struct InputPhase<'b, 'a> {
+    input: &'b mut Input<'a>,
+    effect: SideEffect,
+    start_dispatches: u64,
+}
+
+impl<'a> std::ops::Deref for InputPhase<'_, 'a> {
+    type Target = Input<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.input
+    }
+}
+
+impl std::ops::DerefMut for InputPhase<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.input
+    }
+}
+
+impl InputPhase<'_, '_> {
+    /// Whether this phase (including any nested phase) dispatched a side effect.
+    pub(crate) fn phase_dispatched(&self) -> bool {
+        self.input.dispatches > self.start_dispatches
+    }
+
+    /// Wraps the step's result in a [`Delivery`] using whether this phase dispatched a side effect.
+    ///
+    /// Cumulative dispatch on the underlying [`Input`] is preserved; callers surfacing a `NotSent`
+    /// error after an earlier step on the same [`Input`] should use [`Self::finish_with_prior`] or
+    /// check [`Input::dispatched`].
+    pub(crate) fn finish<T>(self, result: Result<T>) -> Delivery<T, anyhow::Error> {
+        match result {
+            Ok(value) => Delivery::Acked(value),
+            Err(err) if self.phase_dispatched() => Delivery::Uncertain { err, effect: self.effect },
+            Err(err) => Delivery::NotSent(err),
+        }
+    }
+
+    /// Like [`Self::finish`], but upgrades a phase-local `NotSent` to `Uncertain` with `prior` when an
+    /// earlier step on the same [`Input`] already dispatched a side effect.
+    pub(crate) fn finish_with_prior<T>(self, result: Result<T>, prior: SideEffect) -> Delivery<T, anyhow::Error> {
+        let had_prior = self.start_dispatches > 0;
+        match self.finish(result) {
+            Delivery::NotSent(err) if had_prior => Delivery::Uncertain { err, effect: prior },
+            other => other,
+        }
+    }
 }
 
 struct CancelButtonGuard<'b> {
@@ -354,7 +407,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
+        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, dispatches: 0 };
         let _ = input.release_abandoned().await;
         input
     }
@@ -505,6 +558,50 @@ impl<'a> Input<'a> {
     /// Whether a mouse release went out in this action, even if its answer never came back.
     pub fn released(&self) -> bool {
         self.released
+    }
+
+    /// Whether any side-effecting input (press, click, key, text, or drag) was accepted or cut off mid-flight.
+    pub fn dispatched(&self) -> bool {
+        self.dispatches > 0
+    }
+
+    /// Marks that a DOM-mutating helper (e.g. `selectOptions` or value-setting `fill`) ran or may have run.
+    pub fn mark_dispatched(&mut self) {
+        self.dispatches = self.dispatches.saturating_add(1);
+    }
+
+    /// Starts one input step with a phase-local dispatch baseline while preserving cumulative dispatch state.
+    pub(crate) fn phase(&mut self, effect: SideEffect) -> InputPhase<'_, 'a> {
+        let start_dispatches = self.dispatches;
+        InputPhase { input: self, effect, start_dispatches }
+    }
+
+    /// Classifies a single side-effecting command's result into a [`Delivery`] and records it whenever
+    /// the command succeeded or may have reached the page (interruption, timeout, or disconnect).
+    fn record_delivery<T>(&mut self, result: Result<T>, effect: SideEffect) -> Delivery<T, anyhow::Error> {
+        let delivery = match result {
+            Ok(value) => Delivery::Acked(value),
+            Err(err) if lost_contact(&err) => Delivery::Uncertain { err, effect },
+            Err(err) => Delivery::NotSent(err),
+        };
+        if !matches!(delivery, Delivery::NotSent(_)) {
+            self.mark_dispatched();
+        }
+        delivery
+    }
+
+    /// Wraps a step result in a [`Delivery`] using whether this `Input` already dispatched a side effect.
+    pub(crate) fn delivery<T>(&self, result: Result<T>, effect: SideEffect) -> Delivery<T, anyhow::Error> {
+        match result {
+            Ok(value) => Delivery::Acked(value),
+            Err(err) if self.dispatched() => Delivery::Uncertain { err, effect },
+            Err(err) => Delivery::NotSent(err),
+        }
+    }
+
+    /// Wraps a step result in a [`Delivery`] and resolves post-dispatch uncertainty.
+    pub(crate) fn finish<T>(&self, result: Result<T>, effect: SideEffect) -> Result<T> {
+        after_dispatch(self.delivery(result, effect))
     }
 
     /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
@@ -737,6 +834,7 @@ impl<'a> Input<'a> {
                     cancel_guard.state.buttons |= bit;
                     cancel_guard.state.abandoned_buttons |= bit;
                     self.pressed = true;
+                    self.dispatches = self.dispatches.saturating_add(1);
                     return Err(move_err.unwrap_or_else(|| anyhow!("pointer move did not complete after press")));
                 }
             }
@@ -749,12 +847,19 @@ impl<'a> Input<'a> {
             if down_done && down_err.is_none() {
                 cancel_guard.state.buttons |= bit;
                 cancel_guard.state.abandoned_buttons |= bit;
+                self.dispatches = self.dispatches.saturating_add(1);
+            } else if down_err.as_ref().is_some_and(lost_contact) {
+                self.dispatches = self.dispatches.saturating_add(1);
             }
             return Err(error);
         }
-        if let Some(error) = down_err { return Err(error); }
+        if let Some(error) = down_err {
+            drop(cancel_guard);
+            return self.record_delivery(Err(error), SideEffect::Click).into_result();
+        }
         cancel_guard.state.buttons |= bit;
         self.pressed = true;
+        self.dispatches = self.dispatches.saturating_add(1);
         Ok(())
     }
 
@@ -785,7 +890,8 @@ impl<'a> Input<'a> {
         if outcome.is_ok() {
             cancel_guard.state.buttons |= bit;
         }
-        outcome.map(|_| ())
+        drop(cancel_guard);
+        self.record_delivery(outcome.map(|_| ()), SideEffect::Click).into_result()
     }
 
     pub async fn up(&mut self, button: &str, click_count: i64) -> Result<()> {
@@ -823,6 +929,7 @@ impl<'a> Input<'a> {
                 armed.store(false, std::sync::atomic::Ordering::Relaxed);
                 cancel_guard.state.buttons &= !bit;
                 cancel_guard.state.abandoned_buttons &= !bit;
+                self.dispatches = self.dispatches.saturating_add(1);
                 Ok(())
             }
             Ok(DispatchOutcome::TimedOut) => {
@@ -833,6 +940,7 @@ impl<'a> Input<'a> {
                     cancel_guard.state.buttons &= !bit;
                     cancel_guard.state.abandoned_buttons &= !bit;
                 }
+                self.dispatches = self.dispatches.saturating_add(1);
                 Ok(())
             }
             Err(error) => {
@@ -841,7 +949,8 @@ impl<'a> Input<'a> {
                     cancel_guard.state.buttons &= !bit;
                     cancel_guard.state.abandoned_buttons &= !bit;
                 }
-                Err(error)
+                drop(cancel_guard);
+                self.record_delivery(Err(error), SideEffect::Click).into_result()
             }
         }
     }
@@ -1007,14 +1116,16 @@ impl<'a> Input<'a> {
             def.key = upper.clone();
             def.text = upper;
         }
-        let outcome = async {
-            self.key_down(&def).await?;
-            if self.human {
-                self.state.before_key_up().await;
+        let down = self.key_down(&def).await;
+        let outcome = match self.record_delivery(down, SideEffect::Press) {
+            Delivery::Acked(()) => {
+                if self.human {
+                    self.state.before_key_up().await;
+                }
+                self.key_up(&def).await
             }
-            self.key_up(&def).await
-        }
-        .await;
+            failed => failed.into_result(),
+        };
         // Modifiers come up even when the key itself failed, so none is left stuck on the page.
         for modifier in held.iter().rev() {
             let _ = self.key_up(modifier).await;
@@ -1045,7 +1156,8 @@ impl<'a> Input<'a> {
                     } else if !needs_shift && shift.is_some() {
                         self.release_shift(shift).await?;
                     }
-                    self.key_down(&def).await?;
+                    let down = self.key_down(&def).await;
+                    self.record_delivery(down, SideEffect::Type).into_result()?;
                     if self.human {
                         self.state.before_key_up().await;
                     }
@@ -1079,7 +1191,8 @@ impl<'a> Input<'a> {
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
         let text = text.to_string();
-        self.dispatch(move |d| async move { d.insert_text(&text).await }).await
+        let res = self.dispatch(move |d| async move { d.insert_text(&text).await }).await;
+        self.record_delivery(res, SideEffect::Type).into_result()
     }
 
     /// Performs a drag from `from` to `to`, delegating HTML5 drag interception to the driver.
@@ -1119,33 +1232,46 @@ impl<'a> Input<'a> {
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
         let mut raw_drag_fut = driver.drag((from.x, from.y), (to.x, to.y), &path, modifiers);
         let drag_fut = std::pin::pin!(std::future::poll_fn(|cx| {
-            // Arm before polling drag so a mid-drag error, failed Up, or cancellation forces a reconciling Up.
+            // Arm before polling drag so cancellation mid-flight forces a reconciling Up.
             armed.store(true, std::sync::atomic::Ordering::Relaxed);
             raw_drag_fut.as_mut().poll(cx)
         }));
         let outcome = tokio::select! {
             biased;
-            result = drag_fut => result.map_err(crate::page::driver_error),
-            _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
+            delivery = drag_fut => Ok(delivery),
+            _ = Self::dialog_pauses_on(page) => Err(anyhow::Error::new(Interrupted)),
         };
-        match outcome {
-            Ok(drag_outcome) => {
+        let (result, dispatched) = match outcome {
+            Ok(DragDelivery::Acked(drag_outcome)) => {
                 armed.store(false, std::sync::atomic::Ordering::Relaxed);
                 cancel_guard.state.pointer = Some(to);
-                Ok(drag_outcome)
+                (Ok(drag_outcome), true)
             }
-            Err(error) => {
-                if error.downcast_ref::<Interrupted>().is_some() {
-                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
-                } else {
+            Ok(DragDelivery::NotSent(err)) => {
+                armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                (Err(crate::page::driver_error(err)), false)
+            }
+            Ok(DragDelivery::Uncertain { err, button_may_be_held }) => {
+                if button_may_be_held {
                     // The button is released later, by reset() or the next input action. Releasing it over the target
                     // would drop a drag already reported as failed, so the pointer goes back to the start first.
                     cancel_guard.state.pointer = Some(to);
                     cancel_guard.state.drag_start = Some(from);
+                } else {
+                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
-                Err(error)
+                (Err(crate::page::driver_error(err)), true)
             }
+            Err(error) => {
+                armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                (Err(error), false)
+            }
+        };
+        drop(cancel_guard);
+        if dispatched {
+            self.dispatches = self.dispatches.saturating_add(1);
         }
+        result
     }
 
     pub async fn reset(&mut self) {
@@ -1175,23 +1301,35 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Another extension's popup (an autofill menu the click itself opened, say) can take the debugger after the press
-/// went out. If the release went out too, the page may already have the click, so don't pass on advice to retry, which
-/// would click it twice. If the press was cut off, the page saw the button go down but never the click.
-pub(crate) fn after_press(error: anyhow::Error, pressed: bool, released: bool) -> anyhow::Error {
-    let cut_off = error.to_string().contains(crate::snapshot::INTERRUPTED_COMMAND);
-    if !pressed || !(cut_off || released && crate::navigation::is_protected_ui_error(&error)) {
-        return error;
+#[cfg(test)]
+pub(crate) fn is_interrupted(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<DriverError>().is_some_and(DriverError::is_interrupted))
+}
+
+pub(crate) fn lost_contact(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<DriverError>().is_some_and(DriverError::is_uncertain_delivery))
+}
+
+/// Whether a dispatched DOM-mutating helper call may already have fired `input`/`change` before failing.
+pub(crate) fn may_have_run(error: &anyhow::Error) -> bool {
+    lost_contact(error) || crate::target::is_input_interrupt(error)
+}
+
+/// Resolves a [`Delivery`] into a tool result. Once a side effect is uncertain, never pass on a popup,
+/// interruption, stale-context, timeout, or disconnect message that could invite a blind retry.
+pub(crate) fn after_dispatch<T>(delivery: Delivery<T, anyhow::Error>) -> Result<T> {
+    match delivery {
+        Delivery::Acked(value) => Ok(value),
+        Delivery::NotSent(err) => Err(err),
+        Delivery::Uncertain { err, effect } => {
+            let protected_ui = crate::navigation::is_protected_ui_error(&err);
+            if protected_ui || may_have_run(&err) {
+                Err(anyhow!("{}", effect.uncertain_message(protected_ui)))
+            } else {
+                Err(err)
+            }
+        }
     }
-    // A popup that refused the press outright (it never ran) keeps its own dismiss-and-retry advice.
-    if !released {
-        return anyhow!(
-            "The mouse press may have gone out, but another extension's popup (an autofill menu or passkey prompt, maybe) took over before browse could release it, so the click didn't finish. A page that acts on the press alone may already have reacted. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page and click again."
-        );
-    }
-    anyhow!(
-        "The click was sent, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back, so the page may already have handled it. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before clicking again: a blind retry could click twice."
-    )
 }
 
 /// What a letter key types with Shift held: its uppercase, when that's on the same key (not `ς`, whose `Σ` is on `σ`'s).
@@ -1293,6 +1431,7 @@ mod tests {
         flush: tokio::sync::Notify,
         flushes_on_down: bool,
         move_behavior: MoveBehavior,
+        drag_result: Mutex<Option<DragDelivery>>,
     }
 
     #[async_trait::async_trait]
@@ -1378,8 +1517,8 @@ mod tests {
             self.inserts.lock().unwrap().push(text.to_string());
             Ok(())
         }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> {
-            Ok(browse_core::DragOutcome::NotDraggable)
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> DragDelivery {
+            self.drag_result.lock().unwrap().take().unwrap_or(DragDelivery::Acked(browse_core::DragOutcome::NotDraggable))
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
             Err(DriverError::NoDialog)
@@ -1399,7 +1538,7 @@ mod tests {
         let tab = Arc::new(RecordingTab {
             events: broadcast::channel(16).0, keys: Mutex::new(Vec::new()), key_times: Mutex::new(Vec::new()),
             inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()), flush: tokio::sync::Notify::new(),
-            flushes_on_down, move_behavior,
+            flushes_on_down, move_behavior, drag_result: Mutex::new(None),
         });
         (TabPage::attach(1, tab.clone()).await.unwrap(), tab)
     }
@@ -1975,5 +2114,89 @@ mod tests {
             cdp.held_moves_pend.store(false, std::sync::atomic::Ordering::SeqCst);
             cdp.assert_next_move_clean(&page).await;
         }
+    }
+
+    #[test]
+    fn after_dispatch_hides_retry_advice_for_stale_uncertain_delivery() {
+        let err = anyhow::Error::new(crate::page::StaleContext)
+            .context("The page navigated or re-rendered while browse was reading it; try again.");
+        let out = after_dispatch::<()>(Delivery::Uncertain { err, effect: SideEffect::Fill }).unwrap_err();
+        let text = out.to_string();
+        let lower = text.to_ascii_lowercase();
+        assert!(text.contains("may already have handled it"), "{text}");
+        assert!(!lower.contains("try again") && !lower.contains("retry"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn scoped_phases_preserve_cumulative_dispatch() {
+        let (_cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
+        let mut input = Input::new(&page, false).await;
+        assert!(!input.dispatched());
+
+        // Nested phase: an inner phase that dispatches nothing must not erase an outer dispatch
+        // (e.g. fill's focus click or Select All followed by a first-key popup refusal).
+        let mut outer = input.phase(SideEffect::Fill);
+        outer.mark_dispatched();
+        let inner = outer.phase(SideEffect::Fill);
+        assert!(!inner.phase_dispatched());
+        let inner_delivery = inner.finish::<()>(Err(anyhow!("popup")));
+        assert!(matches!(inner_delivery, Delivery::NotSent(_)));
+        assert!(outer.phase_dispatched());
+        let outer_delivery = outer.finish(inner_delivery.into_result());
+        assert!(matches!(outer_delivery, Delivery::Uncertain { effect: SideEffect::Fill, .. }));
+        assert!(input.dispatched());
+
+        // Sequential phase: stays phase-local for retry checks, while finish_with_prior preserves
+        // the earlier step's delivery and never downgrades to NotSent.
+        let next = input.phase(SideEffect::Type);
+        assert!(!next.phase_dispatched());
+        assert!(matches!(next.finish::<()>(Err(anyhow!("popup"))), Delivery::NotSent(_)));
+        assert!(input.dispatched());
+
+        let next = input.phase(SideEffect::Type);
+        let delivery = next.finish_with_prior::<()>(Err(anyhow!("popup")), SideEffect::Click);
+        assert!(matches!(delivery, Delivery::Uncertain { effect: SideEffect::Click, .. }));
+
+        // Once the later phase itself dispatches, its own SideEffect wins.
+        let mut next = input.phase(SideEffect::Type);
+        next.mark_dispatched();
+        let delivery = next.finish_with_prior::<()>(Err(anyhow!("popup")), SideEffect::Click);
+        assert!(matches!(delivery, Delivery::Uncertain { effect: SideEffect::Type, .. }));
+    }
+
+    #[tokio::test]
+    async fn uncertain_drag_only_reconciles_when_button_may_be_held() {
+        let (from, to) = (Point { x: 10.0, y: 20.0 }, Point { x: 80.0, y: 90.0 });
+
+        let (page, tab) = recording_page().await;
+        *tab.drag_result.lock().unwrap() = Some(DragDelivery::Uncertain {
+            err: DriverError::Unsupported("a drag the page cancelled or did not accept"),
+            button_may_be_held: false,
+        });
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.drag(from, to, 1).await.is_err());
+            assert!(input.dispatched());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start, input.state.pointer), (0, 0, None, None));
+            input.reset().await;
+        }
+        drop(Input::new(&page, false).await);
+        let order = tab.order.lock().unwrap().clone();
+        assert!(order.is_empty(), "unexpected cleanup pointer events: {order:?}");
+
+        let (page, tab) = recording_page().await;
+        *tab.drag_result.lock().unwrap() = Some(DragDelivery::Uncertain {
+            err: DriverError::Interrupted { message: "cut off".into(), reattached: false },
+            button_may_be_held: true,
+        });
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.drag(from, to, 1).await.is_err());
+            assert!(input.dispatched());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start), (1, 1, Some(from)));
+            input.reset().await;
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start, input.state.pointer), (0, 0, None, Some(from)));
+        }
+        assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "move-ack", "up"]);
     }
 }

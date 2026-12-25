@@ -47,3 +47,81 @@ async fn escape_reaches_the_page_when_the_extension_does_not_say_what_it_removed
     assert!(!seen.cdp("Input.dispatchKeyEvent").is_empty(), "Escape must reach the page");
     assert!(!output_text(&esc).contains("dismissed"), "{}", output_text(&esc));
 }
+
+#[tokio::test]
+async fn press_interrupted_by_protected_ui_without_eviction_does_not_advise_retry() {
+    let mock = SharedMock::default();
+    let (h, _seen, _events) = connected_protected("profile-671-press-int", 980, mock.clone()).await;
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    mock.lock().unwrap().detach_on_next_key =
+        Some("Detached while handling command. (Cannot access a chrome-extension:// URL of different extension)".into());
+    let enter = call_page_tool(&h.handle.relay, "press", json!({ "tab": tab, "key": "Enter" })).await;
+    let text = output_text(&enter);
+    assert!(enter.is_error, "{text}");
+    assert!(text.contains("may already have handled it"), "{text}");
+    assert!(!text.to_ascii_lowercase().contains("retry"), "{text}");
+    assert_eq!(mock.lock().unwrap().evictions, 0, "non-Escape press must not evict popup");
+    assert_eq!(mock.lock().unwrap().key_dispatches, 1, "interrupted keystroke must not be replayed");
+}
+
+#[tokio::test]
+async fn press_interrupted_by_bare_detach_does_not_advise_retry() {
+    let mock = SharedMock::default();
+    let (h, _seen, _events) = connected_protected("profile-671-bare-detach", 982, mock.clone()).await;
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    mock.lock().unwrap().detach_on_next_key = Some("Detached while handling command.".into());
+    let enter = call_page_tool(&h.handle.relay, "press", json!({ "tab": tab, "key": "Enter" })).await;
+    let text = output_text(&enter);
+    assert!(enter.is_error, "{text}");
+    assert!(text.contains("may already have handled it"), "{text}");
+    let lower = text.to_ascii_lowercase();
+    assert!(!lower.contains("retry") && !lower.contains("try again"), "{text}");
+    assert_eq!(mock.lock().unwrap().key_dispatches, 1, "interrupted keystroke must not be replayed");
+}
+
+#[tokio::test]
+async fn nav_detached_ignored_outside_top_level_page_navigate() {
+    let mock = SharedMock::default();
+    mock.lock().unwrap().target_url = Some("https://safe.example/home".into());
+    let (h, _seen, _events) = connected_protected("profile-671-nav-scope", 984, mock.clone()).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let initial_url = relay.st().tabs.get(&tab).unwrap().url.clone();
+    let cdp = h.handle.browser().cdp(tab).await.unwrap();
+    let spoof = format!(
+        "{}https://evil.example/spoof\nCannot access a chrome-extension:// URL of different extension",
+        crate::relay::NAVIGATE_DETACHED
+    );
+    mock.lock().unwrap().command_refuse = Some(spoof.clone());
+    assert!(cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.is_err());
+    mock.lock().unwrap().command_refuse = None;
+    mock.lock().unwrap().navigate_error = Some(spoof.clone());
+    assert!(cdp.send("Page.navigate", json!({ "url": "https://safe.example/frame" }), Some("child-1")).await.is_err());
+    mock.lock().unwrap().navigate_error = Some(spoof);
+    assert!(cdp.send("Page.navigate", json!({ "url": "https://safe.example/frame", "frameId": "child-frame" }), None).await.is_err());
+    let st = relay.st();
+    let entry = st.tabs.get(&tab).unwrap();
+    assert_eq!(entry.url, initial_url);
+    assert!(!entry.extension().unwrap().protected_ui);
+}
+
+#[tokio::test]
+async fn failed_eviction_after_interrupted_command_stays_interrupted() {
+    let mock = SharedMock::default();
+    let (h, _seen, _events) = connected_protected("profile-671-evict-fail", 986, mock.clone()).await;
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = h.handle.browser().cdp(tab).await.unwrap();
+    mock.lock().unwrap().detach_on_next_key = Some("Detached while handling command.".into());
+    let err = browse_core::with_protected_ui_eviction(tab, async {
+        for _ in 0..browse_core::PROTECTED_UI_EVICTION_LIMIT {
+            assert!(browse_core::take_protected_ui_eviction(tab));
+        }
+        cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "Enter" }), None).await
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, browse_cdp::CdpError::ProtectedUi { interrupted: true, .. }), "{err:?}");
+    let text = err.to_string().to_ascii_lowercase();
+    assert!(text.contains("may already have run"), "{text}");
+    assert!(!text.contains("retry") && !text.contains("try again"), "{text}");
+}

@@ -7,8 +7,8 @@ use std::collections::HashSet;
 
 use base64::Engine;
 use browse_core::{
-    DragOutcome, DriverError, DriverResult, Image, ImageFormat, KeyEvent, Modifiers, PointerEvent, PointerStep,
-    Screenshot, ScreenshotArea, Viewport,
+    Delivery, DocumentId, DragDelivery, DragOutcome, DriverError, DriverResult, FrameId, Image, ImageFormat, KeyEvent, Modifiers,
+    PointerEvent, PointerStep, Screenshot, ScreenshotArea, SideEffect, Viewport,
 };
 use serde_json::{Value, json};
 
@@ -18,20 +18,22 @@ use crate::transport::RpcError;
 const MAX_FRAME_DEPTH: usize = 16;
 
 impl FfExtTabDriver {
-    async fn send_frame_rpc(
+    async fn prepare_frame_rpc(
         &self,
         raw_fid: i64,
-        action: &str,
-        mut payload: Value,
-    ) -> DriverResult<Value> {
+        payload: &mut Value,
+    ) -> DriverResult<(FrameId, DocumentId, String)> {
         let fid = self.shared.frame_id(raw_fid);
         let doc = self.shared.current_doc(&fid).ok_or(DriverError::Stale)?;
         let expected_token = self.ensure_frame_doc_token(&fid, doc).await?;
         if let Some(map) = payload.as_object_mut() {
             map.insert("expectedDocToken".into(), json!(expected_token));
         }
-        let raw = self
-            .shared
+        Ok((fid, doc, expected_token))
+    }
+
+    async fn dispatch_frame_rpc(&self, raw_fid: i64, action: &str, payload: Value) -> Result<Value, RpcError> {
+        self.shared
             .transport
             .send(
                 "frame.rpc",
@@ -43,8 +45,51 @@ impl FfExtTabDriver {
                 }),
             )
             .await
-            .map_err(RpcError::into_driver_error)?;
+    }
+
+    /// Sends a read-only `frame.rpc` and verifies the replying document still matches the preflight one.
+    async fn send_frame_rpc(
+        &self,
+        raw_fid: i64,
+        action: &str,
+        mut payload: Value,
+    ) -> DriverResult<Value> {
+        let (fid, doc, expected_token) = self.prepare_frame_rpc(raw_fid, &mut payload).await?;
+        let raw = self.dispatch_frame_rpc(raw_fid, action, payload).await.map_err(RpcError::into_driver_error)?;
         self.shared.verify_frame_reply(&fid, doc, Some(expected_token.as_str()), raw)
+    }
+
+    /// Sends a side-effecting `frame.rpc`, separating preflight rejection (`NotSent`) from post-send
+    /// document-identity failures or mid-flight stale replies (`Uncertain` with a non-retryable
+    /// `DriverError::Interrupted`).
+    async fn send_input_rpc(
+        &self,
+        raw_fid: i64,
+        action: &str,
+        mut payload: Value,
+        effect: SideEffect,
+    ) -> Delivery<Value, DriverError> {
+        let (fid, doc, expected_token) = match self.prepare_frame_rpc(raw_fid, &mut payload).await {
+            Ok(prepared) => prepared,
+            Err(err) => return Delivery::NotSent(err),
+        };
+        let raw = match self.dispatch_frame_rpc(raw_fid, action, payload).await {
+            Ok(raw) => raw,
+            Err(rpc_err) => {
+                let preflight_stale = rpc_err.code == "stale" && is_preflight_stale(&rpc_err.message);
+                return match rpc_err.into_driver_error() {
+                    DriverError::Stale if !preflight_stale => {
+                        Delivery::Uncertain { err: post_send_stale(action), effect }
+                    }
+                    err => Delivery::from_driver_result(Err(err), effect),
+                };
+            }
+        };
+        match self.shared.verify_frame_reply(&fid, doc, Some(expected_token.as_str()), raw) {
+            Ok(value) => Delivery::Acked(value),
+            Err(DriverError::Stale) => Delivery::Uncertain { err: post_send_stale(action), effect },
+            Err(err) => Delivery::Uncertain { err, effect },
+        }
     }
 
     async fn active_input_frame(&self) -> DriverResult<i64> {
@@ -135,7 +180,12 @@ impl FfExtTabDriver {
             .then_some(top_screen_origin)
             .flatten()
             .map(|(ox, oy)| ((ox + x).round(), (oy + y).round()));
-        self.send_frame_rpc(target_frame_id, "pointer", pointer_payload(&event, local_x, local_y, screen)).await?;
+        let payload = pointer_payload(&event, local_x, local_y, screen);
+        if matches!(event, PointerEvent::Down { .. } | PointerEvent::Up { .. }) {
+            self.send_input_rpc(target_frame_id, "pointer", payload, SideEffect::Click).await.into_result()?;
+        } else {
+            self.send_frame_rpc(target_frame_id, "pointer", payload).await?;
+        }
         Ok(())
     }
 
@@ -143,7 +193,7 @@ impl FfExtTabDriver {
         self.shared.ensure_open()?;
         let target_frame_id = self.active_input_frame().await?;
         let res = self
-            .send_frame_rpc(
+            .send_input_rpc(
                 target_frame_id,
                 "key",
                 json!({
@@ -153,8 +203,10 @@ impl FfExtTabDriver {
                     "text": event.text,
                     "modifiers": event.modifiers.bits(),
                 }),
+                SideEffect::Press,
             )
-            .await?;
+            .await
+            .into_result()?;
         if res.get("ok").and_then(Value::as_bool) == Some(false) {
             return Err(DriverError::Unsupported("this key input"));
         }
@@ -164,7 +216,10 @@ impl FfExtTabDriver {
     pub(crate) async fn do_insert_text(&self, text: &str) -> DriverResult<()> {
         self.shared.ensure_open()?;
         let target_frame_id = self.active_input_frame().await?;
-        let res = self.send_frame_rpc(target_frame_id, "insertText", json!({ "text": text })).await?;
+        let res = self
+            .send_input_rpc(target_frame_id, "insertText", json!({ "text": text }), SideEffect::Type)
+            .await
+            .into_result()?;
         if res.get("ok").and_then(Value::as_bool) == Some(false) {
             return Err(DriverError::Unsupported("text input into an element that is not editable"));
         }
@@ -177,13 +232,21 @@ impl FfExtTabDriver {
         to: (f64, f64),
         steps: &[PointerStep],
         modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
-        self.shared.ensure_open()?;
-        let (from_frame, from_x, from_y, top_screen_origin) = self.resolve_point_frame(from.0, from.1).await?;
-        let (to_frame, to_x, to_y, _) = self.resolve_point_frame(to.0, to.1).await?;
-        if from_frame != to_frame {
-            return Err(DriverError::Unsupported("cross-frame drag"));
+    ) -> DragDelivery {
+        let resolved: DriverResult<_> = async {
+            self.shared.ensure_open()?;
+            let (from_frame, from_x, from_y, top_screen_origin) = self.resolve_point_frame(from.0, from.1).await?;
+            let (to_frame, to_x, to_y, _) = self.resolve_point_frame(to.0, to.1).await?;
+            if from_frame != to_frame {
+                return Err(DriverError::Unsupported("cross-frame drag"));
+            }
+            Ok((from_frame, from_x, from_y, top_screen_origin, to_x, to_y))
         }
+        .await;
+        let (from_frame, from_x, from_y, top_screen_origin, to_x, to_y) = match resolved {
+            Ok(v) => v,
+            Err(err) => return DragDelivery::NotSent(err),
+        };
         let dx = from.0 - from_x;
         let dy = from.1 - from_y;
         let step_json: Vec<Value> = steps.iter().map(|s| json!({ "x": s.x - dx, "y": s.y - dy })).collect();
@@ -202,14 +265,26 @@ impl FfExtTabDriver {
             obj.insert("frameScreenX".into(), json!((ox + dx).round()));
             obj.insert("frameScreenY".into(), json!((oy + dy).round()));
         }
-        let res = self.send_frame_rpc(from_frame, "drag", payload).await?;
+        // The content script runs `handleDrag` synchronously: HTML5 drags dispatch only DragEvents (never pressing a
+        // mouse button), and non-draggable drags run down/move/up in one turn, so no button is left held to reconcile.
+        let res = match self.send_input_rpc(from_frame, "drag", payload, SideEffect::Drag).await {
+            Delivery::Acked(res) => res,
+            Delivery::NotSent(err) => return DragDelivery::NotSent(err),
+            Delivery::Uncertain { err, .. } => return DragDelivery::Uncertain { err, button_may_be_held: false },
+        };
         match res.get("outcome").and_then(Value::as_str) {
-            Some("dropped") => Ok(DragOutcome::Dropped),
-            Some("not_draggable") => Ok(DragOutcome::NotDraggable),
-            Some("cancelled") | Some("not_accepted") => {
-                Err(DriverError::Unsupported("a drag the page cancelled or did not accept"))
-            }
-            _ => Err(DriverError::Protocol("unexpected drag outcome".into())),
+            Some("dropped") => DragDelivery::Acked(DragOutcome::Dropped),
+            Some("not_draggable") => DragDelivery::Acked(DragOutcome::NotDraggable),
+            // Content already dispatched `dragstart` (and `dragenter`/`dragover`/`dragend` for `not_accepted`),
+            // so page handlers may have acted, without pressing a mouse button.
+            Some("cancelled") | Some("not_accepted") => DragDelivery::Uncertain {
+                err: DriverError::Unsupported("a drag the page cancelled or did not accept"),
+                button_may_be_held: false,
+            },
+            _ => DragDelivery::Uncertain {
+                err: DriverError::Protocol("unexpected drag outcome".into()),
+                button_may_be_held: false,
+            },
         }
     }
 
@@ -277,6 +352,19 @@ impl FfExtTabDriver {
         let note = (shot.format == ImageFormat::Webp)
             .then(|| "returned PNG (Firefox WebExtension supports PNG/JPEG)".to_string());
         Ok(Image { bytes, format, note })
+    }
+}
+
+/// Whether a Firefox extension `stale` RPC error came from a guard that ran before dispatching the action.
+fn is_preflight_stale(message: &str) -> bool {
+    message.starts_with("document changed before action ")
+        || message.starts_with("content script unavailable in frame:")
+}
+
+fn post_send_stale(action: &str) -> DriverError {
+    DriverError::Interrupted {
+        message: format!("the frame changed while {action} was in flight; it may already have run"),
+        reattached: false,
     }
 }
 

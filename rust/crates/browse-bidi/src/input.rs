@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use browse_core::{DragOutcome, DriverError, DriverResult, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep};
+use browse_core::{DragDelivery, DragOutcome, DriverError, DriverResult, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep};
 use serde_json::{Value, json};
 
 use crate::BiDiError;
@@ -486,8 +486,10 @@ pub(crate) async fn drag(
     to: (f64, f64),
     steps: &[PointerStep],
     _modifiers: Modifiers,
-) -> DriverResult<DragOutcome> {
-    flush(shared).await?;
+) -> DragDelivery {
+    if let Err(err) = flush(shared).await {
+        return DragDelivery::NotSent(err);
+    }
     {
         let mut state = shared.input.lock().unwrap();
         state.held = None;
@@ -509,15 +511,30 @@ pub(crate) async fn drag(
         }
         actions.push(move_to(tx, ty, 0));
         actions.push(button_action("pointerUp", 0));
-        perform(shared, &route.context, vec![mouse(actions)]).await?;
-        return Ok(DragOutcome::NotDraggable);
+        return match perform(shared, &route.context, vec![mouse(actions)]).await {
+            Ok(()) => DragDelivery::Acked(DragOutcome::NotDraggable),
+            Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_) | DriverError::Stale)) => {
+                DragDelivery::NotSent(err)
+            }
+            Err(err) => DragDelivery::Uncertain { err, button_may_be_held: true },
+        };
     }
-    perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await?;
-    let outcome = shared
+    if let Err(err) = perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await {
+        return DragDelivery::NotSent(err);
+    }
+    // Synthetic HTML5 drag dispatches DragEvents only and never presses a mouse button.
+    let outcome = match shared
         .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
-        .await?;
-    perform(shared, &route.context, vec![mouse(vec![move_to(tx, ty, 0)])]).await?;
-    Ok(match outcome.get("value").and_then(Value::as_str) {
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_))) => return DragDelivery::NotSent(err),
+        Err(err) => return DragDelivery::Uncertain { err, button_may_be_held: false },
+    };
+    if let Err(err) = perform(shared, &route.context, vec![mouse(vec![move_to(tx, ty, 0)])]).await {
+        return DragDelivery::Uncertain { err, button_may_be_held: false };
+    }
+    DragDelivery::Acked(match outcome.get("value").and_then(Value::as_str) {
         Some("not-draggable") => DragOutcome::NotDraggable,
         _ => DragOutcome::Dropped,
     })
