@@ -12,7 +12,7 @@ use crate::target;
 use crate::tools::open;
 
 /// The Labs feature this belongs to (`browse_relay::settings::LABS`).
-pub(crate) const LAB: &str = "staleSnapshot";
+pub(crate) const LAB: &str = browse_core::features_gen::LAB_STALE_SNAPSHOT;
 
 /// How long the fresh snapshot may take; past that (or on any error) the stale message stands alone.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);

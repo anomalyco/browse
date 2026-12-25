@@ -4,6 +4,7 @@
 //! of them; and the binary wires everything together.
 
 pub mod driver;
+pub mod features_gen;
 pub mod files;
 pub mod image;
 pub mod protocol_gen;

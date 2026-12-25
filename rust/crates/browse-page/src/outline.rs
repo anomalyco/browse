@@ -15,7 +15,7 @@ use crate::target;
 use crate::tools::open;
 
 /// The Labs feature this belongs to (`browse_relay::settings::LABS`).
-pub(crate) const LAB: &str = "pageInResults";
+pub(crate) const LAB: &str = browse_core::features_gen::LAB_PAGE_IN_RESULTS;
 
 /// The tools whose results carry `page`.
 const TOOLS: &[&str] = &["navigate", "click", "fill", "type", "press", "select", "hover", "drag", "upload"];

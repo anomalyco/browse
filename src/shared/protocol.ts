@@ -2,6 +2,7 @@
 // one `chrome.runtime.connect({ name: STATUS_PORT })` port and watches the relay connection through it.
 
 import type { PageStatus } from "../agent-relay/protocol"
+import { agentSettings, labs, relayLabs, type AgentSetting, type AgentSettingId, type Lab, type RelayLab } from "./features.gen"
 
 /** The link to the browse relay, which runs agent sessions for the browse MCP server and CLI. */
 export type AgentRelayStatus =
@@ -207,72 +208,68 @@ export type AgentRelayUpdate = { summary: string; command: string }
 /** chrome.runtime.sendMessage request from an extension page; the worker answers with `{ text }`. */
 export const AGENT_DIAGNOSTICS = "agents.diagnostics"
 
+type SettingOf<Id extends AgentSettingId> = Extract<AgentSetting, { id: Id }>
+type SettingValue<Id extends AgentSettingId> = SettingOf<Id>["values"][number]
+
+const settingOf = <Id extends AgentSettingId>(id: Id): SettingOf<Id> =>
+  agentSettings.find((setting): setting is SettingOf<Id> => setting.id === id)!
+
+const enumSetting = <Id extends Exclude<AgentSettingId, "idleMinutes">>(id: Id) => {
+  const setting: AgentSetting = settingOf(id)
+  const allowed: readonly unknown[] = setting.values
+  return (value: unknown): SettingValue<Id> => (allowed.includes(value) ? value : setting.default) as SettingValue<Id>
+}
+
 /** chrome.storage.local, set on the status page: where agents open new tabs, "current" (default) or "separate". */
-export const AGENT_WINDOW_KEY = "agentTabsWindow"
-export type AgentWindowPlacement = "current" | "separate"
-export const agentWindowPlacement = (value: unknown): AgentWindowPlacement => (value === "separate" ? "separate" : "current")
+export const AGENT_WINDOW_KEY = settingOf("window").key
+export type AgentWindowPlacement = SettingValue<"window">
+export const agentWindowPlacement = enumSetting("window")
 
 // The status page's other settings, all in chrome.storage.local. Each applies from the moment it changes (new tabs,
 // the next cleanup, the next handoff or input); a missing or unknown value reads as the default.
 
 /** How agent tabs are grouped: one shared group for every agent (default), one group per agent session, or none. */
-export const AGENT_GROUPING_KEY = "agentTabsGrouping"
-export type AgentGrouping = "session" | "shared" | "none"
-export const agentGrouping = (value: unknown): AgentGrouping => (value === "session" || value === "none" ? value : "shared")
+export const AGENT_GROUPING_KEY = settingOf("grouping").key
+export type AgentGrouping = SettingValue<"grouping">
+export const agentGrouping = enumSetting("grouping")
 
 /** Whether browse collapses agent groups by itself: "auto" (default), or "off" to leave each group as the user set it. */
-export const AGENT_GROUP_COLLAPSE_KEY = "agentTabsGroupCollapse"
-export type AgentGroupCollapse = "auto" | "off"
-export const agentGroupCollapse = (value: unknown): AgentGroupCollapse => (value === "off" ? "off" : "auto")
+export const AGENT_GROUP_COLLAPSE_KEY = settingOf("groupCollapse").key
+export type AgentGroupCollapse = SettingValue<"groupCollapse">
+export const agentGroupCollapse = enumSetting("groupCollapse")
 
 /** Minutes an agent tab may sit untouched before it closes; 0 never closes them automatically. */
-export const IDLE_MINUTES_KEY = "tabCleanupIdleMinutes"
-export const DEFAULT_IDLE_MINUTES = 10
+export const IDLE_MINUTES_KEY = settingOf("idleMinutes").key
+export const DEFAULT_IDLE_MINUTES = settingOf("idleMinutes").default
 export const idleMinutesSetting = (value: unknown): number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : DEFAULT_IDLE_MINUTES
 
 /** Whether the relay sends human-like input (curved paths, paced keys): "on" (default) or "off". */
-export const HUMAN_INPUT_KEY = "humanInput"
-export type HumanInput = "on" | "off"
-export const humanInput = (value: unknown): HumanInput => (value === "off" ? "off" : "on")
+export const HUMAN_INPUT_KEY = settingOf("humanInput").key
+export type HumanInput = SettingValue<"humanInput">
+export const humanInput = enumSetting("humanInput")
 
 /** Whether tabs agents open are muted: "on", or "off" (default). */
-export const MUTE_TABS_KEY = "muteTabs"
-export type MuteTabs = "on" | "off"
-export const muteTabs = (value: unknown): MuteTabs => (value === "on" ? "on" : "off")
+export const MUTE_TABS_KEY = settingOf("muteTabs").key
+export type MuteTabs = SettingValue<"muteTabs">
+export const muteTabs = enumSetting("muteTabs")
 
 /** When a handoff shows a system notification: only on a recorded tab (default), or on every handoff. */
-export const HANDOFF_NOTIFICATIONS_KEY = "handoffNotifications"
-export type HandoffNotifications = "recording" | "always"
-export const handoffNotifications = (value: unknown): HandoffNotifications => (value === "always" ? "always" : "recording")
+export const HANDOFF_NOTIFICATIONS_KEY = settingOf("handoffNotifications").key
+export type HandoffNotifications = SettingValue<"handoffNotifications">
+export const handoffNotifications = enumSetting("handoffNotifications")
 
-/** browse Labs: experimental features, each "off" unless the user turns it on. pdf: agents can save pages as PDF. */
-export const LABS_PDF_KEY = "labsPdf"
 /** browse Labs: name this browser after its profile ("Chrome – Work") when no name is set. Sent in the hello. */
-export const LABS_PROFILE_NAMES_KEY = "labsProfileNames"
-/** browse Labs: agents can keep the mouse button pressed for a while (click's `hold`), for long-press controls. */
-export const LABS_HOLD_KEY = "labsHold"
-/** browse Labs: a page tool that refuses a stale snapshot ref also returns a fresh snapshot, so agents can retry. */
-export const LABS_STALE_SNAPSHOT_KEY = "labsStaleSnapshot"
-/** browse Labs: agents can narrow the allowed sites of a tab that is already open, a lent one included. */
-export const LABS_RESTRICT_TABS_KEY = "labsRestrictTabs"
-/** browse Labs: the input tools take eval's `frame` (the <iframe> a selector is in). */
-export const LABS_INPUT_FRAME_KEY = "labsInputFrame"
-/** browse Labs: navigate and the input tools return the page's outline (or what changed), and so do target errors. */
-export const LABS_PAGE_IN_RESULTS_KEY = "labsPageInResults"
-/** browse Labs: typing sends Cyrillic and Greek letters as keys on their layout's keys instead of inserting them. */
-export const LABS_KEY_LAYOUTS_KEY = "labsKeyLayouts"
-/** browse Labs: type takes shiftEnter, which types newlines as Shift+Enter so web chats don't send on the first line. */
-export const LABS_SHIFT_ENTER_KEY = "labsShiftEnter"
+export const LABS_PROFILE_NAMES_KEY = labs.find((lab): lab is Extract<Lab, { id: "profileNames" }> => lab.id === "profileNames")!.key
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 
 /** The settings the relay applies, sent to it after pairing and whenever they change (the `settings` event). */
-export type RelaySettings = { humanInput: HumanInput; labs: { pdf: LabToggle; hold: LabToggle; staleSnapshot: LabToggle; restrictTabs: LabToggle; inputFrame: LabToggle; pageInResults: LabToggle; keyLayouts: LabToggle; shiftEnter: LabToggle }; idleMinutes: number }
+export type RelaySettings = { humanInput: HumanInput; labs: Record<RelayLab, LabToggle>; idleMinutes: number }
 
 /** Settings the relay's environment fixes, whatever the status page says (the relay's `relay.settings` answer). */
-export type RelayLab = keyof RelaySettings["labs"]
-export const RELAY_LABS: readonly RelayLab[] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts", "shiftEnter"]
+export type { RelayLab }
+export const RELAY_LABS: readonly RelayLab[] = relayLabs.map((lab) => lab.id)
 /** What the relay's environment fixes; `labs` are the Labs features OPENCODE_BROWSER_LABS turns on. */
 export type RelayOverrides = { agentWindow?: "current" | "separate"; humanInput?: HumanInput; labs?: RelayLab[] }
 

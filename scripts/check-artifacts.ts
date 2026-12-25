@@ -217,6 +217,7 @@ export const FIREFOX_SOURCE_FILES = [
   "scripts/version.ts",
   "src/agent-relay/protocol.ts",
   "src/shared/connection.ts",
+  "src/shared/features.gen.ts",
   "src/shared/pairing.ts",
   "src/shared/protocol.gen.ts",
   "src/shared/protocol.ts",

@@ -578,7 +578,7 @@ pub(crate) fn helium_among(installed: &[String]) -> Brand {
 }
 
 /// The Labs feature that names a local browser after its profile; the extension says in its hello that it's on.
-pub(crate) const PROFILE_NAMES_LAB: &str = "profileNames";
+pub(crate) const PROFILE_NAMES_LAB: &str = browse_core::features_gen::LAB_PROFILE_NAMES;
 
 /// For a browser on this computer with no name of its own, and the Labs feature on: the name of its profile ("Work"),
 /// found by the browse key the hello carries. None when it can't be found in time, and the usual name applies.
