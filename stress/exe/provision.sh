@@ -2,9 +2,11 @@
 # Provisions an Ubuntu 24.04 box (exe.dev browse-stress) for stress-testing browse. Idempotent: re-run it any time.
 #   bash stress/exe/provision.sh            # from a clone, or
 #   curl -fsSL .../provision.sh | bash      # before the clone exists
-# Installs Node 24, Bun (the packageManager version), Xvfb + fluxbox, fonts, ffmpeg, x11vnc + noVNC and Chrome for
-# Testing; clones browse into ~/browse (unless BROWSE_SKIP_CLONE=1, e.g. after an rsync), runs `bun run setup`, and
-# installs the systemd units that keep Xvfb :99, Chrome (headed, with the extension) and noVNC running.
+# Installs Node 24, Bun (the packageManager version), Rust (the CI toolchain version) and its build prerequisites,
+# Xvfb + fluxbox, fonts, ffmpeg, x11vnc + noVNC and Chrome for Testing; clones browse into ~/browse (unless
+# BROWSE_SKIP_CLONE=1, e.g. after an rsync), runs `bun run setup`, starts the relay and writes a pairing code into
+# dist/relay-pairing.json, and installs the systemd units that keep Xvfb :99, Chrome (headed, with the extension)
+# and noVNC running.
 set -euo pipefail
 
 USER_NAME="$(id -un)"
@@ -16,14 +18,15 @@ NOVNC_PORT="${BROWSE_NOVNC_PORT:-8000}"
 log() { printf '\n== %s\n' "$*"; }
 # exe.dev's SSH PATH lists /usr/local/bin last, so nothing may install another node in /usr/bin (Ubuntu's novnc
 # package pulls in nodejs 18; noVNC comes from its release tarball instead). Node 24 lives in /usr/local.
-export PATH="/usr/local/bin:$HOME/.bun/bin:$PATH"
+export PATH="/usr/local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
 
 # Add only the release canary on an already provisioned/shared box. Do not rebuild or restart its checkout lane.
 if [[ ${1:-} == --canary-only ]]; then exec bash "$(dirname "$0")/../canary/provision.sh" "$CFT_DIR/current"; fi
 
 log "apt packages"
 export DEBIAN_FRONTEND=noninteractive
-PKGS=(xvfb fluxbox x11vnc websockify xdotool x11-utils tmux curl unzip jq rsync ffmpeg iptables iproute2
+PKGS=(xvfb fluxbox x11vnc websockify xdotool x11-utils tmux curl ca-certificates git xz-utils unzip jq rsync ffmpeg iptables iproute2
+  build-essential pkg-config
   fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji fonts-liberation fonts-dejavu-core sqlite3 procps lsof)
 missing=()
 for p in "${PKGS[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
@@ -64,9 +67,24 @@ if [[ ! -d "$REPO/.git" && "${BROWSE_SKIP_CLONE:-0}" != 1 ]]; then
   git clone https://github.com/anomalyco/browse.git "$REPO"
 fi
 cd "$REPO"
-# `setup` builds the extension and CLI, writes the pairing file into dist/, and adds the MCP server to the box's own
-# opencode config. Over SSH it doesn't wait for a browser.
-OPENCODE_BROWSER_UPDATE_CHECK=0 bun run setup </dev/null
+
+log "Rust"
+RUST_TOOLCHAIN="$(sed -nE 's/^[[:space:]]*RUST_TOOLCHAIN:[[:space:]]*"([^"]+)".*/\1/p' "$REPO/.github/workflows/ci.yml" | head -n 1)"
+[[ -n "$RUST_TOOLCHAIN" ]] || { echo "could not read RUST_TOOLCHAIN from $REPO/.github/workflows/ci.yml" >&2; exit 1; }
+if ! command -v rustup >/dev/null; then
+  curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+fi
+if ! command -v cargo >/dev/null || [[ "$(rustc --version 2>/dev/null | awk '{print $2}')" != "$RUST_TOOLCHAIN" ]]; then
+  rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+  rustup default "$RUST_TOOLCHAIN"
+fi
+rustc --version
+cargo --version
+
+log "browse build + install"
+# `setup` builds the extension and Rust CLI and adds the MCP server to the box's own opencode config.
+# Pass --no-open --no-wait so it never blocks waiting for a browser before Chrome is started and paired below.
+OPENCODE_BROWSER_UPDATE_CHECK=0 bun run setup --no-open --no-wait </dev/null
 
 log "Chrome for Testing (stable)"
 mkdir -p "$CFT_DIR"
@@ -75,7 +93,29 @@ installed="$(cd "$CFT_DIR" && npx -y @puppeteer/browsers@2 install chrome@stable
 ln -sfn "$installed" "$CFT_DIR/current"
 "$CFT_DIR/current" --version
 log "Chrome system libraries"
-sudo env "PATH=$PATH" node "$REPO/cli/node_modules/patchright-core/cli.js" install-deps chromium >/dev/null
+sudo env "PATH=$PATH" npx -y patchright-core@1.63.0 install-deps chromium >/dev/null
+
+log "relay + pairing"
+BROWSE_BIN="$REPO/rust/target/release/browse"
+# `status --json` does not start a stopped relay; `restart` starts (or restarts onto this build) and waits until ready.
+OPENCODE_BROWSER_UPDATE_CHECK=0 "$BROWSE_BIN" restart
+relay_port="$("$BROWSE_BIN" status --json | jq -er 'select(.relay.running != false) | .relay.endpoint | capture(":(?<port>[0-9]+)$").port')"
+# Rust `browse install` does not write dist/relay-pairing.json for an unpacked Chromium build. Mint a fresh one-time
+# code for the live relay port before starting Chrome; an already-paired profile keeps using its stored token.
+pair_status=0
+pair_out="$(OPENCODE_BROWSER_UPDATE_CHECK=0 "$BROWSE_BIN" pair --wait-seconds 0 2>&1)" || pair_status=$?
+pair_code="$(printf '%s\n' "$pair_out" | sed -nE 's/^Pairing code: ([0-9A-Z]{4}-[0-9A-Z]{4})$/\1/p' | head -n 1)"
+unset pair_out
+if [[ -z "$pair_code" ]]; then
+  echo "browse pair printed no pairing code (exit $pair_status; output suppressed)" >&2
+  exit 1
+fi
+(
+  umask 077
+  printf '%s' "${pair_code//-}" | jq -Rs --argjson port "$relay_port" '{code: ., port: $port}' > "$REPO/dist/relay-pairing.json.tmp"
+  mv -f "$REPO/dist/relay-pairing.json.tmp" "$REPO/dist/relay-pairing.json"
+)
+unset pair_code
 
 log "systemd units"
 UNITS_SRC="$REPO/stress/exe/units"
@@ -88,15 +128,20 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now browse-xvfb browse-wm browse-chrome browse-vnc browse-novnc >/dev/null
 sudo systemctl restart browse-chrome browse-novnc
 
-log "relay + extension"
-# Any relay-backed command starts the relay; the extension connects once it's up.
-OPENCODE_BROWSER_UPDATE_CHECK=0 node cli/dist/cli.mjs session list --json >/dev/null 2>&1 || true
+log "extension readiness"
+connected=0
 for _ in $(seq 1 60); do
-  if node cli/dist/cli.mjs status --json 2>/dev/null | jq -e '.extension.connected == true' >/dev/null 2>&1; then break; fi
+  if "$BROWSE_BIN" status --json 2>/dev/null | jq -e '.extension.connected == true' >/dev/null 2>&1; then
+    connected=1
+    break
+  fi
   sleep 1
 done
-node cli/dist/cli.mjs status || true
-node cli/dist/cli.mjs status || true
+"$BROWSE_BIN" status || true
+if [[ "$connected" != 1 ]]; then
+  echo "timed out waiting for the browse extension to connect to the relay" >&2
+  exit 1
+fi
 sleep 1; curl -fsS -o /dev/null -w "noVNC on :$NOVNC_PORT -> HTTP %{http_code}\n" "http://127.0.0.1:$NOVNC_PORT/vnc.html" || true
 
 bash "$REPO/stress/canary/provision.sh" "$CFT_DIR/current"

@@ -1,6 +1,6 @@
 # browse in Rust
 
-A rewrite of the browse CLI/relay (`cli/`) in Rust. The Chrome extension (`src/`) stays as is and
+A rewrite of the retired TypeScript browse CLI/relay (formerly `cli/`, in git history) in Rust. The Chrome extension (`src/`) stays as is and
 the Rust relay must speak its exact protocol, so the store extension keeps working unchanged.
 
 ## Decisions
@@ -22,7 +22,7 @@ the Rust relay must speak its exact protocol, so the store extension keeps worki
   dead client's calls and handoffs stop. Agent tabs (ids, options, group) persist in `<data>/relays/<port>/tabs.json`
   and are reattached after a relay restart.
 - **Talk CDP directly** through the extension's chrome.debugger relay. Inject Playwright's in-page script
-  (`injectedScriptSource`, Apache-2.0, from `cli/node_modules/patchright-core`) into an isolated world for selectors,
+  (`injectedScriptSource`, Apache-2.0, vendored from `patchright-core@1.63.0` via `crates/browse-page/js/generate.sh`) into an isolated world for selectors,
   `getByRole`-style lookups and `ariaSnapshot`, so snapshot quality matches today.
 - **Stealth like Patchright:** never call `Runtime.enable` or `Console.enable` by default; run browse code in
   `Page.createIsolatedWorld` worlds; leave no globals, bindings or `sourceURL` markers in the page.
@@ -52,5 +52,5 @@ registry to the relay.
 
 ## Reference
 
-The TypeScript implementation is the spec: `cli/src/**` (relay, cdp, snapshot, execute helpers, network capture,
-recording, setup, update) and `src/background/**` + `src/agent-relay/**` (the extension side of the protocol).
+The extension side of the protocol lives in `src/background/**` and `src/agent-relay/**`; the snapshot page-script
+sources live in `rust/crates/browse-page/js/src/`. The retired TypeScript CLI (`cli/`) was removed and remains in git history.

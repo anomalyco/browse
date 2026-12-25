@@ -30,7 +30,7 @@ function pdf(): Buffer {
 export type Fixtures = { url: (p: string) => string; crossUrl: (p: string) => string; wsUrl: string; hits: Map<string, number>; close: () => Promise<void> }
 
 export async function startFixtures(port: number): Promise<Fixtures> {
-  const { WebSocketServer } = createRequire(path.join(repo, "cli/package.json"))("ws") as typeof import("ws")
+  const { WebSocketServer } = createRequire(path.join(repo, "package.json"))("ws") as typeof import("ws")
   const hits = new Map<string, number>()
   const cross = `http://localhost:${port}`
   const server = http.createServer(async (request, response) => {

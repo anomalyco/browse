@@ -12,17 +12,17 @@ import {
   pairingSessionKey,
   pendingPairingCodeKeys,
   consumePairingCode,
+  EXTENSION_ROUTE,
+  PAIRING_CONTEXT,
   sessionProof,
   wrapToken,
   type HandshakeTranscript,
-} from "../../cli/src/relay/browser-pairing.ts"
-// Its globals (paths.ts reads one), for this project's typecheck.
-import type {} from "../../cli/src/version.ts"
+} from "../pairing-relay-stub.ts"
 import { checkoutReloadPrefix, unpackedExtensionId } from "../../src/agent-relay/protocol.ts"
 import { installChrome, settle } from "../chrome-stub"
 
 // The extension's side of pairing (agent-relay.ts, pairing.ts) against a scripted relay built from the relay's own
-// pairing functions (cli/src/browser-pairing.ts): a code is exchanged for a token, which the extension keeps and
+// pairing functions (rust/crates/browse-relay/src/pairing.rs): a code is exchanged for a token, which the extension keeps and
 // proves from then on; a refused code isn't tried again; the old shared code is upgraded to a token. Run by
 // ../isolated.test.ts in a process of its own.
 
@@ -34,7 +34,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "browse-exchange-"))
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }))
 type Message = { id?: number; method?: string; params?: Record<string, any> }
 
-/** The relay's half of the handshake, as cli/src/relay.ts runs it, over a fake WebSocket. */
+/** The relay's half of the handshake, matching rust/crates/browse-relay/src/handshake.rs, over a fake WebSocket. */
 class ScriptedRelay {
   static readonly CONNECTING = 0
   static readonly OPEN = 1
@@ -125,6 +125,15 @@ async function until(check: () => boolean | Promise<boolean>) {
   for (let i = 0; i < 400 && !(await check()); i++) await settle()
   expect(await check()).toBe(true)
 }
+
+test("relay pairing stub stays aligned with Rust relay constants", () => {
+  const relaySrc = path.resolve(import.meta.dir, "../../rust/crates/browse-relay/src")
+  const pairingRs = fs.readFileSync(path.join(relaySrc, "pairing.rs"), "utf8")
+  const protocolRs = fs.readFileSync(path.join(relaySrc, "protocol.rs"), "utf8")
+  expect(pairingRs).toContain(`pub const CONTEXT: &str = "${PAIRING_CONTEXT}";`)
+  expect(pairingRs).toContain('format!("127.0.0.1:{port}{route}")')
+  expect(protocolRs).toContain(`pub const EXTENSION_ROUTE: &str = "${EXTENSION_ROUTE}";`)
+})
 
 test("without a token or a code, it waits unpaired", async () => {
   await until(() => relay.state().status === "unpaired")
