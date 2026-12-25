@@ -327,6 +327,55 @@ async fn closing_the_last_tab_blanks_it_instead() {
 }
 
 #[tokio::test]
+async fn successful_quit_suppresses_session_cleanup_and_late_tab_commands() {
+    use browse_core::BrowserDriver;
+    use futures_util::FutureExt;
+
+    for reply in [Ok(json!({})), Err(BiDiError::Closed)] {
+        let fake = Fake::new(move |method, _| Some(if method == "browser.close" { reply.clone() } else { Ok(json!({})) }));
+        let (client, mut messages) = crate::transport::recording_client();
+        let driver = crate::BiDiBrowserDriver::start(driver_info(), fake.clone(), Some(client.clone())).await.unwrap();
+        driver.quit().await.unwrap();
+        // An attached tab can still hold the client and try to unsubscribe on drop.
+        let late = client.send("session.unsubscribe", json!({ "subscriptions": ["tab"] })).now_or_never();
+        assert!(matches!(late, Some(Err(BiDiError::Closed))));
+        drop(driver);
+        drop(client);
+        assert_eq!(fake.sent("browser.close").len(), 1);
+        assert!(fake.sent("session.unsubscribe").is_empty());
+        assert!(fake.sent("session.end").is_empty());
+        assert!(matches!(messages.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_or_timed_out_quit_unsubscribes_and_ends_the_owned_session() {
+    use browse_core::BrowserDriver;
+
+    for reply in [Some(Err(command("unknown error", "could not close browser"))), None] {
+        let timed_out = reply.is_none();
+        let fake = Fake::new(move |method, _| match method {
+            "browser.close" => reply.clone(),
+            "session.unsubscribe" if timed_out => None,
+            _ => Some(Ok(json!({}))),
+        });
+        let (client, mut messages) = crate::transport::recording_client();
+        let driver = crate::BiDiBrowserDriver::start(driver_info(), fake.clone(), Some(client)).await.unwrap();
+        let error = driver.quit().await.unwrap_err();
+        if timed_out {
+            assert!(matches!(error, DriverError::Timeout(d) if d == Duration::from_secs(5)));
+        } else {
+            assert!(matches!(error, DriverError::Protocol(_)));
+        }
+        assert_eq!(fake.sent("session.unsubscribe"), [json!({ "subscriptions": ["sub-1"] })]);
+        let message = messages.try_recv().expect("session.end before dropping the driver");
+        assert_eq!(serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap()["method"], "session.end");
+        drop(driver);
+        assert!(matches!(messages.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    }
+}
+
+#[tokio::test]
 async fn open_placed_asks_for_the_requested_window() {
     use browse_core::BrowserDriver;
     let fake = Fake::new(|method, _| match method {

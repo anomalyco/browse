@@ -21,7 +21,7 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
+fn wait_for(what: &str, profile: &Path, timeout: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if done() {
@@ -29,7 +29,7 @@ fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("timed out waiting for {what}");
+    panic!("timed out waiting for {what}; Firefox profile state: {:?}", firefox::state(profile));
 }
 
 fn browse(home: &Path, port: u16) -> Command {
@@ -95,9 +95,10 @@ fn browse_firefox_connects_reports_disconnects_and_uninstalls_a_headless_firefox
         .unwrap_or(home);
     let mut guard = Guard(Vec::new(), home.clone());
     let paths = Paths::rooted(home.join("browse-home"));
+    let profile = firefox::dedicated_profile(&paths, firefox::AppKind::Firefox);
     let port = free_port();
     guard.0.push(browse(&home, port).arg("serve").stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("browse serve starts"));
-    wait_for("the relay", Duration::from_secs(15), || paths.relay_state(port).is_file());
+    wait_for("the relay", &profile, Duration::from_secs(15), || paths.relay_state(port).is_file());
 
     let (code, out) = run(&home, port, &["disconnect"]);
     assert_eq!(code, 1, "{out}");
@@ -108,7 +109,6 @@ fn browse_firefox_connects_reports_disconnects_and_uninstalls_a_headless_firefox
     let (code, out) = run(&home, port, &["firefox", "--headless", "--app", &app]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("✓ Connected Firefox") && out.contains("navigator.webdriver"), "{out}");
-    let profile = firefox::dedicated_profile(&paths, firefox::AppKind::Firefox);
     assert!(matches!(firefox::state(&profile), ProfileState::Listening { .. }));
     let recorded = firefox::read_recorded(&paths);
     assert_eq!(recorded.len(), 1, "{recorded:?}");
@@ -126,7 +126,7 @@ fn browse_firefox_connects_reports_disconnects_and_uninstalls_a_headless_firefox
     let (code, out) = run(&home, port, &["disconnect"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Disconnected Firefox (firefox) and quit it"), "{out}");
-    wait_for("Firefox to quit", Duration::from_secs(30), || firefox::state(&profile) == ProfileState::NotRunning);
+    wait_for("Firefox to quit", &profile, Duration::from_secs(30), || firefox::state(&profile) == ProfileState::NotRunning);
     assert!(firefox::read_recorded(&paths).is_empty(), "a disconnected profile is forgotten");
 
     // Running without remote control: an agent (no terminal) gets both commands and exit 2, and nothing is touched.
@@ -145,7 +145,7 @@ fn browse_firefox_connects_reports_disconnects_and_uninstalls_a_headless_firefox
             .spawn()
             .unwrap(),
     );
-    wait_for("Firefox to lock its profile", Duration::from_secs(60), || matches!(firefox::state(&plain), ProfileState::RunningNoBidi { .. }));
+    wait_for("Firefox to lock its profile", &plain, Duration::from_secs(60), || matches!(firefox::state(&plain), ProfileState::RunningNoBidi { .. }));
     let (code, out) = run(&home, port, &["firefox", "--app", &app, "--profile", plain.to_str().unwrap()]);
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("browse firefox --relaunch") && out.contains("browse firefox --dedicated") && out.contains("Agent: ask the user before running --relaunch"), "{out}");
@@ -160,5 +160,5 @@ fn browse_firefox_connects_reports_disconnects_and_uninstalls_a_headless_firefox
     assert!(out.contains("✓ Quit browse's Firefox"), "{out}");
     assert!(!out.contains("Remove the browse extension"), "no extension was ever paired: {out}");
     assert!(!paths.data.exists());
-    wait_for("the dedicated Firefox to be gone", Duration::from_secs(30), || !firefox::state(&profile).running());
+    wait_for("the dedicated Firefox to be gone", &profile, Duration::from_secs(30), || !firefox::state(&profile).running());
 }
