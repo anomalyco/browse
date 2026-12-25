@@ -736,11 +736,15 @@ impl<'a> Input<'a> {
                     down_armed.store(false, std::sync::atomic::Ordering::Relaxed);
                     cancel_guard.state.buttons |= bit;
                     cancel_guard.state.abandoned_buttons |= bit;
+                    self.pressed = true;
                     return Err(move_err.unwrap_or_else(|| anyhow!("pointer move did not complete after press")));
                 }
             }
         }
         down_armed.store(false, std::sync::atomic::Ordering::Relaxed);
+        // A Down that went out may have reached the page even if it failed or its Move did: count it as a press, as
+        // `down` does, so a caller never presses a second time.
+        self.pressed |= down_done;
         if let Some(error) = move_err {
             if down_done && down_err.is_none() {
                 cancel_guard.state.buttons |= bit;
@@ -1171,12 +1175,19 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Another extension's popup (an autofill menu the click itself opened, say) can take the debugger while the release
-/// is in flight. The page may already have the click, so don't pass on advice to retry, which would click it twice.
-pub(crate) fn after_release(error: anyhow::Error, released: bool) -> anyhow::Error {
-    let message = error.to_string();
-    if !released || !(crate::navigation::is_protected_ui_error(&error) || message.contains(crate::snapshot::INTERRUPTED_COMMAND)) {
+/// Another extension's popup (an autofill menu the click itself opened, say) can take the debugger after the press
+/// went out. If the release went out too, the page may already have the click, so don't pass on advice to retry, which
+/// would click it twice. If the press was cut off, the page saw the button go down but never the click.
+pub(crate) fn after_press(error: anyhow::Error, pressed: bool, released: bool) -> anyhow::Error {
+    let cut_off = error.to_string().contains(crate::snapshot::INTERRUPTED_COMMAND);
+    if !pressed || !(cut_off || released && crate::navigation::is_protected_ui_error(&error)) {
         return error;
+    }
+    // A popup that refused the press outright (it never ran) keeps its own dismiss-and-retry advice.
+    if !released {
+        return anyhow!(
+            "The mouse press may have gone out, but another extension's popup (an autofill menu or passkey prompt, maybe) took over before browse could release it, so the click didn't finish. A page that acts on the press alone may already have reacted. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page and click again."
+        );
     }
     anyhow!(
         "The click was sent, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back, so the page may already have handled it. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before clicking again: a blind retry could click twice."
@@ -1675,7 +1686,8 @@ mod tests {
         ] {
             let (cdp, page) = RealPointerCdp::attach(case).await;
             let (err, (pressed, btns), after_reset) = click_err(&page).await;
-            assert!(err.to_string().contains(msg) && !pressed && btns == expected_btns && after_reset == 0, "{err}");
+            // The Down went out, so the click counts as pressed and a caller doesn't press again (#745).
+            assert!(err.to_string().contains(msg) && pressed && btns == expected_btns && after_reset == 0, "{err}");
             assert_eq!(cdp.mouse_events.lock().unwrap().iter().any(|e| e["type"] == "mouseReleased"), released);
             cdp.assert_next_move_clean(&page).await;
         }
