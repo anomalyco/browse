@@ -27,6 +27,7 @@ pub use driver::{
     RequestId,
     ResponseHead, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription,
     TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, WindowPlacement, World, is_fragment_change, order_frames,
+    scoped_driver,
 };
 
 use std::any::{Any, TypeId};
@@ -52,82 +53,65 @@ use tokio::sync::Mutex;
 
 pub type TabId = i64;
 
-/// An active eviction authorization: the tab, how many times foreign UI was evicted in it since input last reached
-/// the page, and whether it evicted any at all. Nested scopes for the same tab share both.
-#[derive(Clone)]
-struct EvictionScope {
+/// How many times one [`EvictionBudget`] may evict foreign extension UI without substantive input reaching the page
+/// in between. A popup that reopens each time the page regains focus would otherwise loop.
+pub const PROTECTED_UI_EVICTION_LIMIT: u32 = 3;
+
+/// Explicit capability authorizing eviction of another extension's UI in one `tab` (used only for explicit `Escape`
+/// dismissal and autofill menus that open mid-`fill`/`type`). Clones share the counter and dismissal flag; concurrent
+/// operations without this handle cannot inherit it.
+#[derive(Debug, Clone)]
+pub struct EvictionBudget {
     tab: TabId,
     evictions: Arc<std::sync::atomic::AtomicU32>,
     evicted: Arc<std::sync::atomic::AtomicBool>,
 }
 
-tokio::task_local! {
-    static PROTECTED_UI_EVICTION: EvictionScope;
-}
-
-/// How many times one eviction scope may evict foreign extension UI without any input reaching the page in between.
-/// A popup that reopens each time the page regains focus would otherwise be evicted and reattached in a loop.
-pub const PROTECTED_UI_EVICTION_LIMIT: u32 = 3;
-
-/// Runs `fut` with explicit authorization to evict another extension's UI in `tab` (used only for
-/// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`). Scoped lexically to
-/// the polled future so concurrent operations on the same tab cannot inherit it.
-pub async fn with_protected_ui_eviction<F: std::future::Future>(tab: TabId, fut: F) -> F::Output {
-    let evicted = PROTECTED_UI_EVICTION
-        .try_with(|scope| (scope.tab == tab).then(|| scope.evicted.clone()))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    with_protected_ui_eviction_tracked(tab, evicted, fut).await
-}
-
-/// [with_protected_ui_eviction], setting `evicted` once the scope actually evicts foreign UI (see
-/// [note_protected_ui_evicted]), so the caller can tell a dismissal apart from a plain action.
-pub async fn with_protected_ui_eviction_tracked<F: std::future::Future>(
-    tab: TabId,
-    evicted: Arc<std::sync::atomic::AtomicBool>,
-    fut: F,
-) -> F::Output {
-    let evictions = PROTECTED_UI_EVICTION
-        .try_with(|scope| (scope.tab == tab).then(|| scope.evictions.clone()))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    PROTECTED_UI_EVICTION.scope(EvictionScope { tab, evictions, evicted }, fut).await
-}
-
-/// Whether the currently polled async operation is authorized to evict foreign extension UI in `tab`.
-pub fn protected_ui_eviction_allowed(tab: TabId) -> bool {
-    PROTECTED_UI_EVICTION.try_with(|scope| scope.tab == tab).unwrap_or(false)
-}
-
-/// Counts one eviction in the current scope for `tab`. False once the scope has evicted
-/// [`PROTECTED_UI_EVICTION_LIMIT`] times without input reaching the page, so the caller stops evicting.
-pub fn take_protected_ui_eviction(tab: TabId) -> bool {
-    use std::sync::atomic::Ordering;
-    PROTECTED_UI_EVICTION
-        .try_with(|scope| {
-            scope.tab == tab && scope.evictions.fetch_add(1, Ordering::SeqCst) < PROTECTED_UI_EVICTION_LIMIT
-        })
-        .unwrap_or(false)
-}
-
-/// Input reached the page in `tab`: a popup evicted before it isn't looping, so the current scope's count restarts.
-pub fn protected_ui_input_delivered(tab: TabId) {
-    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
-        if scope.tab == tab {
-            scope.evictions.store(0, std::sync::atomic::Ordering::SeqCst);
+impl EvictionBudget {
+    pub fn new(tab: TabId) -> Self {
+        Self {
+            tab,
+            evictions: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            evicted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
-    });
-}
+    }
 
-/// Records that the current eviction scope for `tab` removed foreign extension UI.
-pub fn note_protected_ui_evicted(tab: TabId) {
-    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
-        if scope.tab == tab {
-            scope.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
+    pub fn allows(&self, tab: TabId) -> bool {
+        self.tab == tab
+    }
+
+    /// Consumes one eviction slot for `tab`. Returns `false` for another tab or once
+    /// [`PROTECTED_UI_EVICTION_LIMIT`] evictions ran without substantive input reaching the page.
+    pub fn take(&self, tab: TabId) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.tab != tab {
+            return false;
         }
-    });
+        self.evictions
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < PROTECTED_UI_EVICTION_LIMIT).then_some(current + 1)
+            })
+            .is_ok()
+    }
+
+    /// Substantive input reached `tab`: restart the eviction count so a later popup isn't treated as a loop.
+    pub fn reset_on_input(&self, tab: TabId) {
+        if self.tab == tab {
+            self.evictions.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Records that an eviction under this budget removed foreign extension UI in `tab`.
+    pub fn note_evicted(&self, tab: TabId) {
+        if self.tab == tab {
+            self.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether any eviction under this budget removed foreign extension UI.
+    pub fn evicted(&self) -> bool {
+        self.evicted.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// How an agent tab is opened, kept with it for its life (and across relay restarts). Popups a tab opens inherit

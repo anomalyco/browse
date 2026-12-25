@@ -32,7 +32,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use browse_core::{
     Arg, BodyKind, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, Dialog, DialogKind, DocumentId, DragDelivery,
-    DriverError, DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, KeyEvent,
+    DriverError, DriverResult, Emulation, Eval, EvictionBudget, FileChooser, FileChooserArm, Frame, FrameId, Image, KeyEvent,
     LoadState, Modifiers, NavigationError, NavigationErrorKind, NavigationId, NetQuiet, NetQuietDisarm, NetworkEvent, NetworkOptions, PageEvent, PdfOptions,
     PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId, Screencast, ScreencastFrame, ScreencastOptions,
     Screenshot, Subscription, TabDriver, Viewport, World,
@@ -152,25 +152,23 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn ensure_page_enabled(&self) -> DriverResult<()> {
+    pub(crate) async fn ensure_page_enabled(&self, cdp: &dyn Cdp) -> DriverResult<()> {
         self.page_init
             .get_or_try_init(|| async {
                 // Sent together: the session runs them in order, so setup costs two round trips instead of four.
                 // Auto-attach still waits for the frame tree, so the tree never overwrites an attached child's session.
                 // Focus emulation is intentionally not enabled here: forcing it on a hidden/background tab leaves
                 // `document.hidden && document.hasFocus()` true (the relay enables it only on active tabs).
-                let enable = self.cdp.send("Page.enable", json!({}), None);
-                let lifecycle = self.cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None);
+                let enable = cdp.send("Page.enable", json!({}), None);
+                let lifecycle = cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None);
                 let frames = async {
-                    let tree = self
-                        .cdp
+                    let tree = cdp
                         .send("Page.getFrameTree", json!({}), None)
                         .await
                         .map_err(map_cdp_error)?;
                     self.merge_frame_tree(&tree["frameTree"], None, true, None);
                     let wait_for_debugger = self.network_domain.lock().unwrap().capture;
-                    let _ = self
-                        .cdp
+                    let _ = cdp
                         .send(
                             "Target.setAutoAttach",
                             json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
@@ -191,7 +189,7 @@ impl Shared {
         if self.pending_reattach().is_some() {
             let _guard = self.reattach_lock.lock().await;
             if let Some(generation) = self.pending_reattach() {
-                self.catch_up_after_reattach().await?;
+                self.catch_up_after_reattach(cdp).await?;
                 // A reattach that came while catching up stays pending.
                 let mut st = self.state.lock().unwrap();
                 st.recovered_generation = st.recovered_generation.max(generation);
@@ -207,29 +205,26 @@ impl Shared {
     }
 
     /// Sets up what the driver needs on a new attachment: it has Page enabled again (by the relay), but nothing else.
-    async fn catch_up_after_reattach(&self) -> DriverResult<()> {
-        self.cdp
-            .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
+    async fn catch_up_after_reattach(&self, cdp: &dyn Cdp) -> DriverResult<()> {
+        cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
             .await
             .map_err(map_cdp_error)?;
-        self.reconcile_frame_tree().await?;
+        self.reconcile_frame_tree(cdp).await?;
         let wait_for_debugger = self.network_domain.lock().unwrap().capture;
-        self.cdp
-            .send(
-                "Target.setAutoAttach",
-                json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
-                None,
-            )
-            .await
-            .map_err(map_cdp_error)?;
+        cdp.send(
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
+            None,
+        )
+        .await
+        .map_err(map_cdp_error)?;
         Ok(())
     }
 
     /// Reads the page's frame tree again and reports what changed since the driver last knew it: frames gone, frames
     /// new, and documents replaced (the page navigated while the debugger was away).
-    pub(crate) async fn reconcile_frame_tree(&self) -> DriverResult<()> {
-        let tree = self
-            .cdp
+    pub(crate) async fn reconcile_frame_tree(&self, cdp: &dyn Cdp) -> DriverResult<()> {
+        let tree = cdp
             .send("Page.getFrameTree", json!({}), None)
             .await
             .map_err(map_cdp_error)?;
@@ -807,10 +802,21 @@ impl Shared {
     }
 }
 
+struct PumpGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// CDP implementation of `TabDriver`, `CaptureDriver`, and `Screencast`.
 pub struct CdpTabDriver {
     pub(crate) shared: Arc<Shared>,
-    pump: tokio::task::JoinHandle<()>,
+    /// The CDP pipe for caller-driven commands (scoped on `with_eviction` views; `shared.cdp` stays unscoped for
+    /// background pumps, captures, and object releases).
+    pub(crate) cdp: Arc<dyn Cdp>,
+    pump: Arc<PumpGuard>,
 }
 
 impl CdpTabDriver {
@@ -819,6 +825,7 @@ impl CdpTabDriver {
         let (events, _) = broadcast::channel(2048);
         let (drag_watch, _) = watch::channel(0u64);
         let (file_chooser_watch, _) = watch::channel(0u64);
+        let base_cdp = cdp.clone();
         let shared = Arc::new(Shared {
             cdp,
             world_name: eval::world_name(),
@@ -845,17 +852,11 @@ impl CdpTabDriver {
             pump_shared.emit_closed(CloseReason::Closed);
             pump_shared.events.lock().unwrap().take();
         });
-        Arc::new(Self { shared, pump })
+        Arc::new(Self { shared, cdp: base_cdp, pump: Arc::new(PumpGuard(pump)) })
     }
 
     pub fn cdp(&self) -> &Arc<dyn Cdp> {
-        &self.shared.cdp
-    }
-}
-
-impl Drop for CdpTabDriver {
-    fn drop(&mut self) {
-        self.pump.abort();
+        &self.cdp
     }
 }
 
@@ -868,14 +869,23 @@ impl TabDriver for CdpTabDriver {
         }
     }
 
+    fn with_eviction(&self, budget: EvictionBudget) -> Option<Arc<dyn TabDriver>> {
+        let cdp = self.shared.cdp.with_eviction(budget)?;
+        let view: Arc<dyn TabDriver> = Arc::new(Self {
+            shared: self.shared.clone(),
+            cdp,
+            pump: self.pump.clone(),
+        });
+        Some(view)
+    }
+
     async fn frames(&self) -> DriverResult<Vec<Frame>> {
-        self.shared.ensure_page_enabled().await?;
+        self.shared.ensure_page_enabled(self.cdp.as_ref()).await?;
         let current = self.shared.ordered_frames();
         if !current.is_empty() {
             return Ok(current);
         }
         let tree = self
-            .shared
             .cdp
             .send("Page.getFrameTree", json!({}), None)
             .await
@@ -885,13 +895,18 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn navigate(&self, url: &str, referrer: Option<&str>) -> DriverResult<Option<NavigationId>> {
-        self.shared.ensure_page_enabled().await?;
+        match self.shared.ensure_page_enabled(self.cdp.as_ref()).await {
+            Ok(()) => {}
+            // A blocked or detached tab can still navigate away via the extension's `chrome.tabs.update` fallback on
+            // top-level `Page.navigate`; `page_init` stays unset so the next command initializes once reattached.
+            Err(error) if error.allows_navigate_rescue() => {}
+            Err(error) => return Err(error),
+        }
         let mut params = json!({ "url": url });
         if let Some(referrer) = referrer {
             params["referrer"] = json!(referrer);
         }
         let result = self
-            .shared
             .cdp
             .send("Page.navigate", params, None)
             .await
@@ -919,9 +934,8 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn reload(&self, bypass_cache: bool) -> DriverResult<()> {
-        self.shared.ensure_page_enabled().await?;
-        self.shared
-            .cdp
+        self.shared.ensure_page_enabled(self.cdp.as_ref()).await?;
+        self.cdp
             .send("Page.reload", json!({ "ignoreCache": bypass_cache }), None)
             .await
             .map_err(map_cdp_error)?;
@@ -929,9 +943,8 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn traverse_history(&self, delta: i32) -> DriverResult<bool> {
-        self.shared.ensure_page_enabled().await?;
+        self.shared.ensure_page_enabled(self.cdp.as_ref()).await?;
         let history = self
-            .shared
             .cdp
             .send("Page.getNavigationHistory", json!({}), None)
             .await
@@ -941,8 +954,7 @@ impl TabDriver for CdpTabDriver {
         let Some(entry) = usize::try_from(index).ok().and_then(|i| entries.get(i)) else {
             return Ok(false);
         };
-        self.shared
-            .cdp
+        self.cdp
             .send("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] }), None)
             .await
             .map_err(map_cdp_error)?;
@@ -1016,8 +1028,7 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn key(&self, event: KeyEvent) -> DriverResult<()> {
-        self.shared
-            .cdp
+        self.cdp
             .send("Input.dispatchKeyEvent", input::key_event_params(&event), None)
             .await
             .map_err(map_cdp_error)?;
@@ -1025,8 +1036,7 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn insert_text(&self, text: &str) -> DriverResult<()> {
-        self.shared
-            .cdp
+        self.cdp
             .send("Input.insertText", json!({ "text": text }), None)
             .await
             .map_err(map_cdp_error)?;
@@ -1059,7 +1069,6 @@ impl TabDriver for CdpTabDriver {
 
     async fn viewport(&self) -> DriverResult<Viewport> {
         let metrics = self
-            .shared
             .cdp
             .send("Page.getLayoutMetrics", json!({}), None)
             .await

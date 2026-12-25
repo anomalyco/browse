@@ -128,6 +128,68 @@ struct PendingState {
     map: HashMap<u64, Pending>,
 }
 
+/// Frees the pending slot and the ping count however the call ends, including when its task is aborted mid-await.
+struct PendingGuard {
+    link: Arc<Link>,
+    id: u64,
+    ping: bool,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.link.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).map.remove(&self.id);
+        if self.ping {
+            self.link.pings.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// An RPC already registered in `Link::pending` and queued onto the WebSocket outbound channel via [`Link::enqueue`].
+pub(crate) struct EnqueuedCall {
+    guard: PendingGuard,
+    receive: oneshot::Receiver<Result<Value, RpcError>>,
+    limit: Duration,
+    replies: u64,
+    method: String,
+}
+
+impl EnqueuedCall {
+    /// Waits for the extension's reply to this already-enqueued command.
+    pub(crate) async fn wait(self) -> Result<Value, RpcError> {
+        let Self { guard, receive, limit, replies, method } = self;
+        let outcome = tokio::time::timeout(limit, receive).await;
+        let link = guard.link.clone();
+        let ping = guard.ping;
+        drop(guard);
+        match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(RpcError::Closed { message: "Extension disconnected".into(), cause: CloseCause::Disconnected, interrupted: true }),
+            Err(_) => {
+                if ping {
+                    let since = *link.unanswered_since.lock().unwrap().get_or_insert_with(Instant::now);
+                    if since.elapsed() >= link.timeouts.wedged_after {
+                        link.unresponsive.store(true, Ordering::SeqCst);
+                        link.close_with_final(
+                            json!({ "id": 0, "method": "runtime.reload" }).to_string(),
+                            CLOSE_HELLO_OR_LIVENESS,
+                            "Extension stopped answering commands; asked it to reload",
+                        );
+                        return Err(RpcError::Timeout { message: BROWSER_RELOADING.into(), ms: None });
+                    }
+                    if link.replies.load(Ordering::SeqCst) != replies {
+                        return Ok(json!({}));
+                    }
+                    link.unresponsive.store(true, Ordering::SeqCst);
+                    return Err(RpcError::Timeout { message: BROWSER_UNRESPONSIVE.into(), ms: None });
+                }
+                link.probe_liveness();
+                let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                Err(RpcError::Timeout { message: format!("Extension command timed out after {ms}ms: {method}"), ms: Some(ms) })
+            }
+        }
+    }
+}
+
 fn fail_waiters(waiters: Vec<Pending>, reason: &str) {
     for pending in waiters {
         let _ = pending.reply.send(Err(RpcError::Closed { message: reason.to_string(), cause: CloseCause::Disconnected, interrupted: true }));
@@ -381,8 +443,10 @@ impl Link {
         }
     }
 
-    /// Sends a command (with the browser's own tab ids) and waits for its answer.
-    pub async fn call(self: &Arc<Self>, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
+    /// Synchronously registers and enqueues a command onto the WebSocket outbound queue without awaiting or logging,
+    /// so callers can pair it atomically with a check under the relay state lock (lock order: `Relay::state` ->
+    /// `Link::pending`). Drop the relay state lock before calling [`EnqueuedCall::wait`].
+    pub(crate) fn enqueue(self: &Arc<Self>, method: &str, params: Value, timeout: Option<Duration>) -> Result<EnqueuedCall, RpcError> {
         if !self.protocol.compatible {
             return Err(RpcError::NotConnected(protocol::advice(self.protocol.version, None)));
         }
@@ -390,10 +454,22 @@ impl Link {
         let (reply, receive) = oneshot::channel();
         let debugger_tab = (method == "debugger.sendCommand").then(|| params.get("tabId").and_then(Value::as_i64)).flatten();
         let limit = timeout.unwrap_or_else(|| self.timeout_for(method, &params));
+        let mut message = json!({ "id": id, "method": method });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        let encoded = message.to_string();
+        let replies = self.replies.load(Ordering::SeqCst);
         {
             let mut st = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if st.closed || self.ws.is_closed() {
                 return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
+            }
+            if let Err(err) = self.ws.try_send_text(encoded) {
+                return Err(match err {
+                    SendError::Closed => RpcError::NotConnected(NOT_CONNECTED.into()),
+                    SendError::Full => RpcError::Wire { message: "browse extension send queue is full".into(), kind: WireError::Overloaded, origin: ErrorOrigin::Relay },
+                });
             }
             st.map.insert(id, Pending { reply, debugger_tab });
         }
@@ -401,60 +477,13 @@ impl Link {
         if ping {
             self.pings.fetch_add(1, Ordering::SeqCst);
         }
-        /// Frees the pending slot and the ping count however the call ends, including when its task is aborted mid-await.
-        struct PendingGuard<'a> {
-            link: &'a Link,
-            id: u64,
-            ping: bool,
-        }
-        impl Drop for PendingGuard<'_> {
-            fn drop(&mut self) {
-                self.link.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).map.remove(&self.id);
-                if self.ping {
-                    self.link.pings.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-        }
-        let guard = PendingGuard { link: self, id, ping };
-        let replies = self.replies.load(Ordering::SeqCst);
-        let mut message = json!({ "id": id, "method": method });
-        if !params.is_null() {
-            message["params"] = params;
-        }
-        if let Err(err) = self.ws.try_send_text(message.to_string()) {
-            return Err(match err {
-                SendError::Closed => RpcError::NotConnected(NOT_CONNECTED.into()),
-                SendError::Full => RpcError::Wire { message: "browse extension send queue is full".into(), kind: WireError::Overloaded, origin: ErrorOrigin::Relay },
-            });
-        }
-        let outcome = tokio::time::timeout(limit, receive).await;
-        drop(guard);
-        match outcome {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(RpcError::Closed { message: "Extension disconnected".into(), cause: CloseCause::Disconnected, interrupted: true }),
-            Err(_) => {
-                if ping {
-                    let since = *self.unanswered_since.lock().unwrap().get_or_insert_with(Instant::now);
-                    if since.elapsed() >= self.timeouts.wedged_after {
-                        self.unresponsive.store(true, Ordering::SeqCst);
-                        self.close_with_final(
-                            json!({ "id": 0, "method": "runtime.reload" }).to_string(),
-                            CLOSE_HELLO_OR_LIVENESS,
-                            "Extension stopped answering commands; asked it to reload",
-                        );
-                        return Err(RpcError::Timeout { message: BROWSER_RELOADING.into(), ms: None });
-                    }
-                    if self.replies.load(Ordering::SeqCst) != replies {
-                        return Ok(json!({}));
-                    }
-                    self.unresponsive.store(true, Ordering::SeqCst);
-                    return Err(RpcError::Timeout { message: BROWSER_UNRESPONSIVE.into(), ms: None });
-                }
-                self.probe_liveness();
-                let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-                Err(RpcError::Timeout { message: format!("Extension command timed out after {ms}ms: {method}"), ms: Some(ms) })
-            }
-        }
+        let guard = PendingGuard { link: self.clone(), id, ping };
+        Ok(EnqueuedCall { guard, receive, limit, replies, method: method.to_string() })
+    }
+
+    /// Sends a command (with the browser's own tab ids) and waits for its answer.
+    pub async fn call(self: &Arc<Self>, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
+        self.enqueue(method, params, timeout)?.wait().await
     }
 
     /// Asks the extension whether tab `local` (the browser's own id) went network-quiet (`net.quiet`). `None` when

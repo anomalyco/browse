@@ -3,7 +3,6 @@
 //! overlay) would receive the input there.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -600,9 +599,9 @@ pub(crate) async fn submit_enter(input: &mut Input<'_>, prior_dispatched: bool, 
     crate::input::after_dispatch(delivery)
 }
 
-/// Types or inserts text under autofill-eviction scope, then optionally submits with Enter outside it.
+/// Types or inserts text under `budget`, then optionally submits with Enter outside it.
 pub(crate) async fn type_and_submit(
-    tab: browse_core::TabId,
+    budget: &browse_core::EvictionBudget,
     input: &mut Input<'_>,
     text: &str,
     delay: f64,
@@ -610,7 +609,10 @@ pub(crate) async fn type_and_submit(
     submit: bool,
 ) -> Result<()> {
     let mut phase = input.phase(browse_core::SideEffect::Type);
-    let res = browse_core::with_protected_ui_eviction(tab, phase.enter_text(text, delay, insert)).await;
+    let res = {
+        let mut scoped = phase.with_eviction(Some(budget));
+        scoped.enter_text(text, delay, insert).await
+    };
     let typed = phase.phase_dispatched();
     let entered = phase.finish_with_prior(res, browse_core::SideEffect::Click);
     crate::input::after_dispatch(entered)?;
@@ -629,24 +631,27 @@ pub(crate) struct EscapePress {
     keys: Vec<String>,
     count: u64,
     lone_escape: bool,
-    evicted: Arc<AtomicBool>,
+    budget: Option<browse_core::EvictionBudget>,
 }
 
 impl EscapePress {
-    /// The keys, and the flag the press's eviction scope sets once it removes another extension's popup.
-    pub(crate) fn new(keys: Vec<String>, count: u64, args: &Value) -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn new(
+        keys: Vec<String>,
+        count: u64,
+        args: &Value,
+        budget: Option<browse_core::EvictionBudget>,
+    ) -> Self {
         let lone_escape = count == 1
             && matches!(keys.as_slice(), [key] if key == "Escape" || key == "Esc")
             && Spec::from_args(args).is_none();
-        let evicted = Arc::new(AtomicBool::new(false));
-        (EscapePress { keys, count, lone_escape, evicted: evicted.clone() }, evicted)
+        EscapePress { keys, count, lone_escape, budget }
     }
 
     pub(crate) async fn press(&self, page: &TabPage, input: &mut Input<'_>, out: &mut Map<String, Value>) -> Result<()> {
         if self.lone_escape {
             // Reach the page first so a popup still covering it is evicted here, before any key is sent.
             let _ = page.call_value(&page.main_frame(), "frameInfo", vec![], false).await;
-            if self.evicted.load(Ordering::SeqCst) {
+            if self.budget.as_ref().is_some_and(browse_core::EvictionBudget::evicted) {
                 out.insert("pressed".into(), json!([]));
                 out.insert("dismissed".into(), json!(crate::schemas::PRESS_DISMISSED));
                 return Ok(());

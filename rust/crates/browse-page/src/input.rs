@@ -309,6 +309,7 @@ pub fn parse_combo_in(combo: &str, mac: bool, layouts: bool) -> Result<(Vec<Stri
 /// Input on one tab; holding it serializes input, so a press never overtakes the movement before it.
 pub struct Input<'a> {
     page: &'a Arc<TabPage>,
+    driver: Arc<dyn TabDriver>,
     state: MutexGuard<'a, InputState>,
     human: bool,
     mac: bool,
@@ -373,6 +374,34 @@ impl InputPhase<'_, '_> {
     }
 }
 
+/// RAII guard that routes [`Input`] dispatches through an eviction-scoped driver and restores the prior driver on
+/// drop (including early `?` returns and future cancellation).
+pub(crate) struct ScopedInput<'i, 'a> {
+    input: &'i mut Input<'a>,
+    prev: Option<Arc<dyn TabDriver>>,
+}
+
+impl<'a> std::ops::Deref for ScopedInput<'_, 'a> {
+    type Target = Input<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.input
+    }
+}
+
+impl std::ops::DerefMut for ScopedInput<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.input
+    }
+}
+
+impl Drop for ScopedInput<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.input.driver = prev;
+        }
+    }
+}
+
 struct CancelButtonGuard<'b> {
     page: &'b TabPage,
     state: &'b mut InputState,
@@ -407,9 +436,19 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, dispatches: 0 };
+        let driver = page.driver().clone();
+        let mut input = Input { page, driver, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, dispatches: 0 };
         let _ = input.release_abandoned().await;
         input
+    }
+
+    /// Temporarily scopes input dispatches to `budget` (when `Some`), restoring the previous driver on drop.
+    pub(crate) fn with_eviction(&mut self, budget: Option<&browse_core::EvictionBudget>) -> ScopedInput<'_, 'a> {
+        let prev = budget.map(|b| {
+            let next = browse_core::scoped_driver(self.page.driver(), b.clone());
+            std::mem::replace(&mut self.driver, next)
+        });
+        ScopedInput { input: self, prev }
     }
 
     /// Releases any mouse buttons left down or uncertain by a cancelled, timed-out, or failed press before the next input action.
@@ -421,7 +460,7 @@ impl<'a> Input<'a> {
             return Ok(());
         }
         let abandoned = self.state.abandoned_buttons;
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         let mut first_err: Option<anyhow::Error> = None;
         for name in ["left", "right", "middle", "back", "forward"] {
             let bit = Self::button_bit(name);
@@ -495,7 +534,7 @@ impl<'a> Input<'a> {
             return Ok(false);
         }
         let modifiers = self.modifiers;
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         let mut move_fut = driver.pointer(PointerEvent::Move { x: start.x, y: start.y, modifiers });
         let mut move_done = tokio::select! {
             biased;
@@ -624,10 +663,10 @@ impl<'a> Input<'a> {
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), DriverError>> + Send + 'static,
     {
-        Self::dispatch_on(self.page, self.bounded, send).await.map(|_| ())
+        Self::dispatch_on(self.page, self.driver.clone(), self.bounded, send).await.map(|_| ())
     }
 
-    async fn dispatch_on<F, Fut>(page: &TabPage, bounded: bool, send: F) -> Result<DispatchOutcome>
+    async fn dispatch_on<F, Fut>(page: &TabPage, driver: Arc<dyn TabDriver>, bounded: bool, send: F) -> Result<DispatchOutcome>
     where
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), DriverError>> + Send + 'static,
@@ -635,7 +674,6 @@ impl<'a> Input<'a> {
         if page.blocking_dialog().is_some() {
             return Err(Interrupted.into());
         }
-        let driver = page.driver().clone();
         let fut = send(driver);
         tokio::pin!(fut);
         let held = async move {
@@ -662,7 +700,7 @@ impl<'a> Input<'a> {
             return Err(Interrupted.into());
         }
         let started = std::time::Instant::now();
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         // Await the event in place so timed-out calls don't outlive the step as detached tasks.
         let gap = std::time::Duration::from_micros((gap_ms * 1000.0) as u64);
         let _ = tokio::time::timeout(gap, send(driver)).await;
@@ -677,7 +715,7 @@ impl<'a> Input<'a> {
 
     async fn viewport(&mut self) -> Option<(f64, f64)> {
         if self.viewport.is_none()
-            && let Ok(metrics) = self.page.driver().viewport().await
+            && let Ok(metrics) = self.driver.viewport().await
             && let (Some(w), Some(h)) = (metrics.layout_width, metrics.layout_height)
             && w > 0.0
             && h > 0.0
@@ -747,7 +785,7 @@ impl<'a> Input<'a> {
         self.release_abandoned().await?;
         if self.page.blocking_dialog().is_some() { return Err(Interrupted.into()); }
         let modifiers = self.modifiers;
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         let mut move_fut = driver.pointer(PointerEvent::Move { x: at.x, y: at.y, modifiers });
         let move_pending = tokio::select! {
             biased;
@@ -881,11 +919,12 @@ impl<'a> Input<'a> {
             modifiers: self.modifiers,
         };
         let page = self.page.as_ref();
+        let driver = self.driver.clone();
         let bounded = self.bounded;
         let armed = std::sync::atomic::AtomicBool::new(true);
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
         self.pressed = true;
-        let outcome = Self::dispatch_on(page, bounded, move |d| async move { d.pointer(event).await }).await;
+        let outcome = Self::dispatch_on(page, driver, bounded, move |d| async move { d.pointer(event).await }).await;
         armed.store(false, std::sync::atomic::Ordering::Relaxed);
         if outcome.is_ok() {
             cancel_guard.state.buttons |= bit;
@@ -898,6 +937,7 @@ impl<'a> Input<'a> {
         let at = self.state.pointer.unwrap_or(Point { x: 0.0, y: 0.0 });
         let bit = Self::button_bit(button);
         let page = self.page.as_ref();
+        let driver = self.driver.clone();
         let bounded = self.bounded;
         let was_pressed = self.state.buttons & bit != 0 || self.state.abandoned_buttons & bit != 0;
         let armed = std::sync::atomic::AtomicBool::new(was_pressed);
@@ -913,7 +953,7 @@ impl<'a> Input<'a> {
             modifiers: self.modifiers,
         };
         self.released = true;
-        let outcome = match Self::dispatch_on(page, bounded, move |d| async move { d.pointer(event).await }).await {
+        let outcome = match Self::dispatch_on(page, driver, bounded, move |d| async move { d.pointer(event).await }).await {
             // The release was delivered and the page closed its own tab in response (`window.close()` in a click
             // handler): the click happened. Chrome drops the command's answer with the tab; Firefox answers first.
             Err(error)
@@ -1226,7 +1266,7 @@ impl<'a> Input<'a> {
         }
         let bit = Self::button_bit("left");
         let page = self.page.as_ref();
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         let modifiers = self.modifiers;
         let armed = std::sync::atomic::AtomicBool::new(false);
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };

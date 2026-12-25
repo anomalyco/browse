@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use browse_core::protocol_gen::{STORE_HOSTS, WEB_SCHEMES};
-use browse_core::{DriverError, LoadState, NavigationErrorKind, NavigationId};
-use serde_json::Value;
+use browse_core::{DriverError, LoadState, NavigationErrorKind, NavigationId, PageEvent};
+use serde_json::{Map, Value};
 
 use crate::page::{TabEvent, TabPage, v};
 use crate::state::PageTab;
@@ -104,6 +104,317 @@ fn ready_state_matches(state: &str, target: LoadState) -> bool {
 
 pub(crate) fn is_protected_ui_error(error: &anyhow::Error) -> bool {
     error.chain().any(|e| matches!(e.downcast_ref::<DriverError>(), Some(DriverError::ProtectedUi { .. })))
+}
+
+pub(crate) fn is_detached_or_protected(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<DriverError>().is_some_and(DriverError::allows_navigate_rescue))
+}
+
+/// Whether `rescue_goto` has positive evidence that the requested navigation produced the observed main document.
+/// A `chrome.tabs.update` fallback yields no loader ID (`has_loader == false`), so a matching or unknown prior URL
+/// cannot prove a new document committed without an observed main-frame commit event.
+fn rescue_verified(
+    has_loader: bool,
+    loader_committed: bool,
+    prior_url: Option<&str>,
+    observed_url: &str,
+    saw_main_commit: bool,
+) -> bool {
+    if observed_url.is_empty() {
+        return false;
+    }
+    if has_loader {
+        return loader_committed;
+    }
+    saw_main_commit || prior_url.is_some_and(|prior| !prior.is_empty() && observed_url != prior)
+}
+
+/// Whether the latest drained commit document has been applied to the observed main frame.
+fn commit_doc_applied(saw_commit_doc: Option<u64>, observed_generation: Option<u64>) -> bool {
+    saw_commit_doc.is_some_and(|doc| observed_generation == Some(doc))
+}
+
+/// Drains queued driver events for real main-frame commits attributable to a `rescue_goto` navigation, recording the
+/// latest matching commit's `DocumentId` so callers only accept it once `TabPage` observes that generation.
+/// Synthetic reconciliation commits (`navigation: None`) are ignored; when `expected` is `Some`, only that loader ID
+/// counts, and when `expected` is `None`, any real (`navigation: Some(_)`) commit on a known main frame counts.
+fn drain_main_commits(
+    rx: &mut tokio::sync::broadcast::Receiver<PageEvent>,
+    main_frames: &[&str],
+    expected: Option<&NavigationId>,
+    saw_commit_doc: &mut Option<u64>,
+) {
+    use tokio::sync::broadcast::error::TryRecvError;
+    if main_frames.iter().all(|f| f.is_empty()) {
+        return;
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(PageEvent::Committed { frame, document, navigation: Some(nav), .. })
+                if !frame.as_str().is_empty() && main_frames.contains(&frame.as_str()) =>
+            {
+                if expected.is_none_or(|id| &nav == id) {
+                    *saw_commit_doc = Some(document.0);
+                }
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+}
+
+/// Records `pending` (when set) and the standard navigation timeout `warning` into `out`.
+/// Pass `observed_url: None` only when no page was observed (such as a `navigate` dispatch timeout); `Some("")`
+/// preserves the `"and the tab still shows "` suffix for an attached tab whose main URL is empty.
+pub(crate) fn record_nav_timeout(
+    out: &mut Map<String, Value>,
+    pending: Option<&str>,
+    observed_url: Option<&str>,
+    wait: WaitUntil,
+    timeout: Duration,
+) {
+    let warning = match pending {
+        Some(pending) => {
+            out.insert("pending".into(), serde_json::json!(pending));
+            match observed_url {
+                Some(observed_url) => format!(
+                    "The navigation to {pending} did not finish within {} ms; it is still loading, and the tab still shows {observed_url}.",
+                    timeout.as_millis()
+                ),
+                None => format!("The navigation to {pending} did not finish within {} ms; it is still loading.", timeout.as_millis()),
+            }
+        }
+        None => format!("Timed out after {} ms waiting for {wait}; the page may still be loading.", timeout.as_millis()),
+    };
+    out.insert("warning".into(), serde_json::json!(warning));
+}
+
+fn map_navigate_error(url: &str, error: DriverError) -> anyhow::Error {
+    match error {
+        DriverError::Navigation(nav_err) => match nav_err.kind {
+            NavigationErrorKind::Blocked => anyhow!(
+                "Navigation to the data: URL failed ({}): browsers block some top-level data: URL navigations. Serve the content from a real URL, or set it with eval (document.body.innerHTML = …)",
+                nav_err.detail
+            ),
+            NavigationErrorKind::Aborted => anyhow!(
+                "Navigation to {url} was aborted ({}): the response may be a download (check downloads), or the page cancelled it",
+                nav_err.detail
+            ),
+            NavigationErrorKind::Failed => anyhow!("Navigation to {url} failed: {}", nav_err.detail),
+        },
+        // Chrome refuses an extension's navigation to the Web Store with a bare "Not allowed"; say why, so it isn't
+        // read as a lost connection.
+        DriverError::Protocol(message) | DriverError::Unattachable(message) if is_web_store(url) => anyhow!(
+            "Navigation to {url} was refused ({message}): browsers don't let extensions open or control the Chrome Web Store, so browse can't use this page. The connection is fine; don't ask the user to reconnect or lend a tab. If the user needs this page, ask them to open it themselves."
+        ),
+        error => crate::page::driver_error(error),
+    }
+}
+
+/// Records `url`, `pending`, and `warning` for a completed `rescue_goto` wait; returns `true` when the caller may
+/// inspect the verified destination's title.
+fn record_rescue_outcome(
+    out: &mut Map<String, Value>,
+    requested_url: &str,
+    observed_url: &str,
+    wait: WaitUntil,
+    timeout: Duration,
+    status: LifecycleWait,
+    verified: bool,
+) -> bool {
+    if !observed_url.is_empty() {
+        out.insert("url".into(), serde_json::json!(observed_url));
+    }
+    match status {
+        LifecycleWait::TimedOut => {
+            record_nav_timeout(out, (!verified).then_some(requested_url), Some(observed_url), wait, timeout);
+            false
+        }
+        LifecycleWait::Blocked => {
+            if !verified {
+                out.insert("pending".into(), serde_json::json!(requested_url));
+            }
+            out.insert(
+                "warning".into(),
+                serde_json::json!(format!(
+                    "Navigation to {requested_url} was sent, but another extension's UI blocked verifying {wait}; inspect the page before repeating it."
+                )),
+            );
+            verified
+        }
+        LifecycleWait::Ready => {
+            if !verified {
+                out.insert("pending".into(), serde_json::json!(requested_url));
+                out.insert(
+                    "warning".into(),
+                    serde_json::json!(format!(
+                        "Navigation to {requested_url} was sent, but the new page has not been verified yet; inspect the page before repeating it."
+                    )),
+                );
+                false
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Navigates an existing tab whose initial `TabPage::attach` failed because the debugger is blocked by foreign
+/// extension UI, unattachable, or detached, sending `Page.navigate` directly so the extension's `chrome.tabs.update`
+/// fallback can move the tab away. Reattachment, `waitUntil`, and title observation all share `timeout`; if the
+/// destination cannot be observed, `pending` and a `warning` are returned instead of the unverified requested URL.
+pub(crate) async fn rescue_goto(
+    ctx: &browse_core::ToolContext,
+    tab: browse_core::TabId,
+    url: &str,
+    wait: WaitUntil,
+    referrer: Option<&str>,
+    timeout: Duration,
+) -> Result<serde_json::Map<String, Value>> {
+    let deadline = Instant::now() + timeout;
+    let driver = ctx.browser.tab_driver(tab).await?;
+    let prior_url = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), ctx.browser.tabs())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .and_then(|tabs| tabs.into_iter().find(|t| t.tab == tab))
+        .map(|t| t.url);
+    let mut out = serde_json::Map::new();
+    out.insert("tab".into(), serde_json::json!(tab));
+    let pre_nav_events = driver.events();
+    let navigation = match tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), driver.navigate(url, referrer)).await {
+        Ok(Ok(nav)) => nav,
+        Ok(Err(error)) => return Err(map_navigate_error(url, error)),
+        Err(_) => {
+            record_nav_timeout(&mut out, Some(url), None, wait, timeout);
+            return Ok(out);
+        }
+    };
+    // Keep the pre-dispatch subscription only when `navigate` returned a loader ID we can match strictly (in case
+    // `Page.frameNavigated` raced ahead of the reply). Without one (`chrome.tabs.update` fallback), discard it so
+    // reconciliation or in-flight pre-dispatch commits cannot verify the old document.
+    let mut nav_events = if navigation.is_some() {
+        pre_nav_events
+    } else {
+        drop(pre_nav_events);
+        driver.events()
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let attached = if remaining.is_zero() {
+        Err(None)
+    } else {
+        match tokio::time::timeout(remaining, async {
+            let tab_state = crate::state::tab(ctx, tab).await?;
+            tab_state.page(ctx).await
+        })
+        .await
+        {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(error)) => Err(Some(error)),
+            Err(_) => Err(None),
+        }
+    };
+    let page = match attached {
+        Ok(page) => page,
+        Err(Some(error)) => {
+            out.insert("pending".into(), serde_json::json!(url));
+            out.insert("warning".into(), serde_json::json!(observation_warning(&error)));
+            return Ok(out);
+        }
+        Err(None) => {
+            out.insert("pending".into(), serde_json::json!(url));
+            out.insert(
+                "warning".into(),
+                serde_json::json!(format!(
+                    "Navigation to {url} was sent, but browse could not reattach to verify it within {} ms; inspect the page before repeating it.",
+                    timeout.as_millis()
+                )),
+            );
+            return Ok(out);
+        }
+    };
+
+    let prior = prior_url.as_deref().filter(|p| !p.is_empty());
+    let prior_differs = prior.filter(|p| *p != url);
+    let mut saw_commit_doc = None;
+    let initial_main = page.main_frame();
+    drain_main_commits(&mut nav_events, &[initial_main.as_str()], navigation.as_ref(), &mut saw_commit_doc);
+
+    if navigation.is_none() && wait != WaitUntil::None {
+        let mut is_verified = |page: &TabPage| {
+            let current = page.main_frame();
+            drain_main_commits(&mut nav_events, &[current.as_str(), initial_main.as_str()], None, &mut saw_commit_doc);
+            let frame = page.frame(&current);
+            let observed_url = frame.as_ref().map_or("", |f| f.url.as_str());
+            let commit_applied = commit_doc_applied(saw_commit_doc, frame.as_ref().map(|f| f.generation));
+            rescue_verified(false, false, prior, observed_url, commit_applied)
+        };
+        if !is_verified(&page) {
+            if prior_differs.is_some() {
+                let moved = page
+                    .wait_until(deadline.saturating_duration_since(Instant::now()), Duration::from_millis(50), |page| {
+                        is_verified(page) || page.blocking_dialog().is_some()
+                    })
+                    .await;
+                if !moved {
+                    let observed_url = page.main_url();
+                    record_rescue_outcome(&mut out, url, &observed_url, wait, timeout, LifecycleWait::TimedOut, false);
+                    page.release().await;
+                    return Ok(out);
+                }
+            } else {
+                // Same-URL or unknown-prior fallback: wait briefly for a main-frame commit (and longer while a
+                // navigation is actively reported pending), without stalling the full timeout if it already committed
+                // while detached.
+                let probe_window = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(1_000));
+                page.wait_until(probe_window, Duration::from_millis(50), |page| {
+                    is_verified(page) || page.blocking_dialog().is_some()
+                })
+                .await;
+                if !is_verified(&page)
+                    && page.pending_navigation().is_some()
+                    && page.blocking_dialog().is_none()
+                {
+                    page.wait_until(deadline.saturating_duration_since(Instant::now()), Duration::from_millis(50), |page| {
+                        is_verified(page)
+                            || page.pending_navigation().is_none()
+                            || page.blocking_dialog().is_some()
+                    })
+                    .await;
+                }
+                if !is_verified(&page) {
+                    let observed_url = page.main_url();
+                    record_rescue_outcome(&mut out, url, &observed_url, wait, timeout, LifecycleWait::Ready, false);
+                    page.release().await;
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    let committed_before_attach = navigation.is_some()
+        && !is_right_document(&page, navigation.as_ref())
+        && commit_doc_applied(saw_commit_doc, page.frame(&initial_main).map(|f| f.generation));
+    let wait_nav = if committed_before_attach { None } else { navigation.as_ref() };
+    let status = wait_for_state_status(&page, wait, wait_nav, deadline).await;
+    let main = page.main_frame();
+    drain_main_commits(&mut nav_events, &[main.as_str(), initial_main.as_str()], navigation.as_ref(), &mut saw_commit_doc);
+    let main_frame = page.frame(&main);
+    let commit_applied = commit_doc_applied(saw_commit_doc, main_frame.as_ref().map(|f| f.generation));
+    let loader_committed = navigation.as_ref().is_some_and(|id| {
+        main_frame.as_ref().is_some_and(|f| f.navigation.as_ref() == Some(id)) || commit_applied
+    });
+    let observed_url = main_frame.map_or_else(|| page.main_url(), |f| f.url);
+    let verified = rescue_verified(navigation.is_some(), loader_committed, prior, &observed_url, commit_applied);
+    if record_rescue_outcome(&mut out, url, &observed_url, wait, timeout, status, verified) {
+        let title_left = deadline.saturating_duration_since(Instant::now());
+        if !title_left.is_zero() && page.dialog().is_none() && page.pending_navigation().is_none() {
+            let _ = tokio::time::timeout(title_left, crate::aftermath::read_title(&page, &mut out)).await;
+        }
+    }
+    page.release().await;
+    Ok(out)
 }
 
 /// Renders a post-action/post-navigation protected-UI observation failure as a warning without telling
@@ -215,27 +526,32 @@ pub async fn settle(page: &Arc<TabPage>, deadline: Instant) {
     }
 }
 
-async fn wait_for_state(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option<&NavigationId>, deadline: Instant) -> bool {
+async fn wait_for_state_status(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option<&NavigationId>, deadline: Instant) -> LifecycleWait {
     match wait {
-        WaitUntil::None => true,
+        WaitUntil::None => LifecycleWait::Ready,
         WaitUntil::Commit => {
-            let Some(navigation) = navigation else { return true };
-            page.wait_until(deadline.saturating_duration_since(Instant::now()), Duration::from_millis(50), |page| {
-                page.frame(&page.main_frame()).map(|f| f.navigation.as_ref() == Some(navigation)).unwrap_or(false) || page.blocking_dialog().is_some()
-            })
-            .await
+            let Some(navigation) = navigation else { return LifecycleWait::Ready };
+            let ok = page
+                .wait_until(deadline.saturating_duration_since(Instant::now()), Duration::from_millis(50), |page| {
+                    is_right_document(page, Some(navigation)) || page.blocking_dialog().is_some()
+                })
+                .await;
+            if ok { LifecycleWait::Ready } else { LifecycleWait::TimedOut }
         }
-        WaitUntil::DomContentLoaded => wait_lifecycle(page, LoadState::DomContentLoaded, navigation, deadline).await,
-        WaitUntil::Load => wait_lifecycle(page, LoadState::Load, navigation, deadline).await,
+        WaitUntil::DomContentLoaded => wait_lifecycle_status(page, LoadState::DomContentLoaded, navigation, deadline).await,
+        WaitUntil::Load => wait_lifecycle_status(page, LoadState::Load, navigation, deadline).await,
         WaitUntil::Settle => match wait_lifecycle_status(page, LoadState::Load, navigation, deadline).await {
             LifecycleWait::Ready => {
                 settle(page, deadline).await;
-                true
+                LifecycleWait::Ready
             }
-            LifecycleWait::Blocked => true,
-            LifecycleWait::TimedOut => false,
+            other => other,
         },
     }
+}
+
+async fn wait_for_state(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option<&NavigationId>, deadline: Instant) -> bool {
+    !matches!(wait_for_state_status(page, wait, navigation, deadline).await, LifecycleWait::TimedOut)
 }
 
 #[derive(Debug, Default)]
@@ -266,31 +582,17 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
     };
     let navigation = match result {
         Ok(nav) => nav,
-        Err(DriverError::Navigation(nav_err)) => match nav_err.kind {
-            NavigationErrorKind::Blocked => bail!(
-                "Navigation to the data: URL failed ({}): browsers block some top-level data: URL navigations. Serve the content from a real URL, or set it with eval (document.body.innerHTML = …)",
-                nav_err.detail
-            ),
-            NavigationErrorKind::Aborted => bail!(
-                "Navigation to {url} was aborted ({}): the response may be a download (check downloads), or the page cancelled it",
-                nav_err.detail
-            ),
-            NavigationErrorKind::Failed => {
+        Err(error) => {
+            if matches!(error, DriverError::Navigation(ref e) if matches!(e.kind, NavigationErrorKind::Failed)) {
                 // Chrome still commits its error page for a failed navigation, a moment after the failure: wait for
                 // it, so its commit isn't taken for a navigation (or a redirect) of the next command.
                 page.wait_until(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(1_000)), Duration::from_millis(20), |page| {
                     page.events_since(seq).iter().any(|e| matches!(e, TabEvent::Navigated { same_document: false, .. }))
                 })
                 .await;
-                bail!("Navigation to {url} failed: {}", nav_err.detail)
             }
-        },
-        // Chrome refuses an extension's navigation to the Web Store with a bare "Not allowed"; say why, so it isn't
-        // read as a lost connection.
-        Err(DriverError::Protocol(message)) if is_web_store(url) => bail!(
-            "Navigation to {url} was refused ({message}): browsers don't let extensions open or control the Chrome Web Store, so browse can't use this page. The connection is fine; don't ask the user to reconnect or lend a tab. If the user needs this page, ask them to open it themselves."
-        ),
-        Err(error) => return Err(crate::page::driver_error(error)),
+            return Err(map_navigate_error(url, error));
+        }
     };
     let Some(navigation) = navigation else {
         // A same-document navigation (only the fragment changed): wait for the URL change to be seen.
@@ -739,5 +1041,288 @@ mod tests {
         assert!(url_matches("/docs/us", "https://a.example/docs/us/x").unwrap());
         assert!(!url_matches("/docs/us", "https://a.example/d").unwrap());
         assert!(url_matches("/ORDERS/i", "https://a.example/ORDERS/i").unwrap());
+    }
+
+    #[test]
+    fn rescue_gate_accepts_all_detach_and_refusal_variants() {
+        use browse_core::CloseReason;
+        for err in [
+            DriverError::ProtectedUi { message: "popup".into(), interrupted: false },
+            DriverError::ProtectedUi { message: "popup".into(), interrupted: true },
+            DriverError::Unattachable("Cannot attach to this target.".into()),
+            DriverError::Interrupted { message: "Detached while handling command.".into(), reattached: false },
+            DriverError::Interrupted { message: "cut off".into(), reattached: true },
+            DriverError::Closed(CloseReason::Detached("Debugger is not attached".into())),
+        ] {
+            let wrapped = crate::page::driver_error(err);
+            assert!(is_detached_or_protected(&wrapped), "{wrapped:?}");
+        }
+        for err in [
+            DriverError::Closed(CloseReason::Closed),
+            DriverError::Closed(CloseReason::BrowserDisconnected),
+            DriverError::Protocol("other".into()),
+            DriverError::Refused("allowlist".into()),
+        ] {
+            let wrapped = crate::page::driver_error(err);
+            assert!(!is_detached_or_protected(&wrapped), "{wrapped:?}");
+        }
+    }
+
+    #[test]
+    fn rescue_requires_positive_destination_evidence() {
+        let a = "https://a.example/";
+        let b = "https://b.example/";
+        // Fallback (no loader ID): unknown, empty, or unchanged prior URL is never verified without a commit event.
+        assert!(!rescue_verified(false, false, None, a, false));
+        assert!(!rescue_verified(false, false, Some(""), a, false));
+        assert!(!rescue_verified(false, false, Some(a), a, false));
+        assert!(!rescue_verified(false, false, Some(a), "", false));
+        assert!(!rescue_verified(false, false, Some(a), "", true));
+        // Positive evidence for fallback: URL changed from a known prior URL, or a main-frame commit was observed.
+        assert!(rescue_verified(false, false, Some(a), b, false));
+        assert!(rescue_verified(false, false, Some(a), a, true));
+        assert!(rescue_verified(false, false, None, a, true));
+        // Known loader ID: requires that loader to have committed (even if URL differs or another commit occurred).
+        assert!(!rescue_verified(true, false, Some(a), b, true));
+        assert!(!rescue_verified(true, false, Some(a), a, false));
+        assert!(rescue_verified(true, true, Some(a), a, false));
+        assert!(!rescue_verified(true, true, Some(a), "", true));
+    }
+
+    #[test]
+    fn rescue_outcome_marks_unverified_and_blocked_waits() {
+        let timeout = Duration::from_secs(5);
+        // Protected-UI interruption before a known loader commits stays pending with a warning and skips title read.
+        let mut out = serde_json::Map::new();
+        let read_title = record_rescue_outcome(&mut out, "https://b.example/", "https://a.example/", WaitUntil::Load, timeout, LifecycleWait::Blocked, false);
+        assert!(!read_title);
+        assert_eq!(out["pending"], "https://b.example/");
+        assert_eq!(out["url"], "https://a.example/");
+        assert!(out["warning"].as_str().is_some_and(|w| w.contains("blocked verifying load")));
+
+        // Protected-UI interruption after commit keeps a warning without marking pending, and may read title.
+        let mut out = serde_json::Map::new();
+        let read_title = record_rescue_outcome(&mut out, "https://b.example/", "https://b.example/", WaitUntil::Load, timeout, LifecycleWait::Blocked, true);
+        assert!(read_title);
+        assert!(!out.contains_key("pending"));
+        assert!(out["warning"].as_str().is_some_and(|w| w.contains("blocked verifying load")));
+
+        // Unverified Ready (e.g. same-URL or unknown-prior fallback, or blocking dialog before commit) is pending.
+        let mut out = serde_json::Map::new();
+        let read_title = record_rescue_outcome(&mut out, "https://a.example/", "https://a.example/", WaitUntil::Commit, timeout, LifecycleWait::Ready, false);
+        assert!(!read_title);
+        assert_eq!(out["pending"], "https://a.example/");
+        assert!(out["warning"].as_str().is_some_and(|w| w.contains("not been verified yet")));
+
+        // Verified Ready succeeds cleanly with no pending or warning.
+        let mut out = serde_json::Map::new();
+        let read_title = record_rescue_outcome(&mut out, "https://b.example/", "https://b.example/", WaitUntil::Load, timeout, LifecycleWait::Ready, true);
+        assert!(read_title);
+        assert_eq!(out["url"], "https://b.example/");
+        assert!(!out.contains_key("pending"));
+        assert!(!out.contains_key("warning"));
+    }
+
+    #[test]
+    fn record_nav_timeout_distinguishes_empty_observed_url_from_dispatch_timeout() {
+        let timeout = Duration::from_secs(5);
+        let mut out = serde_json::Map::new();
+        record_nav_timeout(&mut out, Some("https://b.example/"), Some(""), WaitUntil::Load, timeout);
+        assert_eq!(out["warning"], "The navigation to https://b.example/ did not finish within 5000 ms; it is still loading, and the tab still shows .");
+
+        let mut out = serde_json::Map::new();
+        record_nav_timeout(&mut out, Some("https://b.example/"), None, WaitUntil::Load, timeout);
+        assert_eq!(out["warning"], "The navigation to https://b.example/ did not finish within 5000 ms; it is still loading.");
+    }
+
+    #[test]
+    fn drain_main_commits_ignores_child_frames_and_tracks_expected_loader() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let expected = NavigationId::from("nav-2");
+        let _ = tx.send(PageEvent::Committed {
+            frame: browse_core::FrameId::from("child"),
+            document: browse_core::DocumentId(10),
+            navigation: Some(expected.clone()),
+            url: "https://a.example/sub".into(),
+            name: String::new(),
+        });
+        let mut saw_commit_doc = None;
+        drain_main_commits(&mut rx, &["main"], Some(&expected), &mut saw_commit_doc);
+        assert_eq!(saw_commit_doc, None);
+        assert!(!commit_doc_applied(saw_commit_doc, None));
+        assert!(!commit_doc_applied(saw_commit_doc, Some(10)));
+
+        // Synthetic reconciliation commits (`navigation: None`) never count, even without an expected loader ID.
+        let _ = tx.send(PageEvent::Committed {
+            frame: browse_core::FrameId::from("main"),
+            document: browse_core::DocumentId(12),
+            navigation: None,
+            url: "https://a.example/".into(),
+            name: String::new(),
+        });
+        drain_main_commits(&mut rx, &["main"], None, &mut saw_commit_doc);
+        assert_eq!(saw_commit_doc, None);
+
+        // A different loader ID does not satisfy `expected`.
+        let _ = tx.send(PageEvent::Committed {
+            frame: browse_core::FrameId::from("main"),
+            document: browse_core::DocumentId(13),
+            navigation: Some(NavigationId::from("nav-other")),
+            url: "https://a.example/".into(),
+            name: String::new(),
+        });
+        drain_main_commits(&mut rx, &["main"], Some(&expected), &mut saw_commit_doc);
+        assert_eq!(saw_commit_doc, None);
+
+        let _ = tx.send(PageEvent::Committed {
+            frame: browse_core::FrameId::from("main"),
+            document: browse_core::DocumentId(11),
+            navigation: Some(expected.clone()),
+            url: "https://a.example/".into(),
+            name: String::new(),
+        });
+        drain_main_commits(&mut rx, &["main"], Some(&expected), &mut saw_commit_doc);
+        assert_eq!(saw_commit_doc, Some(11));
+
+        // Without an expected loader ID, a real commit still records its document ID so it is only accepted once
+        // `TabPage` has applied that generation (never while the main frame still shows an older document).
+        let _ = tx.send(PageEvent::Committed {
+            frame: browse_core::FrameId::from("main"),
+            document: browse_core::DocumentId(14),
+            navigation: Some(NavigationId::from("nav-fallback")),
+            url: "https://b.example/".into(),
+            name: String::new(),
+        });
+        drain_main_commits(&mut rx, &["main"], None, &mut saw_commit_doc);
+        assert_eq!(saw_commit_doc, Some(14));
+        assert!(!commit_doc_applied(saw_commit_doc, None));
+        assert!(!commit_doc_applied(saw_commit_doc, Some(11)));
+        assert!(!rescue_verified(false, false, Some("https://a.example/"), "https://a.example/", commit_doc_applied(saw_commit_doc, Some(11))));
+        assert!(commit_doc_applied(saw_commit_doc, Some(14)));
+        assert!(rescue_verified(false, false, Some("https://a.example/"), "https://a.example/", commit_doc_applied(saw_commit_doc, Some(14))));
+    }
+
+    #[derive(Clone, Copy)]
+    enum RescueCase {
+        SyntheticOnly,
+        PreDispatchLoaderWithNoneReturn,
+        PreDispatchExpectedLoader,
+        PostDispatchLoaderWithNoneReturn,
+    }
+
+    struct RescueTab {
+        events: broadcast::Sender<CdpEvent>,
+        case: RescueCase,
+        enables: AtomicUsize,
+        trees: AtomicUsize,
+    }
+
+    impl RescueTab {
+        fn frame_navigated(&self, loader_id: &str) {
+            let _ = self.events.send(CdpEvent {
+                method: "Page.frameNavigated".into(),
+                params: json!({ "frame": { "id": "main", "url": "https://example.test/", "loaderId": loader_id } }),
+                session_id: None,
+            });
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Cdp for RescueTab {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.enable" => {
+                    let n = self.enables.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 && matches!(self.case, RescueCase::SyntheticOnly) {
+                        return Err(CdpError::Detached("detached".into()));
+                    }
+                    Ok(json!({}))
+                }
+                "Page.getFrameTree" => {
+                    let n = self.trees.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 && matches!(self.case, RescueCase::SyntheticOnly) {
+                        return Err(CdpError::Detached("detached".into()));
+                    }
+                    if n == 1 && matches!(self.case, RescueCase::SyntheticOnly) {
+                        self.frame_navigated("");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.test/", "loaderId": "l1" } } }))
+                }
+                "Page.navigate" => match self.case {
+                    RescueCase::SyntheticOnly => {
+                        self.frame_navigated("");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(json!({ "frameId": "main" }))
+                    }
+                    RescueCase::PreDispatchLoaderWithNoneReturn => {
+                        self.frame_navigated("pre");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(json!({ "frameId": "main" }))
+                    }
+                    RescueCase::PreDispatchExpectedLoader => {
+                        self.frame_navigated("expected");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(json!({ "frameId": "main", "loaderId": "expected" }))
+                    }
+                    RescueCase::PostDispatchLoaderWithNoneReturn => {
+                        let tx = self.events.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            let _ = tx.send(CdpEvent {
+                                method: "Page.frameNavigated".into(),
+                                params: json!({ "frame": { "id": "main", "url": "https://example.test/", "loaderId": "post" } }),
+                                session_id: None,
+                            });
+                        });
+                        Ok(json!({ "frameId": "main" }))
+                    }
+                },
+                "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 7 })),
+                "Runtime.evaluate" => Ok(json!({ "result": { "type": "object", "objectId": "helpers" } })),
+                "Runtime.callFunctionOn" => Ok(json!({ "result": { "value": { "title": "Example", "readyState": "complete" } } })),
+                _ => Ok(json!({})),
+            }
+        }
+
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    async fn run_rescue(case: RescueCase, timeout: Duration) -> serde_json::Map<String, Value> {
+        let cdp = Arc::new(RescueTab {
+            events: broadcast::channel(16).0,
+            case,
+            enables: AtomicUsize::new(0),
+            trees: AtomicUsize::new(0),
+        });
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp))), file_roots: vec![] };
+        rescue_goto(&ctx, 1, "https://example.test/", WaitUntil::Commit, None, timeout).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn rescue_goto_requires_commit_attributable_to_dispatched_navigation() {
+        // (a) Synthetic `Committed { navigation: None }` during `navigate()` and `tab_state.page()` stays unverified.
+        let out = run_rescue(RescueCase::SyntheticOnly, Duration::from_millis(300)).await;
+        assert_eq!(out.get("pending"), Some(&json!("https://example.test/")), "{out:?}");
+        assert!(out.get("warning").and_then(Value::as_str).is_some_and(|w| w.contains("not been verified yet")), "{out:?}");
+
+        // (b) A real commit emitted before `navigate()` returns `None` does not verify the fallback...
+        let out = run_rescue(RescueCase::PreDispatchLoaderWithNoneReturn, Duration::from_millis(300)).await;
+        assert_eq!(out.get("pending"), Some(&json!("https://example.test/")), "{out:?}");
+        assert!(out.get("warning").and_then(Value::as_str).is_some_and(|w| w.contains("not been verified yet")), "{out:?}");
+
+        // ...while a matching `Some("expected")` loader ID emitted before `navigate()` returns DOES verify it.
+        let out = run_rescue(RescueCase::PreDispatchExpectedLoader, Duration::from_secs(2)).await;
+        assert_eq!(out.get("url"), Some(&json!("https://example.test/")), "{out:?}");
+        assert!(!out.contains_key("pending"), "{out:?}");
+        assert!(!out.contains_key("warning"), "{out:?}");
+
+        // (c) A real `Committed { navigation: Some("post") }` after `navigate()` returns `None` DOES verify it.
+        let out = run_rescue(RescueCase::PostDispatchLoaderWithNoneReturn, Duration::from_secs(2)).await;
+        assert_eq!(out.get("url"), Some(&json!("https://example.test/")), "{out:?}");
+        assert!(!out.contains_key("pending"), "{out:?}");
+        assert!(!out.contains_key("warning"), "{out:?}");
     }
 }
