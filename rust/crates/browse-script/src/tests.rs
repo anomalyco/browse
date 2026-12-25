@@ -606,6 +606,7 @@ async fn cancellation_and_abort_stops_running_script_promptly() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct PendingTool {
+        entered: Arc<tokio::sync::Notify>,
         dropped: Arc<AtomicUsize>,
     }
     struct DropFlag(Arc<AtomicUsize>);
@@ -621,22 +622,25 @@ async fn cancellation_and_abort_stops_running_script_promptly() {
         }
         async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
             let _flag = DropFlag(self.dropped.clone());
+            self.entered.notify_one();
             std::future::pending::<()>().await;
             unreachable!()
         }
     }
 
+    let entered = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(AtomicUsize::new(0));
-    let pending_exec = crate::tools(&[Arc::new(PendingTool { dropped: dropped.clone() }) as Arc<dyn Tool>]).pop().unwrap();
-    let started = Instant::now();
-    let timed = tokio::time::timeout(
-        Duration::from_millis(80),
-        pending_exec.call(context(), json!({ "code": "await browse.hang({})", "timeoutMs": 0 })),
-    )
-    .await;
-    assert!(timed.is_err(), "outer timeout should cancel the script future");
-    assert!(started.elapsed() < Duration::from_secs(1));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pending = PendingTool { entered: entered.clone(), dropped: dropped.clone() };
+    let pending_exec = crate::tools(&[Arc::new(pending) as Arc<dyn Tool>]).pop().unwrap();
+    // Drop the script future only once the pending tool owns its drop guard.
+    tokio::select! {
+        _ = pending_exec.call(context(), json!({ "code": "await browse.hang({})", "timeoutMs": 0 })) => panic!("script returned before cancellation"),
+        result = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => result.expect("pending tool never started"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while dropped.load(Ordering::SeqCst) != 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(dropped.load(Ordering::SeqCst), 1, "pending tool future must be dropped on cancellation");
 
     // Aborting a spawned task running a tight CPU loop must cancel promptly without blocking Tokio.
