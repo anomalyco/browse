@@ -143,15 +143,16 @@ export function createRelayHandshake(
    * pending typed/link code) and only once per code: a later scan of an already-paired browser is never overridden.
    * A file without a port says nothing, so it never replaces a discovered or proven port.
    */
-  const pairingHint = async () => {
+  const pairingHint = async (isCurrent: () => boolean = () => true) => {
     const stored = await chrome.storage.local.get([
       RELAY_ADDRESS_KEY, PORT_KEY, DISCOVERED_PORT_KEY, DISCOVERED_KIND_KEY, PROVEN_PORT_KEY,
       SPENT_KEY, PAIRING_KEY, TOKENS_KEY,
     ])
+    if (!isCurrent()) return
     const target = relayTarget(stored)
     if (!target.automatic) return
     const file = await pairingFile()
-    if (file?.code === undefined) return
+    if (!isCurrent() || file?.code === undefined) return
     const code = file.code.code
     if (pairingHintFileCode === code) return
     const spent = new Set(Array.isArray(stored[SPENT_KEY]) ? (stored[SPENT_KEY] as unknown[]) : [])
@@ -170,7 +171,7 @@ export function createRelayHandshake(
       [DISCOVERED_PORT_KEY]: port,
       [DISCOVERED_KIND_KEY]: "hint",
     })
-    pairingHintFileCode = code
+    if (isCurrent()) pairingHintFileCode = code
   }
 
   /**
@@ -180,7 +181,7 @@ export function createRelayHandshake(
    * A code only goes to the port it was given for: one found by scanning is a different relay, and its refusal would
    * burn the code. The token's proof is bound to the port, so trying one that moved ports is safe.
    */
-  const credential = async (): Promise<Credential | undefined> => {
+  const credential = async (isCurrent: () => boolean = () => true): Promise<Credential | undefined> => {
     const { host, port, automatic } = ctx
     const address = `${host}:${port}`
     const local = host === "127.0.0.1"
@@ -203,7 +204,7 @@ export function createRelayHandshake(
       bundledPortMatches: (bundledPort) => !automatic || port === (bundledPort ?? defaultRelayPort),
     })
     const source: PairingSource = next?.kind ?? "none"
-    if (source !== ctx.pairing.source || ctx.pairing.unpacked !== (file?.code !== undefined)) {
+    if (isCurrent() && (source !== ctx.pairing.source || ctx.pairing.unpacked !== (file?.code !== undefined))) {
       ctx.pairing.source = source
       ctx.pairing.unpacked = file?.code !== undefined
       ctx.notify()
@@ -227,7 +228,7 @@ export function createRelayHandshake(
     const stored = (await chrome.storage.local.get(PROFILE_KEY))[PROFILE_KEY] as { id: string; name?: string } | undefined
     const profile = stored ?? { id: crypto.randomUUID() }
     if (!stored) await chrome.storage.local.set({ [PROFILE_KEY]: profile })
-    const using = await credential()
+    const using = await credential(() => ctx.socket === current && current.readyState === WebSocket.OPEN)
     const name = await browserName()
     const profileNames = labToggle((await chrome.storage.local.get(LABS_PROFILE_NAMES_KEY))[LABS_PROFILE_NAMES_KEY])
     const ecdh = using?.kind === "code" ? await ecdhKeyPair() : undefined

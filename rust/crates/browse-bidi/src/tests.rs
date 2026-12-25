@@ -369,10 +369,42 @@ async fn failed_or_timed_out_quit_unsubscribes_and_ends_the_owned_session() {
         }
         assert_eq!(fake.sent("session.unsubscribe"), [json!({ "subscriptions": ["sub-1"] })]);
         let message = messages.try_recv().expect("session.end before dropping the driver");
-        assert_eq!(serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap()["method"], "session.end");
+        assert_eq!(serde_json::from_str::<Value>(&message).unwrap()["method"], "session.end");
         drop(driver);
         assert!(matches!(messages.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overloaded_quit_returns_error_and_ends_session_via_close_channel() {
+    use browse_core::BrowserDriver;
+    use browse_core::ws::OUTBOUND_CAPACITY;
+
+    let (client, mut messages) = crate::transport::recording_client();
+    for i in 0..OUTBOUND_CAPACITY {
+        client.ws().try_send_text(format!("{{\"id\":{i}}}")).unwrap();
+    }
+    assert_eq!(client.send("browser.close", json!({})).await, Err(BiDiError::Overloaded));
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let pump = tokio::spawn(std::future::pending::<()>()).abort_handle();
+    let driver = crate::BiDiBrowserDriver {
+        info: driver_info(),
+        transport: client.clone(),
+        client: Some(client),
+        events,
+        subscription: std::sync::Mutex::new(None),
+        pump,
+    };
+    let err = driver.quit().await.expect_err("saturated queue must not report successful quit");
+    assert!(matches!(err, DriverError::Protocol(_)), "expected Protocol, got {err:?}");
+    assert!(messages.close_requested().is_some(), "shutdown must queue close bypassing full queue");
+    for i in 0..OUTBOUND_CAPACITY {
+        assert_eq!(messages.try_recv().unwrap(), format!("{{\"id\":{i}}}"));
+    }
+    let end = messages.try_recv().expect("session.end queued via close channel");
+    assert_eq!(serde_json::from_str::<Value>(&end).unwrap()["method"], "session.end");
+    drop(driver);
+    assert!(matches!(messages.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ async fn ws_pair() -> (Arc<FfExtTransport>, ClientWs) {
     });
     let (client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
     let server_ws = server.await.unwrap();
-    (FfExtTransport::from_stream(server_ws), client)
+    (FfExtTransport::from_ws(server_ws), client)
 }
 
 async fn recv_json(ws: &mut ClientWs) -> Value {

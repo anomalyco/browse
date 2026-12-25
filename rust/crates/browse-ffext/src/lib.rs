@@ -14,7 +14,7 @@ mod transport;
 mod tests;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use browse_core::{
@@ -38,7 +38,7 @@ pub struct FfExtBrowserDriver {
     info: DriverInfo,
     version: Option<String>,
     transport: Arc<FfExtTransport>,
-    events: broadcast::Sender<BrowserEvent>,
+    events: Arc<Mutex<Option<broadcast::Sender<BrowserEvent>>>>,
     pump: tokio::task::AbortHandle,
 }
 
@@ -54,72 +54,82 @@ impl FfExtBrowserDriver {
             transport: "ws".into(),
             browser,
         };
-        let (events, _) = broadcast::channel(256);
-        let sender = events.clone();
+        let (tx, _) = broadcast::channel(256);
+        let events = Arc::new(Mutex::new(Some(tx)));
+        let pump_events = events.clone();
         let mut raw = transport.control_events();
         let lag_transport = transport.clone();
         let pump = tokio::spawn(async move {
-            let mut last_seq: Option<u64> = None;
-            loop {
-                match raw.recv().await {
-                    Ok(ev) => {
-                        if let Some(prev) = last_seq
-                            && ev.seq != prev.saturating_add(1)
-                        {
-                            // Fail closed on sequence gap so stale browser/tab state cannot persist.
-                            let _ = sender.send(BrowserEvent::Disconnected);
-                            lag_transport.close(1011, "control event sequence gap");
-                            break;
-                        }
-                        last_seq = Some(ev.seq);
-                        match ev.event.as_str() {
-                            "tab.created" => {
-                                if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
-                                    let opener = ev
-                                        .params
-                                        .get("openerTabId")
-                                        .and_then(Value::as_i64)
-                                        .map(|id| TargetId::from(id.to_string()));
-                                    let url = ev
-                                        .params
-                                        .get("url")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("about:blank")
-                                        .to_string();
-                                    let lent = ev.params.get("lent").and_then(Value::as_bool).unwrap_or(false);
-                                    let _ = sender.send(BrowserEvent::TabOpened {
-                                        target: TargetId::from(tab_id.to_string()),
-                                        opener,
-                                        url,
-                                        lent,
-                                    });
-                                }
-                            }
-                            "tab.removed" => {
-                                if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
-                                    let _ = sender.send(BrowserEvent::TabClosed {
-                                        target: TargetId::from(tab_id.to_string()),
-                                    });
-                                }
-                            }
-                            "transport.closed" => {
-                                let _ = sender.send(BrowserEvent::Disconnected);
+            fn emit(events: &Mutex<Option<broadcast::Sender<BrowserEvent>>>, event: BrowserEvent) {
+                if let Some(sender) = events.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    let _ = sender.send(event);
+                }
+            }
+            if !lag_transport.is_closed() {
+                let mut last_seq: Option<u64> = None;
+                loop {
+                    match raw.recv().await {
+                        Ok(ev) => {
+                            if let Some(prev) = last_seq
+                                && ev.seq != prev.saturating_add(1)
+                            {
+                                // Fail closed on sequence gap so stale browser/tab state cannot persist.
+                                lag_transport.close(1011, "control event sequence gap");
                                 break;
                             }
-                            _ => {}
+                            last_seq = Some(ev.seq);
+                            match ev.event.as_str() {
+                                "tab.created" => {
+                                    if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
+                                        let opener = ev
+                                            .params
+                                            .get("openerTabId")
+                                            .and_then(Value::as_i64)
+                                            .map(|id| TargetId::from(id.to_string()));
+                                        let url = ev
+                                            .params
+                                            .get("url")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("about:blank")
+                                            .to_string();
+                                        let lent = ev.params.get("lent").and_then(Value::as_bool).unwrap_or(false);
+                                        emit(
+                                            &pump_events,
+                                            BrowserEvent::TabOpened {
+                                                target: TargetId::from(tab_id.to_string()),
+                                                opener,
+                                                url,
+                                                lent,
+                                            },
+                                        );
+                                    }
+                                }
+                                "tab.removed" => {
+                                    if let Some(tab_id) = ev.params.get("tabId").and_then(Value::as_i64) {
+                                        emit(
+                                            &pump_events,
+                                            BrowserEvent::TabClosed {
+                                                target: TargetId::from(tab_id.to_string()),
+                                            },
+                                        );
+                                    }
+                                }
+                                "transport.closed" => break,
+                                _ => {}
+                            }
                         }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Fail closed when upstream control events are lost.
-                        let _ = sender.send(BrowserEvent::Disconnected);
-                        lag_transport.close(1011, "control event stream lagged");
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let _ = sender.send(BrowserEvent::Disconnected);
-                        break;
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // Fail closed when upstream control events are lost.
+                            lag_transport.close(1011, "control event stream lagged");
+                            break;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+            }
+            let sender = pump_events.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(sender) = sender {
+                let _ = sender.send(BrowserEvent::Disconnected);
             }
         });
 
@@ -149,7 +159,10 @@ impl BrowserDriver for FfExtBrowserDriver {
     }
 
     fn events(&self) -> broadcast::Receiver<BrowserEvent> {
-        self.events.subscribe()
+        match self.events.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(sender) => sender.subscribe(),
+            None => broadcast::channel(1).1,
+        }
     }
 
     async fn open(&self, url: Option<&str>, opts: &TabOptions) -> DriverResult<TargetId> {
