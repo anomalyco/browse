@@ -286,6 +286,76 @@ async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Elem
     Ok(())
 }
 
+/// What `click` presses, where, and how.
+pub(crate) struct ClickPlan {
+    pub spec: Option<Spec>,
+    pub point: Option<Point>,
+    pub button: String,
+    pub count: i64,
+    pub hold: Option<u64>,
+    pub modifiers: Vec<String>,
+    pub options: PointerOptions,
+}
+
+/// Clicks as `plan` says. Another extension's popup (an autofill menu) can take the debugger while browse finds the
+/// element or moves the pointer, which human-like input makes slower; browse is attached again then, and as long as
+/// nothing was pressed yet the page hasn't seen the click, so it goes once more.
+pub(crate) async fn click(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, out: &mut Map<String, Value>, plan: &ClickPlan) -> Result<()> {
+    let attachment = page.attachment();
+    let error = match click_once(page, tab_state, input, out, plan).await {
+        Err(error) if !input.pressed() => error,
+        result => return result,
+    };
+    let retry = match &plan.spec {
+        Some(spec) => target::retry_after_interrupt(page, tab_state, spec, &error, attachment).await,
+        None => target::is_input_interrupt(&error),
+    };
+    if !retry {
+        return Err(error);
+    }
+    // Lets go of modifiers the first try held, so the second presses them afresh.
+    input.reset().await;
+    let result = click_once(page, tab_state, input, out, plan).await;
+    match result {
+        Err(error) if !input.pressed() && target::is_input_interrupt(&error) && (page.attachment() != attachment || error.to_string().contains(crate::snapshot::INTERRUPTED_COMMAND)) => {
+            let what = plan.spec.as_ref().map(Spec::label).unwrap_or_else(|| "the point".into());
+            Err(anyhow!(
+                "Another extension's popup (an autofill menu, for example) took over the page while browse was about to click {what}, and browse still couldn't click after trying once more, so nothing was clicked. Press Escape (without a ref or selector) to dismiss an unwanted popup, or call snapshot again for fresh refs, then retry. ({error})"
+            ))
+        }
+        result => result,
+    }
+}
+
+async fn click_once(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, out: &mut Map<String, Value>, plan: &ClickPlan) -> Result<()> {
+    let (label, at) = match (&plan.spec, plan.point) {
+        (Some(spec), _) => {
+            let (resolved, at) = locate(page, tab_state, input, spec, plan.options).await?;
+            (Some(crate::tools::target_label(spec, &resolved.label)), at)
+        }
+        (None, Some(point)) => {
+            if let Some((width, height)) = input.viewport_size().await
+                && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height)
+            {
+                bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or click a ref", point.x, point.y);
+            }
+            (None, point)
+        }
+        (None, None) => bail!("click needs a ref, a selector, or x and y"),
+    };
+    let held = with_modifiers(input, &plan.modifiers).await?;
+    let clicked = match plan.hold {
+        Some(ms) => input.hold(at, &plan.button, ms).await,
+        None => input.click(at, &plan.button, plan.count).await,
+    };
+    // A dialog that opened before the press (on mouseenter, say) stopped the click.
+    if let Some(label) = label.filter(|_| input.pressed()) {
+        out.insert("clicked".into(), label);
+    }
+    clicked.map_err(|error| crate::input::after_press(error, input.pressed(), input.released()))?;
+    release_modifiers(input, &held).await
+}
+
 /// Presses modifier keys for the duration of a pointer action.
 pub async fn with_modifiers(input: &mut Input<'_>, modifiers: &[String]) -> Result<Vec<crate::input::KeyDef>> {
     let mut held = Vec::new();

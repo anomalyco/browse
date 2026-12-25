@@ -409,39 +409,8 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let count = args.get("clickCount").and_then(Value::as_i64).unwrap_or(if bool_arg(&args, "double") { 2 } else { 1 }).clamp(1, 3);
     let hold = actions::hold_arg(&ctx, &args, count).await?;
-    let modifiers = modifiers_arg(&args);
-    let options = pointer_options(&args, true);
-    run_action(&c, AfterOptions::default(), move |c, input, out| {
-        Box::pin(async move {
-            let (label, at) = match (&spec, point) {
-                (Some(spec), _) => {
-                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
-                    (Some(target_label(spec, &resolved.label)), at)
-                }
-                (None, Some(point)) => {
-                    if let Some((width, height)) = input.viewport_size().await
-                        && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height) {
-                            bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or click a ref", point.x, point.y);
-                        }
-                    (None, point)
-                }
-                (None, None) => unreachable!(),
-            };
-            let held = actions::with_modifiers(input, &modifiers).await?;
-            let clicked = match hold {
-                Some(ms) => input.hold(at, &button, ms).await,
-                None => input.click(at, &button, count).await,
-            };
-            // A dialog that opened before the press (on mouseenter, say) stopped the click.
-            if let Some(label) = label.filter(|_| input.pressed()) {
-                out.insert("clicked".into(), label);
-            }
-            clicked.map_err(|error| crate::input::after_release(error, input.released()))?;
-            actions::release_modifiers(input, &held).await?;
-            Ok(())
-        })
-    })
-    .await
+    let plan = actions::ClickPlan { spec, point, button, count, hold, modifiers: modifiers_arg(&args), options: pointer_options(&args, true) };
+    run_action(&c, AfterOptions::default(), move |c, input, out| Box::pin(async move { actions::click(&c.page, &c.tab_state, input, out, &plan).await })).await
 }
 
 async fn hover(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
@@ -1966,6 +1935,15 @@ mod tests {
         popup: std::sync::atomic::AtomicBool,
         /// Another extension's popup takes the debugger on this mouse event ("down" or "up") and every one after it.
         popup_on_pointer: Option<&'static str>,
+        /// The first helper call or mouse event ("down", "up") of this name fails as cut off by another extension's UI.
+        cut_off: std::sync::Mutex<Option<&'static str>>,
+    }
+
+    impl ProtectedFlowDriver {
+        fn cut_off(&self, op: &str) -> bool {
+            let mut cut_off = self.cut_off.lock().unwrap();
+            cut_off.take_if(|name| *name == op).is_some()
+        }
     }
 
     #[async_trait]
@@ -2049,6 +2027,9 @@ mod tests {
                 .and_then(|s| s.split('(').next())
                 .unwrap_or("call");
             self.log.lock().unwrap().push((op.to_string(), allowed));
+            if self.cut_off(op) {
+                return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+            }
             if self.protected_nav && op == "frameInfo" {
                 return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
             }
@@ -2105,6 +2086,9 @@ mod tests {
             let mut log = self.log.lock().unwrap();
             let blocked = self.popup_on_pointer.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("pointer:{on}")));
             log.push((format!("pointer:{kind}"), false));
+            if self.cut_off(kind) {
+                return Err(browse_core::DriverError::Protocol(format!("Input.dispatchMouseEvent {}", snapshot::INTERRUPTED_COMMAND)));
+            }
             if blocked {
                 return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
             }
@@ -2155,6 +2139,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2205,6 +2190,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let ctx_esc = ToolContext {
             browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
@@ -2231,6 +2217,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let state = Arc::new(TabState::default());
         let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
@@ -2259,6 +2246,7 @@ mod tests {
             redirect_mismatch: false,
             popup: std::sync::atomic::AtomicBool::new(false),
             popup_on_pointer: None,
+            cut_off: Default::default(),
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2293,6 +2281,7 @@ mod tests {
                 redirect_mismatch: false,
                 popup: std::sync::atomic::AtomicBool::new(popup),
                 popup_on_pointer: None,
+                cut_off: Default::default(),
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let out = press_tool.call(ctx, args.clone()).await.unwrap();
@@ -2319,6 +2308,7 @@ mod tests {
                 redirect_mismatch,
                 popup: std::sync::atomic::AtomicBool::new(false),
                 popup_on_pointer: None,
+                cut_off: Default::default(),
             });
             let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2356,6 +2346,7 @@ mod tests {
                 redirect_mismatch: false,
                 popup: std::sync::atomic::AtomicBool::new(false),
                 popup_on_pointer: Some(on),
+                cut_off: Default::default(),
             });
             let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
             let text = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
@@ -2366,6 +2357,41 @@ mod tests {
             assert_eq!(entries.iter().filter(|(op, _)| op == "pointer:down").count(), 1, "{on}: pressed once: {entries:?}");
             assert_eq!(text.contains("may already have handled it"), landed, "{on}: {text}");
             assert_eq!(text.contains("is covering the page"), !landed, "{on}: the original message passes through: {text}");
+        }
+    }
+
+    /// Issue #745: an autofill menu that takes the debugger before the press (slow human-like input gives it time)
+    /// doesn't cost the click: browse is attached again and clicks once more. One that cuts off the press itself
+    /// isn't retried, and says the click didn't finish.
+    #[tokio::test]
+    async fn click_retries_when_cut_off_before_the_press() {
+        let click_tool = tools().into_iter().find(|t| t.spec().name == "click").unwrap();
+        for (op, presses, ok) in [("hitTest", 1, true), ("down", 1, false)] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: log.clone(),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: None,
+                cut_off: std::sync::Mutex::new(Some(op)),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver: driver.clone(), state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let (text, is_error) = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
+                Ok(out) => (text_of(&out), out.is_error),
+                Err(error) => (error.to_string(), true),
+            };
+            let entries = log.lock().unwrap().clone();
+            assert!(driver.cut_off.lock().unwrap().is_none(), "{op} was cut off: {entries:?}");
+            assert_eq!(entries.iter().filter(|(e, _)| e == "pointer:down").count(), presses, "{op}: {entries:?}");
+            assert_eq!(!is_error, ok, "{op}: {text}");
+            if !ok {
+                assert!(text.contains("the click didn't finish"), "{op}: {text}");
+            }
         }
     }
 
@@ -2469,6 +2495,7 @@ mod tests {
                     redirect_mismatch: false,
                     popup: std::sync::atomic::AtomicBool::new(false),
                     popup_on_pointer: None,
+                    cut_off: Default::default(),
                 },
                 kinds,
                 kind_calls: std::sync::atomic::AtomicUsize::new(0),
