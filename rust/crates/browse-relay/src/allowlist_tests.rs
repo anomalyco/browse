@@ -425,3 +425,61 @@ async fn a_commit_before_the_popup_is_routed_still_closes_it() {
     eventually("the popup to leave the tabs list", || !relay.st().tabs.contains_key(&111)).await;
     assert!(relay.st().tabs[&opener].warnings.iter().any(|w| w.contains("Domain allowlist")), "a closed popup's news goes to its opener");
 }
+
+/// A `Page.getFrameTree` lookup (or its fenced remediation) from a superseded link must not warn, blank, or close the
+/// successor link's tab sharing the same relay tab id.
+#[tokio::test]
+async fn a_stale_frame_lookup_does_not_touch_a_successor_links_tab() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let profile = "profile-stale-frame";
+    let mut socket1 = pair_with_token(h.handle.port(), &h.paths, profile).await;
+    send(&mut socket1, json!({ "method": "ready" })).await;
+    eventually("first link", || relay.st().connected()).await;
+    let link1 = relay.st().links[0].clone();
+
+    let tab = relay.st().relay_tab_id(&link1.key, 730);
+    relay.look_up_main_frame(&link1, tab, 730, Some("https://evil.test/".into()));
+    let req_id = loop {
+        let msg = next(&mut socket1).await;
+        if msg["method"] == "debugger.sendCommand" && msg["params"]["method"] == "Page.getFrameTree" {
+            break msg["id"].as_u64().unwrap();
+        }
+    };
+
+    // Detach link1 without rejecting its pending RPC yet so a late Ok reply arrives after link2 owns tab 730.
+    let detached = {
+        let mut st = relay.st();
+        crate::tabs::detach_link_locked(&mut st, &link1).expect("link1 active")
+    };
+    let socket2 = pair_with_token(h.handle.port(), &h.paths, profile).await;
+    let (seen2, events2) = fake_extension(socket2, 730);
+    events2.send(json!({ "method": "ready" })).unwrap();
+    eventually("second link", || relay.st().links.iter().any(|l| !Arc::ptr_eq(l, &link1) && l.connected())).await;
+    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+    let opened = h.handle.browser().open_tab(None, &options).await.unwrap();
+    assert_eq!(opened.tab, tab);
+    relay.st().tabs.get_mut(&tab).unwrap().fresh_popup = true;
+
+    link1.handle_response(&json!({
+        "id": req_id,
+        "result": { "frameTree": { "frame": { "id": "PRERENDERED", "url": "https://evil.test/" } } },
+    }));
+    relay.look_up_main_frame(&link1, tab, 730, Some("https://evil.test/".into()));
+    relay.spawn_allowlist_remediation(tab, "https://evil.test/", false, Some((link1.clone(), 730)));
+    relay.spawn_allowlist_remediation(tab, "https://evil.test/", true, Some((link1.clone(), 730)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(seen2.cdp("Page.stopLoading").is_empty(), "stale lookup must not stop successor tab");
+    assert!(seen2.cdp("Page.navigate").is_empty(), "stale lookup must not blank successor tab");
+    assert!(seen2.commands("tabs.remove").is_empty(), "stale lookup must not close successor tab");
+    {
+        let st = relay.st();
+        let entry = st.tabs.get(&tab).expect("successor tab stays open");
+        assert!(entry.warnings.is_empty(), "stale lookup must not warn successor tab");
+        assert!(!entry.closing, "stale lookup must not mark successor tab closing");
+        assert!(entry.fresh_popup, "stale lookup must not clear successor fresh_popup");
+        assert_ne!(entry.main_frame.as_deref(), Some("PRERENDERED"));
+    }
+    relay.finish_link_closed(&link1, detached, "Extension replaced");
+}

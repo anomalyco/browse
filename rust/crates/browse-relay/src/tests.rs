@@ -30,6 +30,8 @@ mod drivers_tests;
 mod ffext_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+#[path = "link_tests.rs"]
+mod link_tests;
 #[path = "preferred_tests.rs"]
 mod preferred_tests;
 #[path = "handoff_events_tests.rs"]
