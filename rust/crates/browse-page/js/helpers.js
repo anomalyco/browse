@@ -890,6 +890,17 @@
       const root = document.scrollingElement || document.documentElement
       return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight }
     },
+    // Scroll positions of the element, every ancestor (through shadow hosts) and the page, so a wheel over the
+    // element counts as moved whichever of them it scrolled.
+    scrollChain(element) {
+      const xs = [], ys = []
+      for (let e = element; e; e = e.parentElement || e.getRootNode?.()?.host) {
+        if (e === document.documentElement || e === document.body) continue
+        xs.push(e.scrollLeft), ys.push(e.scrollTop)
+      }
+      xs.push(scrollX), ys.push(scrollY)
+      return { x: xs, y: ys }
+    },
     // A viewport point over the page's own scroller, not inside a nested scrollable area; null when none is found.
     pageScrollPoint() {
       const root = document.scrollingElement || document.documentElement

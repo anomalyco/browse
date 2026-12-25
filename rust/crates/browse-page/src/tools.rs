@@ -1087,8 +1087,17 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                         }
                     }
                 };
+                // The wheel scrolls the nearest ancestor with room, which may not be what `read` reports, so
+                // whether it landed is judged on the whole chain of scrollers under the pointer.
+                let chain = || async {
+                    match &element {
+                        Some(resolved) => c.page.call_element(&resolved.element, "scrollChain", vec![], false).await,
+                        None => read().await,
+                    }
+                };
+                let chain_start = chain().await?;
                 input.wheel(at, dx, dy).await?;
-                let moved = settle_scroll(&read, &start).await?;
+                let chain_moved = settle_scroll(&chain, &chain_start).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
                 // once, when nothing moved but there was room to.
                 let room = if dy > 0.0 {
@@ -1100,7 +1109,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 } else {
                     start["x"].as_f64().unwrap_or(0.0) > 0.0
                 };
-                if moved["x"] == start["x"] && moved["y"] == start["y"] && room {
+                if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] && room {
                     input.wheel_direct(at, dx, dy).await?;
                 }
             } else if let Some(resolved) = &element {
