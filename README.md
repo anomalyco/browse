@@ -520,8 +520,8 @@ cd rust && cargo test --workspace && cargo run -p browse -- status
 A build from a checkout (`cargo run -p browse -- install`) is used in place and never updates itself. The extension in
 `dist/` keeps the manifest key, so it loads with the unpacked ID the relay trusts; run `browse pair` to pair it.
 [RELEASING.md](RELEASING.md) has the release flow (dev builds from every push to `dev`; stable releases only from the
-Release workflow in GitHub Actions), and [rust/PLAN.md](rust/PLAN.md) the layout of the Rust crates. `cli/` is the
-earlier TypeScript implementation, kept as a reference.
+Release workflow in GitHub Actions), and [rust/PLAN.md](rust/PLAN.md) the layout of the Rust crates. The retired
+TypeScript CLI (`cli/`) was removed and remains in git history.
 
 ## Contributing
 

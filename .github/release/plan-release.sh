@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # plan-release.sh: decides the mode, version and npm dist-tag from the event, ref and dispatch inputs (INPUT_BUMP,
 # INPUT_VERSION, INPUT_RELEASE_NOTES), and writes them to $GITHUB_OUTPUT. A version counts from the newest of
-# cli/package.json at the triggering commit and the newest v* tag: the tag job runs before any publish, so a version
+# package.json at the triggering commit and the newest v* tag: the tag job runs before any publish, so a version
 # whose tag exists has shipped even when a publish job failed and its release commit never reached dev. A stable
 # dispatch must be from a commit that contains the newest tag's commit, so a rerun of an older commit can't ship old
 # code as a new version. It reads all of this through the API, as data; nothing here runs repository code.
@@ -10,7 +10,7 @@
 #   dispatch on dev with bump/version    stable  x.y.z                               npm latest, Chrome Web Store,
 #                                                                                    tag and GitHub release; admins and
 #                                                                                    maintainers only
-#   dispatch with bump check, no version check   the version in cli/package.json     builds, checks and attests the
+#   dispatch with bump check, no version check   the version in package.json     builds, checks and attests the
 #                                                                                    stable artifacts; publishes nothing
 . "$(dirname "$0")/lib.sh"
 
@@ -39,10 +39,10 @@ next_version() {
   esac
 }
 
-current=$(gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/cli/package.json?ref=$GITHUB_SHA" | jq -r .version)
-stable_version "$current" || die "cli/package.json at $GITHUB_SHA has version $current, not a stable x.y.z"
+current=$(gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/package.json?ref=$GITHUB_SHA" | jq -r .version)
+stable_version "$current" || die "package.json at $GITHUB_SHA has version $current, not a stable x.y.z"
 # The tag job runs before any publish, so a version whose tag exists is consumed even when a publish job failed and its
-# release commit never reached dev. Count from the newest of cli/package.json and the newest stable v* tag.
+# release commit never reached dev. Count from the newest of package.json and the newest stable v* tag.
 tag_refs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref') ||
   die "Couldn't read the repository's v* tags"
 stable_tags=$(while IFS= read -r ref; do
@@ -99,7 +99,7 @@ if [ "$mode" = stable ]; then
   version=$(next_version "$base")
   stable_version "$version" || die "Invalid release version $version (x.y.z, each part at most 65535)"
   [ "$(printf '%s\n%s\n' "$base" "$version" | sort -V | tail -n 1)" = "$version" ] && [ "$version" != "$base" ] ||
-    die "$version must be newer than cli/package.json ($current) and the newest tag (${base_tag:-none})"
+    die "$version must be newer than package.json ($current) and the newest tag (${base_tag:-none})"
   status=$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@opencode%2fbrowse/$version")
   [ "$status" != 200 ] || die "@opencode/browse@$version is already published"
   channel=latest npm_tag=latest dry_run=false

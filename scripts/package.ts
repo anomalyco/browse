@@ -5,7 +5,7 @@
 //           load it unpacked (cli/src/dev-extension.ts). It keeps `key`, so it has the unpacked ID the relay trusts, and
 //           build.json, so a relay can tell whether the loaded extension is current.
 // The versions tell the two builds apart (a dev version has -dev.), and the contents differ.
-// The version comes from cli/package.json, the one release version for the zip and the npm package (scripts/version.ts
+// The version comes from package.json, the one release version for the zip and the npm package (scripts/version.ts
 // maps a dev build to the four-part manifest version Chrome accepts).
 import { $ } from "bun"
 import { cp, mkdir, rm } from "node:fs/promises"
@@ -14,7 +14,7 @@ import { applyManifestVersion } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
 const staging = path.join(root, "release", "staging")
-const version: string = (await Bun.file(path.join(root, "cli", "package.json")).json()).version
+const version: string = (await Bun.file(path.join(root, "package.json")).json()).version
 const dev = version.includes("-dev.")
 const build = new Date().toISOString()
 await $`bun run build`.cwd(root).env({ ...process.env, OPENCODE_BROWSER_BUILD: build })

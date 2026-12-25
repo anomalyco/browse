@@ -1,4 +1,4 @@
-// Generated from cli/src/snapshot/naming.ts by js/generate.sh. Do not edit.
+// Generated from rust/crates/browse-page/js/src/naming.ts by js/generate.sh. Do not edit.
 (() => {
   const normalize = (value) => value.replace(/\s+/g, " ").trim(), styleCache = new WeakMap, styleOf = (element) => {
     let cached = styleCache.get(element);

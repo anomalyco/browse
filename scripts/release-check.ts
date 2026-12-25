@@ -19,6 +19,7 @@ import {
   checkStoreZip,
   FIREFOX_EXTENSION_ID,
 } from "./check-artifacts.ts"
+import { snapshotJsProblems } from "./gen-snapshot-js.ts"
 import { packMain } from "./npm-package.ts"
 import { packageFirefox } from "./package-firefox.ts"
 import { cargoLockMemberVersions, cargoWorkspaceVersion, manifestVersionFields, parseReleaseVersion } from "./version.ts"
@@ -29,17 +30,15 @@ const json = async (file: string) => JSON.parse(await readFile(path.join(root, f
 
 /** Everything that must agree before a release: the versions, the tag, and the changelog entry. */
 export async function versionProblems(options: { tag?: string; requireChangelog?: boolean } = {}) {
-  const cli = (await json("cli/package.json")).version as string
+  const version = (await json("package.json")).version as string
   const problems: string[] = []
   try {
-    parseReleaseVersion(cli)
+    parseReleaseVersion(version)
   } catch (error) {
-    problems.push(`cli/package.json: ${(error as Error).message}`)
+    problems.push(`package.json: ${(error as Error).message}`)
   }
-  const rootVersion = (await json("package.json")).version
-  if (rootVersion !== cli) problems.push(`package.json version ${String(rootVersion)} differs from cli/package.json ${cli}`)
   const manifest = await json("public/manifest.json")
-  const expected = manifestVersionFields(cli)
+  const expected = manifestVersionFields(version)
   if (manifest.version !== expected.version || (manifest.version_name ?? undefined) !== expected.version_name)
     problems.push(`public/manifest.json version ${String(manifest.version)}${manifest.version_name ? ` (${String(manifest.version_name)})` : ""} should be ${expected.version}${expected.version_name ? ` (${expected.version_name})` : ""}`)
   const ffManifest = await json("firefox-ext/manifest.json")
@@ -49,12 +48,12 @@ export async function versionProblems(options: { tag?: string; requireChangelog?
   if (geckoId !== FIREFOX_EXTENSION_ID)
     problems.push(`firefox-ext/manifest.json gecko.id is ${String(geckoId)}, expected ${FIREFOX_EXTENSION_ID}`)
   const cargo = cargoWorkspaceVersion(await readFile(path.join(root, "rust", "Cargo.toml"), "utf8"))
-  if (cargo !== cli) problems.push(`rust/Cargo.toml workspace version ${String(cargo)} differs from cli/package.json ${cli}`)
+  if (cargo !== version) problems.push(`rust/Cargo.toml workspace version ${String(cargo)} differs from package.json ${version}`)
   for (const member of cargoLockMemberVersions(await readFile(path.join(root, "rust", "Cargo.lock"), "utf8")))
-    if (member.version !== cli) problems.push(`rust/Cargo.lock has ${member.name} ${member.version}, not ${cli} (crates take version.workspace = true; bun scripts/version.ts set ${cli})`)
-  if (options.tag !== undefined && options.tag !== `v${cli}`) problems.push(`tag ${options.tag} doesn't match cli/package.json version ${cli} (expected v${cli})`)
-  if (options.requireChangelog && !existsSync(path.join(root, "changelog", `${cli}.md`))) problems.push(`changelog/${cli}.md is missing`)
-  return { version: cli, problems }
+    if (member.version !== version) problems.push(`rust/Cargo.lock has ${member.name} ${member.version}, not ${version} (crates take version.workspace = true; bun scripts/version.ts set ${version})`)
+  if (options.tag !== undefined && options.tag !== `v${version}`) problems.push(`tag ${options.tag} doesn't match package.json version ${version} (expected v${version})`)
+  if (options.requireChangelog && !existsSync(path.join(root, "changelog", `${version}.md`))) problems.push(`changelog/${version}.md is missing`)
+  return { version, problems }
 }
 
 const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
@@ -75,7 +74,7 @@ const PROTOCOL_PARITY: ReadonlyArray<readonly [string, unknown, string]> = [
   ["firefoxExtensionId", FIREFOX_EXTENSION_ID, "FIREFOX_EXTENSION_ID"],
 ]
 
-/** Verifies the extension's TypeScript protocol matches the Rust relay and never imports legacy `cli/` sources. */
+/** Verifies the extension's TypeScript protocol matches the Rust relay. */
 export async function protocolParityProblems(): Promise<string[]> {
   const problems: string[] = []
   const rs = await readFile(path.join(root, "rust", "crates", "browse-relay", "src", "protocol.rs"), "utf8")
@@ -98,13 +97,6 @@ export async function protocolParityProblems(): Promise<string[]> {
     }
   }
 
-  const srcDir = path.join(root, "src")
-  for await (const rel of new Bun.Glob("**/*.{ts,tsx}").scan(srcDir)) {
-    const text = await readFile(path.join(srcDir, rel), "utf8")
-    if (/(?:from\s+|import\s*\(?)\s*["'](?:\.\.\/)+cli(?:\/|["'])/.test(text)) {
-      problems.push(`src/${rel} imports from legacy cli/; share extension protocol constants in src/agent-relay/protocol.ts instead`)
-    }
-  }
   return problems
 }
 
@@ -120,8 +112,9 @@ if (import.meta.main) {
   }
   const { version, problems } = await versionProblems({ ...(values.tag ? { tag: values.tag } : {}), requireChangelog: values["require-changelog"] ?? false })
   const parityProblems = await protocolParityProblems()
-  if (problems.length || parityProblems.length) fail([...problems, ...parityProblems])
-  console.log(`✓ version ${version} agrees across cli/package.json, package.json, public/manifest.json, firefox-ext/manifest.json and the Rust workspace${values.tag ? ` and ${values.tag}` : ""}`)
+  const snapshotProblems = await snapshotJsProblems(root)
+  if (problems.length || parityProblems.length || snapshotProblems.length) fail([...problems, ...parityProblems, ...snapshotProblems])
+  console.log(`✓ version ${version} agrees across package.json, public/manifest.json, firefox-ext/manifest.json and the Rust workspace${values.tag ? ` and ${values.tag}` : ""}`)
   if (values["versions-only"]) process.exit(0)
   const dev = parseReleaseVersion(version).channel === "dev"
   // The Rust CLI has the public store item built in (rust/crates/browse-relay/src/protocol.rs PUBLIC_STORE_ID), where

@@ -8,7 +8,7 @@
 //       <dir>/<build>/browse[.exe] (rust/script/release.sh's layout). package/bin/browse, package.json and LICENSE,
 //       which the install script (../install) and npm both read. The -baseline targets carry the same binary as their
 //       base target: Rust's x86-64 target doesn't use AVX2.
-// The version is cli/package.json's (scripts/version.ts), like the extension zip's.
+// The version is package.json's (scripts/version.ts), like the extension zip's.
 import { $ } from "bun"
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, utimes } from "node:fs/promises"
 import os from "node:os"
@@ -56,7 +56,7 @@ export const LAUNCHER_TARGETS = TARGETS.filter((item) => item.name === item.buil
 export const BUILDS = [...new Set(TARGETS.map((item) => item.build))]
 
 export async function releaseVersion() {
-  return (JSON.parse(await readFile(path.join(root, "cli", "package.json"), "utf8")) as { version: string }).version
+  return (JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) as { version: string }).version
 }
 
 async function npmPack(directory: string, out: string) {

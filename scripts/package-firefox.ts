@@ -234,7 +234,7 @@ export async function packageFirefox(
   const src = path.join(at, "firefox-ext")
   const dist = options.distDir ?? path.join(at, "dist-firefox")
   const release = options.releaseDir ?? path.join(at, "release")
-  const version: string = (await Bun.file(path.join(at, "cli", "package.json")).json()).version
+  const version: string = (await Bun.file(path.join(at, "package.json")).json()).version
 
   await rm(dist, { recursive: true, force: true })
   await mkdir(path.join(dist, "icons"), { recursive: true })

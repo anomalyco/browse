@@ -20,7 +20,7 @@ const dir = runDir("fuzz")
 const log = new Jsonl(dir, "fuzz.jsonl")
 const metricsLog = new Jsonl(dir, "metrics.jsonl")
 // Node's WebSocket can't set an Origin header; the relay's own `ws` dependency can.
-const WsCtor = createRequire(path.join(repo, "cli/package.json"))("ws") as any
+const WsCtor = createRequire(path.join(repo, "package.json"))("ws") as any
 
 // Deterministic PRNG so a failing round can be replayed with --seed.
 let state = Number(values.seed) >>> 0 || 1
@@ -267,7 +267,7 @@ async function fuzzMcp() {
 // --- run ----------------------------------------------------------------------------------------------------------
 const token = relayToken()
 const startPid = await relayPid()
-if (!startPid) throw new Error("relay is not running: run any CLI command (e.g. `node cli/dist/cli.mjs session list`) first")
+if (!startPid) throw new Error("relay is not running: run any CLI command (e.g. `browse status`) first")
 const started = Date.now()
 const samples: { at: number; rss: number; fds: number }[] = []
 const sampler = new Sampler()

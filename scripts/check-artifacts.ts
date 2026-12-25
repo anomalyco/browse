@@ -187,7 +187,6 @@ export const FIREFOX_PACKAGED_SCRIPTS = [
 export const FIREFOX_SOURCE_FILES = [
   "LICENSE",
   "bun.lock",
-  "cli/package.json",
   "firefox-ext/manifest.json",
   "firefox-ext/options.html",
   "firefox-ext/popup.html",
