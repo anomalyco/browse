@@ -485,7 +485,7 @@ async fn reclaims_tabs_and_releases_orphans_after_reconnect() {
     let port = h.handle.port();
     let relay = h.handle.relay.clone();
     let held = crate::registry::PersistedTab { tab: 21, local_tab: Some(21), target_id: "T21".into(), browser_key: "profile-d".into(), opener: None, options: grouped("keeper"), created_at: String::new(), chosen: None, lent: false };
-    relay.st().restorable.insert("T21".into(), held);
+    assert!(relay.st().tabs.insert_restorable(held));
     let socket = pair_with_token(port, &h.paths, "profile-d").await;
     let (seen, events) = fake_extension(socket, 30);
     events.send(json!({ "method": "debugger.attached", "params": { "tabId": 21, "agent": true } })).unwrap();
@@ -499,7 +499,7 @@ async fn reclaims_tabs_and_releases_orphans_after_reconnect() {
         assert_eq!(st.tabs[&21].options.group.as_deref(), Some("keeper"), "a reclaimed tab keeps its options");
         assert!(!st.tabs.contains_key(&22), "an agent tab browse has no record of is released");
         assert_eq!(st.tabs[&23].owner, crate::relay::Owner::User, "a lent tab stays lent");
-        assert!(st.restorable.is_empty());
+        assert!(!st.tabs.has_any_restorable());
     }
     eventually("the release", || seen.commands("debugger.detach").iter().any(|c| c["params"] == json!({ "tabId": 22, "release": true }))).await;
 }
@@ -553,7 +553,7 @@ async fn an_allowlist_block_ends_the_navigate_call_that_caused_it() {
         task
     };
     let leave = |url: &str| {
-        let main = relay.st().tabs[&tab].main_frame.clone().unwrap_or_else(|| relay.st().tabs[&tab].target_id.clone());
+        let main = relay.st().tabs[&tab].main_frame.clone().unwrap_or_else(|| relay.st().tabs[&tab].target_id().to_string());
         events.send(json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": main, "url": url } } } })).unwrap();
     };
 
@@ -1378,7 +1378,7 @@ async fn lent_tabs_are_used_by_id_and_given_back() {
         let call = browse_core::ToolCallRequest { name: "handoff".into(), arguments: json!({ "message": "wait", "tab": 56, "timeoutSeconds": 30 }) };
         tokio::spawn(async move { crate::serve::call_tool(&relay, call, None).await })
     };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&56)).await;
+    eventually("the handoff", || relay.st().tabs.has_handoff(56)).await;
     events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 56 } })).unwrap();
     let output = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
     assert!(text(&serde_json::to_value(&output).unwrap())["outcome"] == "continued", "the toolbar button continues a handoff first");
@@ -1617,11 +1617,11 @@ async fn one_client_exiting_stops_only_its_own_calls() {
         let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
         tokio::spawn(async move { crate::serve::call_tool(&relay, call, Some(live)).await })
     };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the handoff", || relay.st().tabs.has_handoff(tab)).await;
     assert!(relay.st().tab_busy(tab), "a call waiting in the tab keeps it busy");
     crate::serve::call_tool(&relay, request("status", json!({})), Some(dead)).await.unwrap();
     crate::serve::sweep_clients(&relay).await;
-    assert!(relay.st().handoffs.contains_key(&tab), "another process exiting doesn't stop this one's handoff");
+    assert!(relay.st().tabs.has_handoff(tab), "another process exiting doesn't stop this one's handoff");
     assert!(!waiting.is_finished());
     assert_eq!(relay.st().calls.clients.iter().copied().collect::<Vec<_>>(), vec![live]);
 
@@ -1634,7 +1634,7 @@ async fn one_client_exiting_stops_only_its_own_calls() {
         let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
         tokio::spawn(async move { crate::serve::call_tool(&relay, call, Some(dead)).await })
     };
-    eventually("the second handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the second handoff", || relay.st().tabs.has_handoff(tab)).await;
     crate::serve::sweep_clients(&relay).await;
     let stopped = tokio::time::timeout(Duration::from_secs(5), orphan).await.unwrap().unwrap().unwrap();
     assert!(stopped.is_error);
@@ -1643,7 +1643,7 @@ async fn one_client_exiting_stops_only_its_own_calls() {
         _ => String::new(),
     };
     assert!(text.contains(&format!("process {dead}")), "{text}");
-    eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the card to come down", || !relay.st().tabs.has_handoff(tab)).await;
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
 }
 
@@ -1667,7 +1667,7 @@ async fn a_cancelled_call_stops() {
         let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30, "bogus": true }));
         tokio::spawn(async move { crate::serve::call_tool_keyed(&relay, call, None, Some("key-1".into())).await })
     };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the handoff", || relay.st().tabs.has_handoff(tab)).await;
     let (_, other) = http(port, "POST", "/tools/cancel", Some(&token), Some(json!({ "call": "key-other" }))).await;
     assert_eq!(other["stopped"], false, "another key stops nothing");
     assert!(!waiting.is_finished());
@@ -1676,7 +1676,7 @@ async fn a_cancelled_call_stops() {
     let stopped = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
     assert!(stopped.is_error && text(&stopped).contains("cancelled"), "{}", text(&stopped));
     assert!(!text(&stopped).contains("Ignored:"), "{}", text(&stopped));
-    eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the card to come down", || !relay.st().tabs.has_handoff(tab)).await;
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
 
     // The client went away: dropping the route future stops the call and frees the tab without waiting for a sweep.
@@ -1685,10 +1685,10 @@ async fn a_cancelled_call_stops() {
         let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
         tokio::spawn(async move { crate::serve::call_tool_keyed(&relay, call, None, None).await })
     };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the handoff", || relay.st().tabs.has_handoff(tab)).await;
     dropped.abort();
     eventually("the call to end", || relay.st().calls.running.is_empty() && relay.inflight.lock().unwrap().is_empty()).await;
-    eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the card to come down", || !relay.st().tabs.has_handoff(tab)).await;
 
     // The cancel won the race: the call stops as soon as it starts, and its key is used up.
     let (_, early) = http(port, "POST", "/tools/cancel", Some(&token), Some(json!({ "call": "key-2" }))).await;
@@ -1697,7 +1697,7 @@ async fn a_cancelled_call_stops() {
     let output = tokio::time::timeout(Duration::from_secs(5), crate::serve::call_tool_keyed(&relay, call, None, Some("key-2".into()))).await.unwrap().unwrap();
     assert!(output.is_error && text(&output).contains("cancelled"), "{}", text(&output));
     assert!(!relay.st().calls.cancelled.contains_key("key-2"));
-    assert!(!relay.st().handoffs.contains_key(&tab));
+    assert!(!relay.st().tabs.has_handoff(tab));
     let (status, _) = http(port, "POST", "/tools/cancel", Some(&token), Some(json!({}))).await;
     assert_eq!(status, 400);
     assert_eq!(http(port, "POST", "/tools/cancel", None, Some(json!({ "call": "key-1" }))).await.0, 401);
@@ -1736,7 +1736,7 @@ async fn closing_a_tab_yourself_warns_nothing() {
     let first = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let second = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     // The browser reports the tab closed before it answers the close.
-    relay.st().tabs.get_mut(&second).unwrap().closing = true;
+    assert!(relay.st().tabs.begin_close(second).is_some());
     events.send(json!({ "method": "tabs.removed", "params": { "tabId": second } })).unwrap();
     eventually("the tab to go", || !relay.st().tabs.contains_key(&second)).await;
     assert!(relay.st().tabs[&first].warnings.is_empty(), "{:?}", relay.st().tabs[&first].warnings);
@@ -1747,7 +1747,7 @@ async fn a_call_naming_a_tab_waits_for_the_reconnecting_browser() {
     let h = harness().await;
     let relay = h.handle.relay.clone();
     let held = crate::registry::PersistedTab { tab: 41, local_tab: Some(41), target_id: "T41".into(), browser_key: "profile-restart".into(), opener: None, options: TabOptions::default(), created_at: String::new(), chosen: None, lent: false };
-    relay.st().restorable.insert("T41".into(), held);
+    assert!(relay.st().tabs.insert_restorable(held));
     let browser = h.handle.browser();
     let call = {
         let browser = browser.clone();
@@ -1819,7 +1819,7 @@ async fn a_waiting_handoff_is_listed_with_its_message_and_clears_after() {
         let relay = relay.clone();
         tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "finish the checkout", "tab": waiting, "timeoutSeconds": 30 })).await })
     };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&waiting)).await;
+    eventually("the handoff", || relay.st().tabs.has_handoff(waiting)).await;
 
     let entry = |listed: &Value, tab: i64| listed["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == tab).cloned().unwrap();
     let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
@@ -1862,7 +1862,7 @@ async fn only_a_tab_waiting_on_the_user_is_brought_to_the_front() {
         let relay = relay.clone();
         tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "approve the payment", "tab": waiting, "timeoutSeconds": 30 })).await })
     };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&waiting)).await;
+    eventually("the handoff", || relay.st().tabs.has_handoff(waiting)).await;
 
     let (status, refused) = http(port, "POST", "/tabs/show", Some(&token), Some(json!({ "tab": quiet }))).await;
     assert_eq!(status, 404, "{refused}");
@@ -1921,7 +1921,7 @@ async fn a_second_call_on_a_chosen_tab_says_it_is_busy() {
         let relay = relay.clone();
         tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "wait", "tab": "work-mail", "timeoutSeconds": 30 })).await })
     };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    eventually("the handoff", || relay.st().tabs.has_handoff(tab)).await;
     let second = tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await;
     assert!(second.is_error, "{}", tool_text(&second));
     assert!(tool_text(&second).contains("work-mail is busy"), "{}", tool_text(&second));
@@ -1972,7 +1972,7 @@ async fn a_chosen_id_whose_browser_is_disconnected_says_so() {
     let tab = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap())["tab"].as_i64().unwrap();
     let link = relay.st().links[0].clone();
     relay.link_closed(&link, "test");
-    eventually("the tab to be remembered", || !relay.st().tabs.contains_key(&tab) && relay.st().away_tab_by_chosen("work-mail") == Some(tab)).await;
+    eventually("the tab to be remembered", || !relay.st().tabs.contains_key(&tab) && relay.st().tabs.away_tab_by_chosen("work-mail") == Some(tab)).await;
     let again = tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail", "url": "https://example.com/" })).await;
     assert!(again.is_error, "{}", tool_text(&again));
     assert!(tool_text(&again).contains("isn't connected"), "{}", tool_text(&again));
@@ -1990,7 +1990,7 @@ async fn a_read_only_tab_away_from_its_browser_still_refuses_input() {
     let tab = browser.open_tab(None, &options).await.unwrap().tab;
     let link = relay.st().links[0].clone();
     relay.link_closed(&link, "test");
-    eventually("the tab to be remembered", || !relay.st().tabs.contains_key(&tab) && relay.st().reconnect_owners.values().any(|known| known.tab == tab)).await;
+    eventually("the tab to be remembered", || !relay.st().tabs.contains_key(&tab) && relay.st().tabs.has_reconnect_owner(tab)).await;
     assert!(browser.read_only(tab).await, "a reconnecting tab keeps its read-only options");
 
     let select = browse_page::tools().into_iter().find(|tool| tool.spec().name == "select").unwrap();
@@ -2001,7 +2001,7 @@ async fn a_read_only_tab_away_from_its_browser_still_refuses_input() {
 
     // A tab held across a relay restart keeps its options too, before its browser reconnects.
     let held = crate::registry::PersistedTab { tab: 91, local_tab: Some(91), target_id: "T91".into(), browser_key: "profile-held".into(), opener: None, options, created_at: String::new(), chosen: None, lent: false };
-    relay.st().restorable.insert("T91".into(), held);
+    assert!(relay.st().tabs.insert_restorable(held));
     assert!(h.handle.browser().read_only(91).await, "a held tab keeps its read-only options");
 }
 
@@ -2151,7 +2151,7 @@ async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
     let handoff_task = tokio::spawn(async move {
         handoff_relay.run_handoff(tab, "Sign in", Duration::from_secs(30)).await
     });
-    eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
+    eventually("handoff active", || relay.st().tabs.has_handoff(tab)).await;
 
     // Starting the handoff releases any already-held focus emulation and focus_for_call stands down.
     assert!(!relay.st().tabs[&tab].is_focused());
@@ -2177,7 +2177,7 @@ async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
     assert!(seen.cdp("Input.dispatchKeyEvent").is_empty());
 
     // Completing the handoff lifts the input block.
-    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    let handoff_id = relay.st().tabs.handoff(tab).unwrap().id.clone();
     events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
     let res = handoff_task.await.unwrap().unwrap();
     assert_eq!(res.outcome, "continued");

@@ -36,8 +36,8 @@ async fn non_blocking_handoff_returns_waiting_and_emits_events_on_finish_close_a
     assert_eq!(body["tab"], tab, "{body}");
     let handoff_id = body["handoffId"].as_str().expect("handoffId").to_string();
     let start_cursor = body["cursor"].as_str().expect("cursor").to_string();
-    assert!(relay.st().handoffs.contains_key(&tab), "handoff stays active after tool returns");
-    assert_eq!(relay.st().handoffs[&tab].pid, None, "non-blocking handoff is not tied to caller pid");
+    assert!(relay.st().tabs.has_handoff(tab), "handoff stays active after tool returns");
+    assert_eq!(relay.st().tabs.handoff(tab).unwrap().pid, None, "non-blocking handoff is not tied to caller pid");
 
     // Long-poll GET /events/handoff wakes up immediately when handoff completes.
     let poll_token = token.clone();
@@ -67,7 +67,7 @@ async fn non_blocking_handoff_returns_waiting_and_emits_events_on_finish_close_a
     assert_eq!(list[0]["data"]["tab"], tab);
     assert_eq!(list[0]["data"]["outcome"], "continued");
     assert!(is_utc_iso(list[0]["timestamp"].as_str().unwrap_or_default()), "{polled}");
-    assert!(!relay.st().handoffs.contains_key(&tab));
+    assert!(!relay.st().tabs.has_handoff(tab));
 
     // Replaying an already-completed handoffId with NO cursor still returns the event (0 ms race protection).
     let (status, replay) = http(port, "GET", &format!("/events/handoff?handoffId={handoff_id}&waitMs=0"), Some(&token), None).await;
@@ -215,7 +215,7 @@ async fn handoff_emits_at_most_one_terminal_event_under_concurrent_finish_and_ti
             r.finish_handoff(tab, "continued");
         });
         let _ = finisher.await;
-        eventually("handoff settles", || !relay.st().handoffs.contains_key(&tab)).await;
+        eventually("handoff settles", || !relay.st().tabs.has_handoff(tab)).await;
         tokio::time::sleep(Duration::from_millis(15)).await;
         let matching: Vec<_> = relay.st().handoff_events.iter().filter(|e| e.handoff_id == started.id).cloned().collect();
         assert_eq!(matching.len(), 1, "expected exactly 1 terminal event for {}, got {matching:?}", started.id);

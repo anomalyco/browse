@@ -19,7 +19,7 @@ use crate::drivers::DirectPlacement;
 use crate::observe::{rules, url_allowed};
 use crate::link::{CloseCause, ErrorOrigin, Link, RpcError};
 use crate::protocol::{CAPABILITY_TAB_PAGES, CAPABILITY_TAB_WINDOWS};
-use crate::relay::{AttachEvent, BlockCause, DIRECT_TAB_BASE, DetachCause, KnownOwner, Owner, Relay, Tab, log_attach_effect, resolve_ext_id};
+use crate::relay::{AttachEvent, BlockCause, ChosenId, CloseToken, DIRECT_TAB_BASE, DetachCause, KnownOwner, Owner, PublishError, Relay, Tab, TabInit, TabKey, log_attach_effect, resolve_ext_id};
 use crate::rlog;
 use crate::protocol::short_url;
 
@@ -28,17 +28,15 @@ pub(crate) use reconnect::detach_link_locked;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn remove_tab_locked(st: &mut crate::relay::State, tab: i64, reason: &str) -> (Option<Tab>, Option<oneshot::Sender<&'static str>>) {
-    let removed = st.tabs.remove(&tab);
-    st.presented.remove(&tab);
-    if let Some(direct) = removed.as_ref().and_then(Tab::direct) {
+    let Some(removed) = st.tabs.remove(tab, lost_reason(reason)) else {
+        return (None, None);
+    };
+    if let Some(direct) = removed.tab.direct() {
         if let Some(observer) = &direct.observer { observer.abort(); }
         st.release_direct_tab_id(tab);
     }
-    let handoff_done = st.handoffs.remove(&tab).and_then(|mut handoff| handoff.done.take());
-    if let Some(removed) = &removed && !st.reconnect_owners.contains_key(&removed.target_id) {
-        st.remember_gone(tab, removed.chosen.clone(), lost_reason(reason).to_string(), removed.state.clone());
-    }
-    (removed, handoff_done)
+    let handoff_done = removed.handoff.and_then(|mut handoff| handoff.done.take());
+    (Some(removed.tab), handoff_done)
 }
 
 /// The first command to a new background tab: some browsers (Edge especially) start its renderer only when it is
@@ -79,7 +77,7 @@ enum AttachKind {
     Fresh {
         options: TabOptions,
         opener: Option<i64>,
-        chosen: Option<String>,
+        chosen: Option<ChosenId>,
         fresh_popup: bool,
     },
     /// A tab the user just lent via the toolbar button (never restores prior ownership).
@@ -89,12 +87,16 @@ enum AttachKind {
         /// Whether the extension reports an agent opened this tab (eligible to reclaim from `restorable`).
         reclaim_held: bool,
     },
-    /// Reattaching a known tab (after reconnect or debugger detach) with its prior identity.
+    /// Reattaching a known tab after debugger detach with its prior identity.
     Reattach {
         prior: PriorTab,
         fresh_popup: bool,
         expect_target: Option<String>,
-        from_reconnect: bool,
+    },
+    /// Reattaching a lost tab after its extension link reconnected.
+    Reconnect {
+        prior: PriorTab,
+        target: String,
     },
 }
 
@@ -107,7 +109,7 @@ pub(crate) struct Attach {
 }
 
 impl Attach {
-    fn fresh(tab: i64, options: TabOptions, opener: Option<i64>, chosen: Option<String>) -> Self {
+    fn fresh(tab: i64, options: TabOptions, opener: Option<i64>, chosen: Option<ChosenId>) -> Self {
         Self { tab, already_attached: false, evict: None, kind: AttachKind::Fresh { options, opener, chosen, fresh_popup: false } }
     }
 
@@ -124,11 +126,11 @@ impl Attach {
     }
 
     fn reattach(tab: i64, prior: PriorTab, already_attached: bool, fresh_popup: bool, expect_target: Option<String>) -> Self {
-        Self { tab, already_attached, evict: None, kind: AttachKind::Reattach { prior, fresh_popup, expect_target, from_reconnect: false } }
+        Self { tab, already_attached, evict: None, kind: AttachKind::Reattach { prior, fresh_popup, expect_target } }
     }
 
     fn reconnect(tab: i64, prior: PriorTab, target: String) -> Self {
-        Self { tab, already_attached: false, evict: None, kind: AttachKind::Reattach { prior, fresh_popup: false, expect_target: Some(target), from_reconnect: true } }
+        Self { tab, already_attached: false, evict: None, kind: AttachKind::Reconnect { prior, target } }
     }
 
     pub(crate) fn with_evict(mut self, budget: EvictionBudget) -> Self {
@@ -139,14 +141,14 @@ impl Attach {
     /// The same tab again, as it is now (a renewed or lost debugger).
     pub(crate) fn again(tab: &Tab, already_attached: bool, expect_target: Option<String>) -> Self {
         Self::reattach(
-            tab.id,
+            tab.id(),
             PriorTab {
                 owner: tab.owner,
                 options: tab.options.clone(),
                 opener: tab.opener,
                 state: Some(tab.state.clone()),
                 created_at: tab.created_at.clone(),
-                chosen: tab.chosen.clone(),
+                chosen: tab.chosen().map(str::to_string),
             },
             already_attached,
             tab.fresh_popup,
@@ -206,15 +208,14 @@ fn place(params: &mut Value, new_window: bool, beside: Option<i64>, follow: Vec<
 struct Closing<'a> {
     relay: &'a Relay,
     tab: i64,
+    token: CloseToken,
     done: bool,
 }
 
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
-        if !self.done
-            && let Some(entry) = self.relay.st().tabs.get_mut(&self.tab)
-        {
-            entry.closing = false;
+        if !self.done {
+            self.relay.st().tabs.cancel_close(self.tab, self.token);
         }
     }
 }
@@ -255,8 +256,7 @@ impl Relay {
         let tab = attach.tab;
         let already_attached = attach.already_attached;
         let is_inventory = matches!(attach.kind, AttachKind::Inventory { .. });
-        let is_reattach = matches!(attach.kind, AttachKind::Reattach { .. });
-        let from_reconnect = matches!(attach.kind, AttachKind::Reattach { from_reconnect: true, .. });
+        let is_reattach = matches!(attach.kind, AttachKind::Reattach { .. } | AttachKind::Reconnect { .. });
         let is_reattached = is_inventory || is_reattach;
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
         let limit = Some(if is_inventory { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
@@ -272,14 +272,14 @@ impl Relay {
                 }
                 None => st.browser_tab(tab).ok_or_else(|| RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()))?,
             };
-            if let AttachKind::Reattach { expect_target: Some(target), from_reconnect: true, .. } = &attach.kind
+            if let AttachKind::Reconnect { target, .. } = &attach.kind
                 && reconnect::reconnect_gone(&st, &link.key, tab, target)
             {
                 return Err(reconnect::ReconnectCancelled(tab).into());
             }
             (link, local)
         };
-        if matches!(attach.kind, AttachKind::Reattach { .. }) {
+        if is_reattach {
             self.announce_reattach(&link, tab);
         }
         if !already_attached {
@@ -305,7 +305,7 @@ impl Relay {
         }
         let info = self.debugger_on(&link, tab, local, None, "Target.getTargetInfo", json!({}), limit).await?;
         let (target_id, _, url, title) = target_info(&info).context("Target.getTargetInfo did not return targetInfo")?;
-        if let AttachKind::Reattach { expect_target: Some(expected), .. } = &attach.kind
+        if let AttachKind::Reattach { expect_target: Some(expected), .. } | AttachKind::Reconnect { target: expected, .. } = &attach.kind
             && expected != &target_id
         {
             if !already_attached {
@@ -313,15 +313,18 @@ impl Relay {
             }
             bail!("Tab {tab} shows another page now");
         }
-        let (reclaimed, prior) = match attach.kind {
-            AttachKind::Inventory { reclaim_held } => self
-                .restored_owner(&link, &target_id, reclaim_held)?
-                .map_or_else(|| (false, PriorTab::new(Owner::User)), |prior| (true, prior)),
-            AttachKind::Fresh { options, opener, chosen, .. } => (false, PriorTab { options, opener, chosen, ..PriorTab::new(Owner::Relay) }),
-            AttachKind::UserLend => (false, PriorTab::new(Owner::User)),
-            AttachKind::Reattach { prior, .. } => (false, prior),
+        let (reconnect_check, chosen, prior) = match attach.kind {
+            AttachKind::Inventory { reclaim_held } => match self.restored_owner(&link, &target_id, reclaim_held)? {
+                Some(prior) => (Some(reconnect::ReconnectCheck::Inventory { reclaimed: true }), prior.chosen.clone().map(ChosenId::Unreserved), prior),
+                None => (Some(reconnect::ReconnectCheck::Inventory { reclaimed: false }), None, PriorTab::new(Owner::User)),
+            },
+            AttachKind::Fresh { options, opener, chosen, .. } => (None, chosen, PriorTab { options, opener, ..PriorTab::new(Owner::Relay) }),
+            AttachKind::UserLend => (None, None, PriorTab::new(Owner::User)),
+            AttachKind::Reattach { prior, .. } => (None, prior.chosen.clone().map(ChosenId::Unreserved), prior),
+            AttachKind::Reconnect { prior, .. } => (Some(reconnect::ReconnectCheck::Reconnect), prior.chosen.clone().map(ChosenId::Unreserved), prior),
         };
-        let PriorTab { mut owner, mut options, opener, state, created_at, chosen } = prior;
+        let reclaimed = matches!(reconnect_check, Some(reconnect::ReconnectCheck::Inventory { reclaimed: true }));
+        let PriorTab { mut owner, mut options, opener, state, created_at, .. } = prior;
         if reclaimed && owner == Owner::Relay && !url_allowed(&options, &url) {
             rlog!("allowlist.reclaim-refused", tabId = tab);
             self.debugger_best_effort_on(&link, tab, local, None, "Page.navigate", json!({ "url": "about:blank" }));
@@ -347,68 +350,61 @@ impl Relay {
             if !st.is_current_link(&link) {
                 return Err(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()).into());
             }
-            if let Some(block) = reconnect::check_reconnect_publish(&mut st, &link.key, tab, &target_id, is_inventory, from_reconnect, reclaimed, already_attached) {
+            if let Some(block) = reconnect::check_reconnect_publish(&st, &link.key, tab, &target_id, reconnect_check, already_attached) {
                 drop(st);
                 return Err(block.apply(self, &link, tab, local).into());
             }
-            let previous = st.tabs.remove(&tab);
-            if let Some(previous) = &previous
-                && previous.target_id != target_id
-                && let Some(mut handoff) = st.handoffs.remove(&tab)
-            {
-                handoff.done.take().map(|done| done.send("closed"));
-            }
-            let kept_chosen = previous.as_ref().and_then(|t| t.chosen.clone());
-            // The same page attached again (a renewed debugger) keeps its event stream, driver/CDP handle and state,
-            // plus its reattach coordination state so in-flight recovery stays serialized across a mid-action reattach.
-            let (events, cdp, reattach_lock, driver, state, busy_keys, warnings) =
-                match previous.filter(|p| p.target_id == target_id) {
-                    Some(Tab { transport: crate::relay::TabTransport::Extension(ext), driver, state, busy_keys, warnings, .. }) => {
-                        (ext.events, ext.cdp, ext.reattach_lock, driver, state, busy_keys, warnings)
-                    }
-                    _ => (
-                        broadcast::channel(EVENT_BUFFER).0,
-                        None,
-                        Arc::new(tokio::sync::Mutex::new(())),
-                        None,
-                        state.unwrap_or_default(),
-                        HashSet::new(),
-                        Vec::new(),
-                    ),
-                };
-            let mut ext = crate::relay::ExtensionTab::new(events, cdp);
-            ext.reattach_lock = reattach_lock;
             let attachment_epoch = st.next_epoch();
-            st.tabs.insert(
-                tab,
-                Tab {
-                    id: tab,
-                    link_key: link.key.clone(),
-                    target_id: target_id.clone(),
+            let chosen = match chosen {
+                Some(ChosenId::Reserved(claim)) => Some(ChosenId::Reserved(claim)),
+                other => st.tabs.get(&tab).and_then(Tab::chosen).map(|s| ChosenId::Unreserved(s.to_string())).or(other),
+            };
+            let claimed_id = chosen.as_ref().and_then(ChosenId::reserved_id).map(str::to_string);
+            let key = TabKey { id: tab, link_key: link.key.clone(), target_id: target_id.clone(), chosen };
+            let ended_handoffs = match st.tabs.publish_with(key, |previous| {
+                // The same page attached again (a renewed debugger) keeps its event stream, driver/CDP handle and state,
+                // plus its reattach coordination state so in-flight recovery stays serialized across a mid-action reattach.
+                let (events, cdp, reattach_lock, driver, state, busy_keys, warnings) =
+                    match previous.filter(|p| p.target_id() == target_id).and_then(Tab::into_extension_parts) {
+                        Some(p) => (p.ext.events, p.ext.cdp, p.ext.reattach_lock, p.driver, p.state, p.busy_keys, p.warnings),
+                        None => (broadcast::channel(EVENT_BUFFER).0, None, Arc::new(tokio::sync::Mutex::new(())), None, state.unwrap_or_default(), HashSet::new(), Vec::new()),
+                    };
+                let mut ext = crate::relay::ExtensionTab::new(events, cdp);
+                ext.reattach_lock = reattach_lock;
+                TabInit {
                     url,
                     title,
                     owner,
-                    chosen: kept_chosen.or(chosen),
                     options,
                     opener,
                     state,
                     busy_keys,
                     warnings,
                     created_at,
-                    crashed: false,
                     attachment_epoch,
                     nav_seq: 0,
                     main_frame: Some(target_id.clone()),
                     last_used: Instant::now(),
                     last_used_at: browse_core::time::now_iso(),
                     fresh_popup,
-                    closing: false,
                     driver,
                     transport: crate::relay::TabTransport::Extension(Box::new(ext)),
-                },
-            );
-            st.reconnect_owners.remove(&target_id);
-            st.restorable.remove(&target_id);
+                }
+            }) {
+                Ok(ended) => ended,
+                Err(err) => {
+                    drop(st);
+                    return Err(match err {
+                        PublishError::Tombstoned => reconnect::ReconnectCancelled(tab).into(),
+                        PublishError::ChosenLost => crate::relay::chosen_lost_error(claimed_id.as_deref().unwrap_or_default()),
+                    });
+                }
+            };
+            for mut handoff in ended_handoffs {
+                if let Some(done) = handoff.done.take() {
+                    let _ = done.send("closed");
+                }
+            }
         }
         self.schedule_persist();
         self.ext_best_effort_on(&link, tab, local, "action.setAttached", json!({ "attached": true }));
@@ -452,10 +448,10 @@ impl Relay {
         if !st.is_current_link(link) {
             return Err(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()).into());
         }
-        if let Some(known) = st.reconnect_owners.get(target_id).filter(|k| k.browser == link.key) {
+        if let Some(known) = st.tabs.reconnect_owner(&link.key, target_id) {
             return Ok(Some(PriorTab::from_known(known.clone())));
         }
-        let Some(held) = st.restorable.get(target_id).filter(|r| r.browser_key == link.key && (r.lent || reclaim_held)) else {
+        let Some(held) = st.tabs.restorable(&link.key, target_id).filter(|r| r.lent || reclaim_held) else {
             return Ok(None);
         };
         if held.lent {
@@ -476,22 +472,25 @@ impl Relay {
 
     /// Forgets a tab: its events end, handoffs on it are cancelled, and the extension (when told) clears what it shows.
     pub fn remove_tab(self: &Arc<Self>, tab: i64, options: Release, reason: &str) {
-        self.remove_tab_inner(None, None, tab, options, reason);
+        self.remove_tab_inner(None, None, None, tab, options, reason);
     }
 
     /// Like [`Self::remove_tab`], removing only while `link` is still the active connection under the same lock.
     pub(crate) fn remove_tab_on(self: &Arc<Self>, link: &Arc<Link>, tab: i64, options: Release, reason: &str) {
-        self.remove_tab_inner(Some(link), None, tab, options, reason);
+        self.remove_tab_inner(Some(link), None, None, tab, options, reason);
     }
 
-    fn remove_tab_inner(self: &Arc<Self>, expected: Option<&Arc<Link>>, expected_token: Option<u64>, tab: i64, options: Release, reason: &str) -> bool {
+    fn remove_tab_inner(self: &Arc<Self>, expected: Option<&Arc<Link>>, expected_token: Option<u64>, expected_close: Option<CloseToken>, tab: i64, options: Release, reason: &str) -> bool {
         let (removed, handoff_done, target) = {
             let mut st = self.st();
             if expected.is_some_and(|link| !st.is_current_link(link)) {
                 return false;
             }
+            if expected_close.is_some_and(|token| !st.tabs.is_closing_with(tab, token)) {
+                return false;
+            }
             if let Some(token) = expected_token
-                && (st.handoffs.contains_key(&tab)
+                && (st.tabs.has_handoff(tab)
                     || st.tabs.get(&tab).and_then(Tab::extension).is_none_or(|ext| ext.attach.reattaching_token() != Some(token)))
             {
                 return false;
@@ -537,24 +536,27 @@ impl Relay {
     }
 
     /// Chrome says a tab it never reported closed is gone: drop it, failing what still waits on it.
-    pub fn forget_missing_tab(self: &Arc<Self>, tab: i64, method: &str) { self.forget_missing_tab_inner(None, None, tab, method); }
-
-    pub(crate) fn forget_missing_tab_on(self: &Arc<Self>, link: &Arc<Link>, tab: i64, method: &str) { self.forget_missing_tab_inner(Some(link), None, tab, method); }
-
-    pub(crate) fn forget_missing_tab_fenced(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, attachment_epoch: u64, method: &str) -> bool {
-        self.forget_missing_tab_inner(Some(link), Some((local, attachment_epoch)), tab, method)
+    pub(crate) fn forget_missing_tab_on(self: &Arc<Self>, link: &Arc<Link>, expected_close: Option<CloseToken>, expected_target: Option<&str>, tab: i64, method: &str) {
+        self.forget_missing_tab_inner(link, expected_close, expected_target, None, tab, method);
     }
 
-    fn forget_missing_tab_inner(self: &Arc<Self>, expected: Option<&Arc<Link>>, expected_epoch: Option<(i64, u64)>, tab: i64, method: &str) -> bool {
+    pub(crate) fn forget_missing_tab_fenced(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, attachment_epoch: u64, method: &str) -> bool {
+        self.forget_missing_tab_inner(link, None, None, Some((local, attachment_epoch)), tab, method)
+    }
+
+    fn forget_missing_tab_inner(self: &Arc<Self>, expected: &Arc<Link>, expected_close: Option<CloseToken>, expected_target: Option<&str>, expected_epoch: Option<(i64, u64)>, tab: i64, method: &str) -> bool {
         let (removed, handoff_done, target) = {
             let mut st = self.st();
-            if expected.is_some_and(|link| !st.is_current_link(link)) { return false; }
+            if !st.is_current_link(expected) || expected_close.is_some_and(|token| !st.tabs.is_closing_with(tab, token)) {
+                return false;
+            }
             let Some(entry) = st.tabs.get(&tab) else { return false };
+            if expected_target.is_some_and(|id| entry.target_id() != id) { return false; }
             if let Some((local, attachment_epoch)) = expected_epoch {
-                let same_tab = st.browser_tab(tab).is_some_and(|(l, loc)| expected.is_some_and(|e| Arc::ptr_eq(&l, e)) && loc == local);
+                let same_tab = st.browser_tab(tab).is_some_and(|(l, loc)| Arc::ptr_eq(&l, expected) && loc == local);
                 if !same_tab || entry.attachment_epoch != attachment_epoch { return false; }
             }
-            let target = expected.map_or_else(|| st.browser_tab(tab), |link| st.local_tab_for(link, tab).map(|local| (link.clone(), local)));
+            let target = st.local_tab_for(expected, tab).map(|local| (expected.clone(), local));
             let (removed, handoff_done) = remove_tab_locked(&mut st, tab, "target-missing");
             (removed, handoff_done, target)
         };
@@ -593,7 +595,7 @@ impl Relay {
                     .entry(direct.entry.key.clone())
                     .or_insert_with(|| (direct.entry.clone(), Vec::new()))
                     .1
-                    .push((tab, TargetId::from(entry.target_id.as_str())));
+                    .push((tab, TargetId::from(entry.target_id())));
             }
         }
         let asks = by_entry.into_values().map(|(entry, tabs)| async move {
@@ -657,9 +659,9 @@ impl Relay {
         let st = self.st();
         let mut ids: Vec<i64> = st
             .tabs
-            .values()
-            .filter(|tab| !tab.closing && tab.options.group.as_deref() == Some(group))
-            .filter_map(|tab| st.browser_tab(tab.id))
+            .open_values()
+            .filter(|tab| tab.options.group.as_deref() == Some(group))
+            .filter_map(|tab| st.browser_tab(tab.id()))
             .filter(|(owner, _)| owner.key == link.key)
             .map(|(_, local)| local)
             .collect();
@@ -671,6 +673,10 @@ impl Relay {
     /// an agent's page opens (`opener`) goes in the opener's browser. A `chosen` id is kept for the tab, so agents can
     /// use it as `tab` while the tab lives.
     pub async fn create_tab(self: &Arc<Self>, url: Option<&str>, options: &TabOptions, opener: Option<i64>, chosen: Option<&str>) -> anyhow::Result<i64> {
+        self.create_tab_reserved(url, options, opener, chosen.map(|id| ChosenId::Unreserved(id.to_string()))).await
+    }
+
+    pub(crate) async fn create_tab_reserved(self: &Arc<Self>, url: Option<&str>, options: &TabOptions, opener: Option<i64>, chosen: Option<ChosenId>) -> anyhow::Result<i64> {
         let url = url.filter(|u| !u.is_empty()).unwrap_or("about:blank");
         let mut options = Self::normalize_options(options)?;
         if let Some(refusal) = crate::guardrails::guard("Target.createTarget", &json!({ "url": url }), false, &Vec::new) {
@@ -712,7 +718,7 @@ impl Relay {
                 DirectPlacement::Auto
             };
             return self
-                .create_tab_direct_placed(entry, Some(url), &options, opener, chosen, placement, crate::settings::agent_window_override())
+                .create_tab_direct_reserved(entry, Some(url), &options, opener, chosen, placement, crate::settings::agent_window_override())
                 .await;
         }
         // windowOf naming a direct tab goes in that tab's browser, beside it.
@@ -725,7 +731,7 @@ impl Relay {
                         bail!("windowOf: tab {named} is in another browser than {wanted}.");
                     }
                     return self
-                        .create_tab_direct_placed(entry, Some(url), &options, opener, chosen, DirectPlacement::Beside(TargetId::from(target)), crate::settings::agent_window_override())
+                        .create_tab_direct_reserved(entry, Some(url), &options, opener, chosen, DirectPlacement::Beside(TargetId::from(target)), crate::settings::agent_window_override())
                         .await;
                 }
                 None if *tab >= crate::relay::DIRECT_TAB_BASE => bail!("The tab named for the window is gone or in a window tabs can't open in"),
@@ -734,7 +740,7 @@ impl Relay {
         }
         let beside = match &named_tab {
             Some((named, tab)) => {
-                let known = self.st().tabs.get(tab).is_some_and(|t| !t.closing);
+                let known = self.st().tabs.is_open(*tab);
                 let Some((link, local)) = self.st().browser_tab(*tab).filter(|_| known) else {
                     bail!("windowOf: tab {named} isn't one of your tabs or a lent one; `tabs` lists them.");
                 };
@@ -757,7 +763,7 @@ impl Relay {
                 crate::browser::BrowserRef::Direct(entry) => {
                     let placement = if new_window { DirectPlacement::NewWindow } else { DirectPlacement::Auto };
                     return self
-                        .create_tab_direct_placed(entry, Some(url), &options, opener, chosen, placement, crate::settings::agent_window_override())
+                        .create_tab_direct_reserved(entry, Some(url), &options, opener, chosen, placement, crate::settings::agent_window_override())
                         .await;
                 }
             },
@@ -778,24 +784,15 @@ impl Relay {
         let created = self.ext_link(&link, "tabs.create", params).await?;
         let tab = created.get("tabId").and_then(Value::as_i64).context("tabs.create did not return a tabId")?;
         link.announced.lock().unwrap().insert(tab);
-        let attach = Attach::fresh(tab, options.clone(), opener, chosen.map(str::to_string));
+        let attach = Attach::fresh(tab, options.clone(), opener, chosen);
         if let Err(error) = self.setup_tab_on(&link, attach).await {
             rlog!("create.attach-failed", tabId = tab, error = error.to_string());
-            let cleanup = {
-                let mut st = self.st();
-                if st.is_current_link(&link) {
-                    let local = st.local_tab_for(&link, tab);
-                    let (removed, handoff_done) = remove_tab_locked(&mut st, tab, "attach-failed");
-                    Some((local, removed, handoff_done))
-                } else {
-                    None
-                }
+            let local = {
+                let st = self.st();
+                (st.is_current_link(&link) && !st.tabs.contains_key(&tab)).then(|| st.local_tab_for(&link, tab)).flatten()
             };
-            if let Some((local, removed, handoff_done)) = cleanup {
-                if let Some(local) = local {
-                    self.ext_best_effort_on(&link, tab, local, "tabs.remove", json!({}));
-                }
-                self.finish_remove_tab(tab, removed, handoff_done, None, Release { gone: true, ..Release::default() }, "attach-failed");
+            if let Some(local) = local {
+                self.remove_untracked_tab_on(&link, tab, local);
             }
             return Err(error);
         }
@@ -861,13 +858,12 @@ impl Relay {
 
     /// `close_or_release`, remembering `reason` as why the tab went (`idle` for idle cleanup).
     pub async fn close_or_release_why(self: &Arc<Self>, tab: i64, reason: &str) -> anyhow::Result<&'static str> {
-        let (owner, direct_entry, target_id) = {
+        let (close_token, owner, direct_entry, target_id) = {
             let mut st = self.st();
-            let entry = st.tabs.get_mut(&tab).context("That tab isn't attached")?;
-            entry.closing = true;
-            (entry.owner, entry.direct().map(|d| d.entry.clone()), entry.target_id.clone())
+            let (token, entry) = st.tabs.begin_close(tab).context("That tab isn't attached")?;
+            (token, entry.owner, entry.direct().map(|d| d.entry.clone()), entry.target_id().to_string())
         };
-        let mut closing = Closing { relay: self, tab, done: false };
+        let mut closing = Closing { relay: self, tab, token: close_token, done: false };
         if let Some(entry) = direct_entry {
             let target = browse_core::TargetId::from(target_id);
             if owner == Owner::User {
@@ -878,7 +874,7 @@ impl Relay {
                     Err(_) => bail!("The browser didn't release tab {tab} within 10 s"),
                 }
                 closing.done = true;
-                self.remove_tab(tab, Release { gone: true, ..Release::default() }, "released");
+                self.remove_tab_inner(None, None, Some(close_token), tab, Release { gone: true, ..Release::default() }, "released");
                 return Ok("released");
             }
             let closed = tokio::time::timeout(Duration::from_secs(10), entry.driver.close(&target)).await;
@@ -888,21 +884,22 @@ impl Relay {
                 Err(_) => bail!("The browser didn't close tab {tab} within 10 s"),
             }
             closing.done = true;
-            self.remove_tab(tab, Release { gone: true, ..Release::default() }, reason);
+            self.remove_tab_inner(None, None, Some(close_token), tab, Release { gone: true, ..Release::default() }, reason);
             return Ok("closed");
         }
         if owner == Owner::User {
-            self.detach_tab(tab, "released").await?;
+            self.ext_tab_closing(tab, close_token, "debugger.detach", json!({})).await?;
             closing.done = true;
+            self.remove_tab_inner(None, None, Some(close_token), tab, Release { update_extension: true, gone: true, ..Release::default() }, "released");
             return Ok("released");
         }
-        match self.ext_tab(tab, "tabs.remove", json!({})).await {
+        match self.ext_tab_closing(tab, close_token, "tabs.remove", json!({})).await {
             Ok(_) => {}
             Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {}
             Err(error) => return Err(error.into()),
         }
         closing.done = true;
-        self.remove_tab(tab, Release { gone: true, ..Release::default() }, reason);
+        self.remove_tab_inner(None, None, Some(close_token), tab, Release { gone: true, ..Release::default() }, reason);
         Ok("closed")
     }
 
@@ -925,7 +922,7 @@ impl Relay {
     pub async fn toolbar_clicked(self: &Arc<Self>, tab: i64) {
         let (registered, handoff, busy) = {
             let st = self.st();
-            (st.tabs.contains_key(&tab), st.handoff_for_tab(tab).is_some(), st.tab_busy(tab))
+            (st.tabs.contains_key(&tab), st.tabs.has_handoff(tab), st.tab_busy(tab))
         };
         if registered {
             if handoff {
@@ -1002,8 +999,8 @@ impl Relay {
                     let mut documents: Vec<String> = Vec::new();
                     {
                         let mut st = relay.st();
-                        let Some(entry) = st.tabs.get_mut(&tab) else { return };
-                        if !entry.fresh_popup || entry.closing {
+                        let Some(entry) = st.tabs.get_open_mut(tab) else { return };
+                        if !entry.fresh_popup {
                             return;
                         }
                         // An event during the query can set the stored URL (a title change, a history.replaceState)
@@ -1047,7 +1044,7 @@ impl Relay {
         let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
         {
             let st = self.st();
-            if !st.is_current_link(link) || st.tabs.get(&tab).is_none_or(|t| t.closing) {
+            if !st.is_current_link(link) || !st.tabs.is_open(tab) {
                 return;
             }
         }
@@ -1061,7 +1058,7 @@ impl Relay {
                     if !st.is_current_link(link) {
                         return None;
                     }
-                    let in_handoff = st.handoffs.contains_key(&tab);
+                    let in_handoff = st.tabs.has_handoff(tab);
                     if let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut) {
                         let cause = if protected_ui {
                             let ext_id = resolve_ext_id(params.get("extId").and_then(Value::as_str), &ext.passive_frames);
@@ -1088,7 +1085,7 @@ impl Relay {
                     self.reattach(Some(link), tab, true, false).await;
                     return;
                 }
-                if blocked || self.st().handoffs.contains_key(&tab) {
+                if blocked || self.st().tabs.has_handoff(tab) {
                     let Some(in_handoff) = mark_detached(self) else { return };
                     if in_handoff {
                         rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
@@ -1104,7 +1101,7 @@ impl Relay {
                             if !st.is_current_link(link) {
                                 return;
                             }
-                            if st.handoffs.contains_key(&tab) {
+                            if st.tabs.has_handoff(tab) {
                                 drop(st);
                                 if mark_detached(self).is_some() {
                                     rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
@@ -1202,7 +1199,7 @@ impl Relay {
     fn mark_attach_blocked(&self, expected: Option<&Arc<Link>>, expected_token: Option<u64>, tab: i64, unattachable: bool, raw_ext: Option<&str>, mark_detached: bool) -> Option<(String, Option<String>)> {
         let mut st = self.st();
         if expected.is_some_and(|link| !st.is_current_link(link)) { return None; }
-        if expected_token.is_some() && st.handoffs.contains_key(&tab) { return None; }
+        if expected_token.is_some() && st.tabs.has_handoff(tab) { return None; }
         let entry = st.tabs.get_mut(&tab)?;
         if let Some(token) = expected_token
             && entry.extension().is_none_or(|ext| ext.attach.reattaching_token() != Some(token))
@@ -1243,8 +1240,8 @@ impl Relay {
         let mut attach = {
             let st = self.st();
             if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
-            if st.handoffs.contains_key(&tab) { return ReattachOutcome::InHandoff; }
-            let Some(entry) = st.tabs.get(&tab).filter(|e| !e.closing) else { return ReattachOutcome::Gone };
+            if st.tabs.has_handoff(tab) { return ReattachOutcome::InHandoff; }
+            let Some(entry) = st.tabs.get_open(tab) else { return ReattachOutcome::Gone };
             let Some(ext) = entry.extension() else { return ReattachOutcome::Ready(false) };
             match mode {
                 ReattachMode::Evict { seen_epoch, budget } => {
@@ -1265,15 +1262,15 @@ impl Relay {
                     if !budget.take(tab) {
                         return ReattachOutcome::BudgetExhausted { url: entry.url.clone() };
                     }
-                    Attach::again(entry, false, Some(entry.target_id.clone())).with_evict(budget.clone())
+                    Attach::again(entry, false, Some(entry.target_id().to_string())).with_evict(budget.clone())
                 }
                 ReattachMode::OnDemand | ReattachMode::AfterHandoff => {
                     if !ext.attach.is_detached() { return ReattachOutcome::Ready(false); }
-                    Attach::again(entry, false, Some(entry.target_id.clone()))
+                    Attach::again(entry, false, Some(entry.target_id().to_string()))
                 }
                 ReattachMode::Background { token, already_attached, check_target } => {
                     if ext.attach.reattaching_token() != Some(token) { return ReattachOutcome::Gone; }
-                    Attach::again(entry, already_attached, check_target.then(|| entry.target_id.clone()))
+                    Attach::again(entry, already_attached, check_target.then(|| entry.target_id().to_string()))
                 }
             }
         };
@@ -1287,7 +1284,7 @@ impl Relay {
         {
             let st = self.st();
             if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
-            if st.handoffs.contains_key(&tab) { return ReattachOutcome::InHandoff; }
+            if st.tabs.has_handoff(tab) { return ReattachOutcome::InHandoff; }
             if let Some(token) = expected_token
                 && st.tabs.get(&tab).and_then(Tab::extension).is_none_or(|ext| ext.attach.reattaching_token() != Some(token))
             {
@@ -1358,7 +1355,7 @@ impl Relay {
     async fn reattach(self: &Arc<Self>, expected: Option<&Arc<Link>>, tab: i64, mut already_attached: bool, check_target: bool) {
         let token = {
             let mut st = self.st();
-            if expected.is_some_and(|link| !st.is_current_link(link)) || st.handoffs.contains_key(&tab) {
+            if expected.is_some_and(|link| !st.is_current_link(link)) || st.tabs.has_handoff(tab) {
                 return;
             }
             let token = st.next_epoch();
@@ -1381,7 +1378,7 @@ impl Relay {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 ReattachOutcome::Blocked { .. } | ReattachOutcome::Failed(_) => {
-                    if self.remove_tab_inner(expected, Some(token), tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached") {
+                    if self.remove_tab_inner(expected, Some(token), None, tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached") {
                         rlog!("debugger.reattach_failed", tabId = tab);
                     }
                     return;
@@ -1399,7 +1396,7 @@ impl Relay {
                 let relay = self.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    if relay.st().tabs.contains_key(&tab) && !relay.st().handoffs.contains_key(&tab) {
+                    if relay.st().tabs.contains_key(&tab) && !relay.st().tabs.has_handoff(tab) {
                         relay.reattach(None, tab, false, true).await;
                     }
                 });
@@ -1466,7 +1463,7 @@ fn classify_reattach_failure(error: &anyhow::Error) -> DebuggerFailure {
     }
 }
 
-fn lost_reason(reason: &str) -> &'static str {
+pub(super) fn lost_reason(reason: &str) -> &'static str {
     match reason {
         "tab-closed" => "the tab was closed in the browser",
         "target-closed" => "it was closed with the tabs tool",

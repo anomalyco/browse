@@ -396,7 +396,7 @@ async fn a_direct_tab_opens_navigates_and_closes() {
     browser.close_tab(info.tab).await.unwrap();
     assert_eq!(fake.closed(), vec![target]);
     assert!(!relay.st().tabs.contains_key(&info.tab));
-    assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "it was closed with the tabs tool");
+    assert_eq!(relay.st().tabs.gone_tab(info.tab).unwrap().why, "it was closed with the tabs tool");
 }
 
 /// A driver without window placement (one whose protocol can't place windows) refuses newWindow and windowOf before
@@ -431,7 +431,7 @@ async fn a_window_capable_direct_browser_opens_windows_and_follows_the_label() {
     let entry = register(&relay, &fake).await;
     let browser = h.handle.browser();
     let jobs = || TabOptions { group: Some("jobs".into()), ..TabOptions::default() };
-    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id().to_string();
     let first = browser.open_tab(None, &TabOptions { new_window: true, ..jobs() }).await.unwrap().tab;
     assert_eq!(fake.window_of(&target_of(first)), "w1", "newWindow makes a window of its own");
     assert!(!relay.st().tabs[&first].options.new_window, "the tab doesn't keep newWindow");
@@ -457,7 +457,7 @@ async fn window_of_opens_beside_a_direct_tab() {
     let fake = FakeBrowser::new();
     register(&relay, &fake).await;
     let browser = h.handle.browser();
-    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id().to_string();
     let anchor = relay.create_tab(None, &TabOptions { group: Some("jobs".into()), ..TabOptions::default() }, None, Some("anchor")).await.unwrap();
     let anchor_window = fake.window_of(&target_of(anchor));
     let numeric = browser.open_tab(None, &TabOptions { window_of: Some(anchor.to_string()), ..TabOptions::default() }).await.unwrap().tab;
@@ -482,7 +482,7 @@ async fn the_separate_agent_window_is_shared_and_remade() {
     let relay = h.handle.relay.clone();
     let fake = FakeBrowser::new();
     let entry = register(&relay, &fake).await;
-    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id().to_string();
     let separate = Some("separate");
     let first = relay.create_tab_direct_placed(entry.clone(), None, &TabOptions::default(), None, None, DirectPlacement::Auto, separate).await.unwrap();
     assert_eq!(fake.window_of(&target_of(first)), "w1", "the first agent tab makes the agent window");
@@ -546,7 +546,7 @@ async fn a_close_dropped_by_the_callers_timeout_leaves_the_tab_usable() {
     let closing = relay.clone();
     let close = tokio::spawn(async move { closing.close_or_release(info.tab).await });
     let watched = relay.clone();
-    eventually("the close to start", || watched.st().tabs.get(&info.tab).is_some_and(|t| t.closing)).await;
+    eventually("the close to start", || watched.st().tabs.is_closing(info.tab)).await;
     // The tabs tool's own 10 s timeout drops the close like this, before the close's inner timeout can clean up.
     close.abort();
     let _ = close.await;
@@ -583,7 +583,7 @@ async fn a_popups_first_off_list_commit_closes_it_and_warns_the_opener() {
     let popup = fake.popup(&opener);
     let watched = relay.clone();
     eventually("the popup to be adopted", || watched.st().tabs.values().any(|t| t.opener == Some(info.tab) && t.fresh_popup)).await;
-    let adopted = relay.st().tabs.values().find(|t| t.opener == Some(info.tab)).map(|t| (t.id, t.options.allowed_origins.clone())).unwrap();
+    let adopted = relay.st().tabs.values().find(|t| t.opener == Some(info.tab)).map(|t| (t.id(), t.options.allowed_origins.clone())).unwrap();
     assert_eq!(adopted.1, Some(vec!["example.com".to_string()]), "the popup inherits the opener's allowlist");
 
     fake.tab(&popup).commit("https://evil.com/");
@@ -605,7 +605,7 @@ async fn idle_cleanup_closes_a_direct_tab() {
     crate::serve::reap_idle(&relay, Some(Duration::from_secs(60))).await;
     assert_eq!(fake.closed(), fake.opened());
     assert!(!relay.st().tabs.contains_key(&info.tab));
-    assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "it was idle, so browse closed it");
+    assert_eq!(relay.st().tabs.gone_tab(info.tab).unwrap().why, "it was idle, so browse closed it");
 }
 
 #[tokio::test]
@@ -707,8 +707,8 @@ async fn a_browser_that_goes_away_takes_its_tabs_and_entry_with_it() {
     let _ = fake.events.send(BrowserEvent::Disconnected);
     let watched = relay.clone();
     eventually("the driver to go", || watched.st().drivers.is_empty() && !watched.st().tabs.contains_key(&info.tab)).await;
-    assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "its browser disconnected");
-    assert!(relay.st().reconnect_owners.is_empty(), "a direct tab never waits for a reconnect");
+    assert_eq!(relay.st().tabs.gone_tab(info.tab).unwrap().why, "its browser disconnected");
+    assert!(!relay.st().tabs.has_any_reconnect(), "a direct tab never waits for a reconnect");
 }
 
 /// A fake WebDriver BiDi endpoint: answers the session commands, holding `session.new` until `hold` is notified.
@@ -837,7 +837,7 @@ async fn a_direct_handoff_redraws_after_a_stale_evaluate_and_holds_agent_input()
     let handoff = tokio::spawn(async move { waiting.run_handoff(info.tab, "Sign in, then click Continue", Duration::from_secs(30)).await });
     let watched = page.clone();
     eventually("the card to be drawn again", || watched.evaluated("browse-handoff:install") >= 2).await;
-    assert!(relay.st().handoff_for_tab(info.tab).is_some());
+    assert!(relay.st().tabs.has_handoff(info.tab));
 
     let driver = browser.tab_driver(info.tab).await.unwrap();
     match driver.pointer(press()).await {
@@ -850,7 +850,7 @@ async fn a_direct_handoff_redraws_after_a_stale_evaluate_and_holds_agent_input()
     *page.default_wait.lock().unwrap() = "continue";
     let result = tokio::time::timeout(Duration::from_secs(10), handoff).await.unwrap().unwrap().unwrap();
     assert_eq!(result.outcome, "continued");
-    assert!(relay.st().handoff_for_tab(info.tab).is_none());
+    assert!(!relay.st().tabs.has_handoff(info.tab));
     eventually("the card to be taken down", || watched.evaluated("browse-handoff:remove") >= 1).await;
     driver.pointer(press()).await.unwrap();
     assert_eq!(page.pointers.load(Ordering::SeqCst), 1);

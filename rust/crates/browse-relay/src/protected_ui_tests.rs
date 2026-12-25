@@ -334,8 +334,8 @@ async fn passkey_prompt_on_idle_tab_is_preserved_fails_fast_and_handoff_reattach
     let handoff = tokio::spawn(async move {
         handoff_relay.run_handoff(tab, "Approve the passkey prompt", Duration::from_secs(30)).await
     });
-    eventually("handoff waiting", || relay.st().handoffs.contains_key(&tab)).await;
-    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff waiting", || relay.st().tabs.has_handoff(tab)).await;
+    let handoff_id = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
     let attaches_during_handoff = seen.commands("debugger.attach").len();
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -375,8 +375,8 @@ async fn post_handoff_passkey_prompt_is_preserved_and_on_demand_reattach_recover
     // First handoff finishes normally.
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Enter email", Duration::from_secs(30)).await });
-    eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
-    let hid = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff active", || relay.st().tabs.has_handoff(tab)).await;
+    let hid = relay.st().tabs.handoff(tab).unwrap().id.clone();
     relay.complete_handoff(tab, &hid);
     assert_eq!(handoff.await.unwrap().unwrap().outcome, "continued");
 
@@ -458,8 +458,8 @@ async fn press_escape_explicitly_evicts_while_other_keys_readonly_and_handoff_do
     // 3. Escape during active handoff is refused before eviction.
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Complete passkey", Duration::from_secs(30)).await });
-    eventually("handoff waiting", || relay.st().handoffs.contains_key(&tab)).await;
-    let hid = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff waiting", || relay.st().tabs.has_handoff(tab)).await;
+    let hid = relay.st().tabs.handoff(tab).unwrap().id.clone();
     let handoff_esc = call_page_tool(&relay, "press", json!({ "tab": tab, "key": "Escape" })).await;
     assert!(handoff_esc.is_error, "Escape during handoff must be refused");
     assert!(output_text(&handoff_esc).contains("handoff"), "{}", output_text(&handoff_esc));
@@ -632,8 +632,8 @@ async fn detached_tab_read_during_handoff_returns_protected_ui_without_panicking
 
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Approve passkey", Duration::from_secs(30)).await });
-    eventually("handoff waiting", || relay.st().handoffs.contains_key(&tab)).await;
-    let hid = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff waiting", || relay.st().tabs.has_handoff(tab)).await;
+    let hid = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
     let err = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap_err();
     assert!(err.to_string().contains("Another extension's popup"), "{err}");
@@ -667,8 +667,8 @@ async fn deferred_recovery_enforces_domain_allowlist() {
 
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Sign in", Duration::from_secs(30)).await });
-    eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
-    let hid = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff active", || relay.st().tabs.has_handoff(tab)).await;
+    let hid = relay.st().tabs.handoff(tab).unwrap().id.clone();
     relay.complete_handoff(tab, &hid);
     assert_eq!(handoff.await.unwrap().unwrap().outcome, "continued");
 
@@ -809,8 +809,8 @@ async fn renewed_debugger_during_handoff_reenables_cdp_domains_after_continue() 
 
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Approve passkey", Duration::from_secs(30)).await });
-    eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
-    let hid = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff active", || relay.st().tabs.has_handoff(tab)).await;
+    let hid = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
     let page_enables_before = seen.cdp("Page.enable").len();
     let auto_attaches_before = seen.cdp("Target.setAutoAttach").len();
@@ -903,8 +903,8 @@ async fn show_handoff_tab_focuses_detached_passkey_handoff() {
 
     let hr = relay.clone();
     let handoff = tokio::spawn(async move { hr.run_handoff(tab, "Approve passkey", Duration::from_secs(30)).await });
-    eventually("handoff waiting", || relay.st().handoffs.contains_key(&tab)).await;
-    let hid = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff waiting", || relay.st().tabs.has_handoff(tab)).await;
+    let hid = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
     let shown = relay.show_handoff_tab(Some(tab)).await.expect("show_handoff_tab must succeed while detached");
     assert_eq!(shown["tab"], tab);

@@ -121,7 +121,7 @@ async fn restrict_requires_a_nonempty_url_from_the_direct_driver() {
     let fake = drivers_tests::FakeBrowser::new();
     drivers_tests::register(relay, &fake).await;
     let info = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap();
-    let target = relay.st().tabs[&info.tab].target_id.clone();
+    let target = relay.st().tabs[&info.tab].target_id().to_string();
     // Direct drivers have no extension Lab switch. Exercise the lookup used after that gate.
     let fresh = || crate::tools::fresh_tab_page(relay, info.tab, true, &target);
     fake.set_page_reply(&target, Some(""));
@@ -225,7 +225,7 @@ async fn restrict_rejects_a_reply_after_the_tab_reconnects_or_is_lent_again() {
             let st = relay.st();
             let entry = &st.tabs[&720];
             assert_eq!(Arc::ptr_eq(&entry.state, &state), reconnect);
-            assert_eq!(entry.target_id, "T720");
+            assert_eq!(entry.target_id(), "T720");
             assert_eq!(entry.nav_seq, 0);
             assert_ne!(entry.attachment_epoch, old_epoch);
         }).await;
@@ -316,7 +316,7 @@ async fn a_narrowed_lent_tab_keeps_its_list_across_a_relay_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_attachment() {
     use crate::link::{CloseCause, RpcError};
-    use crate::relay::{AttachEvent, AttachState, BlockCause, ExtAttribution};
+    use crate::relay::{AttachEvent, BlockCause, ExtAttribution, TabInit, TabKey};
 
     type Gate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
     #[derive(Default)]
@@ -396,14 +396,10 @@ async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_atta
     let replace = |target_id: &str, block: bool| {
         let mut st = relay.st();
         let next = st.next_epoch();
-        let entry = st.tabs.get_mut(&tab).unwrap();
-        entry.target_id = target_id.into();
-        entry.attachment_epoch = next;
-        entry.closing = false;
-        let ext = entry.extension_mut().unwrap();
-        ext.attach = AttachState::default();
+        let link_key = st.tabs[&tab].link_key().to_string();
+        st.tabs.publish(TabKey { id: tab, link_key, target_id: target_id.into(), chosen: None }, TabInit::test_extension(target_id, next));
         if block {
-            ext.apply_attach(AttachEvent::Blocked(BlockCause::ProtectedUi { ext_id: ExtAttribution::Explicit("replacement".into()) }));
+            st.tabs.get_mut(&tab).unwrap().extension_mut().unwrap().apply_attach(AttachEvent::Blocked(BlockCause::ProtectedUi { ext_id: ExtAttribution::Explicit("replacement".into()) }));
         }
         next
     };
@@ -446,7 +442,7 @@ async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_atta
     relay.remediate_allowlist_fenced(&link, tab, local, stale_popup, true).await;
     link.call("ping", Value::Null, None).await.unwrap();
     assert!(seen.commands("tabs.remove").is_empty());
-    assert!(!relay.st().tabs[&tab].closing);
+    assert!(!relay.st().tabs.is_closing(tab));
 
     // 4. Replacement while `tabs.remove` is in flight: the stale reply must not remove the replacement tab.
     let (remove_entered_tx, remove_entered_rx) = tokio::sync::oneshot::channel();
@@ -455,15 +451,15 @@ async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_atta
     let (r, l) = (relay.clone(), link.clone());
     let closing = tokio::spawn(async move { r.remediate_allowlist_fenced(&l, tab, local, epoch, true).await });
     remove_entered_rx.await.unwrap();
-    assert!(relay.st().tabs[&tab].closing);
+    assert!(relay.st().tabs.is_closing(tab));
     let _ = replace("T-mid-remove", false);
     let _ = remove_release_tx.send(());
     closing.await.unwrap();
     {
         let st = relay.st();
         let entry = st.tabs.get(&tab).expect("stale tabs.remove reply must not drop replacement");
-        assert_eq!(entry.target_id, "T-mid-remove");
-        assert!(!entry.closing);
+        assert_eq!(entry.target_id(), "T-mid-remove");
+        assert!(!st.tabs.is_closing(tab));
     }
 
     // 5. Replacement committed while holding `State` as remediation contends for it: neither blanking nor popup
@@ -478,10 +474,9 @@ async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_atta
             let _ = locked_tx.send(());
             go_rx.recv().unwrap();
             let next = st.next_epoch();
-            let entry = st.tabs.get_mut(&tab).unwrap();
-            entry.attachment_epoch = next;
-            entry.target_id = format!("T-contended-{popup}");
-            entry.closing = false;
+            let link_key = st.tabs[&tab].link_key().to_string();
+            let target_id = format!("T-contended-{popup}");
+            st.tabs.publish(TabKey { id: tab, link_key, target_id: target_id.clone(), chosen: None }, TabInit::test_extension(&target_id, next));
         });
         locked_rx.await.unwrap();
         let (r, l) = (relay.clone(), link.clone());
@@ -495,7 +490,7 @@ async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_atta
     assert_eq!(seen.cdp("Page.stopLoading").len(), 1);
     assert!(seen.cdp("Page.navigate").is_empty());
     assert_eq!(seen.commands("tabs.remove").len(), 1);
-    assert!(!relay.st().tabs[&tab].closing);
+    assert!(!relay.st().tabs.is_closing(tab));
 
     // 6. Matching epoch still blanks and closes the tab normally.
     let current = relay.st().tabs[&tab].attachment_epoch;
@@ -506,4 +501,67 @@ async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_atta
     relay.remediate_allowlist_fenced(&link, tab, local, current, true).await;
     assert_eq!(seen.commands("tabs.remove").len(), 2);
     assert!(!relay.st().tabs.contains_key(&tab));
+}
+
+#[tokio::test]
+async fn policy_check_navigation_enforces_away_allowlist_and_fails_closed_when_gone() {
+    use browse_core::{TabPolicy, TabState};
+    use crate::browser::RelayTabPolicy;
+    use crate::relay::{KnownOwner, Owner};
+
+    let (h, _seen, _events) = connected("profile-policy-away", 800).await;
+    let relay = h.handle.relay.clone();
+    let strict = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+
+    {
+        let mut st = relay.st();
+        assert!(st.tabs.insert_reconnect(
+            "T-rec".into(),
+            KnownOwner {
+                tab: 851,
+                owner: Owner::Relay,
+                browser: "profile-policy-away".into(),
+                options: strict.clone(),
+                opener: None,
+                state: Arc::new(TabState::default()),
+                created_at: String::new(),
+                chosen: None,
+            },
+        ));
+        assert!(st.tabs.insert_restorable(crate::registry::PersistedTab {
+            tab: 852,
+            local_tab: Some(852),
+            target_id: "T-rest".into(),
+            browser_key: "profile-policy-away".into(),
+            opener: None,
+            options: strict.clone(),
+            created_at: String::new(),
+            chosen: None,
+            lent: false,
+        }));
+    }
+
+    for tab in [851, 852] {
+        let policy = RelayTabPolicy { relay: relay.clone(), tab };
+        assert!(policy.check_navigation("https://example.com/ok").await.is_ok(), "tab {tab} allows listed origin");
+        let err = policy.check_navigation("https://evil.test/").await.unwrap_err();
+        assert!(err.contains("allowlist"), "tab {tab} must enforce allowlist while away: {err}");
+    }
+
+    // A gone tab and an unknown tab both fail closed instead of defaulting to an empty allowlist.
+    let live = h.handle.browser().open_tab(None, &strict).await.unwrap().tab;
+    relay.remove_tab(live, crate::tabs::Release { gone: true, ..Default::default() }, "target-closed");
+    assert!(relay.st().tabs.gone_tab(live).is_some());
+    let browser = h.handle.browser();
+    for tab in [live, 9999] {
+        let policy = RelayTabPolicy { relay: relay.clone(), tab };
+        assert!(policy.is_read_only(), "tab {tab} must fail closed as read-only");
+        let input_err = policy.check_input("click").unwrap_err();
+        assert!(input_err.contains("is closed"), "tab {tab} policy input must fail closed: {input_err}");
+        assert!(browser.read_only(tab).await, "browser.read_only({tab}) must fail closed");
+        let browser_err = browser.check_input(tab, "click").await.unwrap_err();
+        assert!(browser_err.contains("is closed"), "browser.check_input({tab}) must fail closed: {browser_err}");
+        let err = policy.check_navigation("https://example.com/").await.unwrap_err();
+        assert!(err.contains("is closed"), "tab {tab} must fail closed: {err}");
+    }
 }

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::browser::RelayTabPolicy;
-use crate::relay::{DirectTab, DriverEntry, Owner, Relay, State, Tab, TabTransport};
+use crate::relay::{ChosenId, DirectTab, DriverEntry, Owner, PublishError, Relay, State, Tab, TabInit, TabKey, TabTransport};
 use crate::rlog;
 use crate::observe::url_allowed;
 use crate::tabs::{Release, real_url};
@@ -230,6 +230,20 @@ impl Relay {
         placement: DirectPlacement,
         override_window: Option<&str>,
     ) -> anyhow::Result<i64> {
+        self.create_tab_direct_reserved(entry, url, options, opener, chosen.map(|id| ChosenId::Unreserved(id.to_string())), placement, override_window).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_tab_direct_reserved(
+        self: &Arc<Self>,
+        entry: Arc<DriverEntry>,
+        url: Option<&str>,
+        options: &TabOptions,
+        opener: Option<i64>,
+        chosen: Option<ChosenId>,
+        placement: DirectPlacement,
+        override_window: Option<&str>,
+    ) -> anyhow::Result<i64> {
         let url = url.map(str::trim).filter(|u| !u.is_empty() && *u != "about:blank");
         let mut options = Self::normalize_options(options)?;
         options.browser = None;
@@ -259,7 +273,13 @@ impl Relay {
                 bail!("Couldn't attach to the new tab in {}: {error}", entry.name);
             }
         };
-        let tab = self.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), opener, chosen.map(str::to_string), false).await;
+        let tab = match self.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), opener, chosen, false).await {
+            Ok(tab) => tab,
+            Err(error) => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), entry.driver.close(&target)).await;
+                return Err(error);
+            }
+        };
         if let Some(warning) = opened.warning
             && let Some(entry) = self.st().tabs.get_mut(&tab)
         {
@@ -318,9 +338,9 @@ impl Relay {
     /// A tab's direct browser and target id, when it is attached and driven directly.
     pub(crate) fn direct_tab_of(&self, tab: i64) -> Option<(Arc<DriverEntry>, String)> {
         let st = self.st();
-        let entry = st.tabs.get(&tab).filter(|tab| !tab.closing)?;
+        let entry = st.tabs.get_open(tab)?;
         let direct = entry.direct()?;
-        Some((direct.entry.clone(), entry.target_id.clone()))
+        Some((direct.entry.clone(), entry.target_id().to_string()))
     }
 
     /// Opens a tab in `entry` at `placement`, with the extension's precedence (`window.ts` open()): an explicit window
@@ -371,7 +391,7 @@ impl Relay {
                 return Ok(DirectOpened { target, window: None, warning: None });
             };
             let registered = |target: &TargetId| {
-                self.st().tabs.values().any(|tab| is_entry(tab, entry) && tab.target_id == target.as_str() && !tab.closing)
+                self.st().tabs.open_values().any(|tab| is_entry(tab, entry) && tab.target_id() == target.as_str())
             };
             let reference = live
                 .iter()
@@ -427,9 +447,9 @@ impl Relay {
                 let mut tabs: Vec<(TargetId, Instant)> = {
                     let st = self.st();
                     st.tabs
-                        .values()
-                        .filter(|tab| !tab.closing && tab.options.group.as_deref() == Some(group) && is_entry(tab, entry))
-                        .map(|tab| (TargetId::from(tab.target_id.as_str()), tab.last_used))
+                        .open_values()
+                        .filter(|tab| tab.options.group.as_deref() == Some(group) && is_entry(tab, entry))
+                        .map(|tab| (TargetId::from(tab.target_id()), tab.last_used))
                         .collect()
                 };
                 tabs.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -479,9 +499,9 @@ impl Relay {
         raw: Arc<dyn TabDriver>,
         options: TabOptions,
         opener: Option<i64>,
-        chosen: Option<String>,
+        chosen: Option<ChosenId>,
         fresh_popup: bool,
-    ) -> i64 {
+    ) -> anyhow::Result<i64> {
         self.insert_direct_tab_with_owner(entry, target, raw, Owner::Relay, options, opener, chosen, fresh_popup).await
     }
 
@@ -496,9 +516,9 @@ impl Relay {
         owner: Owner,
         options: TabOptions,
         opener: Option<i64>,
-        chosen: Option<String>,
+        chosen: Option<ChosenId>,
         fresh_popup: bool,
-    ) -> i64 {
+    ) -> anyhow::Result<i64> {
         let events = raw.events();
         let frames = tokio::time::timeout(Duration::from_secs(5), raw.frames()).await.ok().and_then(Result::ok).unwrap_or_default();
         let main = frames.first().map(|f| f.id.to_string()).unwrap_or_else(|| target.to_string());
@@ -509,34 +529,39 @@ impl Relay {
             let attachment_epoch = st.next_epoch();
             let policy = Arc::new(RelayTabPolicy { relay: self.clone(), tab });
             let guarded: Arc<dyn TabDriver> = GuardedTabDriver::new(raw.clone(), policy);
-            st.tabs.insert(
-                tab,
-                Tab {
-                    id: tab,
-                    link_key: entry.key.clone(),
-                    target_id: target.to_string(),
-                    url,
-                    title: String::new(),
-                    owner,
-                    chosen,
-                    options,
-                    opener,
-                    state: Arc::default(),
-                    busy_keys: HashSet::new(),
-                    warnings: Vec::new(),
-                    created_at: browse_core::time::now_iso(),
-                    crashed: false,
-                    attachment_epoch,
-                    nav_seq: 0,
-                    main_frame: Some(main.clone()),
-                    last_used: Instant::now(),
-                    last_used_at: browse_core::time::now_iso(),
-                    fresh_popup,
-                    closing: false,
-                    driver: Some(guarded),
-                    transport: TabTransport::Direct(DirectTab { entry: entry.clone(), raw_driver: raw, observer: None }),
-                },
-            );
+            let claimed_id = chosen.as_ref().and_then(ChosenId::reserved_id).map(str::to_string);
+            let key = TabKey { id: tab, link_key: entry.key.clone(), target_id: target.to_string(), chosen };
+            let ended = match st.tabs.publish_reserved(key, TabInit {
+                url,
+                title: String::new(),
+                owner,
+                options,
+                opener,
+                state: Arc::default(),
+                busy_keys: HashSet::new(),
+                warnings: Vec::new(),
+                created_at: browse_core::time::now_iso(),
+                attachment_epoch,
+                nav_seq: 0,
+                main_frame: Some(main.clone()),
+                last_used: Instant::now(),
+                last_used_at: browse_core::time::now_iso(),
+                fresh_popup,
+                driver: Some(guarded),
+                transport: TabTransport::Direct(DirectTab { entry: entry.clone(), raw_driver: raw, observer: None }),
+            }) {
+                Ok(ended) => ended,
+                Err(PublishError::ChosenLost) => {
+                    st.release_direct_tab_id(tab);
+                    return Err(crate::relay::chosen_lost_error(claimed_id.as_deref().unwrap_or_default()));
+                }
+                Err(PublishError::Tombstoned) => Vec::new(),
+            };
+            for mut handoff in ended {
+                if let Some(done) = handoff.done.take() {
+                    let _ = done.send("closed");
+                }
+            }
             tab
         };
         let observer = tokio::spawn(observe(self.clone(), tab, main, events));
@@ -545,7 +570,7 @@ impl Relay {
             None => observer.abort(),
         }
         rlog!("target.attached", tabId = tab, owner = owner.name(), browser = entry.id.clone());
-        tab
+        Ok(tab)
     }
 
     /// A direct tab's page went away (closed, crashed, or its browser disconnected).
@@ -553,16 +578,19 @@ impl Relay {
         if *reason == CloseReason::Crashed {
             {
                 let mut st = self.st();
-                let Some(entry) = st.tabs.get_mut(&tab) else { return };
-                entry.crashed = true;
-                if let Some(mut handoff) = st.handoffs.remove(&tab) {
-                    handoff.done.take().map(|done| done.send("closed"));
+                if !st.tabs.contains_key(&tab) {
+                    return;
+                }
+                if let Some(mut handoff) = st.tabs.mark_crashed(tab)
+                    && let Some(done) = handoff.done.take()
+                {
+                    let _ = done.send("closed");
                 }
             }
             rlog!("tab.crashed", tabId = tab);
             return;
         }
-        if self.st().tabs.get(&tab).is_none_or(|t| t.closing) {
+        if !self.st().tabs.is_open(tab) {
             return;
         }
         let why = if *reason == CloseReason::BrowserDisconnected { "browser-disconnected" } else { "tab-closed" };
@@ -576,7 +604,7 @@ impl Relay {
     fn adopt_direct_lent(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId) {
         {
             let st = self.st();
-            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
+            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id() == target.as_str()) {
                 return;
             }
         }
@@ -590,9 +618,12 @@ impl Relay {
                     return;
                 }
             };
-            let tab = relay
+            let Ok(tab) = relay
                 .insert_direct_tab_with_owner(&entry, &target, raw, Owner::User, TabOptions::default(), None, None, false)
-                .await;
+                .await
+            else {
+                return;
+            };
             rlog!("tab.lent", tabId = tab, browser = entry.id.clone());
         });
     }
@@ -600,10 +631,10 @@ impl Relay {
     fn adopt_direct_popup(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId, opener: TargetId) {
         let (opener_tab, options) = {
             let st = self.st();
-            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
+            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id() == target.as_str()) {
                 return;
             }
-            let Some(opener) = st.tabs.values().find(|t| is_entry(t, entry) && t.target_id == opener.as_str() && !t.closing) else {
+            let Some(opener) = st.tabs.open_values().find(|t| is_entry(t, entry) && t.target_id() == opener.as_str()) else {
                 drop(st);
                 let entry = entry.clone();
                 tokio::spawn(async move {
@@ -612,7 +643,7 @@ impl Relay {
                 return;
             };
             // Match Chrome extension rule: a lent tab's popups are only adopted while an agent is actively working in it.
-            if opener.owner == Owner::User && !st.tab_busy(opener.id) {
+            if opener.owner == Owner::User && !st.tab_busy(opener.id()) {
                 drop(st);
                 let entry = entry.clone();
                 tokio::spawn(async move {
@@ -620,7 +651,7 @@ impl Relay {
                 });
                 return;
             }
-            (opener.id, opener.options.clone())
+            (opener.id(), opener.options.clone())
         };
         let relay = self.clone();
         let entry = entry.clone();
@@ -633,18 +664,22 @@ impl Relay {
                     return;
                 }
             };
-            let tab = relay.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), Some(opener_tab), None, true).await;
+            let Ok(tab) = relay.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), Some(opener_tab), None, true).await else {
+                let _ = entry.driver.release(&target).await;
+                return;
+            };
             rlog!("tab.opened", tabId = tab, openerTabId = opener_tab, group = options.group.clone());
             match tokio::time::timeout(Duration::from_secs(5), raw.frames()).await {
                 Ok(Ok(frames)) => {
                     let current = frames.first().map(|f| f.url.clone()).unwrap_or_default();
                     let fresh = {
                         let mut st = relay.st();
+                        let closing = st.tabs.is_closing(tab);
                         let Some(popup) = st.tabs.get_mut(&tab) else { return };
                         if real_url(&current) {
                             popup.set_url(current.clone());
                         }
-                        popup.fresh_popup && !popup.closing
+                        popup.fresh_popup && !closing
                     };
                     if fresh && real_url(&current) {
                         relay.check_committed_url(tab, &current);
@@ -665,7 +700,7 @@ impl Relay {
             .st()
             .tabs
             .values()
-            .filter_map(|t| t.direct().filter(|d| Arc::ptr_eq(&d.entry, entry)).map(|d| (t.id, d.raw_driver.clone())))
+            .filter_map(|t| t.direct().filter(|d| Arc::ptr_eq(&d.entry, entry)).map(|d| (t.id(), d.raw_driver.clone())))
             .collect();
         for (tab, raw) in tabs {
             if let Ok(Err(DriverError::Closed(_) | DriverError::Stale)) = tokio::time::timeout(Duration::from_secs(2), raw.frames()).await {
@@ -680,7 +715,7 @@ impl Relay {
         entry.disconnect();
         let (tabs, removed) = {
             let mut st = self.st();
-            let tabs: Vec<i64> = st.tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
+            let tabs: Vec<i64> = st.tabs.values().filter(|t| is_entry(t, entry)).map(Tab::id).collect();
             let before = st.drivers.len();
             st.drivers.retain(|d| !Arc::ptr_eq(d, entry));
             let removed = st.drivers.len() != before;
@@ -716,7 +751,7 @@ impl Relay {
 
     async fn disconnect_driver_inner(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool, close_ffext_user: bool) {
         entry.disconnect();
-        let tabs: HashSet<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
+        let tabs: HashSet<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(Tab::id).collect();
         self.stop_calls_where(&format!("{} was disconnected from browse while this ran, so it was stopped.", entry.name), |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
         if quit {
             // BiDi can spend 5s on browser.close, then 2s each on unsubscribe and session.end.
@@ -833,7 +868,7 @@ impl Relay {
         let drivers: Vec<Arc<DriverEntry>> = self.st().drivers.clone();
         let each = drivers.iter().map(|entry| async move {
             entry.disconnect();
-            let tabs: Vec<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
+            let tabs: Vec<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(Tab::id).collect();
             let closes = tabs.iter().map(|tab| self.close_or_release_why(*tab, "driver-disconnected"));
             let _ = tokio::time::timeout(TEARDOWN_STEP, futures_util::future::join_all(closes)).await;
             let _ = tokio::time::timeout(TEARDOWN_STEP, entry.driver.shutdown()).await;
@@ -919,7 +954,7 @@ async fn pump(relay: Arc<Relay>, entry: Arc<DriverEntry>, mut events: broadcast:
             Ok(BrowserEvent::TabOpened { target, opener: None, lent: true, .. }) => relay.adopt_direct_lent(&entry, target),
             Ok(BrowserEvent::TabOpened { .. }) => {}
             Ok(BrowserEvent::TabClosed { target }) => {
-                let tab = relay.st().tabs.values().find(|t| is_entry(t, &entry) && t.target_id == target.as_str()).map(|t| t.id);
+                let tab = relay.st().tabs.values().find(|t| is_entry(t, &entry) && t.target_id() == target.as_str()).map(Tab::id);
                 if let Some(tab) = tab {
                     relay.direct_tab_closed(tab, &CloseReason::Closed);
                 }
@@ -959,7 +994,7 @@ async fn refresh_title(relay: &Arc<Relay>, tab: i64) {
 
 /// The `tabs` list's refresh for direct tabs.
 pub(crate) async fn refresh_direct_titles(relay: &Arc<Relay>) {
-    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| t.is_direct()).map(|t| t.id).collect();
+    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| t.is_direct()).map(Tab::id).collect();
     futures_util::future::join_all(tabs.into_iter().map(|tab| refresh_title(relay, tab))).await;
 }
 
