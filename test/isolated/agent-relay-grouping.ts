@@ -249,6 +249,29 @@ describe("grouping: one shared group for all agents (default)", () => {
     expect(tab(userTab).active).toBe(true)
   })
 
+  test("an evicting attach opens the collapsed group while it removes a popup, and folds it again after (#670)", async () => {
+    // Chrome freezes a collapsed group's tabs, and a frozen page never answers the eviction message.
+    const { userTab } = await userWindow()
+    const agent = await agentTab("github")
+    expect(group(agent.groupId)!.collapsed).toBe(true)
+    const tabsApi = stub.chrome.tabs as unknown as { sendMessage: (id: number, message: unknown) => Promise<unknown> }
+    const realSend = tabsApi.sendMessage
+    const seen: boolean[] = []
+    tabsApi.sendMessage = async (_id, message) => {
+      if ((message as { action?: string }).action !== "evict-extension-frames") return undefined
+      seen.push(group(agent.groupId)!.collapsed)
+      return { removed: 1 }
+    }
+    try {
+      expect(await command("debugger.attach", { tabId: agent.tabId, evict: true })).toEqual({ evicted: 1 })
+    } finally {
+      tabsApi.sendMessage = realSend
+    }
+    expect(seen).toEqual([false])
+    expect(group(agent.groupId)!.collapsed).toBe(true)
+    expect(tab(userTab).active).toBe(true)
+  })
+
   test("in a separate agent window the shared group lives there", async () => {
     await stub.chrome.storage.local.set({ agentTabsGrouping: "shared", agentTabsWindow: "separate" })
     const { user } = await userWindow()

@@ -179,10 +179,13 @@ export function createRelayCommands(
         let evicted = 0
         try {
           if (params?.evict === true && ctx.pageStatuses.get(tabId)?.state !== "waiting") {
-            evicted = await ops.evictForeignFrames(tabId)
-            await sleep(45)
-          }
-          await DebuggerHub.attach(tabId)
+            // Chrome freezes a page in a collapsed group, and a frozen page never runs the eviction: open it meanwhile.
+            await AgentGroups.openWhile(tabId, async () => {
+              evicted = await ops.evictForeignFrames(tabId)
+              await sleep(45)
+              await DebuggerHub.attach(tabId)
+            })
+          } else await DebuggerHub.attach(tabId)
         } catch (error) {
           if (clicked) void ToolbarNotice.failed(tabId, error)
           throw error
