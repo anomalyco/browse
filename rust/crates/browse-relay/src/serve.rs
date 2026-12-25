@@ -125,7 +125,7 @@ impl Relay {
     /// as long as the agent does, and its calls are what actually use the browser.
     pub fn idle(&self, quiet: Duration) -> bool {
         let st = self.st();
-        !st.busy() && st.handoffs.is_empty() && st.last_activity.elapsed() >= quiet
+        !st.busy() && !st.tabs.has_any_handoff() && st.last_activity.elapsed() >= quiet
     }
 }
 
@@ -246,7 +246,7 @@ async fn run(relay: Arc<Relay>, listener: TcpListener) {
             _ = &mut stopped => break,
         }
     }
-    rlog!("relay.shutdown.start", tabs = relay.st().tabs.len());
+    rlog!("relay.shutdown.start", tabs = relay.st().tabs.active_count());
     drop(listener);
     let links: Vec<_> = relay.st().links.clone();
     for link in &links {
@@ -836,7 +836,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         // A capture or recording is background work, not a call, so it doesn't refuse calls by the chosen id.
         let busy = {
             let mut st = relay.st();
-            let busy = st.tab_call_busy(tab) || st.chosen_reserved(chosen);
+            let busy = st.tab_call_busy(tab) || st.tabs.chosen_reserved(chosen);
             if !busy {
                 st.calls.chosen.insert(id, tab);
             }
@@ -999,7 +999,7 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let mut st = relay.st();
         let mut alive = HashMap::new();
         let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
-        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.tabs.handoffs().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
         st.calls.clients.retain(|pid| alive(*pid));
@@ -1088,7 +1088,7 @@ async fn housekeeping(relay: Arc<Relay>) {
                 let relay = relay.clone();
                 tokio::spawn(async move {
                     if link.call("ping", Value::Null, None).await.is_err() && link.unresponsive() {
-                        let tabs: std::collections::HashSet<i64> = relay.st().tabs.values().filter(|t| t.link_key == link.key).map(|t| t.id).collect();
+                        let tabs: std::collections::HashSet<i64> = relay.st().tabs.values().filter(|t| t.link_key() == link.key).map(|t| t.id()).collect();
                         relay.stop_calls_where(crate::protocol::BROWSER_UNRESPONSIVE, |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
                     }
                 });
@@ -1106,7 +1106,7 @@ async fn housekeeping(relay: Arc<Relay>) {
             last_memory = now;
             release_memory_soon();
             if let Some(bytes) = crate::host::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
-                let tabs = relay.st().tabs.len();
+                let tabs = relay.st().tabs.active_count();
                 rlog!("relay.memory", rssMb = bytes / (1024 * 1024), tabs = tabs);
             }
         }

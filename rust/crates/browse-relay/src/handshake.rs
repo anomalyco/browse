@@ -669,14 +669,12 @@ mod tests {
     #[tokio::test]
     async fn replacing_link_detaches_old_tabs_atomically_and_ignores_stale_close() {
         use super::{Brand, Handshake, Route};
-        use crate::relay::{ExtensionTab, Handoff, Owner, Presented, Tab, TabTransport};
+        use crate::relay::{Handoff, TabInit, TabKey, TabTable};
         use browse_core::ws::{WRITE_TIMEOUT, WsActor, WsEvents, WsHandle};
-        use browse_core::{TabOptions, TabState};
         use std::collections::HashSet;
         use std::sync::OnceLock;
-        use std::time::Instant;
         use tokio::io::DuplexStream;
-        use tokio::sync::{broadcast, oneshot};
+        use tokio::sync::oneshot;
         use tokio_tungstenite::WebSocketStream;
         use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -686,33 +684,8 @@ mod tests {
             (ws, events, client)
         }
 
-        fn make_tab(id: i64, key: &str, target: &str) -> Tab {
-            let (events, _) = broadcast::channel(4);
-            Tab {
-                id,
-                link_key: key.into(),
-                target_id: target.into(),
-                url: "about:blank".into(),
-                title: String::new(),
-                owner: Owner::Relay,
-                chosen: None,
-                options: TabOptions::default(),
-                opener: None,
-                state: Arc::new(TabState::default()),
-                busy_keys: HashSet::new(),
-                warnings: Vec::new(),
-                created_at: String::new(),
-                crashed: false,
-                attachment_epoch: 1,
-                nav_seq: 0,
-                main_frame: Some(target.into()),
-                last_used: Instant::now(),
-                last_used_at: String::new(),
-                fresh_popup: false,
-                closing: false,
-                driver: None,
-                transport: TabTransport::Extension(Box::new(ExtensionTab::new(events, None))),
-            }
+        fn publish_tab(tabs: &mut TabTable, id: i64, key: &str, target: &str) {
+            tabs.publish(TabKey { id, link_key: key.into(), target_id: target.into(), chosen: None }, TabInit::test_extension(target, 1));
         }
 
         let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-replace-{}", browse_core::rand::random_hex(6))));
@@ -738,9 +711,9 @@ mod tests {
         let (done_tx, mut done_rx) = oneshot::channel();
         {
             let mut st = relay.st();
-            st.tabs.insert(10, make_tab(10, "key-1", "T10"));
-            st.presented.insert(10, Presented::default());
-            st.handoffs.insert(10, Handoff {
+            publish_tab(&mut st.tabs, 10, "key-1", "T10");
+            st.tabs.presented_mut(10).unwrap().epoch = 1;
+            st.tabs.start_handoff(10, Handoff {
                 id: "h1".into(),
                 tab: 10,
                 target_id: "T10".into(),
@@ -749,7 +722,7 @@ mod tests {
                 pid: None,
                 done: Some(done_tx),
                 terminal: Arc::new(OnceLock::new()),
-            });
+            }).unwrap();
         }
 
         let (ws2, _ev2, _c2) = handle().await;
@@ -759,13 +732,13 @@ mod tests {
             assert_eq!(st.links.len(), 1);
             assert!(Arc::ptr_eq(&st.links[0], &link2));
             assert!(!st.tabs.contains_key(&10));
-            assert!(!st.presented.contains_key(&10));
-            assert!(!st.handoffs.contains_key(&10));
-            assert!(st.reconnect_owners.contains_key("T10"));
+            assert!(st.tabs.presented(10).is_none());
+            assert!(!st.tabs.has_handoff(10));
+            assert!(st.tabs.reconnect_owner("key-1", "T10").is_some());
         }
         assert_eq!(done_rx.try_recv(), Ok("closed"));
 
-        relay.st().tabs.insert(10, make_tab(10, "key-1", "T10-v2"));
+        publish_tab(&mut relay.st().tabs, 10, "key-1", "T10-v2");
         let (ws3, _ev3, _c3) = handle().await;
         let link3 = Arc::new(crate::link::Link::new(
             crate::link::LinkInfo {
@@ -790,7 +763,7 @@ mod tests {
             assert!(!st.tabs.contains_key(&10), "old tab must be gone before lock is released");
             detached
         };
-        relay.st().tabs.insert(10, make_tab(10, "key-1", "T10-v3"));
+        publish_tab(&mut relay.st().tabs, 10, "key-1", "T10-v3");
         relay.finish_link_closed(&link2, detached2, "Extension replaced");
         relay.link_closed(&link2, "late");
         relay.link_closed(&link1, "late");
@@ -798,7 +771,7 @@ mod tests {
             let st = relay.st();
             assert_eq!(st.links.len(), 1);
             assert!(Arc::ptr_eq(&st.links[0], &link3));
-            assert_eq!(st.tabs.get(&10).map(|t| t.target_id.as_str()), Some("T10-v3"));
+            assert_eq!(st.tabs.get(&10).map(|t| t.target_id()), Some("T10-v3"));
         }
         let _ = std::fs::remove_dir_all(&paths.data);
     }
@@ -806,14 +779,13 @@ mod tests {
     #[tokio::test]
     async fn stale_inventory_link_ready_and_ext_best_effort_do_not_cross_replacement() {
         use super::{Brand, Handshake, Route};
-        use crate::relay::{ExtensionTab, KnownOwner, Owner, Tab, TabTransport};
+        use crate::relay::{KnownOwner, Owner, Tab, TabInit, TabKey, TabTable};
         use browse_core::ws::{WRITE_TIMEOUT, WsActor, WsEvents, WsHandle};
         use browse_core::{TabOptions, TabState};
         use futures_util::StreamExt as _;
-        use std::collections::HashSet;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         use tokio::io::DuplexStream;
-        use tokio::sync::{broadcast, oneshot};
+        use tokio::sync::oneshot;
         use tokio_tungstenite::WebSocketStream;
         use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -825,33 +797,8 @@ mod tests {
             (ws, events, client_ws)
         }
 
-        fn make_tab(id: i64, key: &str, target: &str) -> Tab {
-            let (events, _) = broadcast::channel(4);
-            Tab {
-                id,
-                link_key: key.into(),
-                target_id: target.into(),
-                url: "about:blank".into(),
-                title: String::new(),
-                owner: Owner::Relay,
-                chosen: None,
-                options: TabOptions::default(),
-                opener: None,
-                state: Arc::new(TabState::default()),
-                busy_keys: HashSet::new(),
-                warnings: Vec::new(),
-                created_at: String::new(),
-                crashed: false,
-                attachment_epoch: 1,
-                nav_seq: 0,
-                main_frame: Some(target.into()),
-                last_used: Instant::now(),
-                last_used_at: String::new(),
-                fresh_popup: false,
-                closing: false,
-                driver: None,
-                transport: TabTransport::Extension(Box::new(ExtensionTab::new(events, None))),
-            }
+        fn publish_tab(tabs: &mut TabTable, id: i64, key: &str, target: &str) {
+            tabs.publish(TabKey { id, link_key: key.into(), target_id: target.into(), chosen: None }, TabInit::test_extension(target, 1));
         }
 
         let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-stale-{}", browse_core::rand::random_hex(6))));
@@ -883,8 +830,8 @@ mod tests {
         let (ws1, _ev1, _peer1) = pair().await;
         let link1 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws1);
         let tab = relay.st().relay_tab_id("key-1", 10);
-        relay.st().tabs.insert(tab, make_tab(tab, "key-1", "T10"));
-        relay.st().tombstones.insert("T-keep".into(), "key-1".into());
+        publish_tab(&mut relay.st().tabs, tab, "key-1", "T10");
+        assert!(relay.st().tabs.tombstone("key-1", "T-keep"));
         let (gate_tx, gate_rx) = oneshot::channel::<()>();
         link1.announced.lock().unwrap().insert(tab);
         link1.inventory.lock().unwrap().push(tokio::spawn(async move { let _ = gate_rx.await; }));
@@ -907,7 +854,7 @@ mod tests {
         // Restore tab 10 under link2 and keep a restorable/reconnect entry that stale link1 must not wipe.
         {
             let mut st = relay.st();
-            st.tabs.insert(tab, make_tab(tab, "key-1", "T10-v2"));
+            publish_tab(&mut st.tabs, tab, "key-1", "T10-v2");
             let seeded = crate::registry::PersistedTab {
                 tab: 20,
                 local_tab: Some(20),
@@ -920,7 +867,7 @@ mod tests {
                 lent: false,
             };
             st.load_restorable(vec![seeded]);
-            st.reconnect_owners.insert("T-pending".into(), KnownOwner {
+            assert!(st.tabs.insert_reconnect("T-pending".into(), KnownOwner {
                 tab: 30,
                 owner: Owner::Relay,
                 browser: "key-1".into(),
@@ -929,7 +876,7 @@ mod tests {
                 state: Arc::new(TabState::default()),
                 created_at: String::new(),
                 chosen: None,
-            });
+            }));
         }
         // Release link1's link_ready and also run a stale queue_inventory on a ready link1 targeting seeded tab 20.
         let _ = gate_tx.send(());
@@ -951,12 +898,12 @@ mod tests {
         {
             let st = relay.st();
             assert!(st.is_current_link(&link2));
-            assert_eq!(st.tabs.get(&tab).map(|t| t.target_id.as_str()), Some("T10-v2"), "stale link1 must not remove link2's restored tab");
+            assert_eq!(st.tabs.get(&tab).map(|t| t.target_id()), Some("T10-v2"), "stale link1 must not remove link2's restored tab");
             let ext = st.tabs.get(&tab).and_then(Tab::extension).expect("extension tab");
             assert!(!ext.attach.is_detached() && !ext.attach.is_protected_ui() && !ext.attach.is_reattaching(), "stale debugger_detached must not mutate link2's restored tab");
-            assert!(st.tombstones.contains_key("T-keep"), "stale link_ready must not clear link2's tombstones");
-            assert!(st.reconnect_owners.contains_key("T-pending"), "stale link_ready must not clear link2's reconnect_owners");
-            assert!(st.restorable.contains_key("T20") && st.local_tab_for(&link2, 20).is_some(), "stale queue_inventory must not release seeded tab 20");
+            assert!(st.tabs.is_tombstoned("key-1", "T-keep"), "stale link_ready must not clear link2's tombstones");
+            assert!(st.tabs.reconnect_owner("key-1", "T-pending").is_some(), "stale link_ready must not clear link2's reconnect_owners");
+            assert!(st.tabs.restorable("key-1", "T20").is_some() && st.local_tab_for(&link2, 20).is_some(), "stale queue_inventory must not release seeded tab 20");
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(40), peer2.next()).await.is_err(),
@@ -968,14 +915,14 @@ mod tests {
         let (ws3, _ev3, mut peer3) = pair().await;
         relay.link_ready(link2.clone()).await;
         let link3 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws3);
-        relay.st().tabs.insert(tab, make_tab(tab, "key-1", "T10-v3"));
+        publish_tab(&mut relay.st().tabs, tab, "key-1", "T10-v3");
         tokio::time::sleep(Duration::from_millis(30)).await;
         {
             let st = relay.st();
             assert!(st.is_current_link(&link3));
-            assert_eq!(st.tabs.get(&tab).map(|t| t.target_id.as_str()), Some("T10-v3"));
+            assert_eq!(st.tabs.get(&tab).map(|t| t.target_id()), Some("T10-v3"));
             assert_eq!(
-                st.reconnect_owners.get("T-pending").map(|k| (k.tab, k.owner)),
+                st.tabs.reconnect_owner("key-1", "T-pending").map(|k| (k.tab, k.owner)),
                 Some((30, Owner::Relay)),
                 "rapid replacement must retain tab 30's reconnect ownership for link3",
             );
@@ -987,7 +934,7 @@ mod tests {
 
         // 3. link3 recovers tab 30 with its preserved ownership, and drops a record that fails definitively.
         assert_eq!(relay.st().relay_tab_id("key-1", 31), 31);
-        relay.st().reconnect_owners.insert("T-gone".into(), KnownOwner {
+        assert!(relay.st().tabs.insert_reconnect("T-gone".into(), KnownOwner {
             tab: 31,
             owner: Owner::Relay,
             browser: "key-1".into(),
@@ -996,14 +943,14 @@ mod tests {
             state: Arc::new(TabState::default()),
             created_at: String::new(),
             chosen: None,
-        });
+        }));
         link3.announced.lock().unwrap().insert(tab);
         relay.link_ready(link3.clone()).await;
         let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             let done = {
                 let st = relay.st();
-                st.tabs.contains_key(&30) && !st.reconnect_owners.contains_key("T-gone")
+                st.tabs.contains_key(&30) && st.tabs.reconnect_owner("key-1", "T-gone").is_none()
             };
             if done {
                 break;
@@ -1032,10 +979,39 @@ mod tests {
         {
             let st = relay.st();
             let recovered = st.tabs.get(&30).expect("tab 30 recovered by link3");
-            assert_eq!(recovered.target_id, "T-pending");
+            assert_eq!(recovered.target_id(), "T-pending");
             assert_eq!(recovered.owner, Owner::Relay);
-            assert!(!st.reconnect_owners.contains_key("T-pending"), "published reattach must clear reconnect_owners");
-            assert!(!st.reconnect_owners.contains_key("T-gone"), "definitive failure on current link must clear reconnect_owners");
+            assert!(st.tabs.reconnect_owner("key-1", "T-pending").is_none(), "published reattach must clear reconnect_owners");
+            assert!(st.tabs.reconnect_owner("key-1", "T-gone").is_none(), "definitive failure on current link must clear reconnect_owners");
+        }
+
+        // 4. A delayed MissingTab reply to a stale close must not remove a replacement target on the same link.
+        let close_task = tokio::spawn({
+            let relay = relay.clone();
+            async move { relay.close_or_release(tab).await }
+        });
+        let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let close_id = loop {
+            assert!(tokio::time::Instant::now() < close_deadline, "expected tabs.remove for tab {tab}");
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer3.next()).await else { continue };
+            let frame = next.expect("peer3 open").expect("ws frame");
+            let tokio_tungstenite::tungstenite::Message::Text(text) = frame else { continue };
+            let msg: serde_json::Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            let Some(id) = msg.get("id").and_then(serde_json::Value::as_u64) else { continue };
+            if msg.get("method").and_then(serde_json::Value::as_str) == Some("tabs.remove")
+                && msg.pointer("/params/tabId").and_then(serde_json::Value::as_i64) == Some(10)
+            {
+                break id;
+            }
+            link3.handle_response(&json!({ "id": id, "result": {} }));
+        };
+        publish_tab(&mut relay.st().tabs, tab, "key-1", "T10-v4");
+        link3.handle_response(&json!({ "id": close_id, "error": "No tab with given id 10." }));
+        assert_eq!(close_task.await.unwrap().unwrap(), "closed");
+        {
+            let st = relay.st();
+            assert_eq!(st.tabs.get(&tab).map(|t| t.target_id()), Some("T10-v4"), "stale close MissingTab must spare replacement target");
+            assert!(!st.tabs.is_closing(tab));
         }
         let _ = std::fs::remove_dir_all(&paths.data);
     }

@@ -82,7 +82,7 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
                         return;
                     }
                     let epoch = st.next_epoch();
-                    if let Some(presented) = st.presented.get_mut(&tab) {
+                    if let Some(presented) = st.tabs.presented_mut(tab) {
                         presented.epoch = epoch;
                         presented.status = None;
                     }

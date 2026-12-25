@@ -229,6 +229,8 @@ pub struct Link {
     pub inventory: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Announced tabs still being set up.
     pub inventory_pending: Mutex<HashSet<i64>>,
+    /// Announced tabs whose setup failed transiently before `link_ready`, so reconciliation keeps their ownership.
+    pub inventory_transient: Mutex<HashSet<i64>>,
 }
 
 pub struct LinkInfo {
@@ -276,6 +278,7 @@ impl Link {
             announced_agent: Mutex::new(HashSet::new()),
             inventory: Mutex::new(Vec::new()),
             inventory_pending: Mutex::new(HashSet::new()),
+            inventory_transient: Mutex::new(HashSet::new()),
         }
     }
 

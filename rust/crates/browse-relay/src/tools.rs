@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use browse_core::{TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
-use crate::relay::{Owner, Relay};
+use crate::relay::{ChosenClaim, ChosenId, Owner, Relay, ReserveChosen};
 use crate::serve::RELAY;
 
 fn relay() -> anyhow::Result<Arc<Relay>> {
@@ -88,53 +88,65 @@ impl Tool for TabsTool {
             "new" => {
                 let chosen = chosen_id(&args)?;
                 let options = TabOptions::from_args(&args)?;
+                let mut reservation = None;
                 if let Some(id) = &chosen {
-                    let existing = relay.st().tab_by_chosen(id);
-                    if let Some(tab) = existing {
-                        let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab, options.keep_open);
-                        if changed {
-                            // The call touched the tab: a warning from changing keepOpen comes back in its result.
-                            relay.note_call_tab(tab);
+                    let outcome = relay.st().tabs.reserve_chosen(id);
+                    match outcome {
+                        ReserveChosen::Live(tab) => {
+                            let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab, options.keep_open);
+                            if changed {
+                                // The call touched the tab: a warning from changing keepOpen comes back in its result.
+                                relay.note_call_tab(tab);
+                            }
+                            let st = relay.st();
+                            let info = relay.tab_info(&st, tab).context("The tab went away")?;
+                            let mut value = serde_json::to_value(info)?;
+                            value["existed"] = true.into();
+                            let note = if changed {
+                                format!("Tab {id} already existed, so browse didn't navigate it; keepOpen is now {}.", if options.keep_open { "on" } else { "off" })
+                            } else {
+                                format!("Tab {id} already existed, so browse didn't navigate it.")
+                            };
+                            value["note"] = note.into();
+                            return Ok(json_output(value));
                         }
-                        let st = relay.st();
-                        let info = relay.tab_info(&st, tab).context("The tab went away")?;
-                        let mut value = serde_json::to_value(info)?;
-                        value["existed"] = true.into();
-                        let note = if changed {
-                            format!("Tab {id} already existed, so browse didn't navigate it; keepOpen is now {}.", if options.keep_open { "on" } else { "off" })
-                        } else {
-                            format!("Tab {id} already existed, so browse didn't navigate it.")
-                        };
-                        value["note"] = note.into();
-                        return Ok(json_output(value));
-                    }
-                    if relay.st().away_tab_by_chosen(id).is_some() {
-                        bail!("`{id}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
-                    }
-                    if !relay.st().reserve_chosen(id) {
-                        bail!("{id} is being opened by another call. Try again in a moment.");
+                        ReserveChosen::Away(_) => {
+                            bail!("`{id}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
+                        }
+                        ReserveChosen::Busy => {
+                            bail!("{id} is being opened by another call. Try again in a moment.");
+                        }
+                        ReserveChosen::Reserved(token) => {
+                            reservation = Some(ChosenClaim { id: id.clone(), token });
+                        }
                     }
                 }
                 struct ChosenGuard<'a> {
                     relay: &'a Relay,
-                    chosen: Option<String>,
+                    chosen: Option<ChosenClaim>,
                 }
                 impl Drop for ChosenGuard<'_> {
                     fn drop(&mut self) {
-                        if let Some(id) = self.chosen.take() {
-                            self.relay.st().release_chosen(&id);
+                        if let Some(claim) = self.chosen.take() {
+                            self.relay.st().tabs.release_chosen(&claim.id, claim.token);
                         }
                     }
                 }
-                let chosen_guard = ChosenGuard { relay: &relay, chosen: chosen.clone() };
-                let opened = relay.create_tab(string(&args, "url").as_deref(), &options, None, chosen.as_deref()).await;
+                let claim = reservation.clone().map(ChosenId::Reserved);
+                let chosen_guard = ChosenGuard { relay: &relay, chosen: reservation };
+                let opened = relay.create_tab_reserved(string(&args, "url").as_deref(), &options, None, claim).await;
                 drop(chosen_guard);
                 let tab = opened?;
-                relay.note_call_tab(tab);
                 let info = {
                     let st = relay.st();
                     relay.tab_info(&st, tab).context("The tab went away")?
                 };
+                if let Some(id) = &chosen
+                    && info.chosen.as_deref() != Some(id.as_str())
+                {
+                    return Err(crate::relay::chosen_lost_error(id));
+                }
+                relay.note_call_tab(tab);
                 let mut value = serde_json::to_value(info)?;
                 if let Some(window) = relay.tab_windows(&[tab]).await.get(&tab) {
                     value["window"] = (*window).into();
@@ -163,7 +175,7 @@ async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> an
     let (target_id, direct, attachment_epoch, nav_seq, current) = {
         let st = relay.st();
         let entry = st.tabs.get(&tab).context("The tab went away")?;
-        (entry.target_id.clone(), entry.is_direct(), entry.attachment_epoch, entry.nav_seq, entry.options.clone())
+        (entry.target_id().to_string(), entry.is_direct(), entry.attachment_epoch, entry.nav_seq, entry.options.clone())
     };
     if !ctx.browser.lab_enabled(tab, RESTRICT_LAB).await {
         bail!("{RESTRICT_OFF}");
@@ -180,9 +192,10 @@ async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> an
         .with_context(|| format!("browse didn't narrow tab {tab}: could not verify the tab's current URL. Try again."))?;
     let info = {
         let mut st = relay.st();
+        let changed_phase = st.tabs.is_closing(tab) || st.tabs.is_crashed(tab);
         let entry = st.tabs.get_mut(&tab).context("The tab went away")?;
         // A reconnect can restore the very same tab, and a navigation can return to the same URL.
-        if entry.closing || entry.crashed || entry.target_id != target_id || entry.attachment_epoch != attachment_epoch || entry.nav_seq != nav_seq {
+        if changed_phase || entry.target_id() != target_id || entry.attachment_epoch != attachment_epoch || entry.nav_seq != nav_seq {
             bail!("Tab {tab} changed while browse checked it. Try again.");
         }
         if entry.options.allowed_origins != current.allowed_origins {
@@ -225,7 +238,7 @@ pub(crate) async fn fresh_tab_page(relay: &Relay, tab: i64, direct: bool, target
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.
 async fn refresh_titles(relay: &Arc<Relay>) {
     crate::drivers::refresh_direct_titles(relay).await;
-    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.is_direct()).map(|t| t.id).collect();
+    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.is_direct()).map(|t| t.id()).collect();
     let lookups = tabs.into_iter().map(|tab| async move { (tab, relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await) });
     let mut unanswered = Vec::new();
     for (tab, result) in futures_util::future::join_all(lookups).await {
@@ -290,33 +303,19 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     {
         let mut st = relay.st();
         if let Some(group) = &group {
-            let mut members: Vec<i64> = st.tabs.values().filter(|t| t.owner == Owner::Relay && t.options.group.as_ref() == Some(group)).map(|t| t.id).collect();
+            let mut members: Vec<i64> = st.tabs.values().filter(|t| t.owner == Owner::Relay && t.options.group.as_ref() == Some(group)).map(|t| t.id()).collect();
             members.sort();
             picked.extend(members);
-            // Tabs of the group whose browser is away close when it comes back.
-            let away: Vec<(String, String, i64)> = st
-                .reconnect_owners
-                .iter()
-                .filter(|(_, k)| k.owner == Owner::Relay && k.options.group.as_ref() == Some(group))
-                .map(|(target, k)| (target.clone(), k.browser.clone(), k.tab))
-                .chain(
-                    st.restorable
-                        .iter()
-                        .filter(|(_, r)| r.options.group.as_ref() == Some(group))
-                        .map(|(target, r)| (target.clone(), r.browser_key.clone(), r.tab)),
-                )
-                .collect();
-            for (target, browser, tab) in away {
-                st.reconnect_owners.remove(&target);
-                st.restorable.remove(&target);
-                st.tombstones.insert(target, browser);
-                forgotten.push(tab);
+            // Tabs of the group whose browser is away close when it comes back. Skip them when narrowing by
+            // idleMinutes because an away tab's idle duration is unknown (and keep_open tabs must be spared).
+            if idle.is_none() {
+                forgotten.extend(st.tabs.tombstone_away_group(group));
             }
         }
         if let Some(minutes) = idle {
             let limit = Duration::from_secs_f64(minutes * 60.0);
             picked.retain(|tab| {
-                st.tabs.get(tab).is_some_and(|t| !t.options.keep_open && t.last_used.elapsed() >= limit) && st.handoff_for_tab(*tab).is_none() && !st.tab_work_busy(*tab)
+                st.tabs.get(tab).is_some_and(|t| !t.options.keep_open && t.last_used.elapsed() >= limit) && !st.tabs.has_handoff(*tab) && !st.tab_work_busy(*tab)
             });
         }
     }
@@ -585,4 +584,120 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(DemonstrateTool),
         Arc::new(SettingsTool),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Paths;
+    use crate::registry::PersistedTab;
+    use crate::relay::{KnownOwner, RelayConfig};
+    use browse_core::{Content, TabState};
+
+    fn output_json(output: &ToolOutput) -> Value {
+        let text = output
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        serde_json::from_str(&text).expect("json tool output")
+    }
+
+    #[tokio::test]
+    async fn close_tabs_group_spares_lent_and_idle_away_tabs() {
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-close-away-{}", browse_core::rand::random_hex(6))));
+        let relay = Relay::new(RelayConfig {
+            paths: paths.clone(),
+            configured_port: 0,
+            port: 0,
+            host: "127.0.0.1".into(),
+            version: "0".into(),
+            build_id: String::new(),
+            auto_update: None,
+            firefox: None,
+            installed: None,
+            profile_names: None,
+        })
+        .unwrap();
+
+        let grp = |keep_open: bool| TabOptions { group: Some("g".into()), keep_open, ..TabOptions::default() };
+        {
+            let mut st = relay.st();
+            assert!(st.tabs.insert_reconnect(
+                "T1".into(),
+                KnownOwner {
+                    tab: 1,
+                    owner: Owner::Relay,
+                    browser: "b1".into(),
+                    options: grp(false),
+                    opener: None,
+                    state: Arc::new(TabState::default()),
+                    created_at: String::new(),
+                    chosen: None,
+                },
+            ));
+            assert!(st.tabs.insert_reconnect(
+                "T2".into(),
+                KnownOwner {
+                    tab: 2,
+                    owner: Owner::Relay,
+                    browser: "b1".into(),
+                    options: grp(true),
+                    opener: None,
+                    state: Arc::new(TabState::default()),
+                    created_at: String::new(),
+                    chosen: None,
+                },
+            ));
+            assert!(st.tabs.insert_restorable(PersistedTab {
+                tab: 3,
+                local_tab: Some(3),
+                target_id: "T3".into(),
+                browser_key: "b1".into(),
+                opener: None,
+                options: grp(false),
+                created_at: String::new(),
+                chosen: None,
+                lent: false,
+            }));
+            assert!(st.tabs.insert_restorable(PersistedTab {
+                tab: 4,
+                local_tab: Some(4),
+                target_id: "T4".into(),
+                browser_key: "b1".into(),
+                opener: None,
+                options: grp(false),
+                created_at: String::new(),
+                chosen: None,
+                lent: true,
+            }));
+        }
+
+        // With idleMinutes, away tabs (including keep_open) are spared because their idle duration is unknown.
+        let idle_out = close_tabs(&relay, &json!({ "group": "g", "idleMinutes": 60 })).await.unwrap();
+        assert!(!idle_out.is_error);
+        assert_eq!(output_json(&idle_out)["closed"], json!([]));
+        {
+            let st = relay.st();
+            for (tab, target) in [(1, "T1"), (2, "T2"), (3, "T3"), (4, "T4")] {
+                assert!(st.tabs.is_away(tab) && !st.tabs.is_tombstoned("b1", target));
+            }
+        }
+
+        // Without idleMinutes, relay-owned away tabs are tombstoned while the lent restorable tab is spared.
+        let out = close_tabs(&relay, &json!({ "group": "g" })).await.unwrap();
+        assert!(!out.is_error);
+        assert_eq!(output_json(&out)["closed"], json!([1, 2, 3]));
+        {
+            let st = relay.st();
+            for target in ["T1", "T2", "T3"] {
+                assert!(st.tabs.is_tombstoned("b1", target), "{target} should be tombstoned");
+            }
+            assert!(st.tabs.is_away(4) && !st.tabs.is_tombstoned("b1", "T4"), "lent restorable tab must be spared");
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
 }

@@ -325,7 +325,7 @@ async fn an_older_extension_is_warned_about_keep_open_only_once() {
         chosen: None,
         lent: false,
     };
-    relay.st().restorable.insert("T481".into(), held);
+    assert!(relay.st().tabs.insert_restorable(held));
     events.send(json!({ "method": "debugger.attached", "params": { "tabId": 481, "agent": true } })).unwrap();
     eventually("the reclaimed tab", || relay.st().tabs.get(&481).is_some_and(|t| t.options.keep_open)).await;
     assert!(relay.st().tabs[&481].warnings.is_empty(), "a reclaimed tab must not warn again");
@@ -351,7 +351,7 @@ async fn a_reconnect_does_not_warn_about_keep_open_again() {
     // The extension goes away and comes back without announcing the tab again.
     let link = relay.st().links[0].clone();
     relay.link_closed(&link, "test");
-    eventually("the tab to be remembered", || !relay.st().tabs.contains_key(&kept) && relay.st().reconnect_owners.values().any(|known| known.tab == kept)).await;
+    eventually("the tab to be remembered", || !relay.st().tabs.contains_key(&kept) && relay.st().tabs.has_reconnect_owner(kept)).await;
     drop(events);
     let socket = pair_versioned(port, &h.paths, profile, &[], "0.0.17").await;
     let (seen, events) = fake_extension(socket, 500);
@@ -397,7 +397,7 @@ async fn a_reclaimed_tab_with_default_options_clears_a_stale_keep_open() {
         chosen: None,
         lent: false,
     };
-    relay.st().restorable.insert("T451".into(), held);
+    assert!(relay.st().tabs.insert_restorable(held));
     let socket = pair_with_token(port, &h.paths, "profile-keep-open-reclaim").await;
     let (seen, events) = fake_extension(socket, 460);
     events.send(json!({ "method": "debugger.attached", "params": { "tabId": 451, "agent": true } })).unwrap();
@@ -446,7 +446,7 @@ async fn multi_browser_restart_preserves_colliding_tab_ids_in_reverse_reconnect_
     events_b.send(json!({ "method": "debugger.attached", "params": { "tabId": 42, "agent": true } })).unwrap();
     events_b.send(json!({ "method": "ready" })).unwrap();
     eventually("browser B restored on 1_000_000_000", || {
-        relay.st().tabs.get(&1_000_000_000).is_some_and(|t| t.chosen.as_deref() == Some("tab-b"))
+        relay.st().tabs.get(&1_000_000_000).is_some_and(|t| t.chosen() == Some("tab-b"))
     })
     .await;
     assert!(!relay.st().tabs.contains_key(&42), "browser B must not take browser A's relay tab id 42");
@@ -459,7 +459,7 @@ async fn multi_browser_restart_preserves_colliding_tab_ids_in_reverse_reconnect_
     events_a.send(json!({ "method": "debugger.attached", "params": { "tabId": 42, "agent": true } })).unwrap();
     events_a.send(json!({ "method": "ready" })).unwrap();
     eventually("browser A restored on 42", || {
-        relay.st().tabs.get(&42).is_some_and(|t| t.chosen.as_deref() == Some("tab-a"))
+        relay.st().tabs.get(&42).is_some_and(|t| t.chosen() == Some("tab-a"))
     })
     .await;
 }
@@ -478,8 +478,8 @@ async fn target_closed_during_handoff_stays_detached_until_user_continues() {
     let handoff = tokio::spawn(async move {
         handoff_relay.run_handoff(tab, "Sign in with your passkey", Duration::from_secs(30)).await
     });
-    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
-    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff to be waiting", || relay.st().tabs.has_handoff(tab)).await;
+    let handoff_id = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
     let attaches_before = seen.commands("debugger.attach").len();
     let probes_before = seen.cdp("Target.getTargetInfo").len();
@@ -518,7 +518,7 @@ async fn tabs_list_follows_a_tab_detached_during_handoff() {
     let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
     let handoff_relay = relay.clone();
     let _handoff = tokio::spawn(async move { handoff_relay.run_handoff(tab, "Sign in", Duration::from_secs(30)).await });
-    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
+    eventually("handoff to be waiting", || relay.st().tabs.has_handoff(tab)).await;
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
         relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())
@@ -550,8 +550,8 @@ async fn handoff_reattach_retries_in_background_if_protected_ui_still_active() {
     let handoff = tokio::spawn(async move {
         handoff_relay.run_handoff(tab, "Sign in with your passkey", Duration::from_secs(30)).await
     });
-    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
-    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff to be waiting", || relay.st().tabs.has_handoff(tab)).await;
+    let handoff_id = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
@@ -592,8 +592,8 @@ async fn handoff_reattach_enforces_domain_allowlist() {
     let handoff = tokio::spawn(async move {
         handoff_relay.run_handoff(tab, "Sign in with passkey", Duration::from_secs(30)).await
     });
-    eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
-    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    eventually("handoff to be waiting", || relay.st().tabs.has_handoff(tab)).await;
+    let handoff_id = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
@@ -752,16 +752,16 @@ async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
     let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     {
         let mut st = relay.st();
-        let target_id = st.tabs.get(&tab).unwrap().target_id.clone();
+        let target_id = st.tabs.get(&tab).unwrap().target_id().to_string();
         if let Some(ext) = st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
             ext.apply_attach(crate::relay::AttachEvent::Detached(crate::relay::DetachCause::Transient));
         }
         let (done, waiting) = tokio::sync::oneshot::channel();
         drop(waiting);
-        st.handoffs.insert(
+        st.tabs.start_handoff(
             tab,
             crate::relay::Handoff { id: "orphan".into(), tab, target_id, message: "Sign in".into(), started_at: String::new(), pid: Some(1), done: Some(done), terminal: Arc::default() },
-        );
+        ).unwrap();
     }
     let enables = seen.cdp("Page.enable").len();
     relay.finish_client_handoffs(1);
@@ -910,7 +910,7 @@ async fn navigation_focus_reassertion_is_discarded_when_handoff_disables_focus()
         handoff_relay.run_handoff(tab, "Complete check", Duration::from_secs(30)).await
     });
     eventually("handoff registered and cleared focus", || {
-        relay.st().handoffs.contains_key(&tab) && !relay.st().tabs[&tab].is_focused()
+        relay.st().tabs.has_handoff(tab) && !relay.st().tabs[&tab].is_focused()
     })
     .await;
 
@@ -930,7 +930,7 @@ async fn navigation_focus_reassertion_is_discarded_when_handoff_disables_focus()
         .collect();
     assert_eq!(after, vec![json!(false)], "stale navigation focus re-assertion must not fire after handoff");
 
-    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    let handoff_id = relay.st().tabs.handoff(tab).unwrap().id.clone();
     events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
     assert_eq!(handoff_task.await.unwrap().unwrap().outcome, "continued");
 }
