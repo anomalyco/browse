@@ -242,6 +242,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                             hold.notified().await;
                         }
                         let url = url.strip_prefix("!hold:").unwrap_or(&url).to_string();
+                        if url == "!hang" { continue; }
                         if url == "!error" {
                             let _ = replies.send(json!({ "id": id, "error": "Target.getTargetInfo failed" }));
                             continue;
@@ -967,16 +968,18 @@ async fn another_extensions_popup_blocks_the_tab_without_dropping_it() {
     assert_eq!(attached.method, "Page.frameAttached");
     let retracted = tokio::time::timeout(Duration::from_secs(2), subscription.recv()).await.unwrap().unwrap();
     assert_eq!((retracted.method.as_str(), retracted.params["frameId"].as_str()), ("Page.frameDetached", Some("PM")), "the extension's frame is retracted, its navigation hidden");
-    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
+    eventually("the passive frame to be tracked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.passive_frames.contains_key("PM"))).await;
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_protected_ui()), "passive frame stays Attached until Chrome refuses");
 
     let error = cdp.send("Protected.method", json!({}), None).await.unwrap_err();
-    assert!(error.to_string().contains("Another extension's popup"), "{error}");
+    assert!(error.to_string().contains("Another extension's popup") && error.to_string().contains("extension manager"), "{error}");
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_protected_ui()));
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed" } })).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");
 
     events.send(page("Page.frameDetached", json!({ "frameId": "PM" }))).unwrap();
-    eventually("the block to lift", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)).await;
+    eventually("the frame and block to clear", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_protected_ui() && e.passive_frames.is_empty())).await;
 }
 
 /// Chrome reports a foreign extension frame taking over as target_closed and the extension attaches again. The relay
@@ -990,12 +993,12 @@ async fn a_renewed_debugger_blocked_by_another_extension_keeps_the_tab() {
     let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
     answers.lock().unwrap().refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
-    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_protected_ui())).await;
 
     let enables = seen.cdp("Page.enable").len();
     answers.lock().unwrap().refuse = None;
     eventually_within("the tab to be set up again", Duration::from_secs(5), || {
-        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_protected_ui())
     })
     .await;
     assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");

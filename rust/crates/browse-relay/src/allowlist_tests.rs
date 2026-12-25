@@ -203,7 +203,11 @@ async fn restrict_rejects_a_reply_after_the_tab_reconnects_or_is_lent_again() {
         let urls = TargetUrls::default();
         let (h, seen, _events) = tab_to_restrict(&urls).await;
         let relay = &h.handle.relay;
-        let state = relay.st().tabs[&720].state.clone();
+        let (state, old_epoch) = {
+            let st = relay.st();
+            let entry = &st.tabs[&720];
+            (entry.state.clone(), entry.attachment_epoch)
+        };
         urls.lock().unwrap().queued.insert(720, VecDeque::from(["https://example.com/old".into(), "https://example.com/form".into()]));
         reject_stale_reply(&h, &seen, async {
             if reconnect {
@@ -223,7 +227,7 @@ async fn restrict_rejects_a_reply_after_the_tab_reconnects_or_is_lent_again() {
             assert_eq!(Arc::ptr_eq(&entry.state, &state), reconnect);
             assert_eq!(entry.target_id, "T720");
             assert_eq!(entry.nav_seq, 0);
-            assert_eq!(entry.extension().unwrap().reattach_epoch, 0);
+            assert_ne!(entry.attachment_epoch, old_epoch);
         }).await;
     }
 }
@@ -307,4 +311,199 @@ async fn a_narrowed_lent_tab_keeps_its_list_across_a_relay_restart() {
     let entry = st.tabs.get(&710).unwrap();
     assert_eq!(entry.owner, crate::relay::Owner::User, "still the user's tab");
     assert_eq!(entry.options.allowed_origins, Some(vec!["example.com".to_string()]), "the narrowed list comes back");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_attachment() {
+    use crate::link::{CloseCause, RpcError};
+    use crate::relay::{AttachEvent, AttachState, BlockCause, ExtAttribution};
+
+    type Gate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+    #[derive(Default)]
+    struct Gates {
+        stop: Option<Gate>,
+        remove: Option<Gate>,
+    }
+
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-fenced-remediation").await;
+    let (mut sink, mut stream) = socket.split();
+    let (replies, mut replies_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        while let Some(message) = replies_rx.recv().await {
+            if sink.send(Message::Text(message.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    let seen = Arc::new(Seen::default());
+    let gates = Arc::new(Mutex::new(Gates::default()));
+    let (record, gates_rx, reply_tx) = (seen.clone(), gates.clone(), replies.clone());
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = stream.next().await {
+            let Message::Text(text) = message else { continue };
+            let command: Value = serde_json::from_str(&text).unwrap();
+            record.0.lock().unwrap().push(command.clone());
+            let Some(id) = command["id"].as_u64() else { continue };
+            let params = &command["params"];
+            let result = match command["method"].as_str().unwrap_or("") {
+                "tabs.create" => json!({ "tabId": 810, "windowId": 1310, "rule": "last-focused" }),
+                "tabs.remove" => {
+                    let gate = gates_rx.lock().unwrap().remove.take();
+                    if let Some((entered, release)) = gate {
+                        let tx = reply_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = entered.send(());
+                            let _ = release.await;
+                            let _ = tx.send(json!({ "id": id, "result": {} }));
+                        });
+                        continue;
+                    }
+                    json!({})
+                }
+                "debugger.sendCommand" => match params["method"].as_str().unwrap_or("") {
+                    "Target.getTargetInfo" => {
+                        let tab = params["tabId"].as_i64().unwrap();
+                        json!({ "targetInfo": { "targetId": format!("T{tab}"), "type": "page", "url": "about:blank", "title": "", "attached": true } })
+                    }
+                    "Page.stopLoading" => {
+                        let gate = gates_rx.lock().unwrap().stop.take();
+                        if let Some((entered, release)) = gate {
+                            let tx = reply_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = entered.send(());
+                                let _ = release.await;
+                                let _ = tx.send(json!({ "id": id, "result": {} }));
+                            });
+                            continue;
+                        }
+                        json!({})
+                    }
+                    _ => json!({}),
+                },
+                _ => json!({}),
+            };
+            let _ = reply_tx.send(json!({ "id": id, "result": result }));
+        }
+    });
+    replies.send(json!({ "method": "ready" })).unwrap();
+    eventually("the browser to connect", || relay.st().connected()).await;
+
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let (link, local) = relay.st().browser_tab(tab).unwrap();
+
+    let replace = |target_id: &str, block: bool| {
+        let mut st = relay.st();
+        let next = st.next_epoch();
+        let entry = st.tabs.get_mut(&tab).unwrap();
+        entry.target_id = target_id.into();
+        entry.attachment_epoch = next;
+        entry.closing = false;
+        let ext = entry.extension_mut().unwrap();
+        ext.attach = AttachState::default();
+        if block {
+            ext.apply_attach(AttachEvent::Blocked(BlockCause::ProtectedUi { ext_id: ExtAttribution::Explicit("replacement".into()) }));
+        }
+        next
+    };
+
+    // 1. Same-link/local replacement before blanking: neither stopLoading nor navigate is enqueued, and
+    //    `debugger_on_fenced` rejects the stale epoch instead of snapshotting the replacement's.
+    let stale = relay.st().tabs[&tab].attachment_epoch;
+    let epoch = replace("T-before-blank", false);
+    relay.remediate_allowlist_fenced(&link, tab, local, stale, false).await;
+    let err = relay.debugger_on_fenced(&link, tab, local, Some(stale), None, "Page.stopLoading", json!({}), None).await.unwrap_err();
+    assert!(matches!(err, RpcError::Closed { cause: CloseCause::TargetClosed, interrupted: false, .. }), "{err:?}");
+    link.call("ping", Value::Null, None).await.unwrap();
+    assert!(seen.cdp("Page.stopLoading").is_empty());
+    assert!(seen.cdp("Page.navigate").is_empty());
+
+    // 2. Replacement while `Page.stopLoading` is in flight: the stale `Ok` reply must not clear the replacement's
+    //    block, and `Page.navigate(about:blank)` must not be enqueued.
+    let (stop_entered_tx, stop_entered_rx) = tokio::sync::oneshot::channel();
+    let (stop_release_tx, stop_release_rx) = tokio::sync::oneshot::channel();
+    gates.lock().unwrap().stop = Some((stop_entered_tx, stop_release_rx));
+    let (r, l) = (relay.clone(), link.clone());
+    let blanking = tokio::spawn(async move { r.remediate_allowlist_fenced(&l, tab, local, epoch, false).await });
+    stop_entered_rx.await.unwrap();
+    let epoch = replace("T-mid-blank", true);
+    let _ = stop_release_tx.send(());
+    blanking.await.unwrap();
+    link.call("ping", Value::Null, None).await.unwrap();
+    assert_eq!(seen.cdp("Page.stopLoading").len(), 1);
+    assert!(seen.cdp("Page.navigate").is_empty(), "replacement must not be navigated to about:blank");
+    {
+        let st = relay.st();
+        let attach = &st.tabs[&tab].extension().unwrap().attach;
+        assert!(attach.is_protected_ui(), "stale stopLoading reply must not clear replacement block");
+        assert_eq!(attach.blocking_ext_id(), Some("replacement"));
+    }
+
+    // 3. Same-link/local replacement before popup removal: `tabs.remove` is not enqueued and `closing` stays false.
+    let stale_popup = epoch;
+    let epoch = replace("T-before-remove", false);
+    relay.remediate_allowlist_fenced(&link, tab, local, stale_popup, true).await;
+    link.call("ping", Value::Null, None).await.unwrap();
+    assert!(seen.commands("tabs.remove").is_empty());
+    assert!(!relay.st().tabs[&tab].closing);
+
+    // 4. Replacement while `tabs.remove` is in flight: the stale reply must not remove the replacement tab.
+    let (remove_entered_tx, remove_entered_rx) = tokio::sync::oneshot::channel();
+    let (remove_release_tx, remove_release_rx) = tokio::sync::oneshot::channel();
+    gates.lock().unwrap().remove = Some((remove_entered_tx, remove_release_rx));
+    let (r, l) = (relay.clone(), link.clone());
+    let closing = tokio::spawn(async move { r.remediate_allowlist_fenced(&l, tab, local, epoch, true).await });
+    remove_entered_rx.await.unwrap();
+    assert!(relay.st().tabs[&tab].closing);
+    let _ = replace("T-mid-remove", false);
+    let _ = remove_release_tx.send(());
+    closing.await.unwrap();
+    {
+        let st = relay.st();
+        let entry = st.tabs.get(&tab).expect("stale tabs.remove reply must not drop replacement");
+        assert_eq!(entry.target_id, "T-mid-remove");
+        assert!(!entry.closing);
+    }
+
+    // 5. Replacement committed while holding `State` as remediation contends for it: neither blanking nor popup
+    //    removal can enqueue against the superseded epoch.
+    for popup in [false, true] {
+        let stale = relay.st().tabs[&tab].attachment_epoch;
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let r_lock = relay.clone();
+        let holder = std::thread::spawn(move || {
+            let mut st = r_lock.st();
+            let _ = locked_tx.send(());
+            go_rx.recv().unwrap();
+            let next = st.next_epoch();
+            let entry = st.tabs.get_mut(&tab).unwrap();
+            entry.attachment_epoch = next;
+            entry.target_id = format!("T-contended-{popup}");
+            entry.closing = false;
+        });
+        locked_rx.await.unwrap();
+        let (r, l) = (relay.clone(), link.clone());
+        let task = tokio::spawn(async move { r.remediate_allowlist_fenced(&l, tab, local, stale, popup).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        task.await.unwrap();
+        link.call("ping", Value::Null, None).await.unwrap();
+    }
+    assert_eq!(seen.cdp("Page.stopLoading").len(), 1);
+    assert!(seen.cdp("Page.navigate").is_empty());
+    assert_eq!(seen.commands("tabs.remove").len(), 1);
+    assert!(!relay.st().tabs[&tab].closing);
+
+    // 6. Matching epoch still blanks and closes the tab normally.
+    let current = relay.st().tabs[&tab].attachment_epoch;
+    relay.remediate_allowlist_fenced(&link, tab, local, current, false).await;
+    assert_eq!(seen.cdp("Page.stopLoading").len(), 2);
+    assert_eq!(seen.cdp("Page.navigate").len(), 1);
+    assert_eq!(seen.cdp("Page.navigate")[0]["params"]["params"]["url"], "about:blank");
+    relay.remediate_allowlist_fenced(&link, tab, local, current, true).await;
+    assert_eq!(seen.commands("tabs.remove").len(), 2);
+    assert!(!relay.st().tabs.contains_key(&tab));
 }

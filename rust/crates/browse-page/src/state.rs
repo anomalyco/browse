@@ -109,6 +109,16 @@ impl PageTab {
 
     /// The tab's page model, attached on first use (and again when the driver attachment changed).
     pub async fn page(&self, ctx: &ToolContext) -> Result<Arc<TabPage>> {
+        self.page_with_eviction(ctx, None).await
+    }
+
+    /// Like [`Self::page`], using `eviction` for the initial attach probe and returning an eviction-scoped view while
+    /// always caching the plain, unscoped `TabPage` in `TabState`.
+    pub async fn page_with_eviction(
+        &self,
+        ctx: &ToolContext,
+        eviction: Option<&browse_core::EvictionBudget>,
+    ) -> Result<Arc<TabPage>> {
         let tab = self.tab;
         let driver = ctx.browser.tab_driver(tab).await?;
         let slot = {
@@ -129,16 +139,23 @@ impl PageTab {
         let page = slot
             .page
             .get_or_try_init(|| async {
-                let page = TabPage::attach(tab, slot.driver.clone()).await?;
-                if page.platform().is_none()
-                    && let Some(platform) = platform(&page).await
-                {
-                    page.set_platform(platform);
+                let page = TabPage::attach_with_eviction(tab, slot.driver.clone(), eviction).await?;
+                if page.platform().is_none() {
+                    let probe = match eviction {
+                        Some(budget) => page.with_eviction(budget.clone()),
+                        None => page.clone(),
+                    };
+                    if let Some(platform) = platform(&probe).await {
+                        page.set_platform(platform);
+                    }
                 }
                 Ok::<_, anyhow::Error>(page)
             })
             .await?;
-        Ok(page.clone())
+        Ok(match eviction {
+            Some(budget) => page.with_eviction(budget.clone()),
+            None => page.clone(),
+        })
     }
 }
 

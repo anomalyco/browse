@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browse_cdp::CdpEvent;
-use browse_core::TabOptions;
+use browse_core::{TabOptions, WireError};
 use serde_json::{Value, json};
 
 use crate::domain;
 use crate::guardrails::is_restricted_url;
-use crate::link::Link;
+use crate::link::{Link, RpcError};
 use crate::protocol::short_url;
-use crate::relay::{Owner, Relay, Tab};
+use crate::relay::{AttachEvent, ExtAttribution, Owner, Relay, State, Tab, ext_id_from_url, log_attach_effect, resolve_ext_id};
 use crate::rlog;
 use crate::tabs::real_url;
 
@@ -111,7 +111,7 @@ impl Relay {
                             entry.url = url.to_string();
                             entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
                             committed = Some(url.to_string());
-                            if ext.focused && !waiting {
+                            if ext.attach.is_focused() && !waiting {
                                 reassert_focus = Some(ext.focus_lock.clone());
                             }
                         }
@@ -241,38 +241,54 @@ impl Relay {
             }
     }
 
-    pub(crate) fn allowlist_violation(self: &Arc<Self>, tab: i64, url: &str, reason: &str) {
-        let navigating = navigate_calls(&self.inflight);
-        let popup = {
-            let mut st = self.st();
-            let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            let popup = entry.fresh_popup && entry.owner == Owner::Relay;
-            entry.fresh_popup = false;
-            let opener = entry.opener.filter(|_| popup);
-            let action = if popup { "closed the popup" } else { "sent the tab back to about:blank" };
-            let warning = format!("Domain allowlist: tab {tab} went to {}, but {reason}; browse {action}. Ask the user before going elsewhere.", short_url(url));
-            // A navigate call that led there ends now with this as its error, instead of reporting a load that didn't
-            // happen (or waiting out its timeout).
-            let stopped = !popup && st.stop_calls_with_ids(&navigating, tab, &warning) > 0;
-            // A closed popup can't carry the news: its opener does.
-            match opener {
-                _ if stopped => {}
-                Some(opener) => {
-                    if let Some(opener) = st.tabs.get_mut(&opener) {
-                        opener.add_warning(warning);
-                    }
-                }
+    pub(crate) fn navigate_call_ids(&self) -> Vec<u64> {
+        navigate_calls(&self.inflight)
+    }
+
+    /// Evaluates `url` against `tab`'s allowlist under an already-held `State` lock, returning `Some(popup)` when
+    /// refused (so the caller can spawn fenced remediation after releasing the lock) or `None` when allowed or gone.
+    pub(crate) fn check_committed_url_locked(st: &mut State, navigating: &[u64], tab: i64, url: &str) -> Option<bool> {
+        let tab_rules = {
+            let entry = st.tabs.get_mut(&tab)?;
+            match rules(&entry.options) {
+                Some(tab_rules) => tab_rules,
                 None => {
-                    if let Some(entry) = st.tabs.get_mut(&tab) {
-                        entry.add_warning(warning);
+                    if real_url(url) {
+                        entry.fresh_popup = false;
                     }
+                    return None;
                 }
             }
-            popup
         };
+        match domain::check_url(url, &tab_rules, false) {
+            domain::UrlDecision::Allowed { .. } => {
+                if real_url(url)
+                    && let Some(entry) = st.tabs.get_mut(&tab)
+                {
+                    entry.fresh_popup = false;
+                }
+                None
+            }
+            domain::UrlDecision::Refused(reason) => record_allowlist_violation_locked(st, navigating, tab, url, &reason),
+        }
+    }
+
+    pub(crate) fn allowlist_violation(self: &Arc<Self>, tab: i64, url: &str, reason: &str) {
+        let navigating = navigate_calls(&self.inflight);
+        let Some(popup) = record_allowlist_violation_locked(&mut self.st(), &navigating, tab, url, reason) else {
+            return;
+        };
+        self.spawn_allowlist_remediation(tab, url, popup, None);
+    }
+
+    pub(crate) fn spawn_allowlist_remediation(self: &Arc<Self>, tab: i64, url: &str, popup: bool, fence: Option<(Arc<Link>, i64, u64)>) {
         rlog!("allowlist.violation", tabId = tab, url = short_url(url), popup = popup);
         let relay = self.clone();
         tokio::spawn(async move {
+            if let Some((link, local, epoch)) = fence {
+                relay.remediate_allowlist_fenced(&link, tab, local, epoch, popup).await;
+                return;
+            }
             if popup {
                 let _ = relay.close_or_release(tab).await;
                 return;
@@ -286,6 +302,59 @@ impl Relay {
             let _ = relay.debugger(tab, None, "Page.stopLoading", json!({}), Some(Duration::from_secs(3))).await;
             let _ = relay.debugger(tab, None, "Page.navigate", json!({ "url": "about:blank" }), Some(Duration::from_secs(10))).await;
         });
+    }
+
+    pub(crate) async fn remediate_allowlist_fenced(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, epoch: u64, popup: bool) {
+        if popup {
+            self.close_popup_fenced(link, tab, local, epoch).await;
+            return;
+        }
+        if matches!(
+            self.debugger_on_fenced(link, tab, local, Some(epoch), None, "Page.stopLoading", json!({}), Some(Duration::from_secs(3))).await,
+            Err(RpcError::NotConnected(_) | RpcError::Closed { interrupted: false, .. })
+        ) {
+            return;
+        }
+        let _ = self.debugger_on_fenced(link, tab, local, Some(epoch), None, "Page.navigate", json!({ "url": "about:blank" }), Some(Duration::from_secs(10))).await;
+    }
+
+    async fn close_popup_fenced(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, epoch: u64) {
+        // Validate the epoch fence and enqueue `tabs.remove` under one `State` lock so a replacement cannot be removed.
+        let call = {
+            let mut st = self.st();
+            if !same_extension_attachment(&st, link, tab, local, epoch) {
+                return;
+            }
+            let Some(entry) = st.tabs.get_mut(&tab) else { return };
+            if entry.owner != Owner::Relay {
+                return;
+            }
+            let Ok(call) = link.enqueue("tabs.remove", json!({ "tabId": local }), None) else {
+                return;
+            };
+            entry.closing = true;
+            call
+        };
+        match call.wait().await {
+            Ok(_) | Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {
+                let (removed, handoff_done) = {
+                    let mut st = self.st();
+                    if !same_extension_attachment(&st, link, tab, local, epoch) {
+                        return;
+                    }
+                    crate::tabs::remove_tab_locked(&mut st, tab, "target-closed")
+                };
+                self.finish_remove_tab(tab, removed, handoff_done, None, crate::tabs::Release { gone: true, ..crate::tabs::Release::default() }, "target-closed");
+            }
+            Err(_) => {
+                let mut st = self.st();
+                if same_extension_attachment(&st, link, tab, local, epoch)
+                    && let Some(entry) = st.tabs.get_mut(&tab)
+                {
+                    entry.closing = false;
+                }
+            }
+        }
     }
 
     /// A fresh popup whose URL couldn't be asked again is unverified: close it, leaving the news with its opener the
@@ -316,6 +385,39 @@ impl Relay {
             let _ = relay.close_or_release(tab).await;
         });
     }
+}
+
+pub(crate) fn same_extension_attachment(st: &State, link: &Arc<Link>, tab: i64, local: i64, epoch: u64) -> bool {
+    st.is_current_link(link)
+        && st.browser_tab(tab).is_some_and(|(l, loc)| Arc::ptr_eq(&l, link) && loc == local)
+        && st.tabs.get(&tab).is_some_and(|entry| entry.extension().is_some() && entry.attachment_epoch == epoch)
+}
+
+fn record_allowlist_violation_locked(st: &mut State, navigating: &[u64], tab: i64, url: &str, reason: &str) -> Option<bool> {
+    let entry = st.tabs.get_mut(&tab)?;
+    let popup = entry.fresh_popup && entry.owner == Owner::Relay;
+    entry.fresh_popup = false;
+    let opener = entry.opener.filter(|_| popup);
+    let action = if popup { "closed the popup" } else { "sent the tab back to about:blank" };
+    let warning = format!("Domain allowlist: tab {tab} went to {}, but {reason}; browse {action}. Ask the user before going elsewhere.", short_url(url));
+    // A navigate call that led there ends now with this as its error, instead of reporting a load that didn't
+    // happen (or waiting out its timeout).
+    let stopped = !popup && st.stop_calls_with_ids(navigating, tab, &warning) > 0;
+    // A closed popup can't carry the news: its opener does.
+    match opener {
+        _ if stopped => {}
+        Some(opener) => {
+            if let Some(opener) = st.tabs.get_mut(&opener) {
+                opener.add_warning(warning);
+            }
+        }
+        None => {
+            if let Some(entry) = st.tabs.get_mut(&tab) {
+                entry.add_warning(warning);
+            }
+        }
+    }
+    Some(popup)
 }
 
 /// The ids of the running `navigate` calls.
@@ -361,41 +463,53 @@ fn observe_protected_frame(
     let parent = frame.and_then(|f| f.get("parentId")).and_then(Value::as_str).map(str::to_string);
     let intent = matches!(method, "Page.frameRequestedNavigation" | "Page.frameScheduledNavigation" | "Page.frameStartedNavigating");
     let event = |method: &str, params: Value| CdpEvent { method: method.into(), params, session_id: None };
-    if ext.protected_frames.contains(&frame_id) {
+    if ext.passive_frames.contains_key(&frame_id) {
         if method == "Page.frameDetached" {
-            ext.protected_frames.remove(&frame_id);
+            ext.passive_frames.remove(&frame_id);
             ext.child_frames.remove(&frame_id);
-            if ext.protected_frames.is_empty() && std::mem::replace(&mut ext.protected_ui, false) {
-                rlog!("tab.protected_ui", tabId = tab, blocked = false);
+            if ext.passive_frames.is_empty() {
+                let effect = ext.apply_attach(AttachEvent::PassiveFramesCleared);
+                log_attach_effect(tab, effect, None, None, "");
             }
             return (false, Vec::new());
         }
         if method == "Page.frameNavigated"
             && let (Some(url), Some(parent)) = (frame_url, parent)
-            && !is_restricted_url(url)
         {
-            ext.protected_frames.remove(&frame_id);
-            if ext.protected_frames.is_empty() {
-                ext.protected_ui = false;
+            if !is_restricted_url(url) {
+                ext.passive_frames.remove(&frame_id);
+                if ext.passive_frames.is_empty() {
+                    let effect = ext.apply_attach(AttachEvent::PassiveFramesCleared);
+                    log_attach_effect(tab, effect, None, None, "");
+                }
+                return (true, vec![event("Page.frameAttached", json!({ "frameId": frame_id, "parentFrameId": parent }))]);
             }
-            return (true, vec![event("Page.frameAttached", json!({ "frameId": frame_id, "parentFrameId": parent }))]);
+            ext.passive_frames.insert(frame_id, ext_id_from_url(url));
+            if matches!(resolve_ext_id(None, &ext.passive_frames), ExtAttribution::Ambiguous) {
+                ext.apply_attach(AttachEvent::PassiveFramesAmbiguous);
+            }
         }
         return (false, Vec::new());
     }
-    let restricted = if intent {
-        params.get("url").and_then(Value::as_str).is_some_and(is_restricted_url) && ext.child_frames.contains(&frame_id)
+    let restricted_url = if intent {
+        params.get("url").and_then(Value::as_str).filter(|u| is_restricted_url(u) && ext.child_frames.contains(&frame_id))
+    } else if method == "Page.frameNavigated" && parent.is_some() {
+        frame_url.filter(|u| is_restricted_url(u))
     } else {
-        method == "Page.frameNavigated" && parent.is_some() && frame_url.is_some_and(is_restricted_url)
+        None
     };
     if method == "Page.frameDetached" {
         ext.child_frames.remove(&frame_id);
     }
-    if !restricted {
+    let Some(url) = restricted_url else {
         return (true, Vec::new());
+    };
+    let ext_id = ext_id_from_url(url);
+    if ext.passive_frames.insert(frame_id.clone(), ext_id.clone()).is_none() {
+        rlog!("tab.extension_frame", tabId = tab, extId = ext_id);
     }
-    ext.protected_frames.insert(frame_id.clone());
-    if !std::mem::replace(&mut ext.protected_ui, true) {
-        rlog!("tab.protected_ui", tabId = tab, blocked = true, frame = "extension");
+    if matches!(resolve_ext_id(None, &ext.passive_frames), ExtAttribution::Ambiguous) {
+        ext.apply_attach(AttachEvent::PassiveFramesAmbiguous);
     }
     (false, vec![event("Page.frameDetached", json!({ "frameId": frame_id, "reason": "remove" }))])
 }

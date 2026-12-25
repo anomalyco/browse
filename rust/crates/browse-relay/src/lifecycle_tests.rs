@@ -488,7 +488,7 @@ async fn target_closed_during_handoff_stays_detached_until_user_continues() {
     // 1Password opens its passkey prompt and Chrome detaches with target_closed.
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())
     })
     .await;
 
@@ -504,7 +504,7 @@ async fn target_closed_during_handoff_stays_detached_until_user_continues() {
     assert_eq!(result.outcome, "continued");
     assert!(seen.commands("debugger.attach").len() > attaches_before, "relay reattached after Continue");
     assert!(seen.cdp("Page.enable").len() > enables_before, "relay re-enabled Page after Continue");
-    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_detached()));
 }
 
 /// Issue #502: while the debugger stays detached for a handoff, the tab list still follows the page (from the
@@ -521,7 +521,7 @@ async fn tabs_list_follows_a_tab_detached_during_handoff() {
     eventually("handoff to be waiting", || relay.st().handoffs.contains_key(&tab)).await;
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())
     })
     .await;
     let attaches_before = seen.commands("debugger.attach").len();
@@ -555,7 +555,7 @@ async fn handoff_reattach_retries_in_background_if_protected_ui_still_active() {
 
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())
     })
     .await;
 
@@ -566,13 +566,13 @@ async fn handoff_reattach_retries_in_background_if_protected_ui_still_active() {
     // Must not hang waiting for the foreign frame to disappear.
     let result = tokio::time::timeout(Duration::from_secs(3), handoff).await.unwrap().unwrap().unwrap();
     assert_eq!(result.outcome, "continued");
-    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui));
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_protected_ui()));
 
     // Once the password-manager UI finishes closing, background retry reattaches and clears protected_ui.
     answers.lock().unwrap().refuse = None;
     eventually_within("tab to reattach once popup clears", Duration::from_secs(5), || {
         seen.cdp("Page.enable").len() > enables_before
-            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)
+            && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_protected_ui())
     })
     .await;
 }
@@ -597,7 +597,7 @@ async fn handoff_reattach_enforces_domain_allowlist() {
 
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } })).unwrap();
     eventually("tab to record deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())
     })
     .await;
 
@@ -687,12 +687,13 @@ async fn a_reattach_asks_chrome_to_announce_its_frames_again() {
     assert!(relay.st().tabs.contains_key(&tab));
 }
 
-/// A tab another extension's frame blocks stays blocked while the frame is there, even when the browser answers a
-/// command, and a command Chrome never answers then fails within seconds with the popup message instead of running
-/// into a tool's deadline (snapshot's 10 s).
+/// A passive extension child frame does not block the tab on its own (#740), yet if Chrome silently stops answering
+/// (without any prior refusal), the independent liveness probe fails within seconds with the popup message (and
+/// extension ID) instead of waiting out the full command timeout, and a later `Ok` clears the block.
 #[tokio::test]
 async fn a_blocked_tab_that_stops_answering_fails_fast_with_the_popup_message() {
-    let (h, _seen, events) = connected("profile-protected-hang", 760).await;
+    let answers = TargetUrls::default();
+    let (h, _seen, events) = connected_with_urls("profile-protected-hang", 760, answers.clone()).await;
     let relay = h.handle.relay.clone();
     let browser = h.handle.browser();
     let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
@@ -700,15 +701,20 @@ async fn a_blocked_tab_that_stops_answering_fails_fast_with_the_popup_message() 
     let page = |method: &str, params: Value| json!({ "method": "debugger.event", "params": { "tabId": tab, "method": method, "params": params } });
     events.send(page("Page.frameAttached", json!({ "frameId": "PM", "parentFrameId": "T760" }))).unwrap();
     events.send(page("Page.frameNavigated", json!({ "frame": { "id": "PM", "parentId": "T760", "url": "chrome-extension://manager/menu.html" } }))).unwrap();
-    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
-
+    eventually("the passive frame to be tracked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.passive_frames.contains_key("PM"))).await;
     relay.debugger(tab, None, "Target.getTargetInfo", json!({}), None).await.unwrap();
-    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui), "the frame is still there");
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_attached()), "passive frame alone must not block");
 
+    answers.lock().unwrap().queued.entry(tab).or_default().push_back("!hang".into());
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(Duration::from_secs(8), cdp.send("Hang.method", json!({}), None)).await.expect("fails on its own").unwrap_err();
     assert!(error.to_string().contains("Another extension's popup"), "{error}");
+    assert!(error.to_string().contains("extension manager"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_protected_ui()));
+
+    relay.debugger(tab, None, "Target.getTargetInfo", json!({}), None).await.unwrap();
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_attached()), "Ok clears Blocked even with passive frame present");
 }
 
 /// Chrome detaches the debugger for another extension's popup and the probe after it is refused for that popup: the
@@ -727,11 +733,11 @@ async fn a_detach_blocked_by_another_extension_reattaches_once_the_popup_goes() 
     }
     let enables = seen.cdp("Page.enable").len();
     events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed" } })).unwrap();
-    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_protected_ui())).await;
 
     answers.lock().unwrap().refuse = None;
     eventually_within("the tab to be attached again", Duration::from_secs(5), || {
-        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_protected_ui())
     })
     .await;
     assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");
@@ -748,7 +754,7 @@ async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
         let mut st = relay.st();
         let target_id = st.tabs.get(&tab).unwrap().target_id.clone();
         if let Some(ext) = st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-            ext.debugger_detached = true;
+            ext.apply_attach(crate::relay::AttachEvent::Detached(crate::relay::DetachCause::Transient));
         }
         let (done, waiting) = tokio::sync::oneshot::channel();
         drop(waiting);
@@ -760,7 +766,7 @@ async fn finishing_an_orphaned_handoff_reattaches_the_tab() {
     let enables = seen.cdp("Page.enable").len();
     relay.finish_client_handoffs(1);
     eventually_within("the tab to be attached again", Duration::from_secs(5), || {
-        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached)
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_detached())
     })
     .await;
 }

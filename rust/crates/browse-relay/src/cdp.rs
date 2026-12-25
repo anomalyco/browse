@@ -7,16 +7,21 @@ use std::time::Duration;
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent};
 use browse_core::wire_error::{NextStep, replace_retry_clauses};
-use browse_core::{NetQuiet, NetQuietDisarm, TabId, WireError};
+use browse_core::{EvictionBudget, NetQuiet, NetQuietDisarm, TabId, WireError};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::link::{CloseCause, RpcError};
-use crate::relay::{Relay, Tab};
+use crate::link::{CloseCause, Link, RpcError};
+use crate::relay::{AttachEvent, BlockCause, Relay, State, log_attach_effect, protected_ui_message, resolve_ext_id, unattachable_message};
 
 /// How long a command waits on a tab another extension's popup blocks: well under a tool's own deadline (snapshot's
 /// 10 s), so the caller hears about the popup instead of a timeout.
 const PROTECTED_UI_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long an unanswered command waits before checking debugger liveness when a passive extension child frame is
+/// tracked on the tab. Healthy slow commands keep running when the probe answers.
+const PASSIVE_LIVENESS_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the independent `Target.getTargetInfo` liveness probe waits before treating the tab as silently blocked.
+const PASSIVE_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Matches `INTERRUPTED_COMMAND` in `browse-page`'s `snapshot.rs` (prefix of `wire.ts`'s `INTERRUPTED_COMMAND`).
 const INTERRUPTED_PREFIX: &str = "was cut off when another extension's UI took the debugger";
 /// Follows a command cut off when foreign extension UI took the debugger (without advising a blind retry).
@@ -26,6 +31,8 @@ pub struct TabCdp {
     pub relay: Arc<Relay>,
     pub tab: TabId,
     pub events: broadcast::WeakSender<CdpEvent>,
+    /// Explicit eviction capability for scoped views; always `None` on the cached `ExtensionTab` handle.
+    pub eviction: Option<EvictionBudget>,
 }
 
 fn check_first(message: &str) -> String {
@@ -38,7 +45,8 @@ fn cdp_error(error: RpcError) -> CdpError {
         RpcError::Timeout { message, ms } => ms.map_or(CdpError::Protocol(message), CdpError::Timeout),
         RpcError::Wire { message, kind, .. } => match kind {
             WireError::Timeout { ms } if ms > 0 => CdpError::Timeout(ms),
-            WireError::MissingTab | WireError::NotAttached => CdpError::TargetClosed,
+            WireError::MissingTab => CdpError::TargetClosed,
+            WireError::NotAttached => CdpError::Detached(message),
             WireError::Disconnected => CdpError::Disconnected,
             WireError::Detached { interrupted: false, .. } => CdpError::Detached(message),
             WireError::Detached { interrupted: true, reattached } => CdpError::Interrupted {
@@ -55,6 +63,7 @@ fn cdp_error(error: RpcError) -> CdpError {
                 ),
                 reattached: false,
             },
+            WireError::Unattachable { interrupted: false } => CdpError::Unattachable(message),
             WireError::ProtectedUi { interrupted: true, .. } => CdpError::ProtectedUi {
                 message: format!("Command {INTERRUPTED_PREFIX} and may already have run. {}", check_first(&message)),
                 interrupted: true,
@@ -131,8 +140,21 @@ fn is_autofill_detach(error: &RpcError) -> bool {
     matches!(error, RpcError::Wire { kind: WireError::Detached { .. } | WireError::NotAttached, .. })
 }
 
+/// Whether a completed CDP command delivered substantive user input (not a hover move or key/button release),
+/// so an autofill popup evicted earlier is no longer treated as reopening in a loop.
+fn is_substantive_input(method: &str, params: &Value) -> bool {
+    let kind = params.get("type").and_then(Value::as_str);
+    match method {
+        "Input.insertText" | "Input.imeSetComposition" => true,
+        "Input.dispatchKeyEvent" => matches!(kind, Some("keyDown" | "rawKeyDown" | "char")),
+        "Input.dispatchMouseEvent" => matches!(kind, Some("mousePressed" | "mouseWheel")),
+        "Input.dispatchTouchEvent" => matches!(kind, Some("touchStart")),
+        _ => false,
+    }
+}
+
 /// Begins with the same words as `protected_ui_message`, so callers treat it as another extension's popup.
-fn reopening_message(tab: TabId, url: &str, next: NextStep) -> String {
+pub(crate) fn reopening_message(tab: TabId, url: &str, next: NextStep) -> String {
     let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
     let step = next.clause();
     format!(
@@ -140,16 +162,190 @@ fn reopening_message(tab: TabId, url: &str, next: NextStep) -> String {
     )
 }
 
+/// Connection and attachment identity captured when a passive-frame liveness probe starts, so a probe that finishes
+/// after a reconnect or reattachment cannot mark the recovered attachment blocked or interrupt healthy commands.
+pub(crate) struct ProbeFence {
+    link: Arc<Link>,
+    local: i64,
+    attachment_epoch: u64,
+}
+
+enum LivenessSnapshot {
+    Gone,
+    Protected(String),
+    Idle,
+    Probe(ProbeFence),
+}
+
 impl TabCdp {
-    /// Evicts foreign extension UI and reattaches, unless this scope already did so too many times without any input
-    /// reaching the page: a popup that reopens whenever the page regains focus is reported instead of looped on.
-    async fn evict(&self, epoch: u64, next: NextStep) -> Result<(), CdpError> {
-        if !browse_core::take_protected_ui_eviction(self.tab) {
-            let url = self.relay.st().tabs.get(&self.tab).map(|t| t.url.clone()).unwrap_or_default();
-            crate::rlog!("tab.protected_ui_reopens", tabId = self.tab);
-            return Err(CdpError::ProtectedUi { message: reopening_message(self.tab, &url, next), interrupted: false });
+    /// Evicts foreign extension UI and reattaches under `budget` (the slot is consumed inside `reattach_lock` after
+    /// checking `epoch`, so concurrent callers share one eviction).
+    async fn evict(&self, epoch: u64, budget: &EvictionBudget, next: NextStep) -> Result<(), CdpError> {
+        self.relay.evict_and_reattach(self.tab, epoch, budget, next).await.map_err(evict_error)
+    }
+
+    fn liveness_snapshot(&self) -> LivenessSnapshot {
+        let st = self.relay.st();
+        let Some(entry) = st.tabs.get(&self.tab) else {
+            return LivenessSnapshot::Gone;
+        };
+        let Some(ext) = entry.extension() else {
+            return LivenessSnapshot::Gone;
+        };
+        if ext.attach.is_protected_ui() {
+            return LivenessSnapshot::Protected(protected_ui_message(self.tab, &entry.url, ext.attach.blocking_ext_id(), NextStep::CheckFirst));
         }
-        self.relay.evict_and_reattach(self.tab, epoch).await.map_err(evict_error)
+        if ext.passive_frames.is_empty() {
+            return LivenessSnapshot::Idle;
+        }
+        let Some((link, local)) = st.browser_tab(self.tab) else {
+            return LivenessSnapshot::Gone;
+        };
+        LivenessSnapshot::Probe(ProbeFence { link, local, attachment_epoch: entry.attachment_epoch })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_fence_for_test(&self) -> Option<ProbeFence> {
+        match self.liveness_snapshot() {
+            LivenessSnapshot::Probe(fence) => Some(fence),
+            _ => None,
+        }
+    }
+
+    fn probe_fence_matches(&self, st: &State, fence: &ProbeFence) -> bool {
+        if !st.is_current_link(&fence.link) {
+            return false;
+        }
+        let Some((link, local)) = st.browser_tab(self.tab) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&link, &fence.link) || local != fence.local {
+            return false;
+        }
+        st.tabs
+            .get(&self.tab)
+            .is_some_and(|entry| entry.extension().is_some() && entry.attachment_epoch == fence.attachment_epoch)
+    }
+
+    /// Applies the outcome of a side-effect-free `Target.getTargetInfo` liveness probe, verifying `fence` under the
+    /// same `relay.st()` lock as any state mutation so a stale probe cannot block, unblock, or remove a recovered tab.
+    pub(crate) fn apply_probe_result(
+        &self,
+        method: &str,
+        fence: &ProbeFence,
+        res: Result<Result<Value, RpcError>, tokio::time::error::Elapsed>,
+    ) -> Option<RpcError> {
+        match res {
+            Ok(Ok(_)) => None,
+            Err(_) | Ok(Err(RpcError::Timeout { .. })) => {
+                let mut st = self.relay.st();
+                if !self.probe_fence_matches(&st, fence) {
+                    return None;
+                }
+                let entry = st.tabs.get_mut(&self.tab)?;
+                let url = entry.url.clone();
+                let ext = entry.extension_mut()?;
+                if !ext.attach.is_protected_ui() {
+                    if ext.passive_frames.is_empty() {
+                        return None;
+                    }
+                    let ext_id = resolve_ext_id(None, &ext.passive_frames);
+                    let effect = ext.apply_attach(AttachEvent::Blocked(BlockCause::ProtectedUi { ext_id }));
+                    log_attach_effect(self.tab, effect, Some(method), Some("liveness-timeout"), "");
+                }
+                Some(RpcError::protected_ui(protected_ui_message(self.tab, &url, ext.attach.blocking_ext_id(), NextStep::CheckFirst), true))
+            }
+            Ok(Err(RpcError::Wire { kind: WireError::ProtectedUi { ext_id, .. }, .. })) => {
+                let mut st = self.relay.st();
+                if !self.probe_fence_matches(&st, fence) {
+                    return None;
+                }
+                let entry = st.tabs.get_mut(&self.tab)?;
+                let url = entry.url.clone();
+                let ext = entry.extension_mut()?;
+                let ext_id = resolve_ext_id(ext_id.as_deref(), &ext.passive_frames);
+                let effect = ext.apply_attach(AttachEvent::Blocked(BlockCause::ProtectedUi { ext_id }));
+                log_attach_effect(self.tab, effect, Some("Target.getTargetInfo"), None, "");
+                Some(RpcError::protected_ui(protected_ui_message(self.tab, &url, ext.attach.blocking_ext_id(), NextStep::CheckFirst), true))
+            }
+            Ok(Err(RpcError::Wire { kind: WireError::Unattachable { .. }, .. })) => {
+                let mut st = self.relay.st();
+                if !self.probe_fence_matches(&st, fence) {
+                    return None;
+                }
+                let entry = st.tabs.get_mut(&self.tab)?;
+                let url = entry.url.clone();
+                let ext = entry.extension_mut()?;
+                let effect = ext.apply_attach(AttachEvent::Blocked(BlockCause::Unattachable));
+                log_attach_effect(self.tab, effect, Some("Target.getTargetInfo"), None, &url);
+                Some(RpcError::unattachable(unattachable_message(self.tab, &url), true))
+            }
+            Ok(Err(RpcError::Wire { message, kind: WireError::NotAttached | WireError::Detached { .. }, origin })) => {
+                let st = self.relay.st();
+                if !self.probe_fence_matches(&st, fence) {
+                    return None;
+                }
+                let entry = st.tabs.get(&self.tab)?;
+                let ext = entry.extension()?;
+                if ext.attach.is_protected_ui() {
+                    Some(RpcError::protected_ui(protected_ui_message(self.tab, &entry.url, ext.attach.blocking_ext_id(), NextStep::CheckFirst), true))
+                } else if ext.attach.is_unattachable() {
+                    Some(RpcError::unattachable(unattachable_message(self.tab, &entry.url), true))
+                } else {
+                    Some(RpcError::Wire { message, kind: WireError::Detached { interrupted: true, reattached: false }, origin })
+                }
+            }
+            Ok(Err(err @ RpcError::Wire { kind: WireError::MissingTab, .. })) => self
+                .relay
+                .forget_missing_tab_fenced(&fence.link, self.tab, fence.local, fence.attachment_epoch, "Target.getTargetInfo")
+                .then_some(err),
+            Ok(Err(_)) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_silent_protected_ui(&self, method: &str, fence: &ProbeFence) -> bool {
+        self.apply_probe_result(method, fence, Ok(Err(RpcError::Timeout { message: String::new(), ms: None }))).is_some()
+    }
+
+    /// Sends a CDP command, failing fast when the tab is already blocked and otherwise probing
+    /// `Target.getTargetInfo` every `PASSIVE_LIVENESS_INTERVAL` while a passive extension frame is present.
+    /// A healthy slow command (whose probe answers `Ok`) is never cancelled or penalized.
+    async fn send_with_liveness(&self, session_id: Option<&str>, method: &str, params: Value, protected: bool) -> Result<Value, RpcError> {
+        if protected {
+            return self.relay.debugger(self.tab, session_id, method, params, Some(PROTECTED_UI_TIMEOUT)).await;
+        }
+        let call = self.relay.debugger(self.tab, session_id, method, params, None);
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut call => return res,
+                _ = tokio::time::sleep(PASSIVE_LIVENESS_INTERVAL) => {}
+            }
+            let fence = match self.liveness_snapshot() {
+                LivenessSnapshot::Gone => return call.await,
+                LivenessSnapshot::Protected(message) => {
+                    return Err(RpcError::protected_ui(message, true));
+                }
+                LivenessSnapshot::Idle => continue,
+                LivenessSnapshot::Probe(fence) => fence,
+            };
+            let probe_wire = json!({ "tabId": fence.local, "method": "Target.getTargetInfo", "params": {} });
+            let probe = tokio::time::timeout(
+                PASSIVE_LIVENESS_PROBE_TIMEOUT,
+                fence.link.call("debugger.sendCommand", probe_wire, None),
+            );
+            tokio::select! {
+                biased;
+                res = &mut call => return res,
+                probe_res = probe => {
+                    if let Some(err) = self.apply_probe_result(method, &fence, probe_res) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
 
     /// Chrome doesn't announce targets the relay's own auto-attach already attached: replay them.
@@ -203,17 +399,18 @@ impl Cdp for TabCdp {
         if let Some(tab) = self.relay.st().tabs.get_mut(&self.tab) {
             tab.touch();
         }
-        let task_evict = browse_core::protected_ui_eviction_allowed(self.tab);
+        let top_level_navigate = method == "Page.navigate" && session_id.is_none() && params.get("frameId").is_none();
+        let budget = self.eviction.as_ref().filter(|b| b.allows(self.tab));
         let (protected, detached, evict_allowed, epoch) = {
             let st = self.relay.st();
             let handoff = st.handoffs.contains_key(&self.tab);
             match st.tabs.get(&self.tab) {
                 Some(entry) => match entry.extension() {
                     Some(ext) => (
-                        ext.protected_ui,
-                        ext.debugger_detached,
-                        task_evict && !handoff && !entry.closing && !entry.options.read_only,
-                        ext.reattach_epoch,
+                        ext.attach.is_protected_ui(),
+                        ext.attach.is_detached(),
+                        budget.is_some() && !handoff && !entry.closing && !entry.options.read_only,
+                        entry.attachment_epoch,
                     ),
                     None => (false, false, false, 0),
                 },
@@ -222,12 +419,15 @@ impl Cdp for TabCdp {
         };
         if !evict_allowed {
             // Preserve foreign extension UI: try one plain non-evicting reattach if detached, failing fast if blocked.
-            if detached && method != "Page.navigate" {
+            // Top-level `Page.navigate` bypasses this so the extension's `chrome.tabs.update` fallback can rescue it.
+            if detached && !top_level_navigate {
                 self.relay.try_reattach_now(self.tab).await.map_err(cdp_error)?;
             }
-        } else if detached || protected {
+        } else if (detached || protected)
+            && let Some(budget) = budget
+        {
             // Explicit eviction authorized for this call (`press Escape` or mid-`fill`/`type` autofill): clear foreign UI up front.
-            self.evict(epoch, NextStep::Retry).await?;
+            self.evict(epoch, budget, NextStep::Retry).await?;
             if session_id.is_some() {
                 return Err(CdpError::Detached(format!("{method} {INTERRUPTED_COMMAND}")));
             }
@@ -241,26 +441,26 @@ impl Cdp for TabCdp {
             params
         };
         let auto_attach = method == "Target.setAutoAttach" && session_id.is_none() && params["autoAttach"] == true;
+        let substantive_input = is_substantive_input(method, &params);
         // A tab another extension's popup blocks may never answer: fail fast so the caller hears why.
         let (protected, send_epoch) = self
             .relay
             .st()
             .tabs
             .get(&self.tab)
-            .and_then(Tab::extension)
-            .map(|e| (e.protected_ui, e.reattach_epoch))
+            .and_then(|entry| entry.extension().map(|e| (e.attach.is_protected_ui(), entry.attachment_epoch)))
             .unwrap_or((false, 0));
-        let timeout = protected.then_some(PROTECTED_UI_TIMEOUT);
-        let result = match self.relay.debugger(self.tab, session_id, method, params.clone(), timeout).await {
+        let result = match self.send_with_liveness(session_id, method, params.clone(), protected).await {
             Ok(result) => result,
             Err(error)
                 if (matches!(error, RpcError::Wire { kind: WireError::ProtectedUi { .. }, .. }) || is_autofill_detach(&error))
-                    && self.relay.evict_authorized(self.tab) =>
+                    && budget.is_some_and(|b| self.relay.evict_authorized(self.tab, b)) =>
             {
+                let budget = budget.unwrap();
                 let interrupted = is_interrupted_rpc(&error);
                 let refused_before_exec = matches!(error, RpcError::Wire { kind: WireError::ProtectedUi { interrupted: false, .. }, .. });
                 let next = if interrupted { NextStep::CheckFirst } else { NextStep::Retry };
-                if let Err(evict_err) = self.evict(send_epoch, next).await {
+                if let Err(evict_err) = self.evict(send_epoch, budget, next).await {
                     return Err(if interrupted { preserve_interrupted(evict_err) } else { evict_err });
                 }
                 if session_id.is_none() && (refused_before_exec || is_replayable_cdp(method)) {
@@ -274,8 +474,8 @@ impl Cdp for TabCdp {
         if auto_attach {
             self.replay_children();
         }
-        if method.starts_with("Input.") {
-            browse_core::protected_ui_input_delivered(self.tab);
+        if substantive_input && let Some(budget) = budget {
+            budget.reset_on_input(self.tab);
         }
         Ok(crate::guardrails::scope_result(method, result, &|| self.page_urls()))
     }
@@ -292,6 +492,19 @@ impl Cdp for TabCdp {
             Some(sender) => sender.subscribe(),
             None => broadcast::channel(1).1,
         }
+    }
+
+    fn with_eviction(&self, budget: EvictionBudget) -> Option<Arc<dyn Cdp>> {
+        if !budget.allows(self.tab) {
+            return None;
+        }
+        let view: Arc<dyn Cdp> = Arc::new(Self {
+            relay: self.relay.clone(),
+            tab: self.tab,
+            events: self.events.clone(),
+            eviction: Some(budget),
+        });
+        Some(view)
     }
 }
 
@@ -314,7 +527,7 @@ mod tests {
     #[test]
     fn interrupted_protected_ui_without_eviction_omits_retry_and_marks_interrupted() {
         let url = "https://example.com/retry-payment";
-        let check_msg = crate::relay::protected_ui_message(1, url, NextStep::CheckFirst);
+        let check_msg = crate::relay::protected_ui_message(1, url, None, NextStep::CheckFirst);
         let CdpError::ProtectedUi { message: interrupted, interrupted: true } = cdp_error(RpcError::protected_ui(check_msg, true)) else {
             panic!("expected interrupted ProtectedUi error for interrupted protected UI");
         };
@@ -325,7 +538,7 @@ mod tests {
         let without_url = interrupted.replace(url, "").to_ascii_lowercase();
         assert!(!without_url.contains("retry") && !without_url.contains("try again"), "{interrupted}");
 
-        let base = crate::relay::protected_ui_message(1, url, NextStep::Retry);
+        let base = crate::relay::protected_ui_message(1, url, None, NextStep::Retry);
         let CdpError::ProtectedUi { message: blocked, interrupted: false } = cdp_error(RpcError::protected_ui(base.clone(), false)) else {
             panic!("expected non-interrupted ProtectedUi error for pre-dispatch protected UI");
         };
@@ -367,7 +580,7 @@ mod tests {
         ));
 
         let url = "https://example.com/retry-payment";
-        let base = crate::relay::protected_ui_message(1, url, NextStep::Retry);
+        let base = crate::relay::protected_ui_message(1, url, None, NextStep::Retry);
         for err in [CdpError::TargetClosed, CdpError::Timeout(1000), CdpError::Protocol(base.clone())] {
             let CdpError::Interrupted { message: preserved, reattached: false } = preserve_interrupted(err) else {
                 panic!("expected Interrupted error after failed eviction");
@@ -402,7 +615,15 @@ mod tests {
         ));
         assert!(matches!(
             cdp_error(RpcError::unattachable("Cannot attach".into(), false)),
-            CdpError::Protocol(_)
+            CdpError::Unattachable(_)
+        ));
+        assert!(matches!(
+            cdp_error(RpcError::Wire { message: "Cannot attach".into(), kind: WireError::Unattachable { interrupted: false }, origin: ErrorOrigin::Extension }),
+            CdpError::Unattachable(_)
+        ));
+        assert!(matches!(
+            cdp_error(RpcError::Wire { message: "Debugger is not attached to the tab with id: 7.".into(), kind: WireError::NotAttached, origin: ErrorOrigin::Extension }),
+            CdpError::Detached(_)
         ));
         assert!(matches!(
             cdp_error(RpcError::Wire { message: "browse extension send queue is full".into(), kind: WireError::Overloaded, origin: ErrorOrigin::Relay }),

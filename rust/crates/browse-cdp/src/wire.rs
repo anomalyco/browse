@@ -3,10 +3,11 @@
 //! Implemented by any CDP transport: the Chrome extension's `chrome.debugger` tunnel (`browse-relay::TabCdp`),
 //! a direct DevTools WebSocket (standalone/headless Chromium), or scripted test doubles.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use browse_core::{CloseReason, DriverError, NetQuiet, NetQuietDisarm};
+use browse_core::{CloseReason, DriverError, EvictionBudget, NetQuiet, NetQuietDisarm};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
@@ -18,6 +19,8 @@ pub enum CdpError {
     Detached(String),
     #[error("{message}")]
     ProtectedUi { message: String, interrupted: bool },
+    #[error("{0}")]
+    Unattachable(String),
     #[error("{message}")]
     Interrupted { message: String, reattached: bool },
     #[error("the tab is gone")]
@@ -68,6 +71,11 @@ pub trait Cdp: Send + Sync {
     async fn network_quiet(&self, _quiet: Duration, _max: Duration, _disarm: NetQuietDisarm) -> Result<Option<NetQuiet>, CdpError> {
         Ok(None)
     }
+    /// Returns a view of this CDP pipe authorized to evict foreign extension UI under `budget`, or `None` when
+    /// unsupported or `budget` belongs to a different tab.
+    fn with_eviction(&self, _budget: EvictionBudget) -> Option<Arc<dyn Cdp>> {
+        None
+    }
 }
 
 /// Translates Chrome/CDP error text into typed `DriverError` variants once, at the protocol boundary.
@@ -78,6 +86,7 @@ pub(crate) fn map_cdp_error(error: CdpError) -> DriverError {
         CdpError::Detached(message) => DriverError::Closed(CloseReason::Detached(message)),
         CdpError::Timeout(ms) => DriverError::Timeout(std::time::Duration::from_millis(ms)),
         CdpError::ProtectedUi { message, interrupted } => DriverError::ProtectedUi { message, interrupted },
+        CdpError::Unattachable(message) => DriverError::Unattachable(message),
         CdpError::Interrupted { message, reattached } => DriverError::Interrupted { message, reattached },
         CdpError::Protocol(message) => classify_protocol_error(message),
     }

@@ -204,6 +204,9 @@ pub enum DriverError {
     /// Another extension's UI (e.g. a password manager or passkey prompt) blocks the debugger on this tab.
     #[error("{message}")]
     ProtectedUi { message: String, interrupted: bool },
+    /// The browser refused to attach the debugger to the current page (e.g. a Chrome error or restricted page).
+    #[error("{0}")]
+    Unattachable(String),
     /// A command lost its connection or debugger mid-flight and may already have run.
     #[error("{message}")]
     Interrupted { message: String, reattached: bool },
@@ -226,6 +229,18 @@ impl DriverError {
     /// or not-yet-dispatched step may safely run once more.
     pub fn is_reattached_interrupt(&self) -> bool {
         matches!(self, Self::Interrupted { reattached: true, .. })
+    }
+
+    /// Whether a failed page-attach or cold-init command may still be rescued by a top-level `navigate`
+    /// (for example via the extension's `chrome.tabs.update` fallback or a reattached debugger).
+    pub fn allows_navigate_rescue(&self) -> bool {
+        matches!(
+            self,
+            Self::ProtectedUi { .. }
+                | Self::Unattachable(_)
+                | Self::Interrupted { .. }
+                | Self::Closed(CloseReason::Detached(_))
+        )
     }
 }
 
@@ -1115,7 +1130,18 @@ pub trait TabDriver: Send + Sync {
         Err(DriverError::Unsupported("network_quiet"))
     }
 
+    /// Returns a view of this driver authorized to evict foreign extension UI under `budget`, or `None` when
+    /// unsupported or refused (for example, a different tab or a read-only tab).
+    fn with_eviction(&self, _budget: crate::EvictionBudget) -> Option<Arc<dyn TabDriver>> {
+        None
+    }
+
     fn capture(&self) -> &dyn CaptureDriver;
+}
+
+/// Returns an eviction-scoped view of `driver` when supported, otherwise clones `driver` unchanged.
+pub fn scoped_driver(driver: &Arc<dyn TabDriver>, budget: crate::EvictionBudget) -> Arc<dyn TabDriver> {
+    driver.with_eviction(budget).unwrap_or_else(|| driver.clone())
 }
 
 /// Live capture surface for a tab (console, network, optional native screencast).
@@ -1195,6 +1221,14 @@ macro_rules! guarded_tab_driver {
             fn native_keyboard(&self) -> bool { self.inner.native_keyboard() }
             fn reports_dialogs(&self) -> bool { self.inner.reports_dialogs() }
             fn attachment(&self) -> u64 { self.inner.attachment() }
+            fn with_eviction(&self, budget: crate::EvictionBudget) -> Option<Arc<dyn TabDriver>> {
+                if self.policy.is_read_only() {
+                    return None;
+                }
+                let inner = self.inner.with_eviction(budget)?;
+                let view: Arc<dyn TabDriver> = GuardedTabDriver::new(inner, self.policy.clone());
+                Some(view)
+            }
             fn capture(&self) -> &dyn CaptureDriver { self.inner.capture() }
             $(
                 async fn $rname(&self $(, $rarg: $rty)*) $(-> $rret)? {

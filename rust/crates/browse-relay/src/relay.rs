@@ -2,6 +2,7 @@
 //! id unless another connected browser already has a tab with it, and every command and event is translated at the
 //! link's edge (cli/src/relay/browser-links.ts).
 
+mod attach;
 mod tab_ids;
 
 use std::cell::RefCell;
@@ -26,6 +27,10 @@ use crate::paths::Paths;
 use crate::protocol::NOT_CONNECTED;
 use crate::registry::{PersistedTab, RunningCall};
 
+pub use attach::{
+    AttachEffect, AttachEvent, AttachState, BlockCause, DetachCause, ExtAttribution, ext_id_from_url, log_attach_effect, resolve_ext_id,
+    step_attach,
+};
 pub use tab_ids::TabIdMap;
 
 pub type AutoUpdateStatus = Arc<dyn Fn() -> Value + Send + Sync>;
@@ -56,30 +61,20 @@ pub struct ExtensionTab {
     pub events: broadcast::Sender<CdpEvent>,
     pub children: HashMap<String, Child>,
     pub suppressed: HashSet<String>,
-    pub focused: bool,
+    /// Closed-ADT debugger attachment, block, focus, epoch, and background-reattach state.
+    pub attach: AttachState,
     /// Serializes `Emulation.setFocusEmulationEnabled` commands for this tab so a queued navigation re-assertion
     /// cannot land after `release_focus` or a handoff disables focus emulation.
     pub focus_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
-    /// it (cli/src/cdp/protected-frames.ts).
-    pub protected_ui: bool,
-    /// Child frames showing another extension's document; their events are hidden from tools.
-    pub protected_frames: HashSet<String>,
-    /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
-    pub unattachable: bool,
-    /// Chrome detached the top-level debugger and `setup_tab` has not completed yet (whether detached before or
-    /// during a handoff). Cleared when `setup_tab` publishes a fresh `ExtensionTab`.
-    pub debugger_detached: bool,
-    /// A background `reattach` loop is already running for this tab (deduplicates concurrent retries).
-    pub reattaching: bool,
+    /// Child frames showing a restricted/extension document (`frame_id -> sanitized ext_id`); their events are hidden
+    /// from tools without blocking the tab unless Chrome itself refuses a command.
+    pub passive_frames: HashMap<String, Option<String>>,
     /// Serializes on-demand reattach / explicit eviction attempts so concurrent CDP commands (such as `TabPage::attach`)
     /// only evict and reattach once.
     pub reattach_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Bumped every time `setup_tab` publishes a fresh attachment for the same target.
-    pub reattach_epoch: u64,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
-    /// The one CDP handle tools get for this attachment.
+    /// The one unscoped CDP handle tools get for this attachment (always `eviction: None`).
     pub cdp: Option<Arc<crate::cdp::TabCdp>>,
     /// Bumped when the tab's last call ends, so a later call cancels the pending "idle" presentation.
     pub idle_epoch: u64,
@@ -91,24 +86,27 @@ impl ExtensionTab {
             events,
             children: HashMap::new(),
             suppressed: HashSet::new(),
-            focused: false,
+            attach: AttachState::default(),
             focus_lock: Arc::new(tokio::sync::Mutex::new(())),
-            protected_ui: false,
-            protected_frames: HashSet::new(),
-            unattachable: false,
-            debugger_detached: false,
-            reattaching: false,
+            passive_frames: HashMap::new(),
             reattach_lock: Arc::new(tokio::sync::Mutex::new(())),
-            reattach_epoch: 0,
             child_frames: HashSet::new(),
             cdp,
             idle_epoch: 0,
         }
     }
 
+    pub fn apply_attach(&mut self, event: AttachEvent) -> Option<AttachEffect> {
+        let (next, effect) = step_attach(std::mem::take(&mut self.attach), event);
+        self.attach = next;
+        effect
+    }
+
     pub fn cdp(&mut self, relay: &Arc<Relay>, tab: i64) -> Arc<crate::cdp::TabCdp> {
         self.cdp
-            .get_or_insert_with(|| Arc::new(crate::cdp::TabCdp { relay: relay.clone(), tab, events: self.events.downgrade() }))
+            .get_or_insert_with(|| {
+                Arc::new(crate::cdp::TabCdp { relay: relay.clone(), tab, events: self.events.downgrade(), eviction: None })
+            })
             .clone()
     }
 }
@@ -308,7 +306,7 @@ impl Tab {
     }
 
     pub fn is_focused(&self) -> bool {
-        self.extension().is_some_and(|ext| ext.focused)
+        self.extension().is_some_and(|ext| ext.attach.is_focused())
     }
     pub fn add_warning(&mut self, warning: String) {
         if !self.warnings.contains(&warning) && self.warnings.len() < 10 {
@@ -1133,136 +1131,187 @@ impl Relay {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn debugger_on(
-        &self,
-        link: &Arc<Link>,
-        tab: i64,
-        local: i64,
-        session: Option<&str>,
-        method: &str,
-        params: Value,
-        timeout: Option<Duration>,
+        &self, link: &Arc<Link>, tab: i64, local: i64, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>,
     ) -> Result<Value, RpcError> {
-        if !self.st().is_current_link(link) {
-            return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
-        }
+        self.debugger_on_fenced(link, tab, local, None, session, method, params, timeout).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn debugger_on_fenced(
+        &self, link: &Arc<Link>, tab: i64, local: i64, expected_epoch: Option<u64>, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>,
+    ) -> Result<Value, RpcError> {
         let top_level_navigate = method == "Page.navigate" && session.is_none() && params.get("frameId").is_none();
         let mut wire = json!({ "tabId": local, "method": method, "params": if params.is_null() { json!({}) } else { params } });
-        if let Some(session) = session {
-            wire["sessionId"] = session.into();
-        }
+        if let Some(session) = session { wire["sessionId"] = session.into(); }
+        // Validate the link/epoch fence and enqueue under one `State` lock so a concurrent replacement cannot slip in.
+        let (sent_epoch, call) = {
+            let st = self.st();
+            if !st.is_current_link(link) { return Err(RpcError::NotConnected(NOT_CONNECTED.into())); }
+            let epoch = match expected_epoch {
+                Some(epoch) if !crate::observe::same_extension_attachment(&st, link, tab, local, epoch) => {
+                    return Err(RpcError::Closed { message: format!("Tab {tab} attachment changed before {method}"), cause: crate::link::CloseCause::TargetClosed, interrupted: false });
+                }
+                Some(epoch) => Some(epoch),
+                None => st.tabs.get(&tab).filter(|_| st.local_tab_for(link, tab).is_none_or(|cur| cur == local)).map(|t| t.attachment_epoch),
+            };
+            (epoch, link.enqueue("debugger.sendCommand", wire, None)?)
+        };
+        let same_attachment = |st: &State| match expected_epoch {
+            Some(epoch) => crate::observe::same_extension_attachment(st, link, tab, local, epoch),
+            None => st.is_current_link(link) && st.local_tab_for(link, tab).is_none_or(|cur| cur == local) && st.tabs.get(&tab).map(|t| t.attachment_epoch) == sent_epoch,
+        };
         let result = match timeout {
-            Some(limit) => match tokio::time::timeout(limit, link.call("debugger.sendCommand", wire, None)).await {
+            Some(limit) => match tokio::time::timeout(limit, call.wait()).await {
                 Ok(result) => result,
                 Err(_) => {
                     let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
                     Err(RpcError::Timeout { message: format!("{method} did not answer within {ms} ms on tab {tab}"), ms: Some(ms) })
                 }
             },
-            None => link.call("debugger.sendCommand", wire, None).await,
+            None => call.wait().await,
         };
         match &result {
             // Behind another extension's popup Chrome can stop answering at all; say why rather than time out.
-            Err(RpcError::Timeout { .. }) if {
+            Err(RpcError::Timeout { .. }) => {
                 let st = self.st();
-                st.is_current_link(link) && st.tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui)
-            } => {
-                return Err(RpcError::protected_ui(self.protected_ui_message_for(tab, NextStep::CheckFirst), true));
+                if same_attachment(&st)
+                    && let Some(entry) = st.tabs.get(&tab)
+                    && let Some(ext) = entry.extension().filter(|e| e.attach.is_protected_ui())
+                {
+                    return Err(RpcError::protected_ui(protected_ui_message(tab, &entry.url, ext.attach.blocking_ext_id(), NextStep::CheckFirst), true));
+                }
             }
-            Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => self.me().forget_missing_tab_on(link, tab, method),
+            Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {
+                if let Some(epoch) = sent_epoch { self.me().forget_missing_tab_fenced(link, tab, local, epoch, method); }
+            }
             Err(RpcError::Wire { kind: WireError::NavDetached { url, cause }, .. }) if top_level_navigate => {
-                let cause_protected = matches!(cause.as_deref(), Some(WireError::ProtectedUi { .. }));
-                let (current, protected) = {
+                let cause_ext = match cause.as_deref() {
+                    Some(WireError::ProtectedUi { ext_id, .. }) => Some(ext_id.as_deref()),
+                    _ => None,
+                };
+                let check_url = crate::tabs::real_url(url);
+                let navigating = if check_url { self.navigate_call_ids() } else { Vec::new() };
+                let (current, matched, protected_msg, violation) = {
                     let mut st = self.st();
                     if !st.is_current_link(link) {
-                        (false, false)
+                        (false, false, None, None)
+                    } else if !same_attachment(&st) {
+                        (true, false, None, None)
                     } else if let Some(entry) = st.tabs.get_mut(&tab) {
+                        let epoch = entry.attachment_epoch;
                         entry.nav_seq += 1;
                         if !url.is_empty() {
                             entry.url = url.clone();
                         }
-                        let protected = if let Some(ext) = entry.extension_mut() {
-                            if cause_protected {
-                                ext.debugger_detached = true;
-                                if !std::mem::replace(&mut ext.protected_ui, true) {
-                                    crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
-                                }
+                        let entry_url = entry.url.clone();
+                        let msg = entry.extension_mut().and_then(|ext| {
+                            let protected = if let Some(raw_ext) = cause_ext {
+                                let ext_id = resolve_ext_id(raw_ext, &ext.passive_frames);
+                                let effect = ext.apply_attach(AttachEvent::Detached(DetachCause::Blocked(BlockCause::ProtectedUi { ext_id })));
+                                log_attach_effect(tab, effect, Some(method), None, "");
                                 true
                             } else {
-                                ext.protected_ui
-                            }
-                        } else {
-                            false
-                        };
-                        (true, protected)
+                                ext.attach.is_protected_ui()
+                            };
+                            protected.then(|| protected_ui_message(tab, &entry_url, ext.attach.blocking_ext_id(), NextStep::CheckFirst))
+                        });
+                        let violation = check_url
+                            .then(|| Self::check_committed_url_locked(&mut st, &navigating, tab, url))
+                            .flatten()
+                            .map(|popup| (popup, epoch));
+                        (true, true, msg, violation)
                     } else {
-                        (true, cause_protected)
+                        let msg = cause_ext.map(|raw| {
+                            let ext_id = raw.and_then(attach::sanitize_ext_id);
+                            protected_ui_message(tab, url, ext_id.as_deref(), NextStep::CheckFirst)
+                        });
+                        (true, true, msg, None)
                     }
                 };
                 if !current {
                     return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
                 }
-                if crate::tabs::real_url(url) && !self.me().check_committed_url(tab, url) {
+                if !matched {
+                    return Err(RpcError::remote(navigate_detached_message(url)));
+                }
+                if let Some((popup, epoch)) = violation {
+                    self.me().spawn_allowlist_remediation(tab, url, popup, Some((link.clone(), local, epoch)));
                     return Err(RpcError::remote(crate::tabs::allowlist_blocked_message(tab, url)));
                 }
-                if protected {
-                    return Err(RpcError::protected_ui(self.protected_ui_message_for(tab, NextStep::CheckFirst), true));
+                if let Some(msg) = protected_msg {
+                    return Err(RpcError::protected_ui(msg, true));
                 }
                 return Err(RpcError::remote(navigate_detached_message(url)));
             }
-            Err(RpcError::Wire { kind, .. })
-                if matches!(kind, WireError::ProtectedUi { .. })
-                    || (matches!(kind, WireError::NotAttached) && {
-                        let st = self.st();
-                        st.is_current_link(link) && st.tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui)
-                    }) =>
-            {
-                let interrupted = matches!(kind, WireError::ProtectedUi { interrupted: true, .. });
-                {
+            Err(RpcError::Wire { kind: WireError::ProtectedUi { interrupted, ext_id }, .. }) => {
+                let next = if *interrupted { NextStep::CheckFirst } else { NextStep::Retry };
+                let msg = {
                     let mut st = self.st();
-                    if st.is_current_link(link)
-                        && let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut)
-                        && !std::mem::replace(&mut ext.protected_ui, true)
+                    if same_attachment(&st)
+                        && let Some(entry) = st.tabs.get_mut(&tab)
                     {
-                        crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
+                        let url = entry.url.clone();
+                        let blocking = entry.extension_mut().and_then(|ext| {
+                            let resolved = resolve_ext_id(ext_id.as_deref(), &ext.passive_frames);
+                            let effect = ext.apply_attach(AttachEvent::Blocked(BlockCause::ProtectedUi { ext_id: resolved }));
+                            log_attach_effect(tab, effect, Some(method), None, "");
+                            ext.attach.blocking_ext_id().map(str::to_string)
+                        });
+                        protected_ui_message(tab, &url, blocking.as_deref(), next)
+                    } else {
+                        protected_ui_message(tab, "", None, next)
                     }
-                }
-                let next = if interrupted { NextStep::CheckFirst } else { NextStep::Retry };
-                return Err(RpcError::protected_ui(self.protected_ui_message_for(tab, next), interrupted));
+                };
+                return Err(RpcError::protected_ui(msg, *interrupted));
             }
-            Err(RpcError::Wire { kind, .. })
-                if matches!(kind, WireError::Unattachable { .. })
-                    || (matches!(kind, WireError::NotAttached) && {
-                        let st = self.st();
-                        st.is_current_link(link) && st.tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.unattachable)
-                    }) =>
-            {
-                let interrupted = matches!(kind, WireError::Unattachable { interrupted: true });
+            Err(RpcError::Wire { kind: WireError::Unattachable { interrupted }, .. }) => {
+                let interrupted = *interrupted;
                 let url = {
                     let mut st = self.st();
                     if !st.is_current_link(link) {
                         return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
                     }
-                    let Some(entry) = st.tabs.get_mut(&tab) else { return result };
-                    let url = entry.url.clone();
-                    if let Some(ext) = entry.extension_mut()
-                        && !std::mem::replace(&mut ext.unattachable, true)
-                    {
-                        crate::rlog!("tab.unattachable", tabId = tab, method = method, url = crate::protocol::short_url(&url));
+                    if sent_epoch.is_none() || !st.tabs.contains_key(&tab) {
+                        return result;
                     }
-                    url
+                    if same_attachment(&st)
+                        && let Some(entry) = st.tabs.get_mut(&tab)
+                    {
+                        let url = entry.url.clone();
+                        if let Some(ext) = entry.extension_mut() {
+                            let effect = ext.apply_attach(AttachEvent::Blocked(BlockCause::Unattachable));
+                            log_attach_effect(tab, effect, Some(method), None, &url);
+                        }
+                        url
+                    } else {
+                        String::new()
+                    }
                 };
                 return Err(RpcError::unattachable(unattachable_message(tab, &url), interrupted));
             }
-            Ok(_) if session.is_none() => {
+            Err(RpcError::Wire { kind: WireError::NotAttached, .. }) => {
+                let st = self.st();
+                if same_attachment(&st)
+                    && let Some(entry) = st.tabs.get(&tab)
+                    && let Some(ext) = entry.extension()
+                {
+                    if ext.attach.is_protected_ui() {
+                        return Err(RpcError::protected_ui(protected_ui_message(tab, &entry.url, ext.attach.blocking_ext_id(), NextStep::Retry), false));
+                    }
+                    if ext.attach.is_unattachable() {
+                        return Err(RpcError::unattachable(unattachable_message(tab, &entry.url), false));
+                    }
+                }
+            }
+            // Skip clearing `Blocked` on a `Page.navigate` fallback reply (`{ frameId }` without `loaderId`);
+            // `Detached` is already preserved by `step_attach(_, CommandSucceeded)`.
+            Ok(value) if session.is_none() && !(top_level_navigate && value.get("loaderId").is_none()) => {
                 let mut st = self.st();
-                if st.is_current_link(link)
+                if same_attachment(&st)
                     && let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut)
                 {
-                    // A foreign frame still in the page keeps the tab blocked, whatever the browser answered.
-                    if ext.protected_frames.is_empty() && std::mem::replace(&mut ext.protected_ui, false) {
-                        crate::rlog!("tab.protected_ui", tabId = tab, blocked = false);
-                    }
-                    ext.unattachable = false;
+                    let effect = ext.apply_attach(AttachEvent::CommandSucceeded);
+                    log_attach_effect(tab, effect, Some(method), None, "");
                 }
             }
             _ => {}
@@ -1379,8 +1428,8 @@ impl Relay {
         self.st().last_activity = Instant::now();
     }
 
-    pub(crate) fn evict_authorized(&self, tab: i64) -> bool {
-        if !browse_core::protected_ui_eviction_allowed(tab) {
+    pub(crate) fn evict_authorized(&self, tab: i64, budget: &browse_core::EvictionBudget) -> bool {
+        if !budget.allows(tab) {
             return false;
         }
         let st = self.st();
@@ -1389,16 +1438,25 @@ impl Relay {
     }
 
     pub fn protected_ui_message_for(&self, tab: i64, next: NextStep) -> String {
-        let url = self.st().tabs.get(&tab).map(|entry| entry.url.clone()).unwrap_or_default();
-        protected_ui_message(tab, &url, next)
+        let (url, ext_id) = self
+            .st()
+            .tabs
+            .get(&tab)
+            .map(|entry| (entry.url.clone(), entry.extension().and_then(|e| e.attach.blocking_ext_id().map(str::to_string))))
+            .unwrap_or_default();
+        protected_ui_message(tab, &url, ext_id.as_deref(), next)
     }
 }
 
-pub fn protected_ui_message(tab: i64, url: &str, next: NextStep) -> String {
+pub fn protected_ui_message(tab: i64, url: &str, ext_id: Option<&str>, next: NextStep) -> String {
     let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
+    let who = match ext_id {
+        Some(id) => format!("extension {id}; a password manager or passkey prompt, maybe"),
+        None => "a password manager or passkey prompt, maybe".to_string(),
+    };
     let step = next.clause();
     format!(
-        "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab {tab}{page}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape (without a ref or selector) to dismiss an unwanted autofill popup{step}: when that Escape dismisses a popup, the page doesn't receive it. The tab is still yours."
+        "Another extension's popup ({who}) is covering the page in tab {tab}{page}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape (without a ref or selector) to dismiss an unwanted autofill popup{step}: when that Escape dismisses a popup, the page doesn't receive it. The tab is still yours."
     )
 }
 

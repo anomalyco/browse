@@ -35,7 +35,7 @@ pub(crate) fn file_chooser_session_gone(error: &CdpError) -> bool {
         ]
         .iter()
         .any(|needle| message.contains(needle)),
-        CdpError::ProtectedUi { .. } | CdpError::Timeout(_) => false,
+        CdpError::ProtectedUi { .. } | CdpError::Unattachable(_) | CdpError::Timeout(_) => false,
     }
 }
 
@@ -60,7 +60,7 @@ impl Shared {
             return Err(DriverError::Stale);
         }
         let attachment = self.attachment();
-        let (context, document, session) = self.isolated_context(&chooser.frame).await?;
+        let (context, document, session) = self.isolated_context(self.cdp.as_ref(), &chooser.frame).await?;
         if document != chooser.document {
             return Err(DriverError::Stale);
         }
@@ -129,7 +129,7 @@ impl CdpTabDriver {
     }
 
     pub(crate) async fn arm_file_chooser(&self, arm: FileChooserArm) -> DriverResult<()> {
-        self.shared.ensure_page_enabled().await?;
+        self.shared.ensure_page_enabled(self.cdp.as_ref()).await?;
         let _transition = self.shared.file_chooser_lock.lock().await;
         {
             let mut st = self.shared.state.lock().unwrap();
