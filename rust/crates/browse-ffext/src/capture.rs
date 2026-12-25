@@ -75,7 +75,7 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
 /// Idempotently disables a capture lease on the extension with bounded retries.
 /// If the extension does not acknowledge within `DISABLE_MAX_ATTEMPTS` while the transport is still open,
 /// terminates the WebSocket connection so the extension's `onConnectionReset` revokes all browser-side leases.
-async fn reconcile_disable_lease(shared: Arc<SharedTab>, lease_id: String) {
+pub(crate) async fn reconcile_disable_lease(shared: Arc<SharedTab>, lease_id: String) {
     {
         let mut cap = shared.net_capture.lock().await;
         if let Some(entry) = cap.leases.get_mut(&lease_id) {
@@ -147,7 +147,7 @@ impl Drop for EnableLeaseGuard {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(reconcile_disable_lease(shared, lease_id));
             } else {
-                shared.transport.fire_and_forget(
+                shared.transport.fire_and_forget_or_close(
                     "tabs.captureNetwork",
                     json!({ "tabId": shared.tab_id, "enabled": false, "leaseId": lease_id }),
                 );
@@ -227,7 +227,7 @@ impl CaptureDriver for FfExtTabDriver {
         {
             // Definite remote rejections never installed a lease; any uncertain failure (timeout/transport)
             // reconciles in a detached task before disarming the guard so cancellation cannot abandon it.
-            if matches!(err.code.as_str(), "refused" | "protocol" | "closed" | "disconnected") {
+            if matches!(err.code.as_str(), "refused" | "protocol" | "closed" | "disconnected" | "overloaded") {
                 enable_guard.armed = false;
                 self.shared.net_capture.lock().await.leases.remove(&lease_id);
             } else {

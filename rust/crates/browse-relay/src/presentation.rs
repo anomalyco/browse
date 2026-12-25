@@ -624,7 +624,9 @@ impl Relay {
                     presented.status = Some(status.clone());
                     presented.badge = Some(badge.clone());
                     let release_focus = Self::clear_focus(&mut st, tab, true);
-                    self.ext_best_effort(tab, "action.setBadge", badge);
+                    if let Some((link, local)) = st.browser_tab(tab) {
+                        self.ext_best_effort_on(&link, tab, local, "action.setBadge", badge);
+                    }
                     HandoffUi::Extension(status, release_focus)
                 }
             };

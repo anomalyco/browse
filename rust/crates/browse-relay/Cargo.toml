@@ -8,7 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-browse-core.workspace = true
+browse-core = { workspace = true, features = ["ws"] }
 browse-cdp.workspace = true
 browse-bidi.workspace = true
 browse-ffext.workspace = true

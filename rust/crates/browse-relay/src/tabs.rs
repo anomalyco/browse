@@ -2,6 +2,8 @@
 //! browser's inventory), handling detach/reattach recovery, and letting it go (event observation and allowlist
 //! enforcement live in `observe.rs`).
 
+mod reconnect;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,18 +11,35 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use browse_core::{TabOptions, TabState, TargetId};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::domain;
 use crate::drivers::DirectPlacement;
 use crate::observe::{rules, url_allowed};
 use crate::link::{Link, RpcError};
-use crate::protocol::{CAPABILITY_TAB_PAGES, CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS};
-use crate::relay::{KnownOwner, Owner, Relay, Tab};
+use crate::protocol::{CAPABILITY_TAB_PAGES, CAPABILITY_TAB_WINDOWS};
+use crate::relay::{DIRECT_TAB_BASE, KnownOwner, Owner, Relay, Tab};
 use crate::rlog;
 use crate::protocol::short_url;
 
+pub(crate) use reconnect::detach_link_locked;
+
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn remove_tab_locked(st: &mut crate::relay::State, tab: i64, reason: &str) -> (Option<Tab>, Option<oneshot::Sender<&'static str>>) {
+    let removed = st.tabs.remove(&tab);
+    st.presented.remove(&tab);
+    if let Some(direct) = removed.as_ref().and_then(Tab::direct) {
+        if let Some(observer) = &direct.observer { observer.abort(); }
+        st.release_direct_tab_id(tab);
+    }
+    let handoff_done = st.handoffs.remove(&tab).and_then(|mut handoff| handoff.done.take());
+    if let Some(removed) = &removed && !st.reconnect_owners.contains_key(&removed.target_id) {
+        st.remember_gone(tab, removed.chosen.clone(), lost_reason(reason).to_string(), removed.state.clone());
+    }
+    (removed, handoff_done)
+}
+
 /// The first command to a new background tab: some browsers (Edge especially) start its renderer only when it is
 /// shown or after a delay of 9-20 s, and the command waits for it. Long enough for that, still inside navigate's
 /// overall limit.
@@ -29,8 +48,6 @@ const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Events a slow subscriber may fall behind by before it skips ahead (RecvError::Lagged). Each holds its CDP params
 /// (a screencast frame is a few hundred KB), so this bounds what one stalled reader keeps alive.
 const EVENT_BUFFER: usize = 256;
-/// How long a reconnecting browser's announced tabs may take before it counts as connected anyway.
-const INVENTORY_GRACE: Duration = Duration::from_millis(1500);
 
 /// Who owned a tab before it was reattached or announced again.
 #[derive(Clone)]
@@ -76,6 +93,7 @@ enum AttachKind {
         prior: PriorTab,
         fresh_popup: bool,
         expect_target: Option<String>,
+        from_reconnect: bool,
     },
 }
 
@@ -105,7 +123,11 @@ impl Attach {
     }
 
     fn reattach(tab: i64, prior: PriorTab, already_attached: bool, fresh_popup: bool, expect_target: Option<String>) -> Self {
-        Self { tab, already_attached, evict: false, kind: AttachKind::Reattach { prior, fresh_popup, expect_target } }
+        Self { tab, already_attached, evict: false, kind: AttachKind::Reattach { prior, fresh_popup, expect_target, from_reconnect: false } }
+    }
+
+    fn reconnect(tab: i64, prior: PriorTab, target: String) -> Self {
+        Self { tab, already_attached: false, evict: false, kind: AttachKind::Reattach { prior, fresh_popup: false, expect_target: Some(target), from_reconnect: true } }
     }
 
     pub(crate) fn with_evict(mut self) -> Self {
@@ -199,12 +221,16 @@ impl Drop for Closing<'_> {
 /// Clears `ext.reattaching` when a background `reattach` loop exits (including on cancel or panic).
 struct ReattachingGuard {
     relay: Arc<Relay>,
+    link: Option<Arc<Link>>,
     tab: i64,
 }
 
 impl Drop for ReattachingGuard {
     fn drop(&mut self) {
         let mut st = self.relay.st();
+        if self.link.as_ref().is_some_and(|link| !st.is_current_link(link)) {
+            return;
+        }
         if let Some(ext) = st.tabs.get_mut(&self.tab).and_then(Tab::extension_mut) {
             ext.reattaching = false;
         }
@@ -214,22 +240,51 @@ impl Drop for ReattachingGuard {
 impl Relay {
     /// Attaches the debugger (unless it already is), sets the tab up and publishes it.
     pub(crate) async fn setup_tab(self: &Arc<Self>, attach: Attach) -> anyhow::Result<i64> {
+        self.setup_tab_inner(None, attach).await
+    }
+
+    /// Like [`Self::setup_tab`], pinned to `link` so replacement cannot steer setup RPCs onto a newer socket.
+    pub(crate) async fn setup_tab_on(self: &Arc<Self>, link: &Arc<Link>, attach: Attach) -> anyhow::Result<i64> {
+        self.setup_tab_inner(Some(link), attach).await
+    }
+
+    async fn setup_tab_inner(self: &Arc<Self>, expected: Option<&Arc<Link>>, attach: Attach) -> anyhow::Result<i64> {
         let tab = attach.tab;
         let already_attached = attach.already_attached;
+        let is_inventory = matches!(attach.kind, AttachKind::Inventory { .. });
         let is_reattach = matches!(attach.kind, AttachKind::Reattach { .. });
-        let is_reattached = matches!(attach.kind, AttachKind::Inventory { .. } | AttachKind::Reattach { .. });
+        let from_reconnect = matches!(attach.kind, AttachKind::Reattach { from_reconnect: true, .. });
+        let is_reattached = is_inventory || is_reattach;
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
-        let limit = Some(if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
-        let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
+        let limit = Some(if is_inventory { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
+        let (link, local) = {
+            let st = self.st();
+            let (link, local) = match expected {
+                Some(link) => {
+                    if !st.is_current_link(link) {
+                        return Err(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()).into());
+                    }
+                    let local = st.local_tab_for(link, tab).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
+                    (link.clone(), local)
+                }
+                None => st.browser_tab(tab).ok_or_else(|| RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()))?,
+            };
+            if let AttachKind::Reattach { expect_target: Some(target), from_reconnect: true, .. } = &attach.kind
+                && reconnect::reconnect_gone(&st, &link.key, tab, target)
+            {
+                return Err(reconnect::ReconnectCancelled(tab).into());
+            }
+            (link, local)
+        };
         if matches!(attach.kind, AttachKind::Reattach { .. }) {
-            self.announce_reattach(tab);
+            self.announce_reattach(&link, tab);
         }
         if !already_attached {
             let mut params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             if attach.evict {
                 params["evict"] = true.into();
             }
-            let attached = self.ext_tab(tab, "debugger.attach", params).await?;
+            let attached = self.ext_tab_on(&link, tab, local, "debugger.attach", params).await?;
             // Only frames the extension says it removed count as a dismissal; an older extension that doesn't say
             // (no `evicted`) counts as none, so an Escape still reaches the page.
             if attach.evict && attached.get("evicted").and_then(Value::as_u64).is_some_and(|n| n > 0) {
@@ -237,23 +292,25 @@ impl Relay {
             }
         }
         let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. }) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
-        self.debugger(tab, None, "Page.enable", json!({}), enable_limit).await?;
-        if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
-            bail!(message);
+        self.debugger_on(&link, tab, local, None, "Page.enable", json!({}), enable_limit).await?;
+        if let Err(err @ RpcError::Timeout(_)) =
+            self.debugger_on(&link, tab, local, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await
+        {
+            return Err(err.into());
         }
-        let info = self.debugger(tab, None, "Target.getTargetInfo", json!({}), limit).await?;
+        let info = self.debugger_on(&link, tab, local, None, "Target.getTargetInfo", json!({}), limit).await?;
         let (target_id, _, url, title) = target_info(&info).context("Target.getTargetInfo did not return targetInfo")?;
         if let AttachKind::Reattach { expect_target: Some(expected), .. } = &attach.kind
             && expected != &target_id
         {
             if !already_attached {
-                self.ext_best_effort(tab, "debugger.detach", json!({}));
+                self.ext_best_effort_on(&link, tab, local, "debugger.detach", json!({}));
             }
             bail!("Tab {tab} shows another page now");
         }
         let (reclaimed, prior) = match attach.kind {
             AttachKind::Inventory { reclaim_held } => self
-                .restored_owner(&link, &target_id, reclaim_held)
+                .restored_owner(&link, &target_id, reclaim_held)?
                 .map_or_else(|| (false, PriorTab::new(Owner::User)), |prior| (true, prior)),
             AttachKind::Fresh { options, opener, chosen, .. } => (false, PriorTab { options, opener, chosen, ..PriorTab::new(Owner::Relay) }),
             AttachKind::UserLend => (false, PriorTab::new(Owner::User)),
@@ -262,7 +319,7 @@ impl Relay {
         let PriorTab { mut owner, mut options, opener, state, created_at, chosen } = prior;
         if reclaimed && owner == Owner::Relay && !url_allowed(&options, &url) {
             rlog!("allowlist.reclaim-refused", tabId = tab);
-            self.debugger_best_effort(tab, None, "Page.navigate", json!({ "url": "about:blank" }));
+            self.debugger_best_effort_on(&link, tab, local, None, "Page.navigate", json!({ "url": "about:blank" }));
             owner = Owner::User;
             options = TabOptions::default();
         }
@@ -270,17 +327,25 @@ impl Relay {
             // The extension may have kept its attachment (an "already attached" answer after a popup, or a worker
             // restart), and Chrome doesn't announce the frames it already auto-attached there, so cross-origin
             // iframes went missing. Turning auto-attach off detaches them; turning it on announces them again.
-            if let Err(RpcError::Timeout(message)) =
-                self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": false, "waitForDebuggerOnStart": false }), limit).await
+            if let Err(err @ RpcError::Timeout(_)) = self
+                .debugger_on(&link, tab, local, None, "Target.setAutoAttach", json!({ "autoAttach": false, "waitForDebuggerOnStart": false }), limit)
+                .await
             {
-                bail!(message);
+                return Err(err.into());
             }
         }
-        self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
+        self.debugger_on(&link, tab, local, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
         let keep_open = options.keep_open;
         let committed_url = url.clone();
         {
             let mut st = self.st();
+            if !st.is_current_link(&link) {
+                return Err(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()).into());
+            }
+            if let Some(block) = reconnect::check_reconnect_publish(&mut st, &link.key, tab, &target_id, is_inventory, from_reconnect, reclaimed, already_attached) {
+                drop(st);
+                return Err(block.apply(self, &link, tab, local).into());
+            }
             let previous = st.tabs.remove(&tab);
             if let Some(previous) = &previous
                 && previous.target_id != target_id
@@ -353,7 +418,7 @@ impl Relay {
             st.restorable.remove(&target_id);
         }
         self.schedule_persist();
-        self.ext_best_effort(tab, "action.setAttached", json!({ "attached": true }));
+        self.ext_best_effort_on(&link, tab, local, "action.setAttached", json!({ "attached": true }));
         // The extension runs its own idle cleanup, so it needs the same exemption the relay has. Always send the
         // current value to an extension that knows keep-open: it keeps the flag per tracked tab, and a tab it released
         // stays tracked, so a stale true would otherwise never be cleared (sending false is harmless when untracked).
@@ -361,13 +426,15 @@ impl Relay {
         // The warning is for a tab the agent just opened: an attach that reattaches an existing tab (a reconnect, a
         // renewed debugger, a relay restart reclaiming it) must not tell it again.
         if link.keeps_open() {
-            self.ext_best_effort(tab, "tabs.keepOpen", json!({ "keepOpen": keep_open }));
+            self.ext_best_effort_on(&link, tab, local, "tabs.keepOpen", json!({ "keepOpen": keep_open }));
         } else if keep_open && !is_reattached {
             self.warn_keep_open_unavailable(tab, &link);
         }
-        self.refresh_presentation(tab, true);
-        if is_reattach && real_url(&committed_url) {
-            self.check_committed_url(tab, &committed_url);
+        if self.st().is_current_link(&link) {
+            self.refresh_presentation(tab, true);
+            if is_reattach && real_url(&committed_url) {
+                self.check_committed_url(tab, &committed_url);
+            }
         }
         rlog!("target.attached", tabId = tab, owner = owner.name());
         Ok(tab)
@@ -375,8 +442,11 @@ impl Relay {
 
     /// Tells what listens to a tab's events that its debugger is being attached again: the new attachment starts with
     /// no domains enabled, so a network or console capture would otherwise stay active and silently see nothing.
-    fn announce_reattach(&self, tab: i64) {
+    fn announce_reattach(&self, link: &Arc<Link>, tab: i64) {
         let st = self.st();
+        if !st.is_current_link(link) {
+            return;
+        }
         let Some(ext) = st.tabs.get(&tab).and_then(Tab::extension) else { return };
         let event = browse_cdp::CdpEvent { method: browse_cdp::DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None };
         let _ = ext.events.send(event);
@@ -384,57 +454,83 @@ impl Relay {
 
     /// Who owned a tab before it was announced again: the same browser's reconnect, or (only for a tab the extension
     /// says an agent opened) the previous relay's tab registry.
-    fn restored_owner(&self, link: &Link, target_id: &str, reclaim_held: bool) -> Option<PriorTab> {
+    fn restored_owner(&self, link: &Arc<Link>, target_id: &str, reclaim_held: bool) -> anyhow::Result<Option<PriorTab>> {
         let st = self.st();
-        if let Some(known) = st.reconnect_owners.get(target_id).filter(|k| k.browser == link.key) {
-            return Some(PriorTab::from_known(known.clone()));
+        if !st.is_current_link(link) {
+            return Err(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()).into());
         }
-        let held = st.restorable.get(target_id).filter(|r| r.browser_key == link.key && (r.lent || reclaim_held))?;
+        if let Some(known) = st.reconnect_owners.get(target_id).filter(|k| k.browser == link.key) {
+            return Ok(Some(PriorTab::from_known(known.clone())));
+        }
+        let Some(held) = st.restorable.get(target_id).filter(|r| r.browser_key == link.key && (r.lent || reclaim_held)) else {
+            return Ok(None);
+        };
         if held.lent {
             // Still the user's tab: it only keeps the allowlist an agent narrowed it to (`tabs restrict`), so a relay
             // restart doesn't let it load any site again while it stays lent.
             let options = TabOptions { allowed_origins: held.options.allowed_origins.clone(), ..TabOptions::default() };
-            return Some(PriorTab { options, created_at: held.created_at.clone(), ..PriorTab::new(Owner::User) });
+            return Ok(Some(PriorTab { options, created_at: held.created_at.clone(), ..PriorTab::new(Owner::User) }));
         }
-        Some(PriorTab {
+        Ok(Some(PriorTab {
             owner: Owner::Relay,
             options: held.options.clone(),
             opener: held.opener,
             state: None,
             created_at: held.created_at.clone(),
             chosen: held.chosen.clone(),
-        })
+        }))
     }
 
     /// Forgets a tab: its events end, handoffs on it are cancelled, and the extension (when told) clears what it shows.
     pub fn remove_tab(self: &Arc<Self>, tab: i64, options: Release, reason: &str) {
-        let removed = {
+        self.remove_tab_inner(None, tab, options, reason);
+    }
+
+    /// Like [`Self::remove_tab`], removing only while `link` is still the active connection under the same lock.
+    pub(crate) fn remove_tab_on(self: &Arc<Self>, link: &Arc<Link>, tab: i64, options: Release, reason: &str) {
+        self.remove_tab_inner(Some(link), tab, options, reason);
+    }
+
+    fn remove_tab_inner(self: &Arc<Self>, expected: Option<&Arc<Link>>, tab: i64, options: Release, reason: &str) {
+        let (removed, handoff_done, target) = {
             let mut st = self.st();
-            let removed = st.tabs.remove(&tab);
-            st.presented.remove(&tab);
-            if let Some(direct) = removed.as_ref().and_then(Tab::direct) {
-                if let Some(observer) = &direct.observer {
-                    observer.abort();
-                }
-                st.release_direct_tab_id(tab);
-            }
-            if let Some(mut handoff) = st.handoffs.remove(&tab) {
-                handoff.done.take().map(|done| done.send("closed"));
-            }
-            if let Some(removed) = &removed
-                && !st.reconnect_owners.contains_key(&removed.target_id)
+            if let Some(link) = expected
+                && !st.is_current_link(link)
             {
-                st.remember_gone(tab, removed.chosen.clone(), lost_reason(reason).to_string(), removed.state.clone());
+                return;
             }
-            removed
+            let direct = tab >= DIRECT_TAB_BASE || st.tabs.get(&tab).is_some_and(Tab::is_direct);
+            let target = if options.update_extension && !direct {
+                match expected {
+                    Some(link) => st.local_tab_for(link, tab).map(|local| (link.clone(), local)),
+                    None => st.browser_tab(tab),
+                }
+            } else {
+                None
+            };
+            let (removed, handoff_done) = remove_tab_locked(&mut st, tab, reason);
+            (removed, handoff_done, target)
         };
-        if options.update_extension {
-            self.ext_best_effort(tab, "pageStatus.clear", json!({}));
+        self.finish_remove_tab(tab, removed, handoff_done, target, options, reason);
+    }
+
+    fn finish_remove_tab(
+        self: &Arc<Self>,
+        tab: i64,
+        removed: Option<Tab>,
+        handoff_done: Option<oneshot::Sender<&'static str>>,
+        target: Option<(Arc<Link>, i64)>,
+        options: Release,
+        reason: &str,
+    ) {
+        if let Some(done) = handoff_done { let _ = done.send("closed"); }
+        if options.update_extension && let Some((link, local)) = target {
+            self.ext_best_effort_on(&link, tab, local, "pageStatus.clear", json!({}));
             let relay_owned = removed.as_ref().is_some_and(|t| t.owner == Owner::Relay);
             if !(options.released_by_user && relay_owned) {
-                self.ext_best_effort(tab, "tabs.ungroup", json!({}));
+                self.ext_best_effort_on(&link, tab, local, "tabs.ungroup", json!({}));
             }
-            self.ext_best_effort(tab, "action.setAttached", json!({ "attached": false }));
+            self.ext_best_effort_on(&link, tab, local, "action.setAttached", json!({ "attached": false }));
         }
         if let Some(removed) = removed {
             rlog!("target.detached", tabId = tab, reason = reason, owner = removed.owner.name());
@@ -444,16 +540,34 @@ impl Relay {
 
     /// Chrome says a tab it never reported closed is gone: drop it, failing what still waits on it.
     pub fn forget_missing_tab(self: &Arc<Self>, tab: i64, method: &str) {
-        let link = {
-            let st = self.st();
+        self.forget_missing_tab_inner(None, tab, method);
+    }
+
+    pub(crate) fn forget_missing_tab_on(self: &Arc<Self>, link: &Arc<Link>, tab: i64, method: &str) {
+        self.forget_missing_tab_inner(Some(link), tab, method);
+    }
+
+    fn forget_missing_tab_inner(self: &Arc<Self>, expected: Option<&Arc<Link>>, tab: i64, method: &str) {
+        let (removed, handoff_done, target) = {
+            let mut st = self.st();
+            if let Some(link) = expected
+                && !st.is_current_link(link)
+            {
+                return;
+            }
             if !st.tabs.contains_key(&tab) {
                 return;
             }
-            st.browser_tab(tab)
+            let target = match expected {
+                Some(link) => st.local_tab_for(link, tab).map(|local| (link.clone(), local)),
+                None => st.browser_tab(tab),
+            };
+            let (removed, handoff_done) = remove_tab_locked(&mut st, tab, "target-missing");
+            (removed, handoff_done, target)
         };
         rlog!("target.gone", tabId = tab, method = method);
-        self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, "target-missing");
-        if let Some((link, local)) = link {
+        self.finish_remove_tab(tab, removed, handoff_done, target.clone(), Release { update_extension: true, gone: true, ..Release::default() }, "target-missing");
+        if let Some((link, local)) = target {
             link.reject_tab(local, &format!("Target closed: tab {tab} no longer exists"));
         }
     }
@@ -671,10 +785,24 @@ impl Relay {
         let tab = created.get("tabId").and_then(Value::as_i64).context("tabs.create did not return a tabId")?;
         link.announced.lock().unwrap().insert(tab);
         let attach = Attach::fresh(tab, options.clone(), opener, chosen.map(str::to_string));
-        if let Err(error) = self.setup_tab(attach).await {
+        if let Err(error) = self.setup_tab_on(&link, attach).await {
             rlog!("create.attach-failed", tabId = tab, error = error.to_string());
-            self.ext_best_effort(tab, "tabs.remove", json!({}));
-            self.remove_tab(tab, Release { gone: true, ..Release::default() }, "attach-failed");
+            let cleanup = {
+                let mut st = self.st();
+                if st.is_current_link(&link) {
+                    let local = st.local_tab_for(&link, tab);
+                    let (removed, handoff_done) = remove_tab_locked(&mut st, tab, "attach-failed");
+                    Some((local, removed, handoff_done))
+                } else {
+                    None
+                }
+            };
+            if let Some((local, removed, handoff_done)) = cleanup {
+                if let Some(local) = local {
+                    self.ext_best_effort_on(&link, tab, local, "tabs.remove", json!({}));
+                }
+                self.finish_remove_tab(tab, removed, handoff_done, None, Release { gone: true, ..Release::default() }, "attach-failed");
+            }
             return Err(error);
         }
         rlog!("tab.created", tabId = tab, group = options.group.clone(), window = created.get("windowId").and_then(Value::as_i64), rule = created.get("rule").and_then(Value::as_str).map(str::to_string));
@@ -906,190 +1034,13 @@ impl Relay {
         });
     }
 
-    /// The extension re-announced an attached tab (after pairing): set it up, restoring who owned it.
-    pub fn queue_inventory(self: &Arc<Self>, link: &Arc<Link>, tab: i64, agent: bool) {
-        link.announced.lock().unwrap().insert(tab);
-        if agent {
-            link.announced_agent.lock().unwrap().insert(tab);
-        }
-        link.inventory_pending.lock().unwrap().insert(tab);
-        let relay = self.clone();
-        let owner = link.clone();
-        let handle = tokio::spawn(async move {
-            let link = owner;
-            let attach = Attach::inventory(tab, agent);
-            for attempt in 0..3 {
-                match relay.setup_tab(attach.clone()).await {
-                    Ok(_) => break,
-                    Err(error) if attempt == 2 || error.to_string().contains("did not answer") => {
-                        rlog!("extension.inventory.failed", tabId = tab, error = error.to_string());
-                        // Too late for the reconciliation (the browser is already ready): let the tab go here.
-                        if link.is_ready() && !relay.st().tabs.contains_key(&tab) {
-                            relay.ext_best_effort(tab, "debugger.detach", json!({}));
-                            relay.st().release_seeded_tab(tab);
-                        }
-                        break;
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await,
-                }
-            }
-            link.inventory_pending.lock().unwrap().remove(&tab);
-            relay.browsers_changed();
-        });
-        link.inventory.lock().unwrap().push(handle);
-    }
-
-    /// The extension finished announcing its tabs: reconcile, then the browser counts as connected.
-    pub async fn link_ready(self: &Arc<Self>, link: Arc<Link>) {
-        // A tab that is slow to set up (a frozen page) finishes on its own: it doesn't hold the browser back.
-        let handles: Vec<_> = std::mem::take(&mut *link.inventory.lock().unwrap());
-        let deadline = tokio::time::Instant::now() + INVENTORY_GRACE;
-        for handle in handles {
-            let _ = tokio::time::timeout_at(deadline, handle).await;
-        }
-        let still_pending: HashSet<i64> = link.inventory_pending.lock().unwrap().clone();
-        if !still_pending.is_empty() {
-            rlog!("extension.inventory.slow", tabs = still_pending.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
-        }
-        if !self.st().links.iter().any(|l| Arc::ptr_eq(l, &link)) {
-            return;
-        }
-        let announced: HashSet<i64> = link.announced.lock().unwrap().clone();
-        let agent: HashSet<i64> = std::mem::take(&mut *link.announced_agent.lock().unwrap());
-        let (failed, missing, tombstoned, orphaned, own) = {
-            let st = self.st();
-            let mine: Vec<&Tab> = st.tabs.values().filter(|t| t.link_key == link.key).collect();
-            let failed: Vec<i64> = announced.iter().copied().filter(|id| !st.tabs.contains_key(id) && !still_pending.contains(id)).collect();
-            let missing: Vec<i64> = mine.iter().filter(|t| !announced.contains(&t.id)).map(|t| t.id).collect();
-            let tombstoned: Vec<i64> = mine.iter().filter(|t| st.tombstones.get(&t.target_id).is_some_and(|k| k == &link.key || k.is_empty())).map(|t| t.id).collect();
-            let orphaned: Vec<i64> = mine
-                .iter()
-                .filter(|t| agent.contains(&t.id) && t.owner == Owner::User && !tombstoned.contains(&t.id))
-                .map(|t| t.id)
-                .collect();
-            let own: Vec<i64> = mine.iter().map(|t| t.id).collect();
-            (failed, missing, tombstoned, orphaned, own)
-        };
-        for tab in failed {
-            rlog!("extension.inventory.dropped", tabId = tab);
-            self.ext_best_effort(tab, "debugger.detach", json!({}));
-        }
-        for tab in missing {
-            self.remove_tab(tab, Release::default(), "inventory-missing");
-        }
-        for tab in tombstoned {
-            rlog!("extension.inventory.orphan", tabId = tab, reason = "closed while its browser was away");
-            self.ext_best_effort(tab, "tabs.remove", json!({}));
-            self.remove_tab(tab, Release { gone: true, ..Release::default() }, "closed-while-away");
-        }
-        for tab in orphaned {
-            if link.supports(CAPABILITY_TAB_RELEASE) {
-                rlog!("extension.inventory.released", tabId = tab, reason = "agent tab browse has no record of");
-                self.ext_best_effort(tab, "debugger.detach", json!({ "release": true }));
-                self.ext_best_effort(tab, "pageStatus.clear", json!({}));
-                self.ext_best_effort(tab, "action.setAttached", json!({ "attached": false }));
-                self.remove_tab(tab, Release::default(), "released");
-            } else {
-                self.ext_best_effort(tab, "tabs.remove", json!({}));
-                self.remove_tab(tab, Release { gone: true, ..Release::default() }, "orphaned");
-            }
-        }
-        let lost: Vec<(String, KnownOwner)> = {
-            let st = self.st();
-            st.reconnect_owners
-                .iter()
-                .filter(|(target, known)| {
-                    known.browser == link.key
-                        && !announced.contains(&known.tab)
-                        && !st.tabs.values().any(|t| &t.target_id == *target)
-                        && st.owner_key(known.tab) == Some(link.key.as_str())
-                })
-                .map(|(target, known)| (target.clone(), known.clone()))
-                .collect()
-        };
-        {
-            let mut keep_tabs = still_pending;
-            keep_tabs.extend(lost.iter().map(|(_, known)| known.tab));
-            let mut st = self.st();
-            st.tombstones.retain(|_, key| key != &link.key && !key.is_empty());
-            st.reconnect_owners.retain(|_, known| known.browser != link.key);
-            // Registry tabs this browser didn't announce again are gone (the browser restarted since).
-            st.drop_unrestored(&link.key, &keep_tabs);
-            st.last_connected = Some(Instant::now());
-        }
-        link.mark_ready();
-        // Tabs the browser didn't announce again (its debugger went with the connection): attach them again, as
-        // they were.
-        for (target, known) in lost {
-            let relay = self.clone();
-            tokio::spawn(async move {
-                let tab = known.tab;
-                // This is the tab as it was, not a new one: a keepOpen warning already reached the agent.
-                let attach = Attach::reattach(tab, PriorTab::from_known(known), false, false, Some(target.clone()));
-                match relay.setup_tab(attach).await {
-                    Ok(_) => rlog!("extension.reconnect.reattached", tabId = tab),
-                    Err(error) => rlog!("extension.reconnect.lost", tabId = tab, target = target, error = error.to_string()),
-                }
-            });
-        }
-        self.send_relay_settings(Some(&link));
-        if self.st().update_notice.is_some() {
-            self.send_update_notice(&link);
-        }
-        for tab in own {
-            self.refresh_presentation(tab, true);
-        }
-        self.schedule_persist();
-        rlog!("browsers", connected = self.st().links.iter().map(|l| l.id.clone()).collect::<Vec<_>>().join(", "));
-        self.browsers_changed();
-    }
-
-    /// A browser's socket closed: its tabs go, remembering who owned them so a reconnect gives them back.
-    pub fn link_closed(self: &Arc<Self>, link: &Arc<Link>, reason: &str) {
-        link.disconnected(reason);
-        let tabs: Vec<i64> = {
-            let mut st = self.st();
-            let before = st.links.len();
-            st.links.retain(|l| !Arc::ptr_eq(l, link));
-            if st.links.len() == before {
-                return;
-            }
-            st.last_disconnected.insert(link.key.clone(), Instant::now());
-            let mine: Vec<(String, KnownOwner)> = st
-                .tabs
-                .values()
-                .filter(|t| t.link_key == link.key && !t.closing)
-                .map(|t| {
-                    let known = KnownOwner {
-                        tab: t.id,
-                        owner: t.owner,
-                        browser: link.key.clone(),
-                        options: t.options.clone(),
-                        opener: t.opener,
-                        state: t.state.clone(),
-                        created_at: t.created_at.clone(),
-                        chosen: t.chosen.clone(),
-                    };
-                    (t.target_id.clone(), known)
-                })
-                .collect();
-            let ids: Vec<i64> = st.tabs.values().filter(|t| t.link_key == link.key).map(|t| t.id).collect();
-            for (target, known) in mine {
-                st.reconnect_owners.insert(target, known);
-            }
-            ids
-        };
-        for tab in tabs {
-            self.remove_tab(tab, Release::default(), "extension-disconnected");
-        }
-        rlog!("extension.close", browser = link.id.clone(), reason = reason);
-        self.browsers_changed();
-    }
-
     /// A `debugger.detached` from the extension.
-    pub async fn debugger_detached(self: &Arc<Self>, tab: i64, params: &Value) {
+    pub async fn debugger_detached(self: &Arc<Self>, link: &Arc<Link>, tab: i64, params: &Value) {
         if let Some(child) = params.get("sessionId").and_then(Value::as_str) {
             let mut st = self.st();
+            if !st.is_current_link(link) {
+                return;
+            }
             if let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut) {
                 ext.children.remove(child);
                 ext.suppressed.remove(child);
@@ -1097,16 +1048,22 @@ impl Relay {
             return;
         }
         let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
-        if self.st().tabs.get(&tab).is_none_or(|t| t.closing) {
-            return;
+        {
+            let st = self.st();
+            if !st.is_current_link(link) || st.tabs.get(&tab).is_none_or(|t| t.closing) {
+                return;
+            }
         }
         match reason {
             "target_closed" => {
                 let renewed = params.get("reattached") == Some(&Value::Bool(true));
                 let blocked = params.get("blocked") == Some(&Value::Bool(true));
                 let protected_ui = params.get("protectedUi") == Some(&Value::Bool(true));
-                let mark_detached = |relay: &Relay| -> bool {
+                let mark_detached = |relay: &Relay| -> Option<bool> {
                     let mut st = relay.st();
+                    if !st.is_current_link(link) {
+                        return None;
+                    }
                     let in_handoff = st.handoffs.contains_key(&tab);
                     if let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut) {
                         ext.debugger_detached = true;
@@ -1119,19 +1076,21 @@ impl Relay {
                             rlog!("tab.protected_ui", tabId = tab, blocked = true, reason = "debugger.detached");
                         }
                     }
-                    in_handoff
+                    Some(in_handoff)
                 };
                 if renewed {
-                    if mark_detached(self) {
+                    let Some(in_handoff) = mark_detached(self) else { return };
+                    if in_handoff {
                         rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
                         return;
                     }
                     rlog!("debugger.renewed", tabId = tab);
-                    self.reattach(tab, true, false).await;
+                    self.reattach(Some(link), tab, true, false).await;
                     return;
                 }
                 if blocked || self.st().handoffs.contains_key(&tab) {
-                    if mark_detached(self) {
+                    let Some(in_handoff) = mark_detached(self) else { return };
+                    if in_handoff {
                         rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
                         return;
                     }
@@ -1140,12 +1099,22 @@ impl Relay {
                     // Older extension or bare target_closed: probe briefly in case the debugger is still alive or blocked.
                     for delay in [50u64, 100, 150] {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
-                        if self.st().handoffs.contains_key(&tab) {
-                            mark_detached(self);
-                            rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
-                            return;
-                        }
-                        match self.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(INVENTORY_TIMEOUT)).await {
+                        let local = {
+                            let st = self.st();
+                            if !st.is_current_link(link) {
+                                return;
+                            }
+                            if st.handoffs.contains_key(&tab) {
+                                drop(st);
+                                if mark_detached(self).is_some() {
+                                    rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
+                                }
+                                return;
+                            }
+                            let Some(local) = st.local_tab_for(link, tab) else { return };
+                            local
+                        };
+                        match self.debugger_on(link, tab, local, None, "Target.getTargetInfo", json!({}), Some(INVENTORY_TIMEOUT)).await {
                             Ok(_) => return,
                             // Keep the tab, and keep attaching again in the background until the popup goes.
                             Err(RpcError::ProtectedUi { .. }) => {
@@ -1153,22 +1122,36 @@ impl Relay {
                                 break;
                             }
                             Err(RpcError::Unattachable(_)) => break,
-                            Err(_) if !self.st().tabs.contains_key(&tab) => return,
-                            Err(_) => {}
+                            Err(_) => {
+                                let st = self.st();
+                                if !st.is_current_link(link) || !st.tabs.contains_key(&tab) {
+                                    return;
+                                }
+                            }
                         }
                     }
-                    if mark_detached(self) {
+                    let Some(in_handoff) = mark_detached(self) else { return };
+                    if in_handoff {
                         rlog!("debugger.detached.kept", tabId = tab, reason = "handoff");
                         return;
                     }
                 }
-                self.reattach(tab, false, true).await;
+                self.reattach(Some(link), tab, false, true).await;
             }
             "canceled_by_user" => {
-                self.stop_calls(tab, "The user dismissed the browser's debugging bar, which detached browse from their tabs, so this was stopped. Ask the user how to continue.");
-                self.remove_tab(tab, Release { update_extension: true, released_by_user: true, ..Release::default() }, "released-by-user");
+                let message = "The user dismissed the browser's debugging bar, which detached browse from their tabs, so this was stopped. Ask the user how to continue.";
+                let own = crate::serve::CALL.try_with(|id| *id).ok();
+                {
+                    let mut st = self.st();
+                    if !st.is_current_link(link) {
+                        return;
+                    }
+                    let picked: Vec<u64> = st.calls.running.iter().filter(|(id, call)| Some(**id) != own && call.tabs.contains(&tab)).map(|(id, _)| *id).collect();
+                    st.calls.stop_ids(&picked, message);
+                }
+                self.remove_tab_on(link, tab, Release { update_extension: true, released_by_user: true, ..Release::default() }, "released-by-user");
             }
-            _ => self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached"),
+            _ => self.remove_tab_on(link, tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached"),
         }
     }
 
@@ -1194,16 +1177,16 @@ impl Relay {
         Ok(())
     }
 
-    async fn setup_reattach(self: &Arc<Self>, attach: &mut Attach) -> anyhow::Result<()> {
-        match self.setup_tab(attach.clone()).await {
+    async fn setup_reattach(self: &Arc<Self>, expected: Option<&Arc<Link>>, attach: &mut Attach) -> anyhow::Result<()> {
+        match self.setup_tab_inner(expected, attach.clone()).await {
             Ok(_) => Ok(()),
             Err(error) if !attach.already_attached && matches!(classify_reattach_failure(&error), DebuggerFailure::AlreadyAttached) => {
                 attach.already_attached = true;
-                self.setup_tab(attach.clone()).await.map(|_| ())
+                self.setup_tab_inner(expected, attach.clone()).await.map(|_| ())
             }
             Err(error) if attach.already_attached && stale_already_attached(&error) => {
                 attach.already_attached = false;
-                match self.setup_tab(attach.clone()).await {
+                match self.setup_tab_inner(expected, attach.clone()).await {
                     Ok(_) => Ok(()),
                     Err(retry_err) if matches!(classify_reattach_failure(&retry_err), DebuggerFailure::AlreadyAttached) => {
                         attach.already_attached = true;
@@ -1216,8 +1199,11 @@ impl Relay {
         }
     }
 
-    fn mark_attach_blocked(&self, tab: i64, unattachable: bool, mark_detached: bool) -> Option<String> {
+    fn mark_attach_blocked(&self, expected: Option<&Arc<Link>>, tab: i64, unattachable: bool, mark_detached: bool) -> Option<String> {
         let mut st = self.st();
+        if expected.is_some_and(|link| !st.is_current_link(link)) {
+            return None;
+        }
         let entry = st.tabs.get_mut(&tab)?;
         let url = entry.url.clone();
         if let Some(ext) = entry.extension_mut() {
@@ -1239,9 +1225,10 @@ impl Relay {
     /// post-handoff recovery, and each iteration of the background retry loop. Keeps `reattach_lock`
     /// across both `setup_reattach` and `mark_attach_blocked` so concurrent attempts never clobber
     /// a freshly published healthy attachment.
-    async fn try_reattach_locked(self: &Arc<Self>, tab: i64, mode: ReattachMode) -> ReattachOutcome {
+    async fn try_reattach_locked(self: &Arc<Self>, expected: Option<&Arc<Link>>, tab: i64, mode: ReattachMode) -> ReattachOutcome {
         let lock = {
             let st = self.st();
+            if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
             let Some(entry) = st.tabs.get(&tab) else { return ReattachOutcome::Gone };
             let Some(ext) = entry.extension() else { return ReattachOutcome::Ready(false) };
             ext.reattach_lock.clone()
@@ -1249,6 +1236,7 @@ impl Relay {
         let _guard = lock.lock().await;
         let mut attach = {
             let st = self.st();
+            if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
             if st.handoffs.contains_key(&tab) {
                 return ReattachOutcome::InHandoff;
             }
@@ -1284,12 +1272,14 @@ impl Relay {
         if matches!(mode, ReattachMode::Evict { .. }) {
             rlog!("debugger.evict_reattach", tabId = tab);
         }
-        let error = match self.setup_reattach(&mut attach).await {
+        let error = match self.setup_reattach(expected, &mut attach).await {
             Ok(()) => return ReattachOutcome::Ready(true),
             Err(error) => error,
         };
-        if self.st().handoffs.contains_key(&tab) {
-            return ReattachOutcome::InHandoff;
+        {
+            let st = self.st();
+            if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
+            if st.handoffs.contains_key(&tab) { return ReattachOutcome::InHandoff; }
         }
         match classify_reattach_failure(&error) {
             DebuggerFailure::ProtectedUi { already_attached } | DebuggerFailure::Unattachable { already_attached } => {
@@ -1302,7 +1292,7 @@ impl Relay {
                         return ReattachOutcome::Failed(RpcError::Remote(allowlist_blocked_message(tab, &url)));
                     }
                 }
-                let Some(url) = self.mark_attach_blocked(tab, unattachable, !still_attached) else {
+                let Some(url) = self.mark_attach_blocked(expected, tab, unattachable, !still_attached) else {
                     return ReattachOutcome::Gone;
                 };
                 ReattachOutcome::Blocked { unattachable, url }
@@ -1321,7 +1311,7 @@ impl Relay {
 
     /// Single non-evicting reattach attempt for an on-demand command on a detached tab.
     pub(crate) async fn try_reattach_now(self: &Arc<Self>, tab: i64) -> Result<(), RpcError> {
-        match self.try_reattach_locked(tab, ReattachMode::OnDemand).await {
+        match self.try_reattach_locked(None, tab, ReattachMode::OnDemand).await {
             ReattachOutcome::Ready(reattached) => {
                 if reattached {
                     rlog!("debugger.reattached", tabId = tab, on = "demand");
@@ -1337,7 +1327,7 @@ impl Relay {
 
     /// Explicitly evicts foreign extension UI in `tab` and reattaches CDP while `with_protected_ui_eviction` is active.
     pub(crate) async fn evict_and_reattach(self: &Arc<Self>, tab: i64, seen_epoch: u64) -> anyhow::Result<()> {
-        match self.try_reattach_locked(tab, ReattachMode::Evict { seen_epoch }).await {
+        match self.try_reattach_locked(None, tab, ReattachMode::Evict { seen_epoch }).await {
             ReattachOutcome::Ready(_) => Ok(self.ensure_recovered_allowed(tab)?),
             ReattachOutcome::InHandoff => bail!("Tab {tab} is waiting on a handoff"),
             ReattachOutcome::Gone => bail!("Tab {tab} went away"),
@@ -1347,10 +1337,10 @@ impl Relay {
     }
 
     /// Retries non-evicting reattach in the background until the popup clears, a handoff starts, or the tab closes.
-    async fn reattach(self: &Arc<Self>, tab: i64, mut already_attached: bool, check_target: bool) {
+    async fn reattach(self: &Arc<Self>, expected: Option<&Arc<Link>>, tab: i64, mut already_attached: bool, check_target: bool) {
         {
             let mut st = self.st();
-            if st.handoffs.contains_key(&tab) {
+            if expected.is_some_and(|link| !st.is_current_link(link)) || st.handoffs.contains_key(&tab) {
                 return;
             }
             let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut) else { return };
@@ -1358,10 +1348,10 @@ impl Relay {
                 return;
             }
         }
-        let _guard = ReattachingGuard { relay: self.clone(), tab };
+        let _guard = ReattachingGuard { relay: self.clone(), link: expected.cloned(), tab };
         let deadline = Instant::now() + Duration::from_secs(10 * 60);
         loop {
-            match self.try_reattach_locked(tab, ReattachMode::Background { already_attached, check_target }).await {
+            match self.try_reattach_locked(expected, tab, ReattachMode::Background { already_attached, check_target }).await {
                 ReattachOutcome::Ready(reattached) => {
                     if reattached {
                         rlog!("debugger.reattached", tabId = tab);
@@ -1375,7 +1365,7 @@ impl Relay {
                 }
                 ReattachOutcome::Blocked { .. } | ReattachOutcome::Failed(_) => {
                     rlog!("debugger.reattach_failed", tabId = tab);
-                    self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached");
+                    self.remove_tab_inner(expected, tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached");
                     return;
                 }
             }
@@ -1384,7 +1374,7 @@ impl Relay {
 
     /// Reattaches a tab detached before or during a handoff; defers to background retries if still blocked.
     pub(crate) async fn reattach_after_handoff(self: &Arc<Self>, tab: i64) {
-        match self.try_reattach_locked(tab, ReattachMode::AfterHandoff).await {
+        match self.try_reattach_locked(None, tab, ReattachMode::AfterHandoff).await {
             ReattachOutcome::Ready(reattached) if reattached => rlog!("debugger.reattached", tabId = tab, after = "handoff"),
             ReattachOutcome::Ready(_) | ReattachOutcome::InHandoff | ReattachOutcome::Gone => {}
             ReattachOutcome::Blocked { .. } => {
@@ -1392,7 +1382,7 @@ impl Relay {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if relay.st().tabs.contains_key(&tab) && !relay.st().handoffs.contains_key(&tab) {
-                        relay.reattach(tab, false, true).await;
+                        relay.reattach(None, tab, false, true).await;
                     }
                 });
             }

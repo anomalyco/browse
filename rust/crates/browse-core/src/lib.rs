@@ -11,6 +11,8 @@ pub mod sys;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod time;
+#[cfg(feature = "ws")]
+pub mod ws;
 
 pub use driver::{
     Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent,

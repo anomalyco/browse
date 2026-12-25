@@ -68,7 +68,9 @@ export type { AgentBadge }
 declare const __OPENCODE_BROWSER_BUILD__: string
 
 export function createAgentRelay(input: { changed: (state: AgentRelayState) => void; badgesChanged: () => void }) {
+  let connectGen = 0
   let starting: Promise<void> | undefined
+  const presenceSockets = new WeakSet<WebSocket>()
   let attempts = 0
   let retry: ReturnType<typeof setTimeout> | undefined
   let keepalive: ReturnType<typeof setInterval> | undefined
@@ -110,8 +112,17 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       attempts = 0
       clearTimeout(retry)
       retry = undefined
-      if (closeReason !== undefined) ctx.socket?.close(1000, closeReason)
-      void connect(reason)
+      const prev = ctx.socket
+      const dropReason = closeReason ?? (prev && presenceSockets.has(prev) ? "Superseded" : undefined)
+      if (prev && dropReason !== undefined) {
+        ctx.socket = undefined
+        connectedAt = undefined
+        clearInterval(keepalive)
+        keepalive = undefined
+        ctx.info = emptyRelayInfo()
+        prev.close(1000, dropReason)
+      }
+      void connect(reason, { supersede: true })
     },
   }
 
@@ -248,11 +259,14 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     netQuiet,
   })
 
-  const connect = (reason: string) => {
-    starting ??= start(reason).finally(() => {
-      starting = undefined
+  const connect = (reason: string, options?: { supersede?: boolean }) => {
+    if (starting && !options?.supersede) return starting
+    const gen = ++connectGen
+    const run = start(reason, gen).finally(() => {
+      if (starting === run) starting = undefined
     })
-    return starting
+    starting = run
+    return run
   }
 
   /** Capped exponential backoff with jitter; the alarm keeps trying while the worker sleeps. A socket that never opened
@@ -268,13 +282,17 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     }, delay)
   }
 
-  const start = async (reason: string) => {
+  const start = async (reason: string, gen: number) => {
+    const currentGen = () => gen === connectGen
+    if (!currentGen()) return
     if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) return
     clearTimeout(retry)
     retry = undefined
     // An unpacked build's pairing file names the relay's port when it isn't 19988 (cli/src/relay/port.ts).
-    await handshake.pairingHint()
+    await handshake.pairingHint(currentGen)
+    if (!currentGen()) return
     const stored = await chrome.storage.local.get([PORT_KEY, RELAY_ADDRESS_KEY, ...discoveredKeys])
+    if (!currentGen()) return
     // An address the user set (or the PORT_KEY dev pin), else this one: 19988, or the port a hint or scan found.
     const target = relayTarget(stored)
     const previous = `${ctx.host}:${ctx.port}`
@@ -286,7 +304,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) return
     // Without a credential announce only the protocol and that pairing is needed. No identity, tabs or
     // commands on this socket. A sleeping worker repeats this presence on the regular reconnect alarm.
-    const presenceOnly = (await handshake.credential()) === undefined
+    const presenceOnly = (await handshake.credential(currentGen)) === undefined
+    if (!currentGen()) return
     if (presenceOnly) {
       if (ctx.status !== "unpaired") ctx.log.add("pairing.missing")
       setStatus("unpaired")
@@ -298,6 +317,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     const quiet = ctx.status === "offline" && attempts > 1
     if (!quiet) ctx.log.add("connect", { host: ctx.host, port: ctx.port, attempt: attempts, reason, generation: mine })
     const current = new WebSocket(url)
+    if (presenceOnly) presenceSockets.add(current)
     ctx.socket = current
     let openedAt: number | undefined
     // A relay that accepts the TCP connection but never answers would otherwise hold this attempt forever.
@@ -306,8 +326,10 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       ctx.log.add("connect.timeout", { port: ctx.port, ms: CONNECT_TIMEOUT })
       current.close()
     }, CONNECT_TIMEOUT)
+    let presenceTimer: ReturnType<typeof setTimeout> | undefined
     current.onopen = () => {
       clearTimeout(timeout)
+      if (ctx.socket !== current) return
       openedAt = Date.now()
       ctx.log.add("open", { port: ctx.port, generation: mine })
       // Older relays require hello first. Detect them before either side tries an incompatible code exchange.
@@ -318,8 +340,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
         }),
       )
       if (presenceOnly) {
-        setTimeout(() => {
-          if (current.readyState === WebSocket.OPEN) current.close(1000, "Presence sent")
+        presenceTimer = setTimeout(() => {
+          if (ctx.socket === current && current.readyState === WebSocket.OPEN) current.close(1000, "Presence sent")
         }, CONNECT_TIMEOUT)
         return
       }
@@ -329,7 +351,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       })
     }
     current.onmessage = (event) => {
-      if (presenceOnly || typeof event.data !== "string") return
+      if (ctx.socket !== current || presenceOnly || typeof event.data !== "string") return
       if (ctx.trusted.has(current)) void commands.handle(current, event.data)
       else
         void handshake.verify(current, event.data).catch((error: unknown) => {
@@ -339,6 +361,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     }
     current.onclose = (event) => {
       clearTimeout(timeout)
+      clearTimeout(presenceTimer)
       current.onopen = current.onmessage = current.onclose = null
       if (ctx.socket !== current) return
       ctx.socket = undefined

@@ -12,11 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use browse_core::ws::{ReplyMatcher, SendError, WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
 use browse_core::{CloseReason, DriverError, DriverResult};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::sync::{broadcast, oneshot};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,6 +28,8 @@ const MAX_MESSAGE: usize = 1 << 30;
 pub enum BiDiError {
     /// The browser answered with an error; `error` is the WebDriver error code (`no such frame`, `unknown command`, ...).
     Command { error: String, message: String },
+    /// The outbound WebSocket queue is full; the command was not sent.
+    Overloaded,
     /// The connection closed before the browser answered.
     Closed,
 }
@@ -38,13 +39,14 @@ impl BiDiError {
     pub fn code(&self) -> Option<&str> {
         match self {
             BiDiError::Command { error, .. } => Some(error),
-            BiDiError::Closed => None,
+            BiDiError::Overloaded | BiDiError::Closed => None,
         }
     }
 
     pub fn message(&self) -> &str {
         match self {
             BiDiError::Command { message, .. } => message,
+            BiDiError::Overloaded => "the outbound command queue is full",
             BiDiError::Closed => "the connection closed",
         }
     }
@@ -55,6 +57,7 @@ impl fmt::Display for BiDiError {
         match self {
             BiDiError::Command { error, message } if message.is_empty() => f.write_str(error),
             BiDiError::Command { error, message } => write!(f, "{error}: {message}"),
+            BiDiError::Overloaded => f.write_str("the browser WebSocket send queue is full"),
             BiDiError::Closed => f.write_str("the browser connection closed"),
         }
     }
@@ -77,7 +80,13 @@ pub trait BiDiTransport: Send + Sync {
     fn events(&self) -> broadcast::Receiver<BiDiEvent>;
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, BiDiError>>>>>;
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    map: HashMap<u64, oneshot::Sender<Result<Value, BiDiError>>>,
+}
+
+type PendingMap = Arc<Mutex<PendingState>>;
 
 /// Removes a command's pending entry when its caller stops waiting, answered or not.
 struct PendingGuard<'a> {
@@ -87,17 +96,27 @@ struct PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        self.pending.lock().unwrap().remove(&self.id);
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).map.remove(&self.id);
+    }
+}
+
+fn close_pending(pending: &PendingMap) {
+    let waiting: Vec<_> = {
+        let mut st = pending.lock().unwrap_or_else(|p| p.into_inner());
+        st.closed = true;
+        st.map.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in waiting {
+        let _ = tx.send(Err(BiDiError::Closed));
     }
 }
 
 /// A WebDriver BiDi session over one WebSocket.
 pub struct BiDiClient {
-    out: mpsc::UnboundedSender<Message>,
+    ws: WsHandle,
     pending: PendingMap,
     next: AtomicU64,
     events: Arc<Mutex<Option<broadcast::Sender<BiDiEvent>>>>,
-    closed: Arc<AtomicBool>,
     ended: AtomicBool,
     capabilities: Value,
 }
@@ -152,48 +171,30 @@ impl BiDiClient {
                 .map_err(|error| {
                     DriverError::Refused(format!("could not connect to the WebDriver BiDi endpoint at {url}: {error}"))
                 })?;
-        let (mut sink, mut stream) = socket.split();
-        let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
+        let (ws, mut incoming) = WsActor::spawn(socket, WRITE_TIMEOUT);
         let pending: PendingMap = Arc::default();
         let (events, _) = broadcast::channel(4096);
         let events = Arc::new(Mutex::new(Some(events)));
-        let closed = Arc::new(AtomicBool::new(false));
-
-        tokio::spawn(async move {
-            while let Some(message) = outgoing.recv().await {
-                if sink.send(message).await.is_err() {
-                    return;
-                }
-            }
-            let _ = sink.send(Message::Close(None)).await;
-            let _ = sink.close().await;
-        });
 
         let reader_pending = pending.clone();
         let reader_events = events.clone();
-        let reader_closed = closed.clone();
         tokio::spawn(async move {
-            while let Some(message) = stream.next().await {
-                match message {
-                    Ok(Message::Text(text)) => dispatch(text.as_str(), &reader_pending, &reader_events),
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(_) => {}
+            while let Some(event) = incoming.recv().await {
+                match event {
+                    WsEvent::Text(text) => dispatch(text.as_str(), &reader_pending, &reader_events),
+                    WsEvent::Closed(_) => break,
+                    WsEvent::Pong => {}
                 }
             }
-            reader_closed.store(true, Ordering::SeqCst);
-            let waiting: Vec<_> = reader_pending.lock().unwrap().drain().map(|(_, tx)| tx).collect();
-            for tx in waiting {
-                let _ = tx.send(Err(BiDiError::Closed));
-            }
-            reader_events.lock().unwrap().take();
+            close_pending(&reader_pending);
+            reader_events.lock().unwrap_or_else(|p| p.into_inner()).take();
         });
 
         let mut client = BiDiClient {
-            out,
+            ws,
             pending,
             next: AtomicU64::new(1),
             events,
-            closed,
             ended: AtomicBool::new(true),
             capabilities: Value::Null,
         };
@@ -232,21 +233,37 @@ impl BiDiClient {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.ws.is_closed() || self.pending.lock().unwrap_or_else(|p| p.into_inner()).closed
     }
 
     /// After `browser.close`, suppress both `session.end` and commands from tabs being dropped.
     pub(crate) fn mark_ended(&self) {
-        self.closed.store(true, Ordering::SeqCst);
         self.ended.store(true, Ordering::SeqCst);
+        close_pending(&self.pending);
+    }
+
+    /// Queues `session.end` on the dedicated close channel at most once so cancellation, timeout, or a later
+    /// `Drop` cannot preempt it with a bare Close frame.
+    fn request_end(&self) -> bool {
+        if self.ended.swap(true, Ordering::SeqCst) || self.is_closed() {
+            return false;
+        }
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let end = json!({ "id": id, "method": "session.end", "params": {} });
+        self.ws.close_after(end.to_string(), Some(is_reply_to(id)), None);
+        true
     }
 
     /// Ends the session so the browser accepts a new client. Idempotent.
     pub async fn shutdown(&self) {
-        if self.ended.swap(true, Ordering::SeqCst) || self.is_closed() {
-            return;
+        if self.request_end() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.ws.closed()).await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.send("session.end", json!({}))).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ws(&self) -> &WsHandle {
+        &self.ws
     }
 }
 
@@ -265,13 +282,18 @@ async fn open_stream(url: &str) -> DriverResult<tokio::net::TcpStream> {
 
 impl Drop for BiDiClient {
     fn drop(&mut self) {
-        // The writer flushes this before closing the socket, so the browser frees its session without a runtime here.
-        if !self.ended.swap(true, Ordering::SeqCst) {
-            let id = self.next.fetch_add(1, Ordering::SeqCst);
-            let end = json!({ "id": id, "method": "session.end", "params": {} });
-            let _ = self.out.send(Message::text(end.to_string()));
+        // The actor sends this and awaits its reply before closing the socket, so the browser frees its session.
+        if !self.request_end() {
+            self.ws.close(None);
         }
     }
+}
+
+fn is_reply_to(id: u64) -> ReplyMatcher {
+    Arc::new(move |text: &str| {
+        serde_json::from_str::<Value>(text)
+            .is_ok_and(|v| v.get("method").is_none() && v.get("id").and_then(Value::as_u64) == Some(id))
+    })
 }
 
 fn dispatch(text: &str, pending: &PendingMap, events: &Mutex<Option<broadcast::Sender<BiDiEvent>>>) {
@@ -286,7 +308,7 @@ fn dispatch(text: &str, pending: &PendingMap, events: &Mutex<Option<broadcast::S
         return;
     }
     let Some(id) = value.get("id").and_then(Value::as_u64) else { return };
-    let Some(tx) = pending.lock().unwrap().remove(&id) else { return };
+    let Some(tx) = pending.lock().unwrap_or_else(|p| p.into_inner()).map.remove(&id) else { return };
     let result = if kind == "error" || value.get("error").is_some_and(Value::is_string) {
         Err(BiDiError::Command {
             error: value.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string(),
@@ -303,14 +325,20 @@ impl BiDiTransport for BiDiClient {
     async fn send(&self, method: &str, params: Value) -> Result<Value, BiDiError> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        let _guard = PendingGuard { id, pending: &self.pending };
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(BiDiError::Closed);
+        {
+            let mut st = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || self.ws.is_closed() {
+                return Err(BiDiError::Closed);
+            }
+            st.map.insert(id, tx);
         }
+        let _guard = PendingGuard { id, pending: &self.pending };
         let message = json!({ "id": id, "method": method, "params": params });
-        if self.out.send(Message::text(message.to_string())).is_err() {
-            return Err(BiDiError::Closed);
+        if let Err(err) = self.ws.try_send_text(message.to_string()) {
+            return Err(match err {
+                SendError::Closed => BiDiError::Closed,
+                SendError::Full => BiDiError::Overloaded,
+            });
         }
         rx.await.unwrap_or(Err(BiDiError::Closed))
     }
@@ -328,6 +356,7 @@ impl BiDiTransport for BiDiClient {
 pub fn map_error(error: BiDiError) -> DriverError {
     let (code, message) = match error {
         BiDiError::Closed => return DriverError::Closed(CloseReason::BrowserDisconnected),
+        BiDiError::Overloaded => return DriverError::Protocol("browser WebSocket send queue is full".into()),
         BiDiError::Command { error, message } => (error, message),
     };
     match code.as_str() {
@@ -345,14 +374,13 @@ pub fn map_error(error: BiDiError) -> DriverError {
 
 /// An open session whose outgoing commands (including any from Drop) the test can inspect.
 #[cfg(test)]
-pub(crate) fn recording_client() -> (Arc<BiDiClient>, mpsc::UnboundedReceiver<Message>) {
-    let (out, messages) = mpsc::unbounded_channel();
+pub(crate) fn recording_client() -> (Arc<BiDiClient>, browse_core::ws::MockWs) {
+    let (ws, messages) = WsHandle::mock();
     let client = BiDiClient {
-        out,
+        ws,
         pending: Arc::default(),
         next: AtomicU64::new(1),
         events: Arc::default(),
-        closed: Arc::default(),
         ended: AtomicBool::new(false),
         capabilities: Value::Null,
     };
@@ -386,6 +414,7 @@ mod tests {
             DriverError::Closed(CloseReason::BrowserDisconnected)
         ));
         assert!(matches!(map_error(BiDiError::Closed), DriverError::Closed(CloseReason::BrowserDisconnected)));
+        assert!(matches!(map_error(BiDiError::Overloaded), DriverError::Protocol(_)));
         assert!(matches!(map_error(command("unable to set file input", "not a file input")), DriverError::Refused(m) if m == "not a file input"));
         assert!(matches!(map_error(command("no such alert", "")), DriverError::NoDialog));
         // The message text never decides the variant.
@@ -398,19 +427,83 @@ mod tests {
         let (sender, mut rx) = broadcast::channel(8);
         let events = Mutex::new(Some(sender));
         let (tx, mut answer) = oneshot::channel();
-        pending.lock().unwrap().insert(3, tx);
+        pending.lock().unwrap().map.insert(3, tx);
         dispatch(r#"{"type":"event","method":"log.entryAdded","params":{"text":"hi"}}"#, &pending, &events);
         let event = rx.try_recv().unwrap();
         assert_eq!(event.method, "log.entryAdded");
         assert_eq!(event.params["text"], "hi");
         dispatch(r#"{"type":"error","id":3,"error":"no such frame","message":"gone"}"#, &pending, &events);
         assert_eq!(answer.try_recv().unwrap(), Err(command("no such frame", "gone")));
-        assert!(pending.lock().unwrap().is_empty());
+        assert!(pending.lock().unwrap().map.is_empty());
         let (tx, mut answer) = oneshot::channel();
-        pending.lock().unwrap().insert(4, tx);
+        pending.lock().unwrap().map.insert(4, tx);
         dispatch(r#"{"type":"success","id":4,"result":{"ok":1}}"#, &pending, &events);
         assert_eq!(answer.try_recv().unwrap(), Ok(json!({ "ok": 1 })));
         dispatch("not json", &pending, &events);
         dispatch(r#"{"type":"success","id":99,"result":{}}"#, &pending, &events);
+    }
+
+    #[test]
+    fn is_reply_to_matches_only_responses_with_id() {
+        let is_reply = is_reply_to(7);
+        assert!(is_reply(r#"{"type":"success","id":7,"result":{}}"#));
+        assert!(is_reply(r#"{"type":"error","id":7,"error":"unknown error","message":"boom"}"#));
+        assert!(!is_reply(r#"{"type":"success","id":8,"result":{}}"#));
+        assert!(!is_reply(r#"{"type":"success","id":"7","result":{}}"#));
+        assert!(!is_reply(r#"{"type":"event","method":"log.entryAdded","params":{}}"#));
+        assert!(!is_reply(r#"{"id":7,"method":"session.end","params":{}}"#));
+        assert!(!is_reply("not json"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_still_sends_session_end_before_close() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (server, client_io) = tokio::io::duplex(256);
+        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (ws, _events) = WsActor::spawn(client_ws, Duration::from_secs(2));
+        let client = BiDiClient {
+            ws,
+            pending: Arc::default(),
+            next: AtomicU64::new(1),
+            events: Arc::default(),
+            ended: AtomicBool::new(false),
+            capabilities: Value::Null,
+        };
+
+        // Stall the in-flight write on the tiny duplex buffer and queue a follow-up frame (below OUTBOUND_CAPACITY).
+        let big = format!(r#"{{"id":100,"pad":"{}"}}"#, "x".repeat(4096));
+        client.ws.try_send_text(big.clone()).unwrap();
+        client.ws.try_send_text(String::from(r#"{"id":101,"method":"queued"}"#)).unwrap();
+        tokio::task::yield_now().await;
+
+        // Time out explicit shutdown while the write is blocked, then drop the client so Drop runs ws.close(None).
+        assert!(tokio::time::timeout(Duration::from_millis(20), client.shutdown()).await.is_err());
+        drop(client);
+
+        // Drain frames until session.end arrives (the stalled big frame may arrive first; Close must not preempt it).
+        let mut end_id = None;
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(2), peer.next()).await.unwrap() {
+                Some(Ok(Message::Text(text))) => {
+                    let msg: Value = serde_json::from_str(&text).unwrap();
+                    if msg.get("method").and_then(Value::as_str) == Some("session.end") {
+                        end_id = msg.get("id").and_then(Value::as_u64);
+                        break;
+                    }
+                    assert_eq!(text.as_str(), big, "unexpected queued frame before session.end");
+                }
+                other => panic!("expected session.end before close, got {other:?}"),
+            }
+        }
+        let end_id = end_id.expect("peer must receive session.end");
+        assert!(tokio::time::timeout(Duration::from_millis(40), peer.next()).await.is_err(), "Close sent before session.end reply");
+        peer.send(Message::Text(format!(r#"{{"type":"success","id":{end_id},"result":{{}}}}"#).into())).await.unwrap();
+        let close = tokio::time::timeout(Duration::from_secs(2), peer.next()).await.unwrap();
+        assert!(matches!(close, Some(Ok(Message::Close(_)))), "expected close after reply, got {close:?}");
     }
 }

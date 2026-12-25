@@ -373,13 +373,17 @@ impl AttachLeaseGuard {
             let tab_id = self.tab_id;
             let lease_id = self.lease_id.clone();
             let work = async move {
-                let _ = transport
+                if let Err(err) = transport
                     .send_with_timeout(
                         "tabs.detach",
                         json!({ "tabId": tab_id, "leaseId": lease_id }),
                         DETACH_CLEANUP_TIMEOUT,
                     )
-                    .await;
+                    .await
+                    && err.code == "overloaded"
+                {
+                    transport.fire_and_forget_or_close("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
+                }
             };
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let _ = rt.spawn(work).await;
@@ -401,16 +405,20 @@ impl Drop for AttachLeaseGuard {
             let lease_id = self.lease_id.clone();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
-                    let _ = transport
+                    if let Err(err) = transport
                         .send_with_timeout(
                             "tabs.detach",
                             json!({ "tabId": tab_id, "leaseId": lease_id }),
                             DETACH_CLEANUP_TIMEOUT,
                         )
-                        .await;
+                        .await
+                        && err.code == "overloaded"
+                    {
+                        transport.fire_and_forget_or_close("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
+                    }
                 });
             } else {
-                transport.fire_and_forget("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
+                transport.fire_and_forget_or_close("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
             }
         }
     }
@@ -755,7 +763,7 @@ impl FfExtTabDriver {
 impl Drop for FfExtTabDriver {
     fn drop(&mut self) {
         self.shared.transport.remove_control_observer(self.observer_id);
-        self.shared.transport.fire_and_forget(
+        self.shared.transport.fire_and_forget_or_close(
             "tabs.detach",
             json!({ "tabId": self.shared.tab_id, "leaseId": self.shared.lease_id }),
         );

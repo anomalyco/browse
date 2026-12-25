@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::domain;
 use crate::guardrails::is_restricted_url;
+use crate::link::Link;
 use crate::protocol::short_url;
 use crate::relay::{Owner, Relay, Tab};
 use crate::rlog;
@@ -24,9 +25,11 @@ impl Relay {
         let mut reassert_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
         let mut committed: Option<String> = None;
         let mut crashed = false;
+        let target;
         {
             let mut st = self.st();
             let waiting = st.handoffs.contains_key(&tab);
+            target = st.browser_tab(tab);
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
             let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
             if let Some(source) = &source {
@@ -65,7 +68,8 @@ impl Relay {
                         if kind == "page" {
                             follow_up.push((source.clone(), "Target.detachFromTarget", json!({ "sessionId": child })));
                         }
-                        return_follow_up(self, tab, follow_up);
+                        drop(st);
+                        return_follow_up(self, target, tab, follow_up);
                         return;
                     }
                     ext.suppressed.remove(&child);
@@ -132,7 +136,7 @@ impl Relay {
         if let Some(lock) = reassert_focus {
             self.reassert_focus(tab, lock);
         }
-        return_follow_up(self, tab, follow_up);
+        return_follow_up(self, target, tab, follow_up);
         if crashed {
             let link = {
                 let mut st = self.st();
@@ -396,8 +400,9 @@ fn observe_protected_frame(
     (false, vec![event("Page.frameDetached", json!({ "frameId": frame_id, "reason": "remove" }))])
 }
 
-fn return_follow_up(relay: &Arc<Relay>, tab: i64, commands: Vec<(Option<String>, &'static str, Value)>) {
+fn return_follow_up(relay: &Arc<Relay>, target: Option<(Arc<Link>, i64)>, tab: i64, commands: Vec<(Option<String>, &'static str, Value)>) {
+    let Some((link, local)) = target else { return };
     for (session, method, params) in commands {
-        relay.debugger_best_effort(tab, session, method, params);
+        relay.debugger_best_effort_on(&link, tab, local, session, method, params);
     }
 }
