@@ -183,7 +183,7 @@ export function openInNewWindow(url: string): Promise<Opened> {
   return serially(async () => {
     const last = await lastFocused()
     const window = await create(url, last.status === "window" ? last.window : undefined)
-    return { tab: await firstTab(window), created: true, rule: "new-window", lastFocused: describe(last) }
+    return { tab: firstTab(window), created: true, rule: "new-window", lastFocused: describe(last) }
   })
 }
 
@@ -208,7 +208,7 @@ export function openInUserWindow(url: string, options: { active?: boolean } = {}
         ...diagnostics,
       }
     const window = await create(url, undefined)
-    return { tab: await firstTab(window), created: true, rule: "created", ...diagnostics }
+    return { tab: firstTab(window), created: true, rule: "created", ...diagnostics }
   })
 }
 
@@ -226,7 +226,7 @@ export function openTab(url: string, options: { active?: boolean } = {}): Promis
     const window = await create(url, last.status === "window" ? last.window : undefined)
     if (window?.id === undefined) throw new Error("Could not open the agent window")
     await chrome.storage.session.set({ [KEY]: window.id })
-    return { tab: await firstTab(window), created: true, rule: "created" }
+    return { tab: firstTab(window), created: true, rule: "created" }
   })
 }
 
@@ -273,9 +273,10 @@ function serially<T>(run: () => Promise<T>): Promise<T> {
   return next
 }
 
-async function firstTab(window: chrome.windows.Window | undefined) {
+function firstTab(window: chrome.windows.Window | undefined) {
   if (window?.id === undefined) throw new Error("Could not open a window for the agent's tab")
-  const tab = window.tabs?.[0] ?? (await chrome.tabs.query({ windowId: window.id }))[0]
+  // Require creation-result ownership proof: querying the window later could return a different user tab.
+  const tab = window.tabs?.[0]
   if (!tab) throw new Error("The new window has no tab")
   return tab
 }

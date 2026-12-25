@@ -317,4 +317,255 @@ describe("toolbar clicks that wait for the relay", () => {
       stub.chrome.tabs.get = get
     }
   })
+
+  test("an unsent click is retained in memory and session storage when the socket closes mid-flush", async () => {
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "offline")
+    const first = await tab("https://first.example/")
+    const second = await tab("https://second.example/")
+    await relay.attachTab(first)
+    await relay.attachTab(second)
+    await until(async () => (await queued()).length === 2)
+
+    await settle()
+    const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const Base = globalThis.WebSocket as unknown as {
+      new (url: string): WebSocket & { drop(code?: number): void }
+      prototype: { send(data: string): void }
+    }
+    const origSend = Base.prototype.send
+    let dropped = false
+    Base.prototype.send = function (this: WebSocket & { drop(code?: number): void }, data: string) {
+      const msg = JSON.parse(data) as RelayWireMessage
+      origSend.call(this, data)
+      if (!dropped && msg.method === "toolbar.clicked" && msg.params?.tabId === first) {
+        dropped = true
+        this.drop(1006)
+      }
+    }
+    relay.reconnect()
+    await until(() => dropped)
+    await settle()
+    expect(socket().received.filter((m) => m.method === "toolbar.clicked").map((m) => m.params?.tabId)).toEqual([first])
+    expect(relay.badge(first)).toBeUndefined()
+    expect(relay.badge(second)).toEqual(WAITING)
+    await until(async () => (await queued()).length === 1)
+    expect(await queued()).toEqual([{ tabId: second, lending: true }])
+
+    // Next connection delivers only the retained second click.
+    const again = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    await connect(relay)
+    await until(() => again().received.some((m) => m.method === "toolbar.clicked" && m.params?.tabId === second))
+    expect(relay.badge(second)).toBeUndefined()
+    await until(async () => (await queued()).length === 0)
+  })
+
+  test("flush durably deletes a queued click from session storage before sending it (no replay on crash)", async () => {
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "offline")
+    const tabId = await tab("https://once.example/")
+    await relay.attachTab(tabId)
+    await until(async () => (await queued()).length === 1)
+
+    await settle()
+    installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const Base = globalThis.WebSocket as unknown as { prototype: { send(data: string): void } }
+    const origSend = Base.prototype.send
+    let storedAtSend: Promise<{ tabId: number; lending: boolean }[]> | undefined
+    Base.prototype.send = function (this: WebSocket, data: string) {
+      const msg = JSON.parse(data) as RelayWireMessage
+      if (msg.method === "toolbar.clicked" && msg.params?.tabId === tabId) {
+        storedAtSend = queued()
+      }
+      origSend.call(this, data)
+    }
+    await connect(relay)
+    await until(() => storedAtSend !== undefined)
+    expect(await storedAtSend!).toEqual([])
+  })
+
+  test("flush restores a click to memory and session storage if send throws synchronously", async () => {
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "offline")
+    const tabId = await tab("https://throw.example/")
+    await relay.attachTab(tabId)
+    await until(async () => (await queued()).length === 1)
+
+    await settle()
+    installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const Base = globalThis.WebSocket as unknown as { prototype: { send(data: string): void } }
+    const origSend = Base.prototype.send
+    let threw = false
+    Base.prototype.send = function (this: WebSocket & { drop(code?: number): void }, data: string) {
+      const msg = JSON.parse(data) as RelayWireMessage
+      if (!threw && msg.method === "toolbar.clicked" && msg.params?.tabId === tabId) {
+        threw = true
+        this.drop(1006)
+        throw new Error("send failed")
+      }
+      origSend.call(this, data)
+    }
+    relay.reconnect()
+    await until(() => threw)
+    await until(async () => (await queued()).length === 1)
+    expect(relay.badge(tabId)).toEqual(WAITING)
+
+    const again = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    await connect(relay)
+    await until(() => again().received.some((m) => m.method === "toolbar.clicked" && m.params?.tabId === tabId))
+    expect(relay.badge(tabId)).toBeUndefined()
+    await until(async () => (await queued()).length === 0)
+  })
+
+  test("a click cancelled while its pre-send durable deletion is in flight is not sent", async () => {
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "offline")
+    const tabId = await tab("https://cancel-inflight.example/")
+    await relay.attachTab(tabId)
+    await until(async () => (await queued()).length === 1)
+
+    const realRemove = stub.chrome.storage.session.remove
+    let releaseRemove!: () => void
+    let removing = false
+    stub.chrome.storage.session.remove = async (keys) => {
+      if (keys === KEY && !removing) {
+        removing = true
+        await new Promise<void>((resolve) => {
+          releaseRemove = resolve
+        })
+      }
+      return realRemove(keys)
+    }
+    try {
+      await settle()
+      const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
+      await connect(relay)
+      await until(() => removing)
+      // User clicks again while the dequeue write is in flight.
+      await relay.attachTab(tabId)
+      releaseRemove()
+      for (let i = 0; i < 10; i++) await settle()
+      expect(socket().received.some((m) => m.method === "toolbar.clicked")).toBe(false)
+      expect(relay.badge(tabId)).toBeUndefined()
+      expect(await queued()).toEqual([])
+    } finally {
+      stub.chrome.storage.session.remove = realRemove
+    }
+  })
+
+  test("connected attachTab queues the click instead of dropping it when send returns false", async () => {
+    const { ToolbarNotice } = await import("../../src/background/toolbar-notice")
+    installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "connected")
+    const tabId = await tab("https://drop-on-send.example/")
+
+    const Base = globalThis.WebSocket as unknown as { prototype: { send(data: string): void } }
+    const origSend = Base.prototype.send
+    let failed = false
+    Base.prototype.send = function (this: WebSocket & { drop(code?: number): void }, data: string) {
+      const msg = JSON.parse(data) as RelayWireMessage
+      if (!failed && msg.method === "toolbar.clicked" && msg.params?.tabId === tabId) {
+        failed = true
+        globalThis.WebSocket = NoRelaySocket as unknown as typeof WebSocket
+        this.drop(1006)
+        throw new Error("socket died")
+      }
+      origSend.call(this, data)
+    }
+    await relay.attachTab(tabId)
+    expect(failed).toBe(true)
+    // No dangling ToolbarNotice expectation left behind.
+    expect(ToolbarNotice.take(tabId)).toBe(false)
+    expect(relay.badge(tabId)).toEqual(WAITING)
+    await until(async () => (await queued()).length === 1)
+    expect(await queued()).toEqual([{ tabId, lending: true }])
+    await settle()
+
+    const again = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    await connect(relay)
+    await until(() => again().received.some((m) => m.method === "toolbar.clicked" && m.params?.tabId === tabId))
+    expect(relay.badge(tabId)).toBeUndefined()
+    await until(async () => (await queued()).length === 0)
+  })
+
+  test("connected attachTab replaces a socket that stays OPEN after send throws so the click is not stranded", async () => {
+    const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    await until(() => relay.state().status === "connected")
+    const first = socket()
+    const tabId = await tab("https://open-throw.example/")
+
+    const Base = globalThis.WebSocket as unknown as { prototype: { send(data: string): void } }
+    const origSend = Base.prototype.send
+    let failed = false
+    Base.prototype.send = function (this: WebSocket, data: string) {
+      const msg = JSON.parse(data) as RelayWireMessage
+      if (!failed && this === (first as unknown as WebSocket) && msg.method === "toolbar.clicked" && msg.params?.tabId === tabId) {
+        failed = true
+        // Deliberately keep readyState === OPEN without calling drop().
+        throw new Error("send failed on open socket")
+      }
+      origSend.call(this, data)
+    }
+    await relay.attachTab(tabId)
+    expect(failed).toBe(true)
+    // A replacement socket must be opened and receive the queued click automatically.
+    await until(() => socket() !== first && socket().received.some((m) => m.method === "toolbar.clicked" && m.params?.tabId === tabId))
+    expect(relay.badge(tabId)).toBeUndefined()
+    await until(async () => (await queued()).length === 0)
+  })
+
+  test("a click whose open socket authenticates during the availability check is sent instead of stranded", async () => {
+    const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
+    const Base = globalThis.WebSocket as unknown as { prototype: { send(data: string): void } }
+    const origSend = Base.prototype.send
+    let releaseHello!: () => void
+    let helloHeld = false
+    Base.prototype.send = function (this: WebSocket, data: string) {
+      const msg = JSON.parse(data) as RelayWireMessage
+      if (!helloHeld && msg.method === "hello") {
+        helloHeld = true
+        void new Promise<void>((resolve) => {
+          releaseHello = resolve
+        }).then(() => origSend.call(this, data))
+        return
+      }
+      origSend.call(this, data)
+    }
+    const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
+    // Wait until the socket is OPEN but still unauthenticated.
+    await until(() => helloHeld)
+    expect(socket().readyState).toBe(WebSocket.OPEN)
+    expect(relay.state().status).not.toBe("connected")
+
+    const tabId = await tab("https://auth-during-check.example/")
+    const realGet = stub.chrome.tabs.get.bind(stub.chrome.tabs)
+    let releaseGet!: () => void
+    let checking = false
+    stub.chrome.tabs.get = async (id: number) => {
+      if (id === tabId && !checking) {
+        checking = true
+        await new Promise<void>((resolve) => {
+          releaseGet = resolve
+        })
+      }
+      return realGet(id)
+    }
+    try {
+      const click = relay.attachTab(tabId)
+      await until(() => checking)
+      // Finish authenticating the SAME open socket while availability is being checked.
+      releaseHello()
+      await until(() => relay.state().status === "connected")
+      releaseGet()
+      await click
+      await until(() => socket().received.some((m) => m.method === "toolbar.clicked" && m.params?.tabId === tabId))
+      expect(relay.badge(tabId)).toBeUndefined()
+      await settle()
+      expect(await queued()).toEqual([])
+    } finally {
+      stub.chrome.tabs.get = realGet
+    }
+  })
 })

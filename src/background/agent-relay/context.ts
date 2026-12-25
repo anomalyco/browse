@@ -39,6 +39,8 @@ export type RelayContext = {
   reloading: boolean
   readonly cdp: { count: number; errors: number }
   readonly relayTabs: Set<number>
+  /** Reference-counted tabs with a `debugger.attach` command currently in flight (before `relayTabs.add`). */
+  readonly attachingTabs: Map<number, number>
   readonly pageStatuses: Map<number, PageStatus>
   readonly badges: Map<number, AgentBadge>
   /** Sockets whose relay proved it holds this browser's token; nothing else is obeyed. */
@@ -50,7 +52,8 @@ export type RelayContext = {
   update: AgentRelayUpdate | undefined
   /** The connection, once its relay has paired; events and data never go to an unpaired one. */
   open(): WebSocket | undefined
-  send(message: JsonObject): void
+  /** Sends a message on the paired open socket; false if dropped, closed, or send threw. */
+  send(message: JsonObject): boolean
   notify(): void
   badgesChanged(): void
   forget(tabId: number): void
@@ -75,6 +78,7 @@ export const initialRelayState = () => ({
   reloading: false,
   cdp: { count: 0, errors: 0 },
   relayTabs: new Set<number>(),
+  attachingTabs: new Map<number, number>(),
   pageStatuses: new Map<number, PageStatus>(),
   badges: new Map<number, AgentBadge>(),
   trusted: new WeakSet<WebSocket>(),

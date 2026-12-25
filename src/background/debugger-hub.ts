@@ -67,6 +67,11 @@ export function attachedTabs() {
   return Array.from(attached)
 }
 
+/** Whether a debugger.attach call is currently in flight for this tab. */
+export function isAttaching(tabId: number) {
+  return pending.has(tabId)
+}
+
 /**
  * Restores the attachments after a service worker restart (Chrome keeps them, the worker's memory does not) or an
  * extension reload or update (the attachments are gone too, so the tabs are attached again). Either way the relay
