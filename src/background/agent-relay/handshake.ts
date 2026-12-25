@@ -33,7 +33,7 @@ import {
   randomNonce,
   type PairingCode,
 } from "../../shared/pairing"
-import { decodeJsonMessage, extensionRoute } from "../../shared/wire"
+import { closeCodePairingFailed, decodeJsonMessage, extensionRoute } from "../../shared/wire"
 import { DebuggerHub } from "../debugger-hub"
 import { TabCleanup } from "../tab-cleanup"
 import { relaySnapshot, type RelayContext } from "./context"
@@ -247,7 +247,7 @@ export function createRelayHandshake(
     setTimeout(() => {
       if (ctx.socket === current && current.readyState === WebSocket.OPEN && !ctx.trusted.has(current)) {
         ctx.log.add("pairing.rejected", { reason: "no challenge" })
-        current.close(4006, "Relay did not pair")
+        current.close(closeCodePairingFailed, "Relay did not pair")
       }
     }, CONNECT_TIMEOUT)
     const mode = using.kind === "token" ? "token" : using.code.legacy ? "legacy" : "code"
@@ -317,7 +317,7 @@ export function createRelayHandshake(
       // An older relay, or a program posing as one on this port: it gets nothing.
       ctx.log.add("pairing.rejected", { reason })
       if (ctx.socket === current && current.readyState === WebSocket.OPEN)
-        current.close(4006, "Relay failed pairing")
+        current.close(closeCodePairingFailed, "Relay failed pairing")
     }
     if (!pending) return refuse(`unexpected ${String(message?.method ?? message?.id ?? "message")}`)
     const using = pending.credential
@@ -385,7 +385,7 @@ export function createRelayHandshake(
 
   const onCloseRefusal = (current: WebSocket, code: number) => {
     const used = credentials.get(current)
-    if (used && !ctx.trusted.has(current) && code === 4006) {
+    if (used && !ctx.trusted.has(current) && code === closeCodePairingFailed) {
       const { host, port } = ctx
       if (used.kind === "token") tokenRefused = `${host}:${port}`
       else {

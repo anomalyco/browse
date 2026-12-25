@@ -1,0 +1,86 @@
+{
+  "version": 3,
+  "minVersion": 3,
+  "pairingScheme": "opencode-browser-pairing-v3",
+  "storeId": "mfnicocicmmlkpjnaffgihfjhdgjkdjg",
+  "unpackedExtensionId": "afeafocngkodbmaipcngoamamfmekgfo",
+  "firefoxExtensionId": "browse@anoma.ly",
+  "unpackedReloadAdvice": "Reload browse on your browser's extensions page (↻).",
+  "defaultPort": 19988,
+  "fallbackPorts": [19990, 19991, 19992, 19993, 19994, 19995, 19996, 19997],
+  "routes": {
+    "extension": "/extension",
+    "firefoxExtension": "/firefox-extension"
+  },
+  "capabilities": {
+    "tabRelease": "tab-release",
+    "tabWindows": "tab-windows",
+    "keepOpen": "keep-open",
+    "tabPages": "tab-pages",
+    "netQuiet": "net-quiet",
+    "ffextHelpers": "ffext-helpers-v1"
+  },
+  "closeCodes": [
+    { "code": 4001, "name": "REPLACED", "terminal": true, "description": "replaced by a newer connection" },
+    { "code": 4002, "name": "HELLO_OR_LIVENESS", "terminal": true, "description": "hello missing or liveness probe failed" },
+    { "code": 4003, "name": "INCOMPATIBLE", "terminal": true, "description": "protocol incompatible" },
+    { "code": 4004, "name": "CONFLICT", "terminal": true, "description": "another browser or profile is connected" },
+    { "code": 4005, "name": "PAIRING_REQUIRED", "terminal": true, "description": "relay requires pairing (this extension is too old)" },
+    { "code": 4006, "name": "PAIRING_FAILED", "terminal": true, "description": "pairing failed" },
+    { "code": 4007, "name": "USER_DISCONNECT", "terminal": true, "description": "disconnected by user" }
+  ],
+  "errors": [
+    "missing_tab",
+    "already_attached",
+    "foreign_debugger",
+    "protected_ui",
+    "unattachable",
+    "not_attached",
+    "detached",
+    "timeout",
+    "nav_detached",
+    "crashed",
+    "disconnected",
+    "overloaded",
+    "unsupported",
+    "protocol"
+  ],
+  "internalSchemes": [
+    "chrome",
+    "chrome-extension",
+    "chrome-untrusted",
+    "chrome-search",
+    "devtools",
+    "edge",
+    "brave",
+    "opera",
+    "vivaldi"
+  ],
+  "restrictedSchemes": [
+    "file",
+    "chrome",
+    "chrome-extension",
+    "chrome-untrusted",
+    "chrome-search",
+    "devtools",
+    "view-source",
+    "edge",
+    "brave",
+    "opera",
+    "vivaldi",
+    "filesystem"
+  ],
+  "webSchemes": [
+    "http",
+    "https",
+    "about",
+    "data",
+    "blob",
+    "file",
+    "view-source"
+  ],
+  "storeHosts": [
+    "chromewebstore.google.com",
+    "chrome.google.com/webstore"
+  ]
+}

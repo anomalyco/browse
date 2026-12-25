@@ -218,7 +218,7 @@ impl Cdp for TabCdp {
     async fn send(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Value, CdpError> {
         self.sent.lock().unwrap().push(method.to_string());
         let session = session_id.unwrap_or(&self.session);
-        self.connection.send(method, params, Some(session)).await.map_err(CdpError::Protocol)
+        self.connection.send(method, params, Some(session)).await.map_err(CdpError::from_raw)
     }
 
     fn events(&self) -> broadcast::Receiver<CdpEvent> {

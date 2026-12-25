@@ -1,34 +1,29 @@
-//! The extension wire protocol's constants (checked against src/agent-relay/protocol.ts by scripts/release-check.ts).
+//! The extension wire protocol's constants (generated from protocol.json into browse-core::protocol_gen).
 
+pub use browse_core::protocol_gen::{
+    CAPABILITY_FFEXT_HELPERS, CAPABILITY_KEEP_OPEN, CAPABILITY_NET_QUIET, CAPABILITY_TAB_PAGES,
+    CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS, CLOSE_CONFLICT, CLOSE_HELLO_OR_LIVENESS,
+    CLOSE_INCOMPATIBLE, CLOSE_PAIRING_FAILED, CLOSE_PAIRING_REQUIRED, CLOSE_REPLACED,
+    CLOSE_USER_DISCONNECT, DEFAULT_PORT, EXTENSION_PROTOCOL_VERSION, EXTENSION_ROUTE,
+    FALLBACK_PORTS, FIREFOX_EXTENSION_ID, FIREFOX_EXTENSION_ROUTE,
+    MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME, PUBLIC_STORE_ID, TERMINAL_CLOSE_CODES,
+    UNPACKED_EXTENSION_ID, UNPACKED_RELOAD_ADVICE,
+};
 use serde_json::Value;
 
 pub fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-/// Origin and path only: query strings and fragments can carry tokens.
+/// Origin and path only: query strings, fragments, and control characters can carry tokens or spoof text.
 pub fn short_url(raw: &str) -> String {
-    match url::Url::parse(raw) {
-        Ok(url) if url.has_host() => format!("{}{}", url.origin().ascii_serialization(), url.path()).chars().take(200).collect(),
-        _ => raw.chars().take(200).collect(),
-    }
+    let text = match url::Url::parse(raw) {
+        Ok(url) if url.has_host() => format!("{}{}", url.origin().ascii_serialization(), url.path()),
+        _ => raw.split(['?', '#']).next().unwrap_or("").to_string(),
+    };
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
-pub const EXTENSION_PROTOCOL_VERSION: i64 = 3;
-pub const MIN_EXTENSION_PROTOCOL_VERSION: i64 = 3;
-pub const CAPABILITY_TAB_RELEASE: &str = "tab-release";
-/// The extension places a new tab by `newWindow`, `beside` and `follow`, and answers `tabs.windows`.
-pub const CAPABILITY_TAB_WINDOWS: &str = "tab-windows";
-pub const CAPABILITY_KEEP_OPEN: &str = "keep-open";
-/// The extension answers `tabs.pages`: the url and title of tabs whose debugger is detached.
-pub const CAPABILITY_TAB_PAGES: &str = "tab-pages";
-/// The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed.
-pub const CAPABILITY_NET_QUIET: &str = "net-quiet";
-/// The Firefox WebExtension packages browse's isolated-world helpers + InjectedScript locally at this version.
-pub const CAPABILITY_FFEXT_HELPERS: &str = "ffext-helpers-v1";
-/// Explicit user-initiated disconnect (`browse disconnect`), distinct from transient drops.
-pub const CLOSE_USER_DISCONNECT: u16 = 4007;
-pub const PAIRING_SCHEME: &str = "opencode-browser-pairing-v3";
 
 /// The extension version that started handling keep-open without announcing it: 0.1.2 through 0.1.5 handle
 /// `tabs.keepOpen` and `keepOpen` on `tabs.create`, but their hello only lists `tab-release`.
@@ -49,18 +44,9 @@ pub fn version_keeps_open(version: &str) -> bool {
     numbers >= KEEP_OPEN_SINCE
 }
 
-pub const UNPACKED_EXTENSION_ID: &str = "afeafocngkodbmaipcngoamamfmekgfo";
-pub const PUBLIC_STORE_ID: &str = "mfnicocicmmlkpjnaffgihfjhdgjkdjg";
-pub const EXTENSION_ROUTE: &str = "/extension";
-pub const FIREFOX_EXTENSION_ID: &str = "browse@anoma.ly";
-pub const FIREFOX_EXTENSION_ROUTE: &str = "/firefox-extension";
-pub const DEFAULT_PORT: u16 = 19988;
-/// After 19988; not 19989, which is Browser Control's. Must match the extension's relayFallbackPorts.
-pub const FALLBACK_PORTS: [u16; 8] = [19990, 19991, 19992, 19993, 19994, 19995, 19996, 19997];
 pub const BROWSER_UNRESPONSIVE: &str =
     "The browser isn't answering (asleep, frozen or very busy?). Wake it or wait a moment, then try again.";
 pub const BROWSER_RELOADING: &str = "browse stopped answering in this browser for over a minute, so the relay asked it to reload. Try again in a few seconds.";
-pub const UNPACKED_RELOAD_ADVICE: &str = "Reload browse on your browser's extensions page (↻).";
 pub const NOT_CONNECTED: &str = "browse extension is not connected";
 
 pub const EVENT_METHODS: &[&str] = &[
@@ -168,5 +154,13 @@ mod tests {
         assert!(!missing.compatible && missing.legacy);
         assert!(!super::compatibility(Some(&json!(4))).compatible);
         assert_eq!(super::compatibility(Some(&json!("3"))).version, None);
+    }
+
+    #[test]
+    fn short_url_strips_query_fragments_and_controls() {
+        assert_eq!(super::short_url("https://example.com/a?token=secret#x"), "https://example.com/a");
+        assert_eq!(super::short_url("about:blank?secret=1#x"), "about:blank");
+        assert_eq!(super::short_url("bad\r\nurl?token=1#frag"), "badurl");
+        assert_eq!(super::short_url("data:text/plain,hi\x00?k=v"), "data:text/plain,hi");
     }
 }

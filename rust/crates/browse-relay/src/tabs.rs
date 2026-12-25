@@ -9,14 +9,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use browse_core::{TabOptions, TabState, TargetId};
+use browse_core::wire_error::NextStep;
+use browse_core::{TabOptions, TabState, TargetId, WireError};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::domain;
 use crate::drivers::DirectPlacement;
 use crate::observe::{rules, url_allowed};
-use crate::link::{Link, RpcError};
+use crate::link::{CloseCause, ErrorOrigin, Link, RpcError};
 use crate::protocol::{CAPABILITY_TAB_PAGES, CAPABILITY_TAB_WINDOWS};
 use crate::relay::{DIRECT_TAB_BASE, KnownOwner, Owner, Relay, Tab};
 use crate::rlog;
@@ -293,7 +294,7 @@ impl Relay {
         }
         let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. }) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
         self.debugger_on(&link, tab, local, None, "Page.enable", json!({}), enable_limit).await?;
-        if let Err(err @ RpcError::Timeout(_)) =
+        if let Err(err @ RpcError::Timeout { .. }) =
             self.debugger_on(&link, tab, local, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await
         {
             return Err(err.into());
@@ -327,7 +328,7 @@ impl Relay {
             // The extension may have kept its attachment (an "already attached" answer after a popup, or a worker
             // restart), and Chrome doesn't announce the frames it already auto-attached there, so cross-origin
             // iframes went missing. Turning auto-attach off detaches them; turning it on announces them again.
-            if let Err(err @ RpcError::Timeout(_)) = self
+            if let Err(err @ RpcError::Timeout { .. }) = self
                 .debugger_on(&link, tab, local, None, "Target.setAutoAttach", json!({ "autoAttach": false, "waitForDebuggerOnStart": false }), limit)
                 .await
             {
@@ -568,7 +569,7 @@ impl Relay {
         rlog!("target.gone", tabId = tab, method = method);
         self.finish_remove_tab(tab, removed, handoff_done, target.clone(), Release { update_extension: true, gone: true, ..Release::default() }, "target-missing");
         if let Some((link, local)) = target {
-            link.reject_tab(local, &format!("Target closed: tab {tab} no longer exists"));
+            link.reject_tab(local, CloseCause::TargetClosed, &format!("Target closed: tab {tab} no longer exists"));
         }
     }
 
@@ -904,7 +905,7 @@ impl Relay {
         }
         match self.ext_tab(tab, "tabs.remove", json!({})).await {
             Ok(_) => {}
-            Err(RpcError::Remote(message)) if crate::relay::missing_tab(&message) => {}
+            Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {}
             Err(error) => return Err(error.into()),
         }
         closing.done = true;
@@ -976,8 +977,11 @@ impl Relay {
                 match relay.setup_tab(attach).await {
                     Ok(_) => break,
                     Err(error) => {
+                        let retry = matches!(
+                            error.downcast_ref::<RpcError>(),
+                            Some(RpcError::Wire { kind: WireError::AlreadyAttached { .. } | WireError::ForeignDebugger, .. })
+                        );
                         let message = error.to_string();
-                        let retry = message.contains("already attached") || message.contains("another debugger");
                         if !retry || delay == 0 || relay.st().tabs.contains_key(&tab) {
                             rlog!("tab.opened.error", tabId = tab, error = message);
                             return;
@@ -1117,11 +1121,11 @@ impl Relay {
                         match self.debugger_on(link, tab, local, None, "Target.getTargetInfo", json!({}), Some(INVENTORY_TIMEOUT)).await {
                             Ok(_) => return,
                             // Keep the tab, and keep attaching again in the background until the popup goes.
-                            Err(RpcError::ProtectedUi { .. }) => {
+                            Err(RpcError::Wire { kind: WireError::ProtectedUi { .. }, .. }) => {
                                 rlog!("debugger.detached.kept", tabId = tab, reason = "protected-ui");
                                 break;
                             }
-                            Err(RpcError::Unattachable(_)) => break,
+                            Err(RpcError::Wire { kind: WireError::Unattachable { .. }, .. }) => break,
                             Err(_) => {
                                 let st = self.st();
                                 if !st.is_current_link(link) || !st.tabs.contains_key(&tab) {
@@ -1169,10 +1173,10 @@ impl Relay {
     fn ensure_recovered_allowed(&self, tab: i64) -> Result<(), RpcError> {
         let st = self.st();
         let Some(entry) = st.tabs.get(&tab) else {
-            return Err(RpcError::Closed("Target closed".into()));
+            return Err(RpcError::Closed { message: "Target closed".into(), cause: CloseCause::TargetClosed, interrupted: false });
         };
         if real_url(&entry.url) && !url_allowed(&entry.options, &entry.url) {
-            return Err(RpcError::Remote(allowlist_blocked_message(tab, &entry.url)));
+            return Err(RpcError::remote(allowlist_blocked_message(tab, &entry.url)));
         }
         Ok(())
     }
@@ -1245,10 +1249,10 @@ impl Relay {
             match mode {
                 ReattachMode::Evict { seen_epoch } => {
                     if entry.options.read_only {
-                        return ReattachOutcome::Failed(RpcError::Remote(format!("Tab {tab} cannot evict extension UI")));
+                        return ReattachOutcome::Failed(RpcError::remote(format!("Tab {tab} cannot evict extension UI")));
                     }
                     if !browse_core::protected_ui_eviction_allowed(tab) {
-                        return ReattachOutcome::Failed(RpcError::protected_ui(crate::relay::protected_ui_message(tab, &entry.url)));
+                        return ReattachOutcome::Failed(RpcError::protected_ui(crate::relay::protected_ui_message(tab, &entry.url, NextStep::Retry), false));
                     }
                     if ext.reattach_epoch != seen_epoch && !ext.debugger_detached && !ext.protected_ui {
                         return ReattachOutcome::Ready(false);
@@ -1289,7 +1293,7 @@ impl Relay {
                     self.refresh_tab_page_info(tab).await;
                     let url = self.st().tabs.get(&tab).map(|e| e.url.clone()).unwrap_or_default();
                     if real_url(&url) && !self.check_committed_url(tab, &url) {
-                        return ReattachOutcome::Failed(RpcError::Remote(allowlist_blocked_message(tab, &url)));
+                        return ReattachOutcome::Failed(RpcError::remote(allowlist_blocked_message(tab, &url)));
                     }
                 }
                 let Some(url) = self.mark_attach_blocked(expected, tab, unattachable, !still_attached) else {
@@ -1297,15 +1301,15 @@ impl Relay {
                 };
                 ReattachOutcome::Blocked { unattachable, url }
             }
-            _ => ReattachOutcome::Failed(error.downcast::<RpcError>().unwrap_or_else(|e| RpcError::Remote(e.to_string()))),
+            _ => ReattachOutcome::Failed(error.downcast::<RpcError>().unwrap_or_else(|e| RpcError::remote(e.to_string()))),
         }
     }
 
     fn blocked_rpc_error(tab: i64, unattachable: bool, url: &str) -> RpcError {
         if unattachable {
-            RpcError::Unattachable(crate::relay::unattachable_message(tab, url))
+            RpcError::unattachable(crate::relay::unattachable_message(tab, url), false)
         } else {
-            RpcError::protected_ui(crate::relay::protected_ui_message(tab, url))
+            RpcError::protected_ui(crate::relay::protected_ui_message(tab, url, NextStep::Retry), false)
         }
     }
 
@@ -1318,8 +1322,8 @@ impl Relay {
                 }
                 self.ensure_recovered_allowed(tab)
             }
-            ReattachOutcome::InHandoff => Err(RpcError::protected_ui(self.protected_ui_message_for(tab))),
-            ReattachOutcome::Gone => Err(RpcError::Closed("Target closed".into())),
+            ReattachOutcome::InHandoff => Err(RpcError::protected_ui(self.protected_ui_message_for(tab, NextStep::Retry), false)),
+            ReattachOutcome::Gone => Err(RpcError::Closed { message: "Target closed".into(), cause: CloseCause::TargetClosed, interrupted: false }),
             ReattachOutcome::Blocked { unattachable, url, .. } => Err(Self::blocked_rpc_error(tab, unattachable, &url)),
             ReattachOutcome::Failed(err) => Err(err),
         }
@@ -1425,25 +1429,26 @@ enum DebuggerFailure {
 }
 
 fn stale_already_attached(error: &anyhow::Error) -> bool {
-    match error.downcast_ref::<RpcError>() {
-        Some(RpcError::ProtectedUi { .. }) => true,
-        Some(RpcError::Remote(message)) => message.to_ascii_lowercase().contains("not attached"),
-        _ => false,
-    }
+    matches!(
+        error.downcast_ref::<RpcError>(),
+        Some(
+            RpcError::Wire { kind: WireError::ProtectedUi { .. }, origin: ErrorOrigin::Relay, .. }
+                | RpcError::Wire { kind: WireError::NotAttached, .. }
+        )
+    )
 }
 
 fn classify_reattach_failure(error: &anyhow::Error) -> DebuggerFailure {
-    if let Some(rpc) = error.downcast_ref::<RpcError>() {
-        return match rpc {
-            RpcError::ProtectedUi { .. } => DebuggerFailure::ProtectedUi { already_attached: true },
-            RpcError::Unattachable(_) => DebuggerFailure::Unattachable { already_attached: true },
-            RpcError::Remote(message) if message.contains("already attached") => DebuggerFailure::AlreadyAttached,
-            RpcError::Remote(message) if crate::relay::unattachable_error(message) => DebuggerFailure::Unattachable { already_attached: false },
-            RpcError::Remote(message) if crate::relay::protected_ui_error(message) => DebuggerFailure::ProtectedUi { already_attached: false },
-            _ => DebuggerFailure::Fatal,
-        };
+    match error.downcast_ref::<RpcError>() {
+        Some(RpcError::Wire { kind: WireError::ProtectedUi { .. }, origin, .. }) => {
+            DebuggerFailure::ProtectedUi { already_attached: *origin == ErrorOrigin::Relay }
+        }
+        Some(RpcError::Wire { kind: WireError::Unattachable { .. }, origin, .. }) => {
+            DebuggerFailure::Unattachable { already_attached: *origin == ErrorOrigin::Relay }
+        }
+        Some(RpcError::Wire { kind: WireError::AlreadyAttached { .. }, .. }) => DebuggerFailure::AlreadyAttached,
+        _ => DebuggerFailure::Fatal,
     }
-    DebuggerFailure::Fatal
 }
 
 fn lost_reason(reason: &str) -> &'static str {

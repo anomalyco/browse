@@ -2,6 +2,7 @@
 //! read-only tabs refuse input and navigation commands, cookies and site storage are scoped to the tab's page hosts,
 //! and browser-internal or local documents can't be opened.
 
+use browse_core::protocol_gen::{INTERNAL_SCHEMES, RESTRICTED_SCHEMES};
 use serde_json::Value;
 
 const ALWAYS_BLOCKED: &[(&str, &str)] = &[
@@ -98,10 +99,6 @@ const STORAGE_ALL_ORIGINS: &[(&str, &str)] = &[
     ("ServiceWorker.stopAllWorkers", "it stops every site's service workers"),
 ];
 const ORIGIN_PARAMS: &[&str] = &["securityOrigin", "storageKey", "origin", "ownerOrigin", "issuerOrigin", "scopeURL", "topLevelSite"];
-const RESTRICTED_SCHEMES: &[&str] = &[
-    "file", "chrome", "chrome-extension", "chrome-untrusted", "chrome-search", "devtools", "view-source", "edge", "brave", "opera", "vivaldi",
-    "filesystem",
-];
 
 pub(crate) fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v == "1")
@@ -269,7 +266,12 @@ pub fn scope_result(method: &str, mut result: Value, page_urls: &dyn Fn() -> Vec
 
 /// Browser-internal or other-extension documents chrome.debugger refuses to expose.
 pub fn is_restricted_url(url: &str) -> bool {
-    ["chrome://", "chrome-extension://", "chrome-untrusted://", "devtools://", "edge://", "brave://"].iter().any(|p| url.starts_with(p))
+    let trimmed = url.trim_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
+    let scheme = url::Url::parse(trimmed).ok().map(|u| u.scheme().to_string()).or_else(|| {
+        let (head, _) = trimmed.split_once(':')?;
+        Some(head.chars().filter(|c| !c.is_ascii_control()).collect())
+    });
+    scheme.is_some_and(|s| INTERNAL_SCHEMES.iter().any(|k| s.eq_ignore_ascii_case(k)))
 }
 
 #[cfg(test)]
@@ -314,5 +316,22 @@ mod tests {
         let refused = guard_with("Page.bringToFront", &json!({}), false, false, &urls).expect("Page.bringToFront is refused without the switch");
         assert!(refused.contains("OPENCODE_BROWSER_ALLOW_FOREGROUND=1"), "{refused}");
         assert!(guard_with("Page.bringToFront", &json!({}), false, true, &urls).is_none());
+    }
+
+    #[test]
+    fn restricted_schemes_match_case_insensitively() {
+        let urls = || vec!["https://app.example.com/x".to_string()];
+        assert!(is_restricted_url("CHROME://settings"));
+        assert!(is_restricted_url("chrome:settings"));
+        assert!(is_restricted_url("  \tEdge://flags"));
+        assert!(is_restricted_url("chrome-extension://abc/popup.html"));
+        assert!(is_restricted_url("chrome-extension://[bad"));
+        assert!(is_restricted_url("ch\x01rome:settings"));
+        assert!(!is_restricted_url("file:///etc/hosts"));
+        assert!(!is_restricted_url("view-source:https://example.com"));
+        assert!(!is_restricted_url("filesystem:https://example.com/t"));
+        assert!(!is_restricted_url("https://example.com"));
+        assert!(guard("Page.navigate", &json!({"url": "CHROME://settings"}), false, &urls).is_some());
+        assert!(guard("Page.navigate", &json!({"url": "Edge://settings"}), false, &urls).is_some());
     }
 }

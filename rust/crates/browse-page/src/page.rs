@@ -34,6 +34,18 @@ impl std::fmt::Display for StaleContext {
 
 impl std::error::Error for StaleContext {}
 
+/// Marker error indicating a frame or iframe document is unavailable (removed, navigated away, or still loading).
+#[derive(Debug)]
+pub(crate) struct FrameUnavailable(pub &'static str);
+
+impl std::fmt::Display for FrameUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FrameUnavailable {}
+
 #[derive(Debug, Clone)]
 pub struct FrameInfo {
     pub id: String,
@@ -171,18 +183,25 @@ pub async fn overall_timeout(ctx: &ToolContext, tab: Option<&Value>, name: &str,
 pub fn driver_error(error: DriverError) -> anyhow::Error {
     match error {
         DriverError::Stale => anyhow::Error::new(StaleContext),
-        DriverError::Closed(reason) => anyhow!(
-            "The tab closed, or browse lost its connection to it, while the command ran ({reason}); check the tab list and try again"
-        ),
-        other => anyhow!(other),
+        DriverError::Closed(reason) => {
+            let message = format!(
+                "The tab closed, or browse lost its connection to it, while the command ran ({reason}); check the tab list and try again"
+            );
+            anyhow::Error::new(DriverError::Closed(reason)).context(message)
+        }
+        other => anyhow::Error::new(other),
     }
 }
 
 pub fn is_stale(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<StaleContext>().is_some()
-        || error
-            .downcast_ref::<DriverError>()
-            .is_some_and(|e| matches!(e, DriverError::Stale))
+    error.chain().any(|e| {
+        e.downcast_ref::<StaleContext>().is_some()
+            || matches!(e.downcast_ref::<DriverError>(), Some(DriverError::Stale))
+    })
+}
+
+pub(crate) fn is_reattached_interrupt(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<DriverError>().is_some_and(DriverError::is_reattached_interrupt))
 }
 
 impl TabPage {
@@ -437,7 +456,7 @@ impl TabPage {
         }
         let info = self
             .frame(frame)
-            .ok_or_else(|| anyhow!("The frame is gone (it navigated away or was removed)."))?;
+            .ok_or_else(|| anyhow::Error::new(FrameUnavailable("The frame is gone (it navigated away or was removed).")))?;
         let realm = Realm { frame: FrameId::from(frame), world: World::Isolated };
         let attachment = self.shared.driver.attachment();
         let eval_res = tokio::time::timeout(
@@ -608,7 +627,7 @@ impl TabPage {
                 if let Arg::Element(element) = arg
                     && element.handle.document != helpers.document
                 {
-                    bail!("The element's document changed (the frame navigated or re-rendered); resolve it again.");
+                    return Err(anyhow::Error::new(StaleContext).context("The element's document changed (the frame navigated or re-rendered); resolve it again."));
                 }
             }
             let (encoded_args, declaration) = encode_call(method, &args);
@@ -628,7 +647,7 @@ impl TabPage {
                 Err(error) if is_stale(&error) => {
                     self.forget_world(frame, helpers.document);
                     if has_handles || attempt >= 3 {
-                        bail!("The page navigated or re-rendered while browse was reading it; try again.");
+                        return Err(anyhow::Error::new(StaleContext).context("The page navigated or re-rendered while browse was reading it; try again."));
                     }
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
@@ -730,7 +749,7 @@ impl TabPage {
             .wait_until(timeout, Duration::from_millis(50), |page| page.frame(&id).is_some())
             .await;
         if !found {
-            bail!("The iframe's document is not available (it may still be loading, or be cross-origin and not attached).");
+            return Err(anyhow::Error::new(FrameUnavailable("The iframe's document is not available (it may still be loading, or be cross-origin and not attached).")));
         }
         Ok(id)
     }
@@ -1258,8 +1277,8 @@ mod tests {
         async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> {
             Ok(())
         }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> {
-            Ok(browse_core::DragOutcome::NotDraggable)
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DragDelivery {
+            browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable)
         }
         async fn answer_dialog(&self, accept: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
             if self.gone {

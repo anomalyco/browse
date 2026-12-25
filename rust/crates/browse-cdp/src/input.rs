@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use browse_core::{DragOutcome, DriverResult, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver};
+use browse_core::{DragDelivery, DragOutcome, DriverResult, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver};
 
 use crate::wire::map_cdp_error;
 use serde_json::{Value, json};
@@ -329,7 +329,7 @@ impl crate::CdpTabDriver {
         to: (f64, f64),
         steps: &[PointerStep],
         modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
+    ) -> DragDelivery {
         self.shared.state.lock().unwrap().drag_data = None;
         let _ = self
             .shared
@@ -338,7 +338,7 @@ impl crate::CdpTabDriver {
             .await;
         if let Err(err) = self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await {
             let _ = self.shared.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
-            return Err(err);
+            return DragDelivery::NotSent(err);
         }
         if let Err(err) = self
             .pointer(PointerEvent::Down {
@@ -351,7 +351,7 @@ impl crate::CdpTabDriver {
             .await
         {
             let _ = self.shared.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
-            return Err(err);
+            return DragDelivery::from_press_error(err);
         }
         let mut last = from;
         let nudge = (
@@ -430,9 +430,9 @@ impl crate::CdpTabDriver {
             .await;
 
         match (outcome, up_res) {
-            (Ok(drag_outcome), Ok(())) => Ok(drag_outcome),
-            (Err(err), _) => Err(err),
-            (Ok(_), Err(err)) => Err(err),
+            (Ok(drag_outcome), Ok(())) => DragDelivery::Acked(drag_outcome),
+            (Err(err), Ok(())) => DragDelivery::Uncertain { err, button_may_be_held: false },
+            (Err(err), Err(_)) | (Ok(_), Err(err)) => DragDelivery::Uncertain { err, button_may_be_held: true },
         }
     }
 }
@@ -489,9 +489,10 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum DownMode { Fail, Pend, Gate, Ok }
+    enum DownMode { Fail, Interrupt, Timeout, Disconnect, Pend, Gate, Ok }
 
     struct PointerCdp {
+        fail_first_move: std::sync::Mutex<Option<bool>>,
         held_move_delay: std::sync::Mutex<Option<Duration>>,
         events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
         sent: std::sync::Mutex<Vec<Value>>,
@@ -506,6 +507,7 @@ mod tests {
     impl PointerCdp {
         fn driver(down_mode: DownMode) -> (std::sync::Arc<Self>, std::sync::Arc<crate::CdpTabDriver>) {
             let cdp = std::sync::Arc::new(Self {
+                fail_first_move: std::sync::Mutex::new(None),
                 held_move_delay: std::sync::Mutex::new(None),
                 events: tokio::sync::broadcast::channel(16).0,
                 sent: std::sync::Mutex::new(Vec::new()),
@@ -528,7 +530,15 @@ mod tests {
             }
             if method == "Input.dispatchMouseEvent" {
                 self.sent.lock().unwrap().push(params.clone());
-                if params["type"] == "mouseMoved"
+                if params["type"] == "mouseMoved" && params["buttons"].as_i64().unwrap_or(0) == 0
+                    && let Some(interrupted) = self.fail_first_move.lock().unwrap().take()
+                {
+                    return Err(if interrupted {
+                        crate::CdpError::Interrupted { message: "initial move cut off".into(), reattached: false }
+                    } else {
+                        crate::CdpError::Protocol("initial move refused".into())
+                    });
+                } else if params["type"] == "mouseMoved"
                     && params["buttons"].as_i64().unwrap_or(0) != 0
                     && self.fail_move_after_down.swap(false, std::sync::atomic::Ordering::SeqCst)
                 {
@@ -542,6 +552,9 @@ mod tests {
                     self.down_sent.notify_waiters();
                     match self.down_mode {
                         DownMode::Fail => return Err(crate::CdpError::Protocol("press failed".into())),
+                        DownMode::Interrupt => return Err(crate::CdpError::Interrupted { message: "press interrupted".into(), reattached: false }),
+                        DownMode::Timeout => return Err(crate::CdpError::Timeout(1000)),
+                        DownMode::Disconnect => return Err(crate::CdpError::Disconnected),
                         DownMode::Pend => std::future::pending::<()>().await,
                         DownMode::Gate => self.release_down.notified().await,
                         DownMode::Ok => {}
@@ -637,7 +650,7 @@ mod tests {
         // A mid-drag Move failure still disables drag interception and releases the pressed button.
         let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
         cdp.fail_move_after_down.store(true, std::sync::atomic::Ordering::SeqCst);
-        let err = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await.unwrap_err();
+        let err = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await.into_result().unwrap_err();
         assert!(format!("{err:?}").contains("drag move failed"));
         assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
         assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
@@ -650,7 +663,7 @@ mod tests {
         *cdp.held_move_delay.lock().unwrap() = Some(SLOW_DRAG_MOVE + Duration::from_millis(50));
         let steps: Vec<PointerStep> = (1..20).map(|i| PointerStep { x: 10.0 + i as f64 * 2.0, y: 20.0 + i as f64 * 2.0, delay_ms: 0.0 }).collect();
         let started = std::time::Instant::now();
-        driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.unwrap();
+        driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.into_result().unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "drag took {:?}", started.elapsed());
         {
             let sent = cdp.sent.lock().unwrap();
@@ -664,8 +677,39 @@ mod tests {
 
         // Fast moves still walk the whole path.
         let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
-        driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.unwrap();
+        driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.into_result().unwrap();
         let held = cdp.sent.lock().unwrap().iter().filter(|e| e["type"] == "mouseMoved" && e["buttons"] != 0).count();
         assert_eq!(held, steps.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn drag_delivery_distinguishes_pre_down_refusal_from_dispatched_gesture() {
+        for interrupted in [false, true] {
+            let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+            *cdp.fail_first_move.lock().unwrap() = Some(interrupted);
+            let res = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await;
+            assert!(matches!(res, DragDelivery::NotSent(ref e) if e.is_interrupted() == interrupted), "{interrupted}: {res:?}");
+            assert!(!cdp.sent.lock().unwrap().iter().any(|e| e["type"] == "mousePressed"));
+        }
+
+        let (_, driver) = PointerCdp::driver(DownMode::Fail);
+        let res = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await;
+        assert!(matches!(res, DragDelivery::NotSent(_)), "{res:?}");
+
+        for mode in [DownMode::Interrupt, DownMode::Timeout, DownMode::Disconnect] {
+            let (_, driver) = PointerCdp::driver(mode);
+            let res = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await;
+            assert!(matches!(res, DragDelivery::Uncertain { button_may_be_held: true, .. }), "{res:?}");
+        }
+
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        cdp.fail_move_after_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let res = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await;
+        assert!(matches!(res, DragDelivery::Uncertain { button_may_be_held: false, .. }), "{res:?}");
+
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        cdp.fail_next_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let res = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await;
+        assert!(matches!(res, DragDelivery::Uncertain { button_may_be_held: true, .. }), "{res:?}");
     }
 }

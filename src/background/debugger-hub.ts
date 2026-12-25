@@ -1,5 +1,7 @@
 export * as DebuggerHub from "./debugger-hub"
 
+import { taggedError, wireErrorOf } from "../shared/wire"
+import { classifyChromeDebuggerError } from "./agent-relay/wire"
 import { serialQueue } from "./serial"
 
 // The chrome.debugger attachments this extension holds, one per tab, for everything in it that drives tabs: today
@@ -29,13 +31,16 @@ export async function attach(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
   const generation = detaches.get(tabId) ?? 0
   const attaching = bounded(chrome.debugger.attach({ tabId }, "1.3"), timeoutMs, "attaching timed out")
     .catch(async (error: unknown) => {
+      const raw = message(error)
+      const alreadyAttached = /^(?:another debugger is )?already attached\b/i.test(raw)
       // After a service worker restart this extension's earlier attachment survives; probing proves it.
-      if (!/already attached/i.test(message(error)) || !(await ownedByUs(tabId, timeoutMs)))
-        throw new Error(
-          /already attached/i.test(message(error))
-            ? "Another debugger (DevTools or another extension) is attached to this tab. Ask the user to close it, then retry."
-            : `Could not attach to this tab: ${message(error)}`,
-        )
+      if (!alreadyAttached || !(await ownedByUs(tabId, timeoutMs)))
+        throw alreadyAttached
+          ? taggedError(
+              "Another debugger (DevTools or another extension) is attached to this tab. Ask the user to close it, then retry.",
+              { code: "foreign_debugger" },
+            )
+          : taggedError(`Could not attach to this tab: ${raw}`, wireErrorOf(error) ?? classifyChromeDebuggerError(raw))
     })
     .then(() => {
       // Detached while this attach settled: the tab isn't ours anymore.
@@ -149,7 +154,7 @@ async function ownedByUs(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
 function bounded<T>(work: Promise<T>, ms: number, reason: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(reason)), ms)
+    timer = setTimeout(() => reject(taggedError(reason, { code: "timeout", ms })), ms)
   })
   return Promise.race([work, timeout]).finally(() => clearTimeout(timer))
 }

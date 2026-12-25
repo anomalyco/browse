@@ -303,7 +303,7 @@ pub(crate) struct ClickPlan {
 pub(crate) async fn click(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, out: &mut Map<String, Value>, plan: &ClickPlan) -> Result<()> {
     let attachment = page.attachment();
     let error = match click_once(page, tab_state, input, out, plan).await {
-        Err(error) if !input.pressed() => error,
+        Err(error) if !input.pressed() && !input.dispatched() => error,
         result => return result,
     };
     let retry = match &plan.spec {
@@ -317,7 +317,12 @@ pub(crate) async fn click(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut 
     input.reset().await;
     let result = click_once(page, tab_state, input, out, plan).await;
     match result {
-        Err(error) if !input.pressed() && target::is_input_interrupt(&error) && (page.attachment() != attachment || error.to_string().contains(crate::snapshot::INTERRUPTED_COMMAND)) => {
+        Err(error)
+            if !input.pressed()
+                && !input.dispatched()
+                && target::is_input_interrupt(&error)
+                && (page.attachment() != attachment || crate::page::is_reattached_interrupt(&error)) =>
+        {
             let what = plan.spec.as_ref().map(Spec::label).unwrap_or_else(|| "the point".into());
             Err(anyhow!(
                 "Another extension's popup (an autofill menu, for example) took over the page while browse was about to click {what}, and browse still couldn't click after trying once more, so nothing was clicked. Press Escape (without a ref or selector) to dismiss an unwanted popup, or call snapshot again for fresh refs, then retry. ({error})"
@@ -352,8 +357,7 @@ async fn click_once(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<
     if let Some(label) = label.filter(|_| input.pressed()) {
         out.insert("clicked".into(), label);
     }
-    clicked.map_err(|error| crate::input::after_press(error, input.pressed(), input.released()))?;
-    release_modifiers(input, &held).await
+    finish_click(clicked, input, &held).await
 }
 
 /// Presses modifier keys for the duration of a pointer action.
@@ -390,7 +394,28 @@ pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Eleme
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    let state = page.call_element(element, "fill", vec![v(text)], true).await?;
+    // `fill` only selects text for keyboard-typed kinds; for date/time/color/range/etc. ("other") it assigns
+    // `input.value` and dispatches `input`/`change` before returning `"done"`. Pass `selectOnly = true` on drivers
+    // that inject this relay's own `helpers.js` (`native_keyboard()`) so an input that flips type between `kind` and
+    // `fill` returns `"needsvalue"` instead of mutating inside a retryable call; older Firefox add-ons may ignore the
+    // third argument, so fail closed there.
+    let mut dom_mutating = !matches!(kind, "text-input" | "number" | "textarea" | "contenteditable")
+        || !page.driver().native_keyboard();
+    let mut filled = if dom_mutating {
+        page.call_element(element, "fill", vec![v(text)], true).await
+    } else {
+        page.call_element(element, "fill", vec![v(text), v(true)], true).await
+    };
+    if !dom_mutating && matches!(&filled, Ok(state) if state.as_str() == Some("needsvalue")) {
+        dom_mutating = true;
+        filled = page.call_element(element, "fill", vec![v(text)], true).await;
+    }
+    if matches!(&filled, Ok(state) if state.as_str() == Some("done"))
+        || (dom_mutating && filled.as_ref().is_err_and(crate::input::may_have_run))
+    {
+        input.mark_dispatched();
+    }
+    let state = filled?;
     // Let virtualized editors select their whole document. The DOM range covers pages that cancel the shortcut.
     if frame_editor && state == "needsinput" && focused().await?.as_bool() == Some(true) {
         input.press("ControlOrMeta+a").await?;
@@ -526,6 +551,77 @@ pub(crate) async fn frame_arg(ctx: &browse_core::ToolContext, tool: &str, mut ar
     Ok(args)
 }
 
+/// Finishes a pointer click and its modifier release, guarding both behind post-dispatch uncertainty.
+pub(crate) async fn finish_click(clicked: Result<()>, input: &mut Input<'_>, held: &[crate::input::KeyDef]) -> Result<()> {
+    match input.delivery(clicked, browse_core::SideEffect::Click) {
+        browse_core::Delivery::Uncertain { err, .. }
+            if input.pressed()
+                && !input.released()
+                && (crate::navigation::is_protected_ui_error(&err) || crate::input::lost_contact(&err)) =>
+        {
+            if crate::navigation::is_protected_ui_error(&err) || crate::page::is_reattached_interrupt(&err) {
+                bail!(
+                    "The mouse press may have gone out, but another extension's popup (an autofill menu or passkey prompt, maybe) took over before browse could release it, so the click didn't finish. A page that acts on the press alone may already have reacted. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before clicking again: sending it again could click twice."
+                );
+            }
+            bail!(
+                "The mouse press may have gone out, but browse lost contact with the page before it could release it, so the click didn't finish. A page that acts on the press alone may already have reacted. Check the page before clicking again: sending it again could click twice."
+            );
+        }
+        delivery => crate::input::after_dispatch(delivery)?,
+    }
+    let released = release_modifiers(input, held).await;
+    input.finish(released, browse_core::SideEffect::Click)
+}
+
+/// Maps a failed `fill` attempt without advising a blind retry once text or an earlier field was dispatched.
+pub(crate) fn finish_fill_error(error: anyhow::Error, label: &str, typed: bool, dispatched: bool, any_filled: bool) -> anyhow::Error {
+    if typed && crate::page::is_reattached_interrupt(&error) {
+        return anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying.");
+    }
+    let delivery: browse_core::Delivery<(), anyhow::Error> = if dispatched || any_filled {
+        browse_core::Delivery::Uncertain { err: error, effect: browse_core::SideEffect::Fill }
+    } else {
+        browse_core::Delivery::NotSent(error)
+    };
+    crate::input::after_dispatch(delivery).unwrap_err()
+}
+
+/// Presses Enter to submit after `fill` or `type`, keeping the whole action's delivery state.
+pub(crate) async fn submit_enter(input: &mut Input<'_>, prior_dispatched: bool, prior: browse_core::SideEffect) -> Result<()> {
+    let mut phase = input.phase(browse_core::SideEffect::Press);
+    let res = phase.press("Enter").await;
+    let delivery = match phase.finish_with_prior(res, prior) {
+        browse_core::Delivery::NotSent(err) if prior_dispatched => {
+            browse_core::Delivery::Uncertain { err, effect: prior }
+        }
+        other => other,
+    };
+    crate::input::after_dispatch(delivery)
+}
+
+/// Types or inserts text under autofill-eviction scope, then optionally submits with Enter outside it.
+pub(crate) async fn type_and_submit(
+    tab: browse_core::TabId,
+    input: &mut Input<'_>,
+    text: &str,
+    delay: f64,
+    insert: bool,
+    submit: bool,
+) -> Result<()> {
+    let mut phase = input.phase(browse_core::SideEffect::Type);
+    let res = browse_core::with_protected_ui_eviction(tab, phase.enter_text(text, delay, insert)).await;
+    let typed = phase.phase_dispatched();
+    let entered = phase.finish_with_prior(res, browse_core::SideEffect::Click);
+    crate::input::after_dispatch(entered)?;
+    if submit {
+        let prior = if typed { browse_core::SideEffect::Type } else { browse_core::SideEffect::Click };
+        let prior_dispatched = input.dispatched();
+        submit_enter(input, prior_dispatched, prior).await?;
+    }
+    Ok(())
+}
+
 /// press's keys. A lone untargeted Escape that evicts another extension's popup is spent on it (issue #649): the page
 /// doesn't get it, so its own dialog (with the form in it) stays open. Other presses, and an Escape with nothing to
 /// evict, reach the page as usual.
@@ -556,11 +652,18 @@ impl EscapePress {
                 return Ok(());
             }
         }
-        for _ in 0..self.count {
-            for key in &self.keys {
-                input.press(key).await?;
+        let mut phase = input.phase(browse_core::SideEffect::Press);
+        let res = async {
+            for _ in 0..self.count {
+                for key in &self.keys {
+                    phase.press(key).await?;
+                }
             }
+            Ok(())
         }
+        .await;
+        let delivery = phase.finish_with_prior(res, browse_core::SideEffect::Click);
+        crate::input::after_dispatch(delivery)?;
         out.insert("pressed".into(), json!(self.keys));
         Ok(())
     }

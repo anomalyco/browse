@@ -6,17 +6,21 @@
 pub mod driver;
 pub mod files;
 pub mod image;
+pub mod protocol_gen;
 pub mod rand;
 pub mod sys;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod time;
+pub mod wire_error;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+pub use wire_error::{Delivery, SideEffect, WireError};
+
 pub use driver::{
     Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent,
-    Dialog, DialogKind, DocumentId, DragOutcome, DriverError, DriverInfo, DriverResult, Emulation, Eval, Evaluated,
+    Dialog, DialogKind, DocumentId, DragDelivery, DragOutcome, DriverError, DriverInfo, DriverResult, Emulation, Eval, Evaluated,
     FileChooser, FileChooserArm, Frame, FrameId, Geolocation, GuardedTabDriver, Image, ImageFormat, JsError, KeyEvent,
     LoadState, MediaFeature, MediaOverride, Modifiers, MouseButton, NavigationError, NavigationErrorKind, NavigationId,
     NetQuiet, NetQuietDisarm, NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,

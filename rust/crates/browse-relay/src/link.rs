@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 
 use browse_core::ws::{SendError, WsHandle};
-use browse_core::{NetQuiet, NetQuietDisarm};
+use browse_core::{NetQuiet, NetQuietDisarm, WireError};
 
-use crate::protocol::{self, BROWSER_RELOADING, BROWSER_UNRESPONSIVE, NOT_CONNECTED};
+use crate::protocol::{self, BROWSER_RELOADING, BROWSER_UNRESPONSIVE, CLOSE_HELLO_OR_LIVENESS, NOT_CONNECTED};
 use crate::rlog;
 
 /// The longest a `net.quiet` waits: the extension caps it here too.
@@ -61,26 +61,46 @@ impl Timeouts {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrigin {
+    /// Returned directly by the extension (e.g. `debugger.attach` refusal before attach).
+    Extension,
+    /// Classified/synthesized by the relay (e.g. `debugger_on` on an already-attached tab, or local queue full).
+    Relay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseCause {
+    TargetClosed,
+    TargetCrashed,
+    Disconnected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcError {
     NotConnected(String),
-    Timeout(String),
-    Remote(String),
-    Closed(String),
-    /// Chrome refuses commands while another extension's frame (e.g. password manager popup) is open in the tab.
-    /// `interrupted` is true when the command detached mid-flight or timed out (so it may already have executed).
-    ProtectedUi { message: String, interrupted: bool },
-    /// Chrome refuses to attach the debugger to this target (e.g. a Chrome error page).
-    Unattachable(String),
+    Timeout { message: String, ms: Option<u64> },
+    Wire { message: String, kind: WireError, origin: ErrorOrigin },
+    /// The link or target closed. `interrupted` is true when the command was already queued/in flight
+    /// and may have executed before the connection dropped.
+    Closed { message: String, cause: CloseCause, interrupted: bool },
 }
 
 impl RpcError {
-    pub fn protected_ui(message: String) -> Self {
-        Self::ProtectedUi { message, interrupted: false }
+    pub fn remote(message: String) -> Self {
+        Self::Wire { kind: WireError::Protocol { message: message.clone() }, message, origin: ErrorOrigin::Relay }
     }
 
-    pub fn protected_ui_interrupted(message: String) -> Self {
-        Self::ProtectedUi { message, interrupted: true }
+    pub fn from_wire(message: &str, err: Option<&Value>) -> Self {
+        Self::Wire { message: message.to_string(), kind: WireError::decode(err, message), origin: ErrorOrigin::Extension }
+    }
+
+    pub fn protected_ui(message: String, interrupted: bool) -> Self {
+        Self::Wire { message, kind: WireError::ProtectedUi { interrupted, ext_id: None }, origin: ErrorOrigin::Relay }
+    }
+
+    pub fn unattachable(message: String, interrupted: bool) -> Self {
+        Self::Wire { message, kind: WireError::Unattachable { interrupted }, origin: ErrorOrigin::Relay }
     }
 }
 
@@ -88,11 +108,9 @@ impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RpcError::NotConnected(m)
-            | RpcError::Timeout(m)
-            | RpcError::Remote(m)
-            | RpcError::Closed(m)
-            | RpcError::ProtectedUi { message: m, .. }
-            | RpcError::Unattachable(m) => f.write_str(m),
+            | RpcError::Timeout { message: m, .. }
+            | RpcError::Wire { message: m, .. }
+            | RpcError::Closed { message: m, .. } => f.write_str(m),
         }
     }
 }
@@ -112,7 +130,7 @@ struct PendingState {
 
 fn fail_waiters(waiters: Vec<Pending>, reason: &str) {
     for pending in waiters {
-        let _ = pending.reply.send(Err(RpcError::Closed(reason.to_string())));
+        let _ = pending.reply.send(Err(RpcError::Closed { message: reason.to_string(), cause: CloseCause::Disconnected, interrupted: true }));
     }
 }
 
@@ -324,12 +342,12 @@ impl Link {
         fail_waiters(waiting, reason);
     }
 
-    pub fn reject_tab(&self, tab: i64, reason: &str) {
+    pub fn reject_tab(&self, tab: i64, cause: CloseCause, reason: &str) {
         let mut st = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let ids: Vec<u64> = st.map.iter().filter(|(_, p)| p.debugger_tab == Some(tab)).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some(entry) = st.map.remove(&id) {
-                let _ = entry.reply.send(Err(RpcError::Closed(reason.to_string())));
+                let _ = entry.reply.send(Err(RpcError::Closed { message: reason.to_string(), cause, interrupted: true }));
             }
         }
     }
@@ -346,7 +364,7 @@ impl Link {
         let Some(id) = message.get("id").and_then(Value::as_u64) else { return };
         let Some(pending) = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).map.remove(&id) else { return };
         let outcome = match message.get("error").and_then(Value::as_str) {
-            Some(error) => Err(RpcError::Remote(error.to_string())),
+            Some(error) => Err(RpcError::from_wire(error, message.get("err"))),
             None => Ok(message.get("result").cloned().unwrap_or_else(|| json!({}))),
         };
         let _ = pending.reply.send(outcome);
@@ -406,14 +424,14 @@ impl Link {
         if let Err(err) = self.ws.try_send_text(message.to_string()) {
             return Err(match err {
                 SendError::Closed => RpcError::NotConnected(NOT_CONNECTED.into()),
-                SendError::Full => RpcError::Closed("browse extension send queue is full".into()),
+                SendError::Full => RpcError::Wire { message: "browse extension send queue is full".into(), kind: WireError::Overloaded, origin: ErrorOrigin::Relay },
             });
         }
         let outcome = tokio::time::timeout(limit, receive).await;
         drop(guard);
         match outcome {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(RpcError::Closed("Extension disconnected".into())),
+            Ok(Err(_)) => Err(RpcError::Closed { message: "Extension disconnected".into(), cause: CloseCause::Disconnected, interrupted: true }),
             Err(_) => {
                 if ping {
                     let since = *self.unanswered_since.lock().unwrap().get_or_insert_with(Instant::now);
@@ -421,19 +439,20 @@ impl Link {
                         self.unresponsive.store(true, Ordering::SeqCst);
                         self.close_with_final(
                             json!({ "id": 0, "method": "runtime.reload" }).to_string(),
-                            4002,
+                            CLOSE_HELLO_OR_LIVENESS,
                             "Extension stopped answering commands; asked it to reload",
                         );
-                        return Err(RpcError::Timeout(BROWSER_RELOADING.into()));
+                        return Err(RpcError::Timeout { message: BROWSER_RELOADING.into(), ms: None });
                     }
                     if self.replies.load(Ordering::SeqCst) != replies {
                         return Ok(json!({}));
                     }
                     self.unresponsive.store(true, Ordering::SeqCst);
-                    return Err(RpcError::Timeout(BROWSER_UNRESPONSIVE.into()));
+                    return Err(RpcError::Timeout { message: BROWSER_UNRESPONSIVE.into(), ms: None });
                 }
                 self.probe_liveness();
-                Err(RpcError::Timeout(format!("Extension command timed out after {}ms: {method}", limit.as_millis())))
+                let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                Err(RpcError::Timeout { message: format!("Extension command timed out after {ms}ms: {method}"), ms: Some(ms) })
             }
         }
     }
@@ -470,7 +489,7 @@ impl Link {
             let answered = tokio::time::timeout(link.timeouts.liveness, notified).await.is_ok();
             link.probing.store(false, Ordering::SeqCst);
             if !answered {
-                link.close(4002, "Extension websocket did not answer liveness probe");
+                link.close(CLOSE_HELLO_OR_LIVENESS, "Extension websocket did not answer liveness probe");
             }
         });
     }
@@ -576,5 +595,15 @@ mod tests {
         assert_eq!(net_quiet_answer(&json!({ "armed": "yes" })), None);
         let quiet = net_quiet_answer(&json!({ "armed": true, "quiet": true, "inflight": 0, "sinceLastMs": 121.6 })).unwrap();
         assert_eq!(quiet, NetQuiet { quiet: true, inflight: 0, since_last: Duration::from_millis(121) });
+    }
+
+    #[test]
+    fn from_wire_decodes_tagged_err_and_unknown_codes() {
+        let tagged = RpcError::from_wire("readable", Some(&json!({ "code": "nav_detached", "url": "https://a.test" })));
+        assert_eq!(tagged.to_string(), "readable");
+        assert!(matches!(tagged, RpcError::Wire { kind: WireError::NavDetached { ref url, cause: None }, origin: ErrorOrigin::Extension, .. } if url == "https://a.test"));
+        let future = RpcError::from_wire("readable", Some(&json!({ "code": "future_code" })));
+        assert!(matches!(future, RpcError::Wire { kind: WireError::Protocol { ref message }, origin: ErrorOrigin::Extension, .. } if message == "readable"));
+        assert!(std::mem::size_of::<RpcError>() <= 128);
     }
 }

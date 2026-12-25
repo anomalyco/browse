@@ -72,7 +72,7 @@ impl WsCdp {
         self.out.send(message.to_string()).map_err(|_| CdpError::Disconnected)?;
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => Err(CdpError::Protocol(error)),
+            Ok(Ok(Err(error))) => Err(CdpError::from_raw(error)),
             Ok(Err(_)) => Err(CdpError::Disconnected),
             Err(_) => Err(CdpError::Timeout(30_000)),
         }

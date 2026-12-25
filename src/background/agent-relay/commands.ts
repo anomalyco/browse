@@ -18,6 +18,7 @@ import { ToolbarNotice } from "../toolbar-notice"
 import { UserSettings } from "../user-settings"
 import {
   ATTACHED_TITLE,
+  errorReply,
   MAX_MESSAGE,
   number,
   relayAutoUpdate,
@@ -25,6 +26,7 @@ import {
   sessionName,
   sleep,
   SLOW_CDP,
+  tagChromeTabError,
   text,
   TIMED_OUT,
   withTimeout,
@@ -112,6 +114,9 @@ async function pagesOf(tabIds: readonly number[]): Promise<Record<string, { url:
   return pages
 }
 const TAB_PAGE_MS = 1_500
+const rethrowTabError = (error: unknown): never => {
+  throw tagChromeTabError(error)
+}
 /** The longest a `net.quiet` may wait, well inside the relay's command timeout. */
 const NET_QUIET_MAX_MS = 10_000
 
@@ -283,7 +288,7 @@ export function createRelayCommands(
         if (ctx.pageStatuses.get(tabId)?.state !== "waiting") {
           throw new Error("Only a tab waiting on a handoff can be focused")
         }
-        const tab = await chrome.tabs.update(tabId, { active: true })
+        const tab = await chrome.tabs.update(tabId, { active: true }).catch(rethrowTabError)
         const windowId = tab?.windowId ?? (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
         if (windowId !== undefined) {
           await chrome.windows.update(windowId, { focused: true })
@@ -301,24 +306,26 @@ export function createRelayCommands(
         )
       }
       case "tabs.remove":
-        await TabCleanup.closeAgentTab(number(params, "tabId"))
+        await TabCleanup.closeAgentTab(number(params, "tabId")).catch(rethrowTabError)
         return {}
       case "tabs.keepOpen":
         TabCleanup.keepOpen(number(params, "tabId"), params?.keepOpen === true)
         return {}
       case "tabs.group":
         return {
-          groupId: await ops.group(
-            number(params, "tabId"),
-            typeof params?.sessionId === "string" ? params.sessionId : undefined,
-            current,
-          ),
+          groupId: await ops
+            .group(
+              number(params, "tabId"),
+              typeof params?.sessionId === "string" ? params.sessionId : undefined,
+              current,
+            )
+            .catch(rethrowTabError),
         }
       case "tabs.ungroup": {
         const tabId = number(params, "tabId")
         // An older relay follows every debugging-bar cancel with this; a tab an agent opened stays grouped and tracked.
         if (ops.consumeCanceledUngroup(tabId)) return {}
-        await ops.ungroup(tabId)
+        await ops.ungroup(tabId).catch(rethrowTabError)
         return {}
       }
       case "action.setAttached": {
@@ -357,7 +364,7 @@ export function createRelayCommands(
         // A handoff opens the agent's group so the user can find the tab; it folds up again afterwards.
         if (page.state === "waiting") void AgentGroups.expandTab(tabId)
         else if (wasWaiting) void AgentGroups.settleTab(tabId)
-        await deliverPageStatus(tabId)
+        await deliverPageStatus(tabId).catch(rethrowTabError)
         return {}
       }
       case "pageStatus.clear": {
@@ -366,7 +373,7 @@ export function createRelayCommands(
         ctx.pageStatuses.delete(tabId)
         if (wasWaiting) void AgentGroups.settleTab(tabId)
         ctx.notify()
-        await deliverPageStatus(tabId)
+        await deliverPageStatus(tabId).catch(rethrowTabError)
         return {}
       }
       case "runtime.reload":
@@ -428,7 +435,12 @@ export function createRelayCommands(
         // A command this build doesn't know (an older or newer relay) still gets an answer, so the relay
         // doesn't wait for its timeout.
         if (isJsonObject(parsed) && typeof parsed.id === "number") {
-          current.send(JSON.stringify({ id: parsed.id, error: text(error) }))
+          const message = text(error)
+          const err =
+            message === "Invalid extension command"
+              ? { code: "unsupported" as const, ...(typeof parsed.method === "string" ? { op: parsed.method } : {}) }
+              : { code: "protocol" as const, message }
+          current.send(JSON.stringify({ id: parsed.id, error: message, err }))
         }
         return undefined
       }
@@ -437,7 +449,7 @@ export function createRelayCommands(
     const begin = performance.now()
     const reply = await run(command, current).then(
       (result) => ({ id: command.id, result }),
-      (error: unknown) => ({ id: command.id, error: text(error) }),
+      (error: unknown) => errorReply(command.id, error),
     )
     const ms = Math.round(performance.now() - begin)
     const failed = "error" in reply
@@ -464,12 +476,8 @@ export function createRelayCommands(
     const serialized = serialize(reply)
     if (serialized === undefined) {
       ctx.log.add("command.tooLarge", { method: command.method, id: command.id })
-      current.send(
-        JSON.stringify({
-          id: command.id,
-          error: `Result too large to send (the limit is ${Math.floor(MAX_MESSAGE / 1048576)} MB). Request less data, for example a viewport screenshot instead of a full page.`,
-        }),
-      )
+      const tooLarge = `Result too large to send (the limit is ${Math.floor(MAX_MESSAGE / 1048576)} MB). Request less data, for example a viewport screenshot instead of a full page.`
+      current.send(JSON.stringify({ id: command.id, error: tooLarge, err: { code: "protocol", message: tooLarge } }))
       return
     }
     current.send(serialized)

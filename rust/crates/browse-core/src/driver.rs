@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
+use crate::wire_error::{Delivery, SideEffect};
 use crate::TabOptions;
 
 // ---------------------------------------------------------------------------
@@ -200,11 +201,47 @@ pub enum DriverError {
     /// The browser has no dialog open to answer.
     #[error("no dialog is open")]
     NoDialog,
+    /// Another extension's UI (e.g. a password manager or passkey prompt) blocks the debugger on this tab.
+    #[error("{message}")]
+    ProtectedUi { message: String, interrupted: bool },
+    /// A command lost its connection or debugger mid-flight and may already have run.
+    #[error("{message}")]
+    Interrupted { message: String, reattached: bool },
     #[error("{0}")]
     Protocol(String),
 }
 
+impl DriverError {
+    /// Whether this failure cut off a command mid-flight so the page may already have handled it.
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted { .. } | Self::ProtectedUi { interrupted: true, .. })
+    }
+
+    /// Whether this failure leaves delivery of a dispatched command uncertain (interrupted, timed out, or closed).
+    pub fn is_uncertain_delivery(&self) -> bool {
+        self.is_interrupted() || matches!(self, Self::Timeout(_) | Self::Closed(_))
+    }
+
+    /// Whether a command was cut off mid-flight and the debugger is already attached again, so a read-only
+    /// or not-yet-dispatched step may safely run once more.
+    pub fn is_reattached_interrupt(&self) -> bool {
+        matches!(self, Self::Interrupted { reattached: true, .. })
+    }
+}
+
 pub type DriverResult<T> = std::result::Result<T, DriverError>;
+
+impl<T> Delivery<T, DriverError> {
+    /// Converts a single-command driver result into a typed Delivery, treating mid-flight interruptions,
+    /// timeouts, and disconnects as uncertain once the command may have been dispatched.
+    pub fn from_driver_result(result: DriverResult<T>, effect: SideEffect) -> Self {
+        match result {
+            Ok(value) => Self::Acked(value),
+            Err(err) if err.is_uncertain_delivery() => Self::Uncertain { err, effect },
+            Err(err) => Self::NotSent(err),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Browser-level driver seam
@@ -587,6 +624,43 @@ pub struct PointerStep {
 pub enum DragOutcome {
     Dropped,
     NotDraggable,
+}
+
+/// Outcome of [`TabDriver::drag`], separating delivery uncertainty from whether the primary mouse
+/// button may still be pressed and need a reconciling release.
+#[derive(Debug)]
+pub enum DragDelivery {
+    Acked(DragOutcome),
+    NotSent(DriverError),
+    Uncertain {
+        err: DriverError,
+        /// Whether the primary mouse button may still be held (e.g. a native press or release failed
+        /// mid-flight). False for synthetic HTML5 drags and drags whose release already succeeded.
+        button_may_be_held: bool,
+    },
+}
+
+impl DragDelivery {
+    /// Classifies a failed initial mouse press: uncertain failures may have left the button pressed.
+    pub fn from_press_error(err: DriverError) -> Self {
+        if err.is_uncertain_delivery() {
+            Self::Uncertain { err, button_may_be_held: true }
+        } else {
+            Self::NotSent(err)
+        }
+    }
+
+    pub fn into_delivery(self) -> Delivery<DragOutcome, DriverError> {
+        match self {
+            Self::Acked(outcome) => Delivery::Acked(outcome),
+            Self::NotSent(err) => Delivery::NotSent(err),
+            Self::Uncertain { err, .. } => Delivery::Uncertain { err, effect: SideEffect::Drag },
+        }
+    }
+
+    pub fn into_result(self) -> DriverResult<DragOutcome> {
+        self.into_delivery().into_result()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -995,13 +1069,14 @@ pub trait TabDriver: Send + Sync {
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()>;
     async fn key(&self, event: KeyEvent) -> DriverResult<()>;
     async fn insert_text(&self, text: &str) -> DriverResult<()>;
+    /// Performs a drag and reports delivery uncertainty and whether the primary button may still be held.
     async fn drag(
         &self,
         from: (f64, f64),
         to: (f64, f64),
         steps: &[PointerStep],
         modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome>;
+    ) -> DragDelivery;
     async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
     /// Whether the driver reports native `alert`/`confirm`/`prompt` dialogs. One that doesn't (the Firefox
     /// WebExtension) can't see a dialog that blocks the page, so its calls into that page just time out.
@@ -1162,7 +1237,6 @@ guarded_tab_driver! {
         "upload"   => async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>>;
         "key"      => async fn key(&self, event: KeyEvent) -> DriverResult<()>;
         "type"     => async fn insert_text(&self, text: &str) -> DriverResult<()>;
-        "drag"     => async fn drag(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DriverResult<DragOutcome>;
         "dialog"   => async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
     }
     custom {
@@ -1172,6 +1246,19 @@ guarded_tab_driver! {
                 return Err(DriverError::Refused(reason));
             }
             self.inner.navigate(url, referrer).await
+        }
+
+        async fn drag(
+            &self,
+            from: (f64, f64),
+            to: (f64, f64),
+            steps: &[PointerStep],
+            modifiers: Modifiers,
+        ) -> DragDelivery {
+            if let Err(err) = self.check_write("drag") {
+                return DragDelivery::NotSent(err);
+            }
+            self.inner.drag(from, to, steps, modifiers).await
         }
 
         async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {

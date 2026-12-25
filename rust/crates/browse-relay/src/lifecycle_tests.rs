@@ -971,7 +971,7 @@ async fn stalled_write_drops_link_even_while_extension_sends_keepalives() {
     )
     .await
     .expect("stalled call must fail promptly");
-    assert!(matches!(result, Err(RpcError::Closed(_))), "expected Closed, got {result:?}");
+    assert!(matches!(result, Err(RpcError::Closed { .. })), "expected Closed, got {result:?}");
     eventually("stalled link removed", || relay.st().links.is_empty()).await;
     keepalive.abort();
     tokio::time::timeout(Duration::from_secs(2), runner).await.expect("runner exits").unwrap();

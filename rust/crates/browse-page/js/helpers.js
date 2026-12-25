@@ -732,7 +732,18 @@
     },
 
     // Input preparation.
-    fill(element, value) {
+    fill(element, value, selectOnly) {
+      if (selectOnly) {
+        const target = this.inj.retarget(element, "follow-label")
+        if (!target) return "error:notconnected"
+        if (
+          target.nodeName.toLowerCase() === "input" &&
+          typeof target.type === "string" &&
+          ["color", "date", "time", "datetime-local", "month", "range", "week"].includes(target.type.toLowerCase())
+        ) {
+          return "needsvalue"
+        }
+      }
       return this.inj.fill(element, value)
     },
     focus(element) {

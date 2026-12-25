@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use browse_core::{
-    Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragOutcome, DriverError,
+    Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragDelivery, DriverError,
     DriverResult, Emulation, Eval, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
     NavigationError, NavigationErrorKind, NavigationId, NetQuiet, NetQuietDisarm, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
     RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId, Viewport, World,
@@ -1220,7 +1220,7 @@ impl TabDriver for BiDiTabDriver {
         to: (f64, f64),
         steps: &[PointerStep],
         modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
+    ) -> DragDelivery {
         crate::input::drag(&self.shared, from, to, steps, modifiers).await
     }
 

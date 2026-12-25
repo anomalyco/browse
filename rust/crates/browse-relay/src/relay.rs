@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use browse_cdp::CdpEvent;
-use browse_core::{HandoffInfo, TabOptions, TabState, Tool};
+use browse_core::wire_error::NextStep;
+use browse_core::{HandoffInfo, TabOptions, TabState, Tool, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, oneshot};
@@ -1085,9 +1086,7 @@ impl Relay {
         }
         params["tabId"] = local.into();
         let result = self.ext_link_raw(link, method, params, None).await;
-        if let Err(RpcError::Remote(message)) = &result
-            && missing_tab(message)
-        {
+        if matches!(result, Err(RpcError::Wire { kind: WireError::MissingTab, .. })) {
             self.me().forget_missing_tab_on(link, tab, method);
         }
         result
@@ -1127,7 +1126,7 @@ impl Relay {
     /// A CDP command for a tab (or one of its child sessions) through chrome.debugger.
     pub async fn debugger(&self, tab: i64, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
         let Some((link, local)) = self.extension_target(tab)? else {
-            return Err(RpcError::Remote(format!("Tab {tab} is not a CDP extension tab")));
+            return Err(RpcError::remote(format!("Tab {tab} is not a CDP extension tab")));
         };
         self.debugger_on(&link, tab, local, session, method, params, timeout).await
     }
@@ -1146,6 +1145,7 @@ impl Relay {
         if !self.st().is_current_link(link) {
             return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
         }
+        let top_level_navigate = method == "Page.navigate" && session.is_none() && params.get("frameId").is_none();
         let mut wire = json!({ "tabId": local, "method": method, "params": if params.is_null() { json!({}) } else { params } });
         if let Some(session) = session {
             wire["sessionId"] = session.into();
@@ -1153,25 +1153,24 @@ impl Relay {
         let result = match timeout {
             Some(limit) => match tokio::time::timeout(limit, link.call("debugger.sendCommand", wire, None)).await {
                 Ok(result) => result,
-                Err(_) => Err(RpcError::Timeout(format!("{method} did not answer within {} ms on tab {tab}", limit.as_millis()))),
+                Err(_) => {
+                    let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                    Err(RpcError::Timeout { message: format!("{method} did not answer within {ms} ms on tab {tab}"), ms: Some(ms) })
+                }
             },
             None => link.call("debugger.sendCommand", wire, None).await,
         };
         match &result {
             // Behind another extension's popup Chrome can stop answering at all; say why rather than time out.
-            Err(RpcError::Timeout(_)) if {
+            Err(RpcError::Timeout { .. }) if {
                 let st = self.st();
                 st.is_current_link(link) && st.tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui)
             } => {
-                return Err(RpcError::protected_ui_interrupted(self.protected_ui_message_for(tab)));
+                return Err(RpcError::protected_ui(self.protected_ui_message_for(tab, NextStep::CheckFirst), true));
             }
-            Err(RpcError::Remote(message)) if missing_tab(message) => self.me().forget_missing_tab_on(link, tab, method),
-            Err(RpcError::Remote(message)) if message.starts_with(NAVIGATE_DETACHED) => {
-                let rest = &message[NAVIGATE_DETACHED.len()..];
-                let (url, detail) = match rest.split_once('\n') {
-                    Some((url, detail)) => (url.to_string(), Some(detail)),
-                    None => (rest.to_string(), None),
-                };
+            Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => self.me().forget_missing_tab_on(link, tab, method),
+            Err(RpcError::Wire { kind: WireError::NavDetached { url, cause }, .. }) if top_level_navigate => {
+                let cause_protected = matches!(cause.as_deref(), Some(WireError::ProtectedUi { .. }));
                 let (current, protected) = {
                     let mut st = self.st();
                     if !st.is_current_link(link) {
@@ -1182,7 +1181,7 @@ impl Relay {
                             entry.url = url.clone();
                         }
                         let protected = if let Some(ext) = entry.extension_mut() {
-                            if detail.is_some_and(protected_ui_error) {
+                            if cause_protected {
                                 ext.debugger_detached = true;
                                 if !std::mem::replace(&mut ext.protected_ui, true) {
                                     crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
@@ -1196,28 +1195,28 @@ impl Relay {
                         };
                         (true, protected)
                     } else {
-                        (true, detail.is_some_and(protected_ui_error))
+                        (true, cause_protected)
                     }
                 };
                 if !current {
                     return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
                 }
-                if crate::tabs::real_url(&url) && !self.me().check_committed_url(tab, &url) {
-                    return Err(RpcError::Remote(crate::tabs::allowlist_blocked_message(tab, &url)));
+                if crate::tabs::real_url(url) && !self.me().check_committed_url(tab, url) {
+                    return Err(RpcError::remote(crate::tabs::allowlist_blocked_message(tab, url)));
                 }
                 if protected {
-                    return Err(RpcError::protected_ui_interrupted(self.protected_ui_message_for(tab)));
+                    return Err(RpcError::protected_ui(self.protected_ui_message_for(tab, NextStep::CheckFirst), true));
                 }
-                return Err(RpcError::Remote(navigate_detached_message(&url)));
+                return Err(RpcError::remote(navigate_detached_message(url)));
             }
-            Err(RpcError::Remote(message))
-                if protected_ui_error(message)
-                    || (message.contains("not attached") && {
+            Err(RpcError::Wire { kind, .. })
+                if matches!(kind, WireError::ProtectedUi { .. })
+                    || (matches!(kind, WireError::NotAttached) && {
                         let st = self.st();
                         st.is_current_link(link) && st.tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui)
                     }) =>
             {
-                let interrupted = message.contains("Detached while handling command");
+                let interrupted = matches!(kind, WireError::ProtectedUi { interrupted: true, .. });
                 {
                     let mut st = self.st();
                     if st.is_current_link(link)
@@ -1227,15 +1226,17 @@ impl Relay {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
                     }
                 }
-                return Err(RpcError::ProtectedUi { message: self.protected_ui_message_for(tab), interrupted });
+                let next = if interrupted { NextStep::CheckFirst } else { NextStep::Retry };
+                return Err(RpcError::protected_ui(self.protected_ui_message_for(tab, next), interrupted));
             }
-            Err(RpcError::Remote(message))
-                if unattachable_error(message)
-                    || (message.contains("not attached") && {
+            Err(RpcError::Wire { kind, .. })
+                if matches!(kind, WireError::Unattachable { .. })
+                    || (matches!(kind, WireError::NotAttached) && {
                         let st = self.st();
                         st.is_current_link(link) && st.tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.unattachable)
                     }) =>
             {
+                let interrupted = matches!(kind, WireError::Unattachable { interrupted: true });
                 let url = {
                     let mut st = self.st();
                     if !st.is_current_link(link) {
@@ -1250,7 +1251,7 @@ impl Relay {
                     }
                     url
                 };
-                return Err(RpcError::Unattachable(unattachable_message(tab, &url)));
+                return Err(RpcError::unattachable(unattachable_message(tab, &url), interrupted));
             }
             Ok(_) if session.is_none() => {
                 let mut st = self.st();
@@ -1387,32 +1388,18 @@ impl Relay {
             && st.tabs.get(&tab).is_some_and(|entry| !entry.closing && !entry.options.read_only && entry.extension().is_some())
     }
 
-    pub fn protected_ui_message_for(&self, tab: i64) -> String {
+    pub fn protected_ui_message_for(&self, tab: i64, next: NextStep) -> String {
         let url = self.st().tabs.get(&tab).map(|entry| entry.url.clone()).unwrap_or_default();
-        protected_ui_message(tab, &url)
+        protected_ui_message(tab, &url, next)
     }
 }
 
-/// "No tab with given id 7." from chrome.debugger, "No tab with id: 7." from chrome.tabs.
-pub fn missing_tab(message: &str) -> bool {
-    message.contains("No tab with given id") || message.contains("No tab with id")
-}
-
-/// chrome.debugger refuses every command for a tab while another extension's frame is in it.
-pub fn protected_ui_error(message: &str) -> bool {
-    message.to_lowercase().contains("cannot access a chrome-extension:// url of different extension")
-}
-
-pub fn protected_ui_message(tab: i64, url: &str) -> String {
+pub fn protected_ui_message(tab: i64, url: &str, next: NextStep) -> String {
     let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
+    let step = next.clause();
     format!(
-        "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab {tab}{page}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape (without a ref or selector) to dismiss an unwanted autofill popup, then retry: when that Escape dismisses a popup, the page doesn't receive it. The tab is still yours."
+        "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab {tab}{page}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape (without a ref or selector) to dismiss an unwanted autofill popup{step}: when that Escape dismisses a popup, the page doesn't receive it. The tab is still yours."
     )
-}
-
-/// Chrome keeps the debugger out of some error pages (a load blocked by the browser or another extension).
-pub fn unattachable_error(message: &str) -> bool {
-    message.contains("Cannot attach to this target")
 }
 
 pub fn unattachable_message(tab: i64, url: &str) -> String {
@@ -1422,9 +1409,8 @@ pub fn unattachable_message(tab: i64, url: &str) -> String {
     )
 }
 
-/// The extension's answer when Chrome dropped the debugger mid Page.navigate but the tab is still there, followed by the
-/// tab's url (NAVIGATE_DETACHED in the extension's wire.ts).
-pub const NAVIGATE_DETACHED: &str = "Navigation detached the debugger; the tab is at ";
+#[cfg(test)]
+pub use browse_core::wire_error::NAVIGATE_DETACHED_PREFIX as NAVIGATE_DETACHED;
 
 pub fn navigate_detached_message(url: &str) -> String {
     let page = if url.is_empty() { String::new() } else { format!(", leaving it at {}", crate::protocol::short_url(url)) };

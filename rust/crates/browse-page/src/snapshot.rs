@@ -33,6 +33,7 @@ const MAX_FIND_CANDIDATES: i64 = 20_000;
 const MAX_FIND_CANDIDATES_CHILD: i64 = 5_000;
 /// In the error of a command the debugger detached under, which the extension didn't send again because it may have
 /// run (INTERRUPTED_COMMAND in the extension's wire.ts). A capture only reads the page, so it can go again.
+#[cfg(test)]
 pub(crate) const INTERRUPTED_COMMAND: &str = "was cut off when another extension's UI took the debugger";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -772,7 +773,8 @@ async fn capture_main(
                     *captured_frame.lock().unwrap() = frame;
                     return serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"));
                 }
-                if (is_stale(&error) || message.contains("navigated or re-rendered") || message.contains(INTERRUPTED_COMMAND)) && !diff && Instant::now() + RETRY_DELAY < deadline {
+                let interrupted = crate::page::is_reattached_interrupt(&error);
+                if (is_stale(&error) || interrupted) && !diff && Instant::now() + RETRY_DELAY < deadline {
                     let _ = with_deadline(deadline, page.refresh_frames()).await;
                     // A frame that stays gone isn't coming back: say so instead of retrying until the deadline.
                     let next = if scope.follows_main { page.main_frame() } else { scope.frame.clone() };
@@ -1647,7 +1649,7 @@ mod tests {
         async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
         async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> { Ok(()) }
         async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> { Ok(()) }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> { Ok(browse_core::DragOutcome::NotDraggable) }
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DragDelivery { browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable) }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> { Err(browse_core::DriverError::NoDialog) }
         async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { Err(browse_core::DriverError::Unsupported("viewport")) }
         async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { Err(browse_core::DriverError::Unsupported("screenshot")) }

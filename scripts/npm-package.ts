@@ -60,8 +60,15 @@ export async function releaseVersion() {
 }
 
 async function npmPack(directory: string, out: string) {
-  const packed = JSON.parse(await $`npm pack --json --ignore-scripts --pack-destination ${out}`.cwd(directory).quiet().text()) as { filename: string }[]
-  return path.join(out, packed[0]!.filename.replace(/^@/, "").replace("/", "-"))
+  const raw = await $`npm pack --json --ignore-scripts --pack-destination ${out}`.cwd(directory).quiet().text()
+  const parsed: unknown = JSON.parse(raw)
+  // npm <=11 prints an array of pack entries; npm 12+ prints an object keyed by package name.
+  const entries = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? Object.values(parsed) : []
+  const first = entries[0] as { filename?: unknown } | undefined
+  if (typeof first?.filename !== "string" || !first.filename) {
+    throw new Error(`npm pack --json returned no filename: ${raw.trim()}`)
+  }
+  return path.join(out, first.filename.replace(/^@/, "").replace("/", "-"))
 }
 
 async function staging<T>(use: (directory: string) => Promise<T>) {
