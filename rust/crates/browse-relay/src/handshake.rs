@@ -23,11 +23,13 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use browse_core::ws::{CloseReason as WsCloseReason, WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
 use crate::link::{Link, LinkInfo};
 use crate::pairing::{self, Transcript};
-use crate::protocol::{self, EVENT_METHODS, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION};
+use crate::protocol::{
+    self, CLOSE_HELLO_OR_LIVENESS, CLOSE_INCOMPATIBLE, CLOSE_PAIRING_FAILED, CLOSE_PAIRING_REQUIRED,
+    CLOSE_REPLACED, EVENT_METHODS, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, str_field,
+};
 use crate::relay::Relay;
 use crate::rlog;
 use browse_core::rand::{b64url, random_bytes};
-use crate::protocol::str_field;
 use crate::secrets::secrets_equal;
 
 pub const MAX_PRE_AUTH_BYTES: usize = 64 * 1024;
@@ -107,7 +109,7 @@ impl Handshake {
     fn refuse<T>(&self, reason: &str, mode: Mode, text: &str) -> Result<T, Closing> {
         self.refused();
         rlog!("extension.rejected", reason = reason, mode = format!("{mode:?}").to_lowercase(), profile = self.profile_name());
-        close(4006, text)
+        close(CLOSE_PAIRING_FAILED, text)
     }
 
     fn profile_name(&self) -> Option<String> {
@@ -117,7 +119,7 @@ impl Handshake {
     /// One pre-pairing message; Ok(Some(hello)) once the extension proved itself.
     fn step(&mut self, message: Value) -> Result<Option<(Value, String)>, Closing> {
         if !is_event(&message) {
-            return close(4002, "Extension hello required");
+            return close(CLOSE_HELLO_OR_LIVENESS, "Extension hello required");
         }
         let method = message["method"].as_str().unwrap_or("").to_string();
         if self.challenge.is_none() {
@@ -126,7 +128,7 @@ impl Handshake {
                 if !compatibility.compatible {
                     self.relay.st().handshake.mismatch = Some((compatibility.version, self.origin.clone()));
                     let side = if compatibility.version.unwrap_or(0) > EXTENSION_PROTOCOL_VERSION { "extension-newer" } else { "extension-older" };
-                    return close(4003, format!("Extension protocol incompatible: {side}"));
+                    return close(CLOSE_INCOMPATIBLE, format!("Extension protocol incompatible: {side}"));
                 }
                 self.relay.st().handshake.mismatch = None;
                 if method == "protocol" {
@@ -149,7 +151,7 @@ impl Handshake {
         if !challenge.expected.as_deref().is_some_and(|e| secrets_equal(e, proof)) {
             self.refused();
             rlog!("extension.rejected", reason = "pairing failed", mode = format!("{:?}", challenge.mode).to_lowercase());
-            return close(4006, "Pairing failed: this browser isn't paired with this relay");
+            return close(CLOSE_PAIRING_FAILED, "Pairing failed: this browser isn't paired with this relay");
         }
         if let Some(token) = &challenge.issue {
             let _ = pairing::issue_browser_token(&self.relay.paths, &challenge.key, Some(token.clone()), None);
@@ -165,17 +167,17 @@ impl Handshake {
     fn challenge_extension(&mut self, message: &Value) -> Result<Challenge, Closing> {
         let port = self.relay.port;
         if message["method"] != "hello" {
-            return close(4002, "Extension hello required");
+            return close(CLOSE_HELLO_OR_LIVENESS, "Extension hello required");
         }
         let params = &message["params"];
         let pairing = &params["pairing"];
         let Some(extension_nonce) = str_field(pairing, "nonce").map(str::to_string) else {
             self.refused();
             rlog!("extension.rejected", reason = "no pairing (extension too old)", version = str_field(params, "version"));
-            return close(4005, "Pairing required: update browse");
+            return close(CLOSE_PAIRING_REQUIRED, "Pairing required: update browse");
         };
         if !valid_nonce(&extension_nonce) {
-            return close(4002, "Invalid pairing nonce");
+            return close(CLOSE_HELLO_OR_LIVENESS, "Invalid pairing nonce");
         }
         let mode = match str_field(pairing, "mode") {
             Some("token") => Mode::Token,
@@ -184,12 +186,12 @@ impl Handshake {
             _ => Mode::Old,
         };
         if self.route == Route::FirefoxWebExt && matches!(mode, Mode::Legacy | Mode::Old) {
-            return close(4002, "Unsupported pairing mode");
+            return close(CLOSE_HELLO_OR_LIVENESS, "Unsupported pairing mode");
         }
         let key = str_field(params, "profileId").map(str::to_string);
         let valid_key = key.as_deref().is_some_and(|k| (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         if mode != Mode::Old && !valid_key {
-            return close(4002, "Invalid profile id");
+            return close(CLOSE_HELLO_OR_LIVENESS, "Invalid profile id");
         }
         let relay_nonce = b64url(&random_bytes::<32>());
         let protocol = json!({ "version": EXTENSION_PROTOCOL_VERSION, "min": MIN_EXTENSION_PROTOCOL_VERSION });
@@ -224,7 +226,7 @@ impl Handshake {
             }
             Mode::Code | Mode::Legacy => {
                 let extension_key = str_field(pairing, "ecdh").unwrap_or("").to_string();
-                let Some(exchange) = pairing::ecdh_exchange(&extension_key) else { return close(4002, "Invalid pairing key") };
+                let Some(exchange) = pairing::ecdh_exchange(&extension_key) else { return close(CLOSE_HELLO_OR_LIVENESS, "Invalid pairing key") };
                 let transcript = Transcript { port, extension_nonce: extension_nonce.clone(), relay_nonce: relay_nonce.clone(), extension_key, relay_key: exchange.public_key.clone() };
                 if mode == Mode::Code {
                     self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "ecdh": exchange.public_key, "protocol": protocol } }));
@@ -267,14 +269,14 @@ impl Handshake {
             self.refused();
             let exhausted = pairing::record_pairing_failure(&paths);
             rlog!("extension.rejected", reason = "wrong pairing code", exhausted = exhausted, profile = self.profile_name());
-            return close(4006, if exhausted { "Too many wrong codes: run `pair` for a new one" } else { "Pairing failed: that code is wrong, used or expired" });
+            return close(CLOSE_PAIRING_FAILED, if exhausted { "Too many wrong codes: run `pair` for a new one" } else { "Pairing failed: that code is wrong, used or expired" });
         };
         let receipt = match pairing::consume_pairing_code(&paths, &code_key) {
             Ok(receipt) => receipt,
             Err(pairing::ConsumeCodeError::Absent) => {
                 self.refused();
                 rlog!("extension.rejected", reason = "pairing code already used or expired", profile = self.profile_name());
-                return close(4006, "Pairing failed: that code is wrong, used or expired");
+                return close(CLOSE_PAIRING_FAILED, "Pairing failed: that code is wrong, used or expired");
             }
             Err(pairing::ConsumeCodeError::Io(e)) => {
                 rlog!("extension.error", reason = "pairing code persistence failed", error = e.to_string());
@@ -335,7 +337,7 @@ impl Handshake {
             // Swap link, mark the old link closed, and detach its tabs under one lock so concurrent callers never see
             // 0 or 2 links, old tabs paired with the new socket, or new RPCs queued on a superseded socket.
             let replaced = st.links.iter().find(|l| l.key == key).cloned().map(|old| {
-                let closing = old.begin_close(4001, "Extension replaced");
+                let closing = old.begin_close(CLOSE_REPLACED, "Extension replaced");
                 let detached = crate::tabs::detach_link_locked(&mut st, &old).unwrap_or_default();
                 (old, closing, detached)
             });
@@ -343,7 +345,7 @@ impl Handshake {
             (link, replaced)
         };
         if let Some((replaced, (first, waiting), detached)) = replaced {
-            replaced.finish_close(first, waiting, 4001, "Extension replaced");
+            replaced.finish_close(first, waiting, CLOSE_REPLACED, "Extension replaced");
             relay.finish_link_closed(&replaced, detached, "Extension replaced");
         }
         rlog!(
@@ -426,7 +428,7 @@ pub(crate) async fn run_with_write_timeout<S>(
                     return;
                 }
                 let Ok(message) = serde_json::from_str::<Value>(&text) else {
-                    let _ = send_pre_auth(&mut ws, close_frame(4002, "Extension hello required"), write_timeout).await;
+                    let _ = send_pre_auth(&mut ws, close_frame(CLOSE_HELLO_OR_LIVENESS, "Extension hello required"), write_timeout).await;
                     return;
                 };
                 match handshake.step(message) {
@@ -445,7 +447,7 @@ pub(crate) async fn run_with_write_timeout<S>(
                 }
             }
             Message::Binary(bytes) => {
-                let reason = if bytes.len() > MAX_PRE_AUTH_BYTES { (1009, "Message too large before pairing") } else { (4002, "Extension hello required") };
+                let reason = if bytes.len() > MAX_PRE_AUTH_BYTES { (1009, "Message too large before pairing") } else { (CLOSE_HELLO_OR_LIVENESS, "Extension hello required") };
                 let _ = send_pre_auth(&mut ws, close_frame(reason.0, reason.1), write_timeout).await;
                 return;
             }

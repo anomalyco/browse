@@ -566,7 +566,7 @@ mod tests {
                     Ok(json!({ "result": { "type": "object", "objectId": "iso-doc" } }))
                 }
                 "Runtime.evaluate" | "Runtime.callFunctionOn" => {
-                    Err(CdpError::Protocol("Detached while handling command.".into()))
+                    Err(CdpError::Detached("Target closed".into()))
                 }
                 _ => Ok(json!({})),
             }
@@ -615,6 +615,25 @@ mod tests {
         assert!(matches!(driver.evaluate(&root_main, "1", opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
         assert!(matches!(driver.call(&Receiver::Global(root_iso), "() => 1", &[], opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
         assert!(matches!(driver.call(&Receiver::Global(root_main), "() => 1", &[], opts).await, Err(DriverError::Closed(CloseReason::Detached(_)))));
+        // Typed mid-flight interruption stays Interrupted on both root and child sessions, and typed Protocol
+        // errors containing detach text are never promoted to Closed(Detached) or Stale.
+        for session in [None, Some("oopif-1")] {
+            assert!(matches!(
+                super::map_eval_error(CdpError::Interrupted { message: "cut off".into(), reattached: false }, session),
+                DriverError::Interrupted { reattached: false, .. }
+            ));
+            for raw in ["Detached while handling command.", "prefix: Detached while handling command."] {
+                assert!(matches!(super::map_eval_error(CdpError::Protocol(raw.into()), session), DriverError::Protocol(_)));
+            }
+        }
+        assert!(matches!(
+            super::map_eval_error(CdpError::Protocol(r#"{"code":-32000,"message":"Execution context was destroyed."}"#.into()), None),
+            DriverError::Stale
+        ));
+        assert!(matches!(
+            super::map_eval_error(CdpError::Protocol("prefix: Execution context was destroyed.".into()), None),
+            DriverError::Protocol(_)
+        ));
     }
 
     struct SlowReleaseCdp {

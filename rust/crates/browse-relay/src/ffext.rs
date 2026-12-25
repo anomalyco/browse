@@ -12,7 +12,10 @@ use browse_ffext::{FfExtBrowserDriver, FfExtTransport, HelloInfo};
 use serde_json::{Value, json};
 
 use crate::pairing::{self, BrowserPairing};
-use crate::protocol::{CAPABILITY_FFEXT_HELPERS, CLOSE_USER_DISCONNECT, FIREFOX_EXTENSION_ROUTE, str_field};
+use crate::protocol::{
+    CAPABILITY_FFEXT_HELPERS, CLOSE_INCOMPATIBLE, CLOSE_PAIRING_FAILED, CLOSE_REPLACED,
+    CLOSE_USER_DISCONNECT, FIREFOX_EXTENSION_ROUTE, str_field,
+};
 use crate::relay::{DriverEntry, Relay};
 use crate::rlog;
 
@@ -80,7 +83,7 @@ pub async fn register(
 ) -> anyhow::Result<Arc<DriverEntry>> {
     let params = &hello["params"];
     if !has_compatible_helpers(params) {
-        transport.close(4003, "Extension helper bundle incompatible: update the Firefox extension");
+        transport.close(CLOSE_INCOMPATIBLE, "Extension helper bundle incompatible: update the Firefox extension");
         anyhow::bail!("Firefox extension missing required helper capability {CAPABILITY_FFEXT_HELPERS}");
     }
 
@@ -101,7 +104,7 @@ pub async fn register(
 
     let existing = relay.st().drivers.iter().find(|d| d.key == key).cloned();
     if let Some(existing) = existing {
-        close_bound_transport(relay, existing.reg_id, 4001, "Extension replaced");
+        close_bound_transport(relay, existing.reg_id, CLOSE_REPLACED, "Extension replaced");
         relay.disconnect_driver_after_ffext_close(&existing, false).await;
     }
 
@@ -151,7 +154,7 @@ pub async fn revoke(relay: &Arc<Relay>, key_or_profile: &str) -> bool {
         close_bound_transport(
             relay,
             entry.reg_id,
-            4006,
+            CLOSE_PAIRING_FAILED,
             "Pairing revoked: run `pair` and enter the code to pair again",
         );
         relay.disconnect_driver_after_ffext_close(&entry, false).await;
@@ -176,7 +179,7 @@ pub async fn drop_revoked(relay: &Arc<Relay>, pairings: &BTreeMap<String, Browse
         close_bound_transport(
             relay,
             entry.reg_id,
-            4006,
+            CLOSE_PAIRING_FAILED,
             "Pairing revoked: run `pair` and enter the code to pair again",
         );
         relay.disconnect_driver_after_ffext_close(&entry, false).await;

@@ -14,12 +14,36 @@ use tokio::sync::broadcast;
 pub enum CdpError {
     #[error("{0}")]
     Protocol(String),
+    #[error("{0}")]
+    Detached(String),
+    #[error("{message}")]
+    ProtectedUi { message: String, interrupted: bool },
+    #[error("{message}")]
+    Interrupted { message: String, reattached: bool },
     #[error("the tab is gone")]
     TargetClosed,
     #[error("the browser isn't connected")]
     Disconnected,
     #[error("timed out after {0} ms")]
     Timeout(u64),
+}
+
+impl CdpError {
+    /// Classifies an untagged error message from a direct CDP WebSocket transport at its boundary,
+    /// anchoring known Chrome detach messages rather than matching arbitrary substrings.
+    pub fn from_raw(message: String) -> Self {
+        let trimmed = message.trim();
+        if trimmed.starts_with("Detached while handling command") {
+            return Self::Interrupted { message, reattached: false };
+        }
+        if trimmed.starts_with("Target closed")
+            || trimmed.starts_with("No target with given id")
+            || trimmed.starts_with("Debugger is not attached")
+        {
+            return Self::Detached(message);
+        }
+        Self::Protocol(message)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,29 +75,35 @@ pub(crate) fn map_cdp_error(error: CdpError) -> DriverError {
     match error {
         CdpError::TargetClosed => DriverError::Closed(CloseReason::Closed),
         CdpError::Disconnected => DriverError::Closed(CloseReason::BrowserDisconnected),
+        CdpError::Detached(message) => DriverError::Closed(CloseReason::Detached(message)),
         CdpError::Timeout(ms) => DriverError::Timeout(std::time::Duration::from_millis(ms)),
+        CdpError::ProtectedUi { message, interrupted } => DriverError::ProtectedUi { message, interrupted },
+        CdpError::Interrupted { message, reattached } => DriverError::Interrupted { message, reattached },
         CdpError::Protocol(message) => classify_protocol_error(message),
     }
 }
 
 pub(crate) fn classify_protocol_error(message: String) -> DriverError {
-    if message.contains("Detached while handling command")
-        || message.contains("Target closed")
-        || message.contains("No target with given id")
-        || message.contains("Debugger is not attached")
-    {
-        return DriverError::Closed(CloseReason::Detached(message));
-    }
     if is_stale_cdp_message(&message) {
         return DriverError::Stale;
     }
-    if message.contains("browse blocked") {
+    if message.trim_start().starts_with("browse blocked") {
         return DriverError::Refused(message);
     }
     DriverError::Protocol(message)
 }
 
 fn is_stale_cdp_message(message: &str) -> bool {
+    let trimmed = message.trim();
+    // Chrome's `chrome.debugger.sendCommand` may wrap CDP errors as `{"code":...,"message":"..."}`.
+    let unwrapped = if trimmed.starts_with('{') {
+        serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("message").and_then(Value::as_str).map(|s| s.trim().to_string()))
+    } else {
+        None
+    };
+    let text = unwrapped.as_deref().unwrap_or(trimmed);
     [
         "Cannot find context with specified id",
         "Execution context was destroyed",
@@ -85,5 +115,5 @@ fn is_stale_cdp_message(message: &str) -> bool {
         "Cannot find object with id",
     ]
     .iter()
-    .any(|needle| message.contains(needle))
+    .any(|prefix| text.starts_with(prefix))
 }

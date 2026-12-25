@@ -14,11 +14,12 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { parseArgs } from "node:util"
+import { firefoxExtensionId } from "../src/shared/protocol.gen.ts"
 import { manifestVersionFields } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
 export const PACKAGE_NAME = "@opencode/browse"
-export const FIREFOX_EXTENSION_ID = "browse@anoma.ly"
+export const FIREFOX_EXTENSION_ID = firefoxExtensionId
 export const FIREFOX_MIN_VERSION = 140
 export const FIREFOX_DATA_COLLECTION_REQUIRED = ["browsingActivity", "websiteContent"] as const
 const DEFAULT_RELAY_PORT = "19988"
@@ -217,6 +218,7 @@ export const FIREFOX_SOURCE_FILES = [
   "src/agent-relay/protocol.ts",
   "src/shared/connection.ts",
   "src/shared/pairing.ts",
+  "src/shared/protocol.gen.ts",
   "src/shared/protocol.ts",
   "src/shared/wire.ts",
   "store/firefox-listing.md",

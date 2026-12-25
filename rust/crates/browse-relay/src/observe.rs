@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browse_cdp::CdpEvent;
-use browse_core::TabOptions;
+use browse_core::{TabOptions, WireError};
 use serde_json::{Value, json};
 
 use crate::domain;
@@ -164,7 +164,7 @@ impl Relay {
                 st.browser_tab(tab)
             };
             if let Some((link, local)) = link {
-                link.reject_tab(local, &format!("Target crashed: tab {tab}"));
+                link.reject_tab(local, crate::link::CloseCause::TargetCrashed, &format!("Target crashed: tab {tab}"));
             }
             self.refresh_presentation(tab, false);
         }
@@ -390,7 +390,7 @@ impl Relay {
         }
         if matches!(
             self.debugger_on(link, tab, local, None, "Page.stopLoading", json!({}), Some(Duration::from_secs(3))).await,
-            Err(RpcError::NotConnected(_) | RpcError::Closed(_))
+            Err(RpcError::NotConnected(_) | RpcError::Closed { .. })
         ) {
             return;
         }
@@ -411,7 +411,7 @@ impl Relay {
         }
         match self.ext_tab_on(link, tab, local, "tabs.remove", json!({})).await {
             Ok(_) => {}
-            Err(RpcError::Remote(message)) if crate::relay::missing_tab(&message) => {}
+            Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {}
             Err(_) => {
                 let mut st = self.st();
                 if st.is_current_link(link)

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use browse_core::ws::{SendError, WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
-use browse_core::{CloseReason, DriverError, JsError};
+use browse_core::{CloseReason, DriverError, JsError, WireError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, oneshot};
@@ -33,48 +33,97 @@ pub struct RpcError {
     pub name: Option<String>,
     pub stack: Option<String>,
     pub is_syntax: bool,
+    pub interrupted: bool,
+    pub wire: Option<Box<WireError>>,
 }
 
 impl RpcError {
+    fn from_reply(value: &Value, err: &Value) -> Self {
+        let message = err.as_str().or_else(|| err.get("message").and_then(Value::as_str)).unwrap_or("extension error");
+        let wire_field = value.get("err").filter(|v| !v.is_null()).or_else(|| err.is_object().then_some(err));
+        let code = value
+            .get("err")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .or_else(|| err.get("code").and_then(Value::as_str))
+            .unwrap_or("protocol");
+        let decoded = WireError::decode(wire_field, message);
+        let interrupted = matches!(
+            decoded,
+            WireError::Detached { interrupted: true, .. }
+                | WireError::ProtectedUi { interrupted: true, .. }
+                | WireError::Unattachable { interrupted: true }
+        );
+        Self {
+            code: code.to_string(),
+            message: message.to_string(),
+            name: err.get("name").and_then(Value::as_str).map(str::to_string),
+            stack: err.get("stack").and_then(Value::as_str).map(str::to_string),
+            is_syntax: err.get("isSyntax").and_then(Value::as_bool).unwrap_or(false),
+            interrupted,
+            wire: Some(Box::new(decoded)),
+        }
+    }
+
+    pub fn wire_error(&self) -> WireError {
+        if let Some(wire) = &self.wire {
+            return (**wire).clone();
+        }
+        let payload = json!({ "code": self.code, "message": self.message });
+        WireError::decode(Some(&payload), &self.message)
+    }
+
     pub fn into_driver_error(self) -> DriverError {
         match self.code.as_str() {
             "stale" => DriverError::Stale,
             "closed" => DriverError::Closed(CloseReason::Closed),
-            "disconnected" => DriverError::Closed(CloseReason::BrowserDisconnected),
-            "unsupported" => {
-                let msg = self.message.to_lowercase();
-                if msg.contains("background tab screenshot") {
-                    DriverError::Unsupported("background tab screenshot")
-                } else if msg.contains("main world") {
-                    DriverError::Unsupported("MAIN world execution")
-                } else if msg.contains("isolated eval") {
-                    DriverError::Unsupported(crate::eval::ISOLATED_EVAL_UNSUPPORTED)
-                } else if msg.contains("dialog") {
-                    DriverError::Unsupported("dialog handling")
-                } else if msg.contains("tab focus traversal") {
-                    DriverError::Unsupported("Tab focus traversal without native browser input")
-                } else if msg.contains("not editable") {
-                    DriverError::Unsupported("text input into an element that is not editable")
-                } else if msg.contains("contenteditable") {
-                    DriverError::Unsupported("text editing in this contentEditable element")
-                } else if msg.contains("helper") {
-                    DriverError::Unsupported(crate::HELPER_BUNDLE_UNSUPPORTED)
-                } else {
-                    DriverError::Unsupported("operation")
-                }
-            }
             "refused" | "forbidden" => DriverError::Refused(self.message),
-            "timeout" => DriverError::Timeout(RPC_TIMEOUT),
-            _ => {
-                let lower = self.message.to_lowercase();
-                if lower.contains("invalid tab id") || lower.contains("no tab with id") {
-                    DriverError::Closed(CloseReason::Closed)
-                } else if lower.contains("invalid window id") || lower.contains("no window with id") {
-                    DriverError::Stale
-                } else {
-                    DriverError::Protocol(self.message)
+            _ => match self.wire_error() {
+                WireError::Disconnected if self.interrupted => DriverError::Interrupted {
+                    message: format!("{} while the command was in flight; it may already have run", self.message),
+                    reattached: false,
+                },
+                WireError::Disconnected => DriverError::Closed(CloseReason::BrowserDisconnected),
+                WireError::Overloaded => DriverError::Protocol(self.message),
+                WireError::Detached { interrupted: true, reattached } => DriverError::Interrupted {
+                    message: self.message,
+                    reattached,
+                },
+                WireError::Timeout { ms } => DriverError::Timeout(if ms > 0 { Duration::from_millis(ms) } else { RPC_TIMEOUT }),
+                WireError::MissingTab => DriverError::Closed(CloseReason::Closed),
+                WireError::Unsupported { .. } => {
+                    let msg = self.message.to_lowercase();
+                    if msg.contains("background tab screenshot") {
+                        DriverError::Unsupported("background tab screenshot")
+                    } else if msg.contains("main world") {
+                        DriverError::Unsupported("MAIN world execution")
+                    } else if msg.contains("isolated eval") {
+                        DriverError::Unsupported(crate::eval::ISOLATED_EVAL_UNSUPPORTED)
+                    } else if msg.contains("dialog") {
+                        DriverError::Unsupported("dialog handling")
+                    } else if msg.contains("tab focus traversal") {
+                        DriverError::Unsupported("Tab focus traversal without native browser input")
+                    } else if msg.contains("not editable") {
+                        DriverError::Unsupported("text input into an element that is not editable")
+                    } else if msg.contains("contenteditable") {
+                        DriverError::Unsupported("text editing in this contentEditable element")
+                    } else if msg.contains("helper") {
+                        DriverError::Unsupported(crate::HELPER_BUNDLE_UNSUPPORTED)
+                    } else {
+                        DriverError::Unsupported("operation")
+                    }
                 }
-            }
+                _ => {
+                    let lower = self.message.to_lowercase();
+                    if lower.contains("invalid tab id") || lower.contains("no tab with id") {
+                        DriverError::Closed(CloseReason::Closed)
+                    } else if lower.contains("invalid window id") || lower.contains("no window with id") {
+                        DriverError::Stale
+                    } else {
+                        DriverError::Protocol(self.message)
+                    }
+                }
+            },
         }
     }
 
@@ -177,14 +226,7 @@ impl FfExtTransport {
                     let waiter = read_transport.pending.lock().unwrap_or_else(|p| p.into_inner()).map.remove(&id);
                     if let Some(tx) = waiter {
                         if let Some(err) = value.get("error") {
-                            let rpc_err = RpcError {
-                                code: err.get("code").and_then(Value::as_str).unwrap_or("protocol").to_string(),
-                                message: err.get("message").and_then(Value::as_str).unwrap_or("extension error").to_string(),
-                                name: err.get("name").and_then(Value::as_str).map(str::to_string),
-                                stack: err.get("stack").and_then(Value::as_str).map(str::to_string),
-                                is_syntax: err.get("isSyntax").and_then(Value::as_bool).unwrap_or(false),
-                            };
-                            let _ = tx.send(Err(rpc_err));
+                            let _ = tx.send(Err(RpcError::from_reply(&value, err)));
                         } else {
                             let _ = tx.send(Ok(value.get("result").cloned().unwrap_or(Value::Null)));
                         }
@@ -283,7 +325,7 @@ impl FfExtTransport {
         {
             let mut st = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             if st.closed || self.ws.is_closed() {
-                return Err(disconnected_error());
+                return Err(disconnected_error(false));
             }
             st.map.insert(id, tx);
         }
@@ -291,7 +333,7 @@ impl FfExtTransport {
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
         if let Err(err) = self.ws.try_send_text(payload) {
             return Err(match err {
-                SendError::Closed => disconnected_error(),
+                SendError::Closed => disconnected_error(false),
                 SendError::Full => overloaded_error(),
             });
         }
@@ -302,7 +344,7 @@ impl FfExtTransport {
             }
             Ok(Err(_)) => {
                 guard.armed = false;
-                Err(disconnected_error())
+                Err(disconnected_error(true))
             }
             Err(_) => Err(RpcError {
                 code: "timeout".into(),
@@ -310,6 +352,10 @@ impl FfExtTransport {
                 name: None,
                 stack: None,
                 is_syntax: false,
+                interrupted: false,
+                wire: Some(Box::new(WireError::Timeout {
+                    ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                })),
             }),
         }
     }
@@ -373,7 +419,7 @@ impl FfExtTransport {
         // Apply transport close synchronously to all tabs BEFORE failing pending RPC waiters.
         self.notify_control_observers(&closed_event);
         for (_, tx) in pending {
-            let _ = tx.send(Err(disconnected_error()));
+            let _ = tx.send(Err(disconnected_error(true)));
         }
         let _ = self.control_events.send(closed_event);
         let nseq = self.capture_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -400,13 +446,15 @@ impl Drop for FfExtTransport {
     }
 }
 
-fn disconnected_error() -> RpcError {
+fn disconnected_error(interrupted: bool) -> RpcError {
     RpcError {
         code: "disconnected".into(),
         message: "Firefox extension disconnected".into(),
         name: None,
         stack: None,
         is_syntax: false,
+        interrupted,
+        wire: None,
     }
 }
 
@@ -417,6 +465,8 @@ fn overloaded_error() -> RpcError {
         name: None,
         stack: None,
         is_syntax: false,
+        interrupted: false,
+        wire: Some(Box::new(WireError::Overloaded)),
     }
 }
 
@@ -472,6 +522,8 @@ mod tests {
         let transport = FfExtTransport::new_inner(ws);
         let err = transport.send("tabs.list", json!({})).await.unwrap_err();
         assert_eq!(err.code, "overloaded");
+        assert!(!err.interrupted);
+        assert_eq!(err.wire_error(), WireError::Overloaded);
         assert!(!matches!(err.into_driver_error(), DriverError::Closed(_)));
         assert!(!transport.is_closed());
         assert_eq!(mock.close_requested(), None);
@@ -518,5 +570,59 @@ mod tests {
         .unwrap();
         assert!(transport2.is_closed());
         assert_eq!(mock2.close_requested(), Some(Some(1011)));
+    }
+
+    #[test]
+    fn from_reply_preserves_protocol_messages_and_tagged_timeout_ms() {
+        let unsupported_msg = json!({ "id": 1, "error": { "code": "protocol", "message": "CSS feature not supported" } });
+        let rpc = RpcError::from_reply(&unsupported_msg, &unsupported_msg["error"]);
+        assert!(matches!(rpc.into_driver_error(), DriverError::Protocol(m) if m == "CSS feature not supported"));
+
+        let unsupported_word = json!({ "id": 2, "error": { "code": "protocol", "message": "unsupported directive" } });
+        let rpc = RpcError::from_reply(&unsupported_word, &unsupported_word["error"]);
+        assert!(matches!(rpc.into_driver_error(), DriverError::Protocol(m) if m == "unsupported directive"));
+
+        let tagged_timeout = json!({ "id": 3, "error": "slow", "err": { "code": "timeout", "ms": 4200 } });
+        let rpc = RpcError::from_reply(&tagged_timeout, &tagged_timeout["error"]);
+        assert!(matches!(rpc.into_driver_error(), DriverError::Timeout(d) if d == Duration::from_millis(4200)));
+
+        let plain_timeout = json!({ "id": 4, "error": { "code": "timeout", "message": "slow" } });
+        let rpc = RpcError::from_reply(&plain_timeout, &plain_timeout["error"]);
+        assert!(matches!(rpc.into_driver_error(), DriverError::Timeout(d) if d == RPC_TIMEOUT));
+
+        let missing_tab = json!({ "id": 5, "error": { "code": "protocol", "message": "Invalid tab ID: 42" } });
+        let rpc = RpcError::from_reply(&missing_tab, &missing_tab["error"]);
+        assert!(matches!(rpc.into_driver_error(), DriverError::Closed(CloseReason::Closed)));
+
+        let explicit_unsupported = json!({ "id": 6, "error": { "code": "unsupported", "message": "custom" } });
+        let rpc = RpcError::from_reply(&explicit_unsupported, &explicit_unsupported["error"]);
+        assert!(matches!(rpc.into_driver_error(), DriverError::Unsupported("operation")));
+        assert!(std::mem::size_of::<RpcError>() <= 128);
+    }
+
+    #[tokio::test]
+    async fn disconnect_distinguishes_pre_send_from_in_flight() {
+        let (server, client) = tokio::io::duplex(4096);
+        let server_ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let transport = FfExtTransport::from_ws(server_ws);
+        let inflight_transport = transport.clone();
+        let inflight = tokio::spawn(async move { inflight_transport.send("tabs.list", json!({})).await });
+        for _ in 0..50 {
+            if !transport.pending.lock().unwrap().map.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!transport.pending.lock().unwrap().map.is_empty());
+        drop(client);
+        let err = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.code, "disconnected");
+        assert!(err.interrupted);
+        assert!(matches!(err.into_driver_error(), DriverError::Interrupted { reattached: false, .. }));
+
+        let pre_send = transport.send("tabs.list", json!({})).await.unwrap_err();
+        assert_eq!(pre_send.code, "disconnected");
+        assert!(!pre_send.interrupted);
+        assert!(matches!(pre_send.into_driver_error(), DriverError::Closed(CloseReason::BrowserDisconnected)));
     }
 }
