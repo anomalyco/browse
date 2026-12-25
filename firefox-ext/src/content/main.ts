@@ -72,6 +72,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "refStale",
   "rememberRefs",
   "renderAria",
+  "scrollChain",
   "scrollIntoView",
   "scrollState",
   "scrollTo",
