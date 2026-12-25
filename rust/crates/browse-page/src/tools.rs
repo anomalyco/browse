@@ -478,7 +478,7 @@ struct Field {
     checked: Option<bool>,
 }
 
-/// Maximum length for typing sensitive/login fills key-by-key instead of `insertText`.
+/// Maximum length for typing single-line input fills key-by-key instead of `insertText`.
 const MAX_TYPED_FILL_CHARS: usize = 64;
 
 fn is_typable_fill_text(text: &str, layouts: bool) -> bool {
@@ -617,13 +617,11 @@ async fn fill_one(
             browse_core::with_protected_ui_eviction(c.page.tab(), async {
                 let label = target_label(&field.spec, &resolved.label);
                 let text = field.value.clone().unwrap_or_default();
-                // Type short printable values key-by-key into login/credential/OTP fields when human input is on (ASCII,
-                // plus Cyrillic and Greek with their Labs feature on), keeping ordinary text fills fast (Input.insertText)
-                // and falling back for long values, control characters and characters with no key.
-                let typed_fill = input.human()
-                    && kind == "input"
-                    && is_typable_fill_text(&text, input.layouts())
-                    && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                // Type short printable values key-by-key into single-line text inputs when human input is on (re-checking
+                // kind on the fresh element after ensure_reachable; old Firefox bundles return "input" and fail closed).
+                let is_typed_kind = |k: &str| k == "text-input" || (k == "number" && c.page.driver().native_keyboard());
+                let typed_fill = input.human() && is_typed_kind(&kind) && is_typable_fill_text(&text, input.layouts())
+                    && c.page.call_element(&resolved.element, "kind", vec![], false).await.ok().and_then(|v| v.as_str().map(is_typed_kind)).unwrap_or(false);
                 if typed_fill
                     && let Some(at) = point
                     && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
@@ -1580,8 +1578,10 @@ mod tests {
     }
 
     #[test]
-    fn login_fills_type_cyrillic_and_greek_only_with_their_lab_on() {
+    fn typed_fills_accept_short_typable_text_and_cyrillic_greek_with_lab() {
         assert!(is_typable_fill_text("hunter2!", false));
+        assert!(is_typable_fill_text("+1 (555) 123-4567", false));
+        assert!(!is_typable_fill_text("", false));
         assert!(!is_typable_fill_text("пароль", false));
         assert!(is_typable_fill_text("Пароль1", true));
         assert!(is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS), true), "the limit counts characters, not bytes");
@@ -2063,10 +2063,10 @@ mod tests {
             match op {
                 "query" => Ok(Ok(el())),
                 "describe" => Ok(Ok(browse_core::Evaluated::Json(json!({ "role": "textbox", "name": "Email" })))),
-                "kind" => Ok(Ok(browse_core::Evaluated::Json(json!("input")))),
+                "kind" => Ok(Ok(browse_core::Evaluated::Json(json!("text-input")))),
                 "checkStates" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
                 "point" | "scrollAndPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true, "x": 10.0, "y": 10.0 })))),
-                "isLoginField" | "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
+                "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
                 "focusForTyping" => {
                     if self.interrupt_first_focus.swap(false, Ordering::SeqCst) {
                         return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
@@ -2366,6 +2366,130 @@ mod tests {
             assert_eq!(entries.iter().filter(|(op, _)| op == "pointer:down").count(), 1, "{on}: pressed once: {entries:?}");
             assert_eq!(text.contains("may already have handled it"), landed, "{on}: {text}");
             assert_eq!(text.contains("is covering the page"), !landed, "{on}: the original message passes through: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_types_short_inputs_when_human_without_login_heuristic() {
+        struct FillDriver {
+            inner: ProtectedFlowDriver,
+            kinds: &'static [&'static str],
+            kind_calls: std::sync::atomic::AtomicUsize,
+            fill_state: &'static str,
+            native_keyboard: bool,
+            focused: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl browse_core::CaptureDriver for FillDriver {
+            async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> { self.inner.console().await }
+            async fn network(&self, o: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> { self.inner.network(o).await }
+            async fn body(&self, r: &browse_core::RequestId, k: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> { self.inner.body(r, k).await }
+        }
+        #[async_trait]
+        impl TabDriver for FillDriver {
+            fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.inner.events() }
+            fn native_keyboard(&self) -> bool { self.native_keyboard }
+            async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> { self.inner.frames().await }
+            async fn navigate(&self, u: &str, r: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { self.inner.navigate(u, r).await }
+            async fn reload(&self, i: bool) -> browse_core::DriverResult<()> { self.inner.reload(i).await }
+            async fn traverse_history(&self, d: i32) -> browse_core::DriverResult<bool> { self.inner.traverse_history(d).await }
+            async fn evaluate(&self, r: &browse_core::Realm, e: &str, o: browse_core::CallOptions) -> browse_core::Eval { self.inner.evaluate(r, e, o).await }
+            async fn call(&self, r: &browse_core::Receiver, decl: &str, a: &[browse_core::Arg], o: browse_core::CallOptions) -> browse_core::Eval {
+                let op = decl.split("this.").nth(1).and_then(|s| s.split('(').next()).unwrap_or("call");
+                match op {
+                    "kind" => {
+                        let idx = self.kind_calls.fetch_add(1, Ordering::SeqCst).min(self.kinds.len() - 1);
+                        Ok(Ok(browse_core::Evaluated::Json(json!(self.kinds[idx]))))
+                    }
+                    "isFocused" => Ok(Ok(browse_core::Evaluated::Json(json!(self.focused.load(Ordering::SeqCst))))),
+                    "fill" => {
+                        self.focused.store(true, Ordering::SeqCst);
+                        Ok(Ok(browse_core::Evaluated::Json(json!(self.fill_state))))
+                    }
+                    _ => self.inner.call(r, decl, a, o).await,
+                }
+            }
+            async fn release(&self, r: Vec<browse_core::RemoteRef>) { self.inner.release(r).await }
+            async fn adopt(&self, r: &browse_core::RemoteRef, w: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.adopt(r, w).await }
+            async fn frame_element(&self, f: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.frame_element(f).await }
+            async fn content_frame(&self, r: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> { self.inner.content_frame(r).await }
+            async fn set_files(&self, r: &browse_core::RemoteRef, p: &[std::path::PathBuf]) -> browse_core::DriverResult<()> { self.inner.set_files(r, p).await }
+            async fn pointer(&self, e: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+                if matches!(e, browse_core::PointerEvent::Down { .. }) {
+                    self.focused.store(true, Ordering::SeqCst);
+                }
+                self.inner.pointer(e).await
+            }
+            async fn key(&self, e: browse_core::KeyEvent) -> browse_core::DriverResult<()> { self.inner.key(e).await }
+            async fn insert_text(&self, t: &str) -> browse_core::DriverResult<()> { self.inner.insert_text(t).await }
+            async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DriverResult<DragOutcome> { self.inner.drag(a, b, s, m).await }
+            async fn answer_dialog(&self, a: bool, t: Option<&str>) -> browse_core::DriverResult<()> { self.inner.answer_dialog(a, t).await }
+            async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { self.inner.viewport().await }
+            async fn screenshot(&self, s: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { self.inner.screenshot(s).await }
+            fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+        }
+
+        let long = "a".repeat(MAX_TYPED_FILL_CHARS + 1);
+        struct Case<'a> {
+            name: &'a str,
+            human: bool,
+            native_keyboard: bool,
+            kinds: &'static [&'static str],
+            fill_state: &'static str,
+            value: &'a str,
+            want_click: bool,
+            want_keys: bool,
+            want_insert: bool,
+        }
+        let cases = [
+            Case { name: "human short text-input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human number native", human: true, native_keyboard: true, kinds: &["number"], fill_state: "needsinput", value: "12.5", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human number synthetic", human: true, native_keyboard: false, kinds: &["number"], fill_state: "needsinput", value: "12.5", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human text-input synthetic", human: true, native_keyboard: false, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human swapped to non-text", human: true, native_keyboard: true, kinds: &["text-input", "other"], fill_state: "done", value: "hi", want_click: false, want_keys: false, want_insert: false },
+            Case { name: "human legacy input token", human: true, native_keyboard: true, kinds: &["input"], fill_state: "done", value: "hi", want_click: false, want_keys: false, want_insert: false },
+            Case { name: "non-human text-input", human: false, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human value-set input", human: true, native_keyboard: true, kinds: &["other"], fill_state: "done", value: "#ff0000", want_click: false, want_keys: false, want_insert: false },
+            Case { name: "human textarea", human: true, native_keyboard: true, kinds: &["textarea"], fill_state: "needsinput", value: "hi", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human overlong input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: &long, want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human non-typable input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "café", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human control char input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "a\nb", want_click: false, want_keys: false, want_insert: true },
+        ];
+        for Case { name, human, native_keyboard, kinds, fill_state, value, want_click, want_keys, want_insert } in cases {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let state = Arc::new(TabState::default());
+            let driver = Arc::new(FillDriver {
+                inner: ProtectedFlowDriver {
+                    events: tokio::sync::broadcast::channel(16).0,
+                    log: log.clone(),
+                    interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                    protected_nav: false,
+                    redirect_mismatch: false,
+                    popup: std::sync::atomic::AtomicBool::new(false),
+                    popup_on_pointer: None,
+                },
+                kinds,
+                kind_calls: std::sync::atomic::AtomicUsize::new(0),
+                fill_state,
+                native_keyboard,
+                focused: std::sync::atomic::AtomicBool::new(false),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state }), file_roots: Vec::new() };
+            let c = open_tab(&ctx, 1).await.unwrap();
+            if human {
+                // Keep pointer at the mock click point (0, 0) so the trajectory finishes without sleeping.
+                c.page.input.lock().await.pointer = Some(crate::human::Point { x: 0.0, y: 0.0 });
+            }
+            let mut input = Input::new(&c.page, human).await;
+            let field = Field { spec: Spec::Selector("#f".into()), value: Some(value.to_string()), checked: None };
+            let (mut armed, mut typed) = (false, false);
+            fill_one(&c, &mut input, &field, Duration::from_secs(1), false, &mut armed, &mut typed).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let ops: Vec<String> = log.lock().unwrap().iter().map(|(op, _)| op.clone()).collect();
+            assert_eq!(ops.iter().any(|op| op == "pointer:down"), want_click, "{name}: click: {ops:?}");
+            assert_eq!(ops.iter().any(|op| op.starts_with("key:")), want_keys, "{name}: keys: {ops:?}");
+            assert_eq!(ops.iter().any(|op| op.starts_with("insert:")), want_insert, "{name}: insert: {ops:?}");
         }
     }
 }

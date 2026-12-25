@@ -344,7 +344,7 @@ extension from your browser to finish.
   Ukrainian `і ї є ґ`, Belarusian `ў` and Kazakh `ә ң ғ ү ұ қ ө һ`) and monotonic Greek letters as key presses on the
   key each has on that language's standard layout (`а` on the key of `f`, `ς` on the key of `w`; uppercase with Shift),
   with key events and, with human-like input on, key timings, instead of inserted text. `press` takes `Shift+а`, and
-  human-like `fill` types short Cyrillic and Greek login values key by key. Accented letters are still inserted text.
+  human-like `fill` types short Cyrillic and Greek input values key by key. Accented letters are still inserted text.
   **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
   instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
   Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options

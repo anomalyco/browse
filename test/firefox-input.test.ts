@@ -283,6 +283,15 @@ describe("Firefox WebExtension input blockers: fill replace, disabled/readOnly, 
       expect(textRes).toMatchObject({ ok: false, code: "refused" })
       expect(textFlip.value).toBe("abc")
       expect(textFlip.events.map((e) => e.type)).toEqual(["beforeinput"])
+
+      // 4. Replacing a selected value whose first typed character matches prev collapses selection so the next key appends
+      const tel = new FakeInput("tel", "5", true)
+      tel.setSelectionRange!(0, 1)
+      g.document = { activeElement: tel, body: null, documentElement: null }
+      for (const ch of "5551234") {
+        expect(handleKey({ down: true, key: ch, text: ch })).toEqual({ ok: true })
+      }
+      expect(tel.value).toBe("5551234")
     } finally {
       resetInputState()
       g.document = prevDoc

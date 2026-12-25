@@ -223,6 +223,12 @@ function applyTextControlEdit(
   const { rangeStart, rangeEnd, replacement } = plan(prev, start, end)
   const nextValue = prev.slice(0, rangeStart) + replacement + prev.slice(rangeEnd)
   if (nextValue === prev) {
+    if (hasSelection && end > start) {
+      const caret = rangeStart + replacement.length
+      try {
+        target.setSelectionRange?.(caret, caret)
+      } catch {}
+    }
     return { ok: true }
   }
   try {
