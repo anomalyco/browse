@@ -4,7 +4,7 @@ One version ships Chromium and Firefox extension zips, the npm package `@opencod
 launcher, for `npx` and `npm install -g`) and the `browse` binaries. The npm package carries no extension.
 
 The CLI, relay and MCP server are the Rust `browse` binary (crate `rust/crates/browse`, workspace `rust/`; the
-TypeScript CLI in `cli/` is kept as the reference and isn't built or released anymore). `@opencode/browse` holds only
+retired TypeScript CLI was removed and remains in git history). `@opencode/browse` holds only
 `dist/cli.mjs` ([rust/npm/browse.mjs](rust/npm/browse.mjs)), which runs the binary of the optional dependency npm
 installed for the machine, `@opencode/browse-<target>`; `dist/cli.mjs` stays the bin path because agent configs written
 by the TypeScript CLI run `node .../dist/cli.mjs mcp`. The version is baked into the binary at build time
@@ -29,7 +29,7 @@ secrets locally, and nothing is built, tagged or published from a laptop. Work l
 | --- | --- | --- | --- |
 | dev | every push to `dev` (not Markdown-only) | `<next patch>-dev.<run>`, e.g. `0.2.1-dev.57` | the [release service](#the-release-service) channel `dev` (Chromium and Firefox dev zips and every CLI binary target), then npm dist-tag `dev` (the binaries, then `@opencode/browse`) |
 | stable | **Actions → Release → Run workflow** on `dev` with a bump or version and release notes | `x.y.z` | tag `v<version>`, the [release service](#the-release-service) channel `stable` (the Chromium zip and every CLI binary target), npm `latest`, the Chrome Web Store item, optional Mozilla Add-ons submission (`AMO_PUBLISH=true`), the GitHub release, and optionally the AUR package `opencode-browse-bin` (when `AUR_PUBLISH=true`) |
-| check | the same button with bump `check` and no version, on any branch (`gh workflow run release.yml --ref <branch>`) | `cli/package.json` | nothing: builds, checks and attests the stable artifacts and runs every publish script, the release service included, as a dry run |
+| check | the same button with bump `check` and no version, on any branch (`gh workflow run release.yml --ref <branch>`) | `package.json` | nothing: builds, checks and attests the stable artifacts and runs every publish script, the release service included, as a dry run |
 
 There's no `production` branch: browse has no website. If it gets one, the site deploys from `production`, as in
 opencode and Hex; releases still come from `dev`.
@@ -45,10 +45,10 @@ opencode and Hex; releases still come from `dev`.
 3. The run (only repository admins and maintainers may start one; `plan` checks the dispatching actor):
 
 ```
-plan    version from the newest of cli/package.json and the newest v* tag, + bump (the tag exists before any publish,
+plan    version from the newest of package.json and the newest v* tag, + bump (the tag exists before any publish,
         so a release commit that missed dev still counts), on a commit that contains the newest tag's commit; actor is
         admin or maintain; notes well-formed; not on npm yet
-tag     commits the versions (cli/package.json, package.json, public/manifest.json, firefox-ext/manifest.json, rust/Cargo.toml, rust/Cargo.lock)
+tag     commits the versions (package.json, public/manifest.json, firefox-ext/manifest.json, rust/Cargo.toml, rust/Cargo.lock)
         and changelog/<version>.md from the notes on the dispatched commit, pushes only the tag v<version> (deploy key);
         git, sed, awk and jq only
 build   from the tag: install, typecheck, extension and cargo tests, release:check (Chromium, Firefox and Firefox source zips + npm launcher tarball +

@@ -42,7 +42,6 @@ function checkout(eol: "\n" | "\r\n") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-version-"))
   tempDirs.push(dir)
   const files: Record<string, string> = {
-    "cli/package.json": `{\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
     "package.json": `{\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
     "public/manifest.json": `{\n  "manifest_version": 3,\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
     "firefox-ext/manifest.json": `{\n  "manifest_version": 2,\n  "name": "browse",\n  "version": "0.0.17"\n}\n`,
@@ -57,7 +56,7 @@ function checkout(eol: "\n" | "\r\n") {
 }
 
 const read = (dir: string, file: string) => fs.readFileSync(path.join(dir, file), "utf8")
-const stamped = ["cli/package.json", "package.json", "public/manifest.json", "firefox-ext/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"]
+const stamped = ["package.json", "public/manifest.json", "firefox-ext/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"]
 
 describe("version stamping", () => {
   test("reads and stamps a CRLF checkout without changing its line endings", async () => {
@@ -70,7 +69,6 @@ describe("version stamping", () => {
       expect(text.replace(/\r\n/g, ""), file).not.toContain("\n")
     }
 
-    expect(JSON.parse(read(dir, "cli/package.json")).version).toBe("0.0.18-dev.197")
     expect(JSON.parse(read(dir, "package.json")).version).toBe("0.0.18-dev.197")
     expect(JSON.parse(read(dir, "public/manifest.json"))).toMatchObject({ version: "0.0.18.197", version_name: "0.0.18-dev.197" })
     expect(JSON.parse(read(dir, "firefox-ext/manifest.json"))).toMatchObject({ version: "0.0.18.197", version_name: "0.0.18-dev.197" })

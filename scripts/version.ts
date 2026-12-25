@@ -1,4 +1,4 @@
-// The one release version: cli/package.json, the root package.json, both extension manifests and the Rust workspace
+// The one release version: package.json, both extension manifests and the Rust workspace
 // (rust/Cargo.toml and its lockfile; the browse binary also gets it as BROWSE_VERSION at build time) move together.
 // npm takes the version as is (0.1.0, or 0.1.1-dev.42 for a dev build). Chrome's manifest `version` must be one to four
 // dot-separated integers of at most 65535, so a dev build becomes 0.1.1.42 with `version_name` "0.1.1-dev.42" for
@@ -53,7 +53,7 @@ export function applyManifestVersion(manifest: Record<string, unknown>, version:
 }
 
 const root = path.resolve(import.meta.dir, "..")
-export const VERSION_FILES = ["cli/package.json", "package.json", "public/manifest.json", "firefox-ext/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"] as const
+export const VERSION_FILES = ["package.json", "public/manifest.json", "firefox-ext/manifest.json", "rust/Cargo.toml", "rust/Cargo.lock"] as const
 
 /** The line endings a checkout gave a file: CRLF on Windows (core.autocrlf), LF everywhere else. */
 function lineEnding(text: string) {
@@ -121,9 +121,8 @@ async function setCargoVersion(at: string, version: string) {
   )
 }
 
-/** Writes one version into cli/package.json, package.json, both extension manifests and the Rust workspace. */
+/** Writes one version into package.json, both extension manifests and the Rust workspace. */
 export async function setVersion(version: string, at = root) {
-  await updateJson(at, "cli/package.json", (data) => void (data.version = version))
   await updateJson(at, "package.json", (data) => void (data.version = version))
   await updateJson(at, "public/manifest.json", (data) => void applyManifestVersion(data, version))
   await updateJson(at, "firefox-ext/manifest.json", (data) => void applyManifestVersion(data, version))

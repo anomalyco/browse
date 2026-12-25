@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 
 export const repo = process.env.BROWSE_REPO ?? path.join(os.homedir(), "browse")
-export const cli = path.join(repo, "cli/dist/cli.mjs")
+export const cli = path.join(repo, "rust/target/release/browse")
 const home = os.homedir()
 const xdg = (variable: string, fallback: string) => path.join(process.env[variable] ?? path.join(home, fallback), "browse")
 export const configDir = xdg("XDG_CONFIG_HOME", ".config")

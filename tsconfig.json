@@ -17,5 +17,5 @@
     "skipLibCheck": true,
     "types": ["vite/client", "bun", "chrome"]
   },
-  "include": ["src", "firefox-ext/src", "test", "vite.config.ts", "vite.content.config.ts", "vite.firefox.config.ts", "scripts"]
+  "include": ["src", "firefox-ext/src", "rust/crates/browse-page/js/src/**/*.ts", "test", "vite.config.ts", "vite.content.config.ts", "vite.firefox.config.ts", "scripts"]
 }

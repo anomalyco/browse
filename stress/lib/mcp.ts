@@ -1,4 +1,4 @@
-// A minimal MCP client over stdio (newline-delimited JSON-RPC), the way opencode talks to `cli.mjs mcp`.
+// A minimal MCP client over stdio (newline-delimited JSON-RPC), the way opencode talks to `browse mcp`.
 import { spawn, type ChildProcess } from "node:child_process"
 import { cli } from "./env.ts"
 
@@ -12,7 +12,7 @@ export class McpClient {
   stderr = ""
   exited: number | null | undefined = undefined
 
-  constructor(command: string[] = process.env.BROWSE_STRESS_BINARY ? [process.env.BROWSE_STRESS_BINARY, "mcp"] : [process.execPath, cli, "mcp"], env: NodeJS.ProcessEnv = {}) {
+  constructor(command: string[] = [process.env.BROWSE_STRESS_BINARY ?? cli, "mcp"], env: NodeJS.ProcessEnv = {}) {
     this.child = spawn(command[0]!, command.slice(1), {
       env: { ...process.env, OPENCODE_BROWSER_UPDATE_CHECK: process.env.OPENCODE_BROWSER_UPDATE_CHECK ?? "0", ...env },
       stdio: ["pipe", "pipe", "pipe"],
