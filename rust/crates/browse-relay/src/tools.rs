@@ -150,7 +150,7 @@ impl Tool for TabsTool {
 }
 
 /// The Labs feature `tabs restrict` belongs to (`crate::settings::LAB_ACTIONS`).
-const RESTRICT_LAB: &str = "restrictTabs";
+const RESTRICT_LAB: &str = browse_core::features_gen::LAB_RESTRICT_TABS;
 const RESTRICT_OFF: &str = "Narrowing an open tab's allowed sites is a browse Labs feature and it's off in this browser. The user can turn on \"Narrow an open tab's sites\" under labs on the browse extension's options page.";
 
 /// `tabs restrict`: gives an open tab a narrower allowlist (or a first one), never a wider one, and only when the

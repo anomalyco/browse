@@ -65,7 +65,7 @@ pub fn tools(client: Option<&str>, requested: Option<&str>, specs: Vec<ToolSpec>
 pub fn labs(specs: Vec<ToolSpec>, on: impl Fn(&str) -> bool) -> Vec<ToolSpec> {
     specs
         .into_iter()
-        .filter(|spec| !crate::settings::LABS.contains(&spec.name.as_str()) || on(&spec.name))
+        .filter(|spec| crate::settings::LAB_TOOLS.iter().all(|&(tool, lab)| spec.name != tool || on(lab)))
         .map(|mut spec| {
             for (tool, arg, lab) in crate::settings::LAB_ARGS {
                 if spec.name == tool && !on(lab)
@@ -119,10 +119,10 @@ mod tests {
 
     #[test]
     fn labs_tools_are_listed_only_when_on() {
-        let all = || ["navigate", "pdf"].map(spec).to_vec();
+        let all = || ["navigate", "pdf", "hold"].map(spec).to_vec();
         let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
-        assert_eq!(names(labs(all(), |_| false)), ["navigate"]);
-        assert_eq!(names(labs(all(), |lab| lab == "pdf")), ["navigate", "pdf"]);
+        assert_eq!(names(labs(all(), |_| false)), ["navigate", "hold"]);
+        assert_eq!(names(labs(all(), |lab| lab == "pdf")), ["navigate", "pdf", "hold"]);
     }
 
     #[test]

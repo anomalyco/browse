@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{arg_bool, arg_f64, arg_str, bail_user, files, respond, tab_schema, target_tab};
 
 /// The Labs feature this tool belongs to (`browse_relay::settings::LABS`).
-pub(crate) const LAB: &str = "pdf";
+pub(crate) const LAB: &str = browse_core::features_gen::LAB_PDF;
 
 const LAB_OFF: &str = "Saving pages as PDF is a browse Labs feature and it's off in this browser. The user can turn on \"Save pages as PDF\" under labs on the browse extension's options page. Until then, take a full-page screenshot instead.";
 

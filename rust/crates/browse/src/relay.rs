@@ -592,7 +592,7 @@ fn with_labs(mut specs: Vec<ToolSpec>, local: Vec<ToolSpec>) -> Vec<ToolSpec> {
         }
     }
     for spec in local {
-        if browse_relay::settings::LABS.contains(&spec.name.as_str()) && !specs.iter().any(|s| s.name == spec.name) {
+        if browse_relay::settings::LAB_TOOLS.iter().any(|&(tool, _)| spec.name == tool) && !specs.iter().any(|s| s.name == spec.name) {
             specs.push(spec);
         }
     }
@@ -660,6 +660,10 @@ mod tests {
         let click = |list: &[ToolSpec]| list.iter().find(|s| s.name == "click").unwrap().input_schema["properties"].get("hold").is_some();
         assert!(!click(&browse_relay::surface::labs(local_specs(), |_| false)), "a tool list hides a Labs argument that's off");
         assert!(click(&cli), "the CLI still takes it");
+        let type_keys: Vec<&str> = cli.iter().find(|s| s.name == "type").unwrap().input_schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        let shift_enter = type_keys.iter().position(|&k| k == "shiftEnter").expect("type has shiftEnter");
+        let frame = type_keys.iter().position(|&k| k == "frame").expect("type has frame");
+        assert!(shift_enter < frame, "type.shiftEnter must precede type.frame: {type_keys:?}");
         let restrict = |list: &[ToolSpec]| list.iter().find(|s| s.name == "tabs").unwrap().input_schema["properties"]["action"]["enum"].as_array().unwrap().iter().any(|v| v == "restrict");
         assert!(!restrict(&browse_relay::surface::labs(local_specs(), |_| false)), "a tool list hides a Labs action that's off");
         assert!(restrict(&cli), "the CLI still takes it");
