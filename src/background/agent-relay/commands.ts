@@ -27,6 +27,7 @@ import {
   sleep,
   SLOW_CDP,
   tagChromeTabError,
+  taggedError,
   text,
   TIMED_OUT,
   withTimeout,
@@ -36,7 +37,7 @@ import {
 // The relay's tabs.create RPC waits 30 s by default (cli/src/relay/rpc.ts, OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS); the
 // handler answers within 12 s so the reply still has time to arrive. A Chrome call that never settles (tab groups in
 // Dia) must not use that up.
-// The budget includes beginCreate and opening the tab, so a slow open shortens the about:blank load wait.
+// The budget includes opening the tab, so a slow open shortens the about:blank load wait.
 const CREATE_BUDGET_MS = 12_000
 // Vivaldi accepts a debugger attach on a tab that is still loading but then never answers its commands. The relay
 // creates agent tabs at about:blank and attaches before navigating, so only a blank tab waits here. A real URL (sent
@@ -46,8 +47,8 @@ const LOADING_WAIT_MS = 10_000
 const TAB_GET_SLICE_MS = 250
 /** The tab's load events end the wait; this poll only backs them up (an event Chrome never sends, or a stalled read). */
 const LOAD_POLL_MS = 250
-async function waitUntilLoaded(tabId: number, log: AgentRelayLog, deadline: number) {
-  const untilDeadline = Math.min(Date.now() + LOADING_WAIT_MS, deadline)
+async function waitUntilLoaded(tabId: number, log: AgentRelayLog, deadline: number, isAborted?: () => boolean) {
+  const untilDeadline = Math.min(performance.now() + LOADING_WAIT_MS, deadline)
   // Listen before the first read: a load that finishes while the read is in flight would otherwise go unseen.
   let loaded = false
   let wake = () => {}
@@ -64,23 +65,23 @@ async function waitUntilLoaded(tabId: number, log: AgentRelayLog, deadline: numb
   chrome.tabs.onUpdated.addListener(onUpdated)
   chrome.webNavigation.onCompleted.addListener(onCompleted)
   try {
-    while (!loaded && Date.now() < untilDeadline) {
+    while (!loaded && !isAborted?.() && performance.now() < untilDeadline) {
       const tab = await withTimeout(
         chrome.tabs.get(tabId).catch(() => undefined),
-        Math.min(TAB_GET_SLICE_MS, untilDeadline - Date.now()),
+        Math.min(TAB_GET_SLICE_MS, untilDeadline - performance.now()),
       )
-      if (loaded) return
+      if (loaded || isAborted?.()) return
       if (tab === TIMED_OUT) continue
       if (!tab || tab.status !== "loading") return
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, Math.max(0, Math.min(LOAD_POLL_MS, untilDeadline - Date.now())))
+        const timer = setTimeout(resolve, Math.max(0, Math.min(LOAD_POLL_MS, untilDeadline - performance.now())))
         wake = () => {
           clearTimeout(timer)
           resolve()
         }
       })
     }
-    if (!loaded) log.add("tabs.create.loadingTimeout", { tabId })
+    if (!loaded && !isAborted?.()) log.add("tabs.create.loadingTimeout", { tabId })
   } finally {
     chrome.tabs.onUpdated.removeListener(onUpdated)
     chrome.webNavigation.onCompleted.removeListener(onCompleted)
@@ -129,11 +130,42 @@ export function createRelayCommands(
     readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
     /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
     readonly consumeCanceledUngroup: (tabId: number) => boolean
+    /** Tabs attached, mid-attach, mid-lend, or carrying a queued toolbar click; never closed on create abort. */
+    readonly isTabClaimed?: (tabId: number) => boolean
     readonly netQuiet: NetQuiet
   },
 ) {
+  const isTabClaimed =
+    ops.isTabClaimed ??
+    ((tabId: number) => ctx.relayTabs.has(tabId) || ctx.attachingTabs.has(tabId) || DebuggerHub.isAttaching(tabId))
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
   const pageDeliveries = new Map<number, Promise<void>>()
+  /** Reference-counted tabs evicting foreign extension frames; holds their group open while any eviction runs. */
+  const evictingTabs = new Map<number, number>()
+  AgentGroups.keepOpenWhile((tabId) => (evictingTabs.get(tabId) ?? 0) > 0)
+
+  const acquire = (counts: Map<number, number>, tabId: number) => {
+    counts.set(tabId, (counts.get(tabId) ?? 0) + 1)
+  }
+  const release = (counts: Map<number, number>, tabId: number): boolean => {
+    const remaining = (counts.get(tabId) ?? 1) - 1
+    if (remaining > 0) {
+      counts.set(tabId, remaining)
+      return false
+    }
+    counts.delete(tabId)
+    return true
+  }
+
+  type ReplyHook = {
+    readonly beforeSend: () => Promise<void>
+    readonly checkSend: () => void
+    readonly onSent: () => Promise<void>
+    readonly onDropped: () => Promise<void>
+  }
+  type CommandOutcome =
+    | { readonly ok: true; readonly result: JsonObject; readonly hook?: ReplyHook }
+    | { readonly ok: false; readonly error: unknown; readonly cleanup?: () => Promise<void> }
 
   /**
    * Brings the tab's page (and its handoff notification) up to date with its latest status. Deliveries run one at a
@@ -166,9 +198,141 @@ export function createRelayCommands(
     return run
   }
 
-  const run = async (command: ExtensionCommand, current: WebSocket): Promise<JsonObject> => {
-    const params = command.params
-    switch (command.method) {
+  const createTab = async (params: JsonObject | undefined, current: WebSocket): Promise<CommandOutcome> => {
+    // In the background of the user's window (or the agents' own unfocused window, by setting), never in front
+    // of the user's tabs.
+    const url = typeof params?.url === "string" ? params.url : "about:blank"
+    const active = params?.active === true
+    const keepOpen = params?.keepOpen === true
+    ctx.log.add("tabs.create.start", { blank: url === "about:blank", active })
+    const deadline = performance.now() + CREATE_BUDGET_MS
+    // Reserve the tail of the budget for durable tracking persistence so a hung WAL write or slow about:blank
+    // load cannot starve commit, without ever extending past CREATE_BUDGET_MS.
+    const preCommitDeadline = deadline - TAB_PAGE_MS
+    const isDisconnected = () => ctx.socket !== current || current.readyState !== WebSocket.OPEN
+    const abortError = (reason: "disconnected" | "timeout") =>
+      reason === "disconnected"
+        ? taggedError("The relay disconnected while opening the tab", { code: "disconnected" })
+        : taggedError(`Opening the tab exceeded the ${CREATE_BUDGET_MS} ms budget`, { code: "timeout", ms: CREATE_BUDGET_MS })
+    const session = TabCleanup.startCreate(url, { keepOpen, isAttached: isTabClaimed })
+    let opened: Awaited<ReturnType<typeof AgentWindow.open>>
+    let muted: boolean
+    try {
+      // Read once, before the tab exists: the mute agent tabs setting decides whether this one opens quiet.
+      const remainingForMute = deadline - performance.now()
+      const storedMute =
+        remainingForMute > 0
+          ? await withTimeout(chrome.storage.local.get(MUTE_TABS_KEY), remainingForMute)
+          : TIMED_OUT
+      if (storedMute === TIMED_OUT) throw abortError(isDisconnected() ? "disconnected" : "timeout")
+      muted = muteTabs(storedMute[MUTE_TABS_KEY]) === "on"
+      const remainingForOpen = deadline - performance.now()
+      if (isDisconnected() || remainingForOpen <= 0) throw abortError(isDisconnected() ? "disconnected" : "timeout")
+      const openPromise = AgentWindow.open(url, {
+        active,
+        ...(AgentWindow.isPlacement(params?.window) ? { override: params.window } : {}),
+        ...(Array.isArray(params?.follow)
+          ? { follow: params.follow.filter((id): id is number => typeof id === "number") }
+          : {}),
+        ...(typeof params?.beside === "number" ? { beside: params.beside } : {}),
+        ...(params?.newWindow === true ? { newWindow: true } : {}),
+      })
+      const openResult = await withTimeout(openPromise, remainingForOpen)
+      if (openResult === TIMED_OUT) {
+        const reason = isDisconnected() ? "disconnected" : "timeout"
+        // Keep the session fence open until the stalled call settles so a late-returning tab is bound and aborted
+        // (or retained in the WAL if closing fails), without blocking the error reply or handle() on a hung open.
+        void openPromise
+          .then(
+            (late) => {
+              const lateId = late.tab.id
+              if (lateId === undefined) return session.finish()
+              void session.bind(lateId)
+              ctx.log.add("tabs.create.aborted", { tabId: lateId, reason })
+              return session.abort()
+            },
+            () => session.finish(),
+          )
+          .catch(() => undefined)
+        return { ok: false, error: abortError(reason) }
+      }
+      opened = openResult
+      if (opened.tab.id === undefined) throw new Error("Created tab has no id")
+    } catch (error) {
+      void session.finish()
+      return { ok: false, error }
+    }
+    const tab = opened.tab
+    const tabId = tab.id!
+    // Bind the exact tab id immediately so a crash or failed abort-close has positive ownership proof in the WAL.
+    const recorded = session.bind(tabId)
+    const abort = (reason: "disconnected" | "timeout" | "persist") => {
+      ctx.log.add("tabs.create.aborted", { tabId, reason })
+      return session.abort()
+    }
+    const fail = (reason: "disconnected" | "timeout"): CommandOutcome => ({
+      ok: false,
+      error: abortError(reason),
+      cleanup: () => abort(reason),
+    })
+    if (isDisconnected() || performance.now() >= deadline) return fail(isDisconnected() ? "disconnected" : "timeout")
+    ctx.log.add("tabs.create.window", {
+      tabId,
+      windowId: tab.windowId,
+      created: opened.created,
+      rule: opened.rule,
+      lastFocused: opened.lastFocused,
+      normalWindows: opened.normalWindows,
+    })
+    session.configure(muted)
+    // Persist the WAL tabId before waiting on load, leaving the reserved tail of the budget for commit.
+    if (performance.now() < preCommitDeadline) await withTimeout(recorded, preCommitDeadline - performance.now())
+    if (isDisconnected()) return fail("disconnected")
+    if (url === "about:blank") await waitUntilLoaded(tabId, ctx.log, preCommitDeadline, isDisconnected)
+    if (isDisconnected()) return fail("disconnected")
+    // Durably persist tracking (without clearing explicit user claims) right before handing the reply to the open
+    // socket, so a crash after send can never leave an exact-ID WAL marker without durable tracking.
+    let dropReason: "disconnected" | "timeout" | "persist" = "disconnected"
+    return {
+      ok: true,
+      // Where it went, so the agent knows its tabs' windows (and when a label spans several).
+      result: {
+        tabId,
+        windowId: tab.windowId,
+        rule: opened.rule,
+        ...(opened.windows ? { windows: [...opened.windows] } : {}),
+      },
+      hook: {
+        beforeSend: async () => {
+          const remaining = deadline - performance.now()
+          const committed = remaining > 0 ? await withTimeout(session.commit(), remaining) : TIMED_OUT
+          if (committed === TIMED_OUT || performance.now() >= deadline) {
+            dropReason = "timeout"
+            throw abortError("timeout")
+          }
+          if (!committed) {
+            dropReason = "persist"
+            throw new Error("Failed to persist tab tracking")
+          }
+        },
+        checkSend: () => {
+          if (performance.now() >= deadline) {
+            dropReason = "timeout"
+            throw abortError("timeout")
+          }
+        },
+        onSent: () => withTimeout(session.finish(), deadline - performance.now()).then(() => undefined),
+        onDropped: () => abort(dropReason),
+      },
+    }
+  }
+
+  const run = async (
+    method: Exclude<ExtensionCommand["method"], "tabs.create">,
+    params: JsonObject | undefined,
+    current: WebSocket,
+  ): Promise<JsonObject> => {
+    switch (method) {
       case "ping":
         // Invoking an extension API resets Chromium's 30 s MV3 service worker idle timer.
         if (typeof chrome.runtime.getPlatformInfo === "function") {
@@ -177,28 +341,38 @@ export function createRelayCommands(
         return {}
       case "debugger.attach": {
         const tabId = number(params, "tabId")
-        TabCleanup.touch(tabId)
-        // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
-        const clicked = ToolbarNotice.take(tabId)
-        // How many foreign frames an evicting attach removed, so the relay can tell a dismissal from a plain attach.
-        let evicted = 0
+        acquire(ctx.attachingTabs, tabId)
         try {
-          if (params?.evict === true && ctx.pageStatuses.get(tabId)?.state !== "waiting") {
-            evicted = await ops.evictForeignFrames(tabId)
-            await sleep(45)
+          TabCleanup.touch(tabId)
+          // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
+          const clicked = ToolbarNotice.take(tabId)
+          // How many foreign frames an evicting attach removed, so the relay can tell a dismissal from a plain attach.
+          let evicted = 0
+          try {
+            if (params?.evict === true && ctx.pageStatuses.get(tabId)?.state !== "waiting") {
+              acquire(evictingTabs, tabId)
+              try {
+                await AgentGroups.expandTab(tabId)
+                evicted = await ops.evictForeignFrames(tabId)
+                await sleep(45)
+              } finally {
+                if (release(evictingTabs, tabId)) void AgentGroups.settleTab(tabId)
+              }
+            }
+            await DebuggerHub.attach(tabId)
+          } catch (error) {
+            if (clicked) void ToolbarNotice.failed(tabId, error)
+            throw error
           }
-          await DebuggerHub.attach(tabId)
-        } catch (error) {
-          if (clicked) void ToolbarNotice.failed(tabId, error)
-          throw error
+          if (clicked) void ToolbarNotice.clear(tabId)
+          // Popups adopted while an agent worked in a lent tab weren't tracked by popups.ts; track them once attached.
+          if (params?.agent === true) TabCleanup.track(tabId)
+          ctx.relayTabs.add(tabId)
+          ctx.notify()
+          return params?.evict === true ? { evicted } : {}
+        } finally {
+          release(ctx.attachingTabs, tabId)
         }
-        if (clicked) void ToolbarNotice.clear(tabId)
-        // Popups adopted while an agent worked in a lent tab weren't tracked by popups.ts; track them once attached.
-        if (params?.agent === true) TabCleanup.track(tabId)
-        else await TabCleanup.setReleased(tabId, false)
-        ctx.relayTabs.add(tabId)
-        ctx.notify()
-        return params?.evict === true ? { evicted } : {}
       }
       case "debugger.detach": {
         const tabId = number(params, "tabId")
@@ -206,64 +380,13 @@ export function createRelayCommands(
         await DebuggerHub.detach(tabId)
         // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
         // number of minutes) decides when it closes. Any other detach finishes with the tab.
-        if (params?.release === true) await TabCleanup.setReleased(tabId, true)
+        if (params?.release === true) await TabCleanup.touchAndFlush(tabId)
         else await ops.ungroup(tabId, { finished: true })
         return {}
       }
       case "debugger.sendCommand":
         TabCleanup.touchForCommand(number(params, "tabId"), params?.method)
         return ops.sendCommand(params)
-      case "tabs.create": {
-        // In the background of the user's window (or the agents' own unfocused window, by setting), never in front
-        // of the user's tabs.
-        const url = typeof params?.url === "string" ? params.url : "about:blank"
-        const active = params?.active === true
-        const keepOpen = params?.keepOpen === true
-        ctx.log.add("tabs.create.start", { blank: url === "about:blank", active })
-        const deadline = Date.now() + CREATE_BUDGET_MS
-        const creating = await TabCleanup.beginCreate(url, keepOpen)
-        // Read once, before the tab exists: the mute agent tabs setting decides whether this one opens quiet.
-        const muted = muteTabs((await chrome.storage.local.get(MUTE_TABS_KEY))[MUTE_TABS_KEY]) === "on"
-        const opened = await AgentWindow.open(url, {
-          active,
-          ...(AgentWindow.isPlacement(params?.window) ? { override: params.window } : {}),
-          ...(Array.isArray(params?.follow)
-            ? { follow: params.follow.filter((id): id is number => typeof id === "number") }
-            : {}),
-          ...(typeof params?.beside === "number" ? { beside: params.beside } : {}),
-          ...(params?.newWindow === true ? { newWindow: true } : {}),
-        }).catch(async (error: unknown) => {
-          await withTimeout(TabCleanup.endCreate(creating), deadline - Date.now())
-          throw error
-        })
-        const tab = opened.tab
-        if (tab.id === undefined) {
-          void TabCleanup.endCreate(creating)
-          throw new Error("Created tab has no id")
-        }
-        ctx.log.add("tabs.create.window", {
-          tabId: tab.id,
-          windowId: tab.windowId,
-          created: opened.created,
-          rule: opened.rule,
-          lastFocused: opened.lastFocused,
-          normalWindows: opened.normalWindows,
-        })
-        TabCleanup.track(tab.id, { keepOpen })
-        // A discarded tab loses the debugger and the agent's page, and the mute agent tabs setting mutes it. Not
-        // awaited: a Chrome call that hangs must not hold the answer.
-        void chrome.tabs.update(tab.id, { autoDiscardable: false, ...(muted ? { muted: true } : {}) }).catch(() => undefined)
-        // The tab is tracked in memory; clearing the creation marker must not hold the answer past the budget.
-        await withTimeout(TabCleanup.endCreate(creating), deadline - Date.now())
-        if (url === "about:blank") await waitUntilLoaded(tab.id, ctx.log, deadline)
-        // Where it went, so the agent knows its tabs' windows (and when a label spans several).
-        return {
-          tabId: tab.id,
-          windowId: tab.windowId,
-          rule: opened.rule,
-          ...(opened.windows ? { windows: [...opened.windows] } : {}),
-        }
-      }
       case "tabs.windows":
         // The window each of an agent's tabs is in now. Only the tabs the relay names: nothing about other browsing.
         return {
@@ -447,10 +570,14 @@ export function createRelayCommands(
     })()
     if (!command) return
     const begin = performance.now()
-    const reply = await run(command, current).then(
-      (result) => ({ id: command.id, result }),
-      (error: unknown) => errorReply(command.id, error),
-    )
+    const outcome: CommandOutcome =
+      command.method === "tabs.create"
+        ? await createTab(command.params, current).catch((error: unknown): CommandOutcome => ({ ok: false, error }))
+        : await run(command.method, command.params, current).then(
+            (result): CommandOutcome => ({ ok: true, result }),
+            (error: unknown): CommandOutcome => ({ ok: false, error }),
+          )
+    const reply = outcome.ok ? { id: command.id, result: outcome.result } : errorReply(command.id, outcome.error)
     const ms = Math.round(performance.now() - begin)
     const failed = "error" in reply
     const cdpMethod = command.method === "debugger.sendCommand" ? command.params?.method : undefined
@@ -470,17 +597,61 @@ export function createRelayCommands(
         ok: !failed,
         error: failed ? reply.error : undefined,
       })
-    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
-    // A result larger than the relay accepts (a huge screenshot or response body) fails that one command instead of
-    // closing the connection, which would fail every command in flight and make the relay reconnect.
-    const serialized = serialize(reply)
-    if (serialized === undefined) {
-      ctx.log.add("command.tooLarge", { method: command.method, id: command.id })
-      const tooLarge = `Result too large to send (the limit is ${Math.floor(MAX_MESSAGE / 1048576)} MB). Request less data, for example a viewport screenshot instead of a full page.`
-      current.send(JSON.stringify({ id: command.id, error: tooLarge, err: { code: "protocol", message: tooLarge } }))
-      return
+    const hook = outcome.ok ? outcome.hook : undefined
+    const isOpen = () => ctx.socket === current && current.readyState === WebSocket.OPEN
+    // Start deferred error cleanup synchronously, reply immediately so a hung close or storage write cannot push
+    // an error past the command's deadline, and finish awaiting cleanup before handle() settles.
+    const errorCleanup = outcome.ok ? undefined : outcome.cleanup?.()
+    try {
+      if (!isOpen()) {
+        if (hook) await hook.onDropped()
+        return
+      }
+      // A result larger than the relay accepts (a huge screenshot or response body) fails that one command instead of
+      // closing the connection, which would fail every command in flight and make the relay reconnect.
+      const serialized = serialize(reply)
+      if (serialized === undefined) {
+        const cleanup = hook?.onDropped()
+        ctx.log.add("command.tooLarge", { method: command.method, id: command.id })
+        const tooLarge = `Result too large to send (the limit is ${Math.floor(MAX_MESSAGE / 1048576)} MB). Request less data, for example a viewport screenshot instead of a full page.`
+        try {
+          current.send(JSON.stringify({ id: command.id, error: tooLarge, err: { code: "protocol", message: tooLarge } }))
+        } finally {
+          if (cleanup) await cleanup
+        }
+        return
+      }
+      if (hook) {
+        try {
+          await hook.beforeSend()
+          hook.checkSend()
+        } catch (error) {
+          const cleanup = hook.onDropped()
+          if (isOpen()) {
+            try {
+              current.send(JSON.stringify(errorReply(command.id, error)))
+            } catch {
+              // Socket closed while sending the error reply.
+            }
+          }
+          await cleanup
+          return
+        }
+        if (!isOpen()) {
+          await hook.onDropped()
+          return
+        }
+      }
+      try {
+        current.send(serialized)
+      } catch {
+        if (hook) await hook.onDropped()
+        return
+      }
+      if (hook) await hook.onSent()
+    } finally {
+      if (errorCleanup) await errorCleanup
     }
-    current.send(serialized)
   }
 
   return { handle }

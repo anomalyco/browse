@@ -44,7 +44,7 @@ export const PROVEN_PORT_KEY = "agentRelayProvenPort"
 /** chrome.storage.local: the port a pending pairing code was given for; it is never sent to another one. */
 export const CODE_PORT_KEY = "agentRelayCodePort"
 export const PROFILE_KEY = "agentRelayProfile"
-/** chrome.storage.local: each agent session's tab group, so a worker restart keeps a session's tabs in one group. */
+/** chrome.storage.session: each agent session's tab group, so a worker restart keeps a session's tabs in one group. */
 export const SESSION_GROUPS_KEY = "agentSessionGroups"
 /**
  * chrome.storage.local: a pairing code to exchange for a token on the next connection, typed on the status page or

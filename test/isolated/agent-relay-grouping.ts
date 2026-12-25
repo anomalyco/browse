@@ -170,7 +170,7 @@ describe("grouping across a service worker restart", () => {
     const next = await agentTab("restarted")
     expect(next.groupId).toBe(kept)
     expect(group(kept)).toMatchObject({ windowId: user.id, title: `restarted${MARKER}` })
-    expect(((await stub.chrome.storage.local.get("agentSessionGroups")).agentSessionGroups as Record<string, number>).restarted).toBe(kept)
+    expect(((await stub.chrome.storage.session.get("agentSessionGroups")).agentSessionGroups as Record<string, number>).restarted).toBe(kept)
   })
 
   test("an agent tab stays tracked for idle cleanup while its agent keeps sending commands", async () => {

@@ -42,6 +42,7 @@ beforeEach(async () => {
   stub.state.groups.clear()
   stub.state.calls.length = 0
   guarded.clear()
+  await stub.chrome.storage.local.remove("tabCleanupCreating")
   window = (await stub.chrome.windows.create({ url: "https://user.example/", focused: true })).id
   await stub.chrome.storage.local.remove("tabCleanupIdleMinutes")
 })
@@ -389,6 +390,20 @@ describe("a tab the user takes back", () => {
     expect(stub.state.tabs.get(ours)!.muted).toBe(false)
     expect(stub.state.tabs.get(theirs)!.muted).toBe(true)
   })
+
+  test("restores sound when claimed via forget() before tracking commits, keeping a user-set mute", async () => {
+    const ours = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const theirs = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await stub.chrome.tabs.update(ours, { muted: true })
+    await stub.chrome.tabs.update(theirs, { muted: true })
+    stub.state.tabs.get(theirs)!.mutedInfo = { muted: true, reason: "user" }
+    expect(await TabCleanup.isTracked(ours)).toBe(false)
+    TabCleanup.forget(ours)
+    TabCleanup.forget(theirs)
+    for (let i = 0; i < 20; i++) await settle()
+    expect(stub.state.tabs.get(ours)!.muted).toBe(false)
+    expect(stub.state.tabs.get(theirs)!.muted).toBe(true)
+  })
 })
 
 describe("a tab that fails to close", () => {
@@ -423,88 +438,393 @@ describe("a tab that fails to close", () => {
 })
 
 describe("a tab the worker was opening when it stopped", () => {
-  test("is closed on the next worker start; tracked tabs and the user's tabs stay", async () => {
+  /** Binds a create marker and simulates a transient abort-close failure so the marker stays for reconcileCreates. */
+  async function abandonCreate(tabId: number, url = "about:blank") {
+    const session = TabCleanup.startCreate(url)
+    await session.bind(tabId)
+    const get = stub.chrome.tabs.get
+    stub.chrome.tabs.get = async () => {
+      throw new Error("transient read failure")
+    }
+    try {
+      await session.abort()
+    } finally {
+      stub.chrome.tabs.get = get
+    }
+  }
+
+  test("is spared while in flight, and closed on the next worker start once tabId is recorded; user tabs stay", async () => {
     const before = await agentTab(0)
-    await TabCleanup.beginCreate("about:blank")
-    // The worker stopped here: Chrome finished creating the tab, nobody tracked it.
+    const session = TabCleanup.startCreate("about:blank")
+    // A user background about:blank opened right after startCreate must never be mistaken for the orphan.
+    const userBg = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
     const lost = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await session.bind(lost)
     const user = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: true })).id
-    const closed = await TabCleanup.reconcileCreates(() => false)
+    // A concurrent reconcile in the live worker must not kill its own in-flight create.
+    expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+    expect(open(lost)).toBe(true)
+    // A fresh worker in the same browser boot (same session-storage bootId) closes only the recorded orphan.
+    const restarted = (await import(`../src/background/tab-cleanup?orphan=${Date.now()}-${Math.random()}`)) as typeof TabCleanup
+    const closed = await restarted.reconcileCreates(() => false)
     expect(closed.map((tab) => tab.tabId)).toEqual([lost])
     expect(open(before)).toBe(true)
+    expect(open(userBg)).toBe(true)
     expect(open(user)).toBe(true)
     // Nothing is pending any more.
+    expect(await restarted.reconcileCreates(() => false)).toEqual([])
+    await session.finish()
+  })
+
+  test("writes no WAL marker before bind, and prunes legacy markers lacking tabId or bootId without closing tabs", async () => {
+    const session = TabCleanup.startCreate("about:blank")
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+    // Chrome never returned a tabId to the dead worker; a later ordinary background about:blank must survive.
+    const userBg = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const legacyTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await stub.chrome.storage.local.set({
+      tabCleanupCreating: [
+        { id: "legacy-no-tab", bootId: "any", url: "about:blank", after: 0, at: Date.now() },
+        { id: "legacy-no-boot", tabId: legacyTab, url: "about:blank", at: Date.now() },
+      ],
+    })
+    const restarted = (await import(`../src/background/tab-cleanup?unconfirmed=${Date.now()}-${Math.random()}`)) as typeof TabCleanup
+    expect(await restarted.reconcileCreates(() => false)).toEqual([])
+    expect(open(userBg)).toBe(true)
+    expect(open(legacyTab)).toBe(true)
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+    await session.finish()
+  })
+
+  test("prunes same-boot legacy markers with contradictory after watermarks without closing their tabs", async () => {
+    // Ensure the current bootId is initialized in session storage.
     expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
-  })
+    const bootId = (await stub.chrome.storage.session.get("tabCleanupSession")).tabCleanupSession as string
+    expect(typeof bootId).toBe("string")
 
-  test("a creation that finished leaves nothing to reconcile", async () => {
-    const token = await TabCleanup.beginCreate("about:blank")
-    const tab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
-    TabCleanup.track(tab)
-    await TabCleanup.endCreate(token)
+    const equalTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const olderTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const badAfterTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await stub.chrome.storage.local.set({
+      tabCleanupCreating: [
+        { id: "legacy-after-eq", bootId, tabId: equalTab, after: equalTab, url: "about:blank" },
+        { id: "legacy-after-gt", bootId, tabId: olderTab, after: olderTab + 1, url: "about:blank" },
+        { id: "legacy-after-bad", bootId, tabId: badAfterTab, after: "0", url: "about:blank" },
+      ],
+    })
     expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
-    expect(open(tab)).toBe(true)
-  })
-})
+    expect(open(equalTab)).toBe(true)
+    expect(open(olderTab)).toBe(true)
+    expect(open(badAfterTab)).toBe(true)
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
 
-describe("tracked tabs the relay doesn't have after a worker restart", () => {
-  test("are closed; attached and pinned ones stay, and a pinned one comes back with its sound", async () => {
-    const kept = await agentTab(0)
-    const lost = await agentTab(0)
-    const pinned = await agentTab(0)
-    await stub.chrome.tabs.update(pinned, { pinned: true, muted: true })
-    const closed = await TabCleanup.closeUnattached((tabId) => tabId === kept)
-    expect(closed.map((tab) => tab.tabId)).toEqual([lost])
-    expect(open(kept)).toBe(true)
-    expect(await TabCleanup.isTracked(lost)).toBe(false)
-    // The pinned tab stays open, so the mute browse set is undone.
-    for (let i = 0; i < 20; i++) await settle()
-    expect(stub.state.tabs.get(pinned)!.muted).toBe(false)
+    // A consistent legacy marker (tabId > after) still closes its orphan alongside pruning a contradictory sibling.
+    const newerTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await stub.chrome.storage.local.set({
+      tabCleanupCreating: [
+        { id: "legacy-after-eq-2", bootId, tabId: equalTab, after: equalTab, url: "about:blank" },
+        { id: "legacy-after-ok", bootId, tabId: newerTab, after: newerTab - 1, url: "about:blank" },
+      ],
+    })
+    expect((await TabCleanup.reconcileCreates(() => false)).map((t) => t.tabId)).toEqual([newerTab])
+    expect(open(equalTab)).toBe(true)
+    expect(open(newerTab)).toBe(false)
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
   })
 
-  test("spares released agent tabs and keeps a tab tracked when closing fails", async () => {
-    const released = await agentTab(0)
-    await TabCleanup.setReleased(released, true)
-    const retry = await agentTab(0)
+  test("does not prune markers when reconcile's tab query fails", async () => {
+    const lost = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await abandonCreate(lost)
+
+    const query = stub.chrome.tabs.query
+    stub.chrome.tabs.query = async () => {
+      throw new Error("transient query error")
+    }
+    try {
+      expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+      expect(open(lost)).toBe(true)
+      expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating as unknown[]).toHaveLength(1)
+    } finally {
+      stub.chrome.tabs.query = query
+    }
+
+    expect((await TabCleanup.reconcileCreates(() => false)).map((t) => t.tabId)).toEqual([lost])
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+  })
+
+  test("closes untracked keepOpen and unset-URL about:blank orphans, spares tracked keepOpen and user tabs, and prunes prior-boot markers", async () => {
+    const trackedKeep = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    TabCleanup.track(trackedKeep, { keepOpen: true })
+    const s1 = TabCleanup.startCreate("about:blank", { keepOpen: true })
+    const s2 = TabCleanup.startCreate("about:blank", { keepOpen: false })
+    const keepOrphan = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const unsetOrphan = (await stub.chrome.tabs.create({ windowId: window, url: "", active: false })).id
+    await s1.bind(keepOrphan)
+    await s2.bind(unsetOrphan)
+    const userPinned = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await stub.chrome.tabs.update(userPinned, { pinned: true })
+    const userActive = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: true })).id
+    const priorBootTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const existing = ((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating ?? []) as unknown[]
+    await stub.chrome.storage.local.set({
+      tabCleanupCreating: [
+        ...existing,
+        { id: "prior-boot", bootId: "other-boot", url: "about:blank", tabId: priorBootTab },
+      ],
+    })
+    for (let i = 0; i < 5; i++) await settle()
+
+    const restarted = (await import(`../src/background/tab-cleanup?keepopen=${Date.now()}-${Math.random()}`)) as typeof TabCleanup
+    const closed = await restarted.reconcileCreates(() => false)
+    expect(closed.map((tab) => tab.tabId)).toEqual([keepOrphan, unsetOrphan])
+    expect(open(trackedKeep)).toBe(true)
+    expect(open(userPinned)).toBe(true)
+    expect(open(userActive)).toBe(true)
+    expect(open(priorBootTab)).toBe(true)
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+    await s1.finish()
+    await s2.finish()
+  })
+
+  test("retains a create marker when closing the orphan fails transiently", async () => {
+    const lost = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await abandonCreate(lost)
     const remove = stub.chrome.tabs.remove
-    let failed = false
+    stub.chrome.tabs.remove = async () => {
+      throw new Error("Tabs cannot be edited right now")
+    }
+    try {
+      expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+      expect(open(lost)).toBe(true)
+      expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating as unknown[]).toHaveLength(1)
+    } finally {
+      stub.chrome.tabs.remove = remove
+    }
+    expect((await TabCleanup.reconcileCreates(() => false)).map((tab) => tab.tabId)).toEqual([lost])
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+  })
+
+  test("rechecks live state and isCurrent before removing each WAL orphan after a slow preceding close", async () => {
+    const makeOrphan = async () => {
+      const id = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+      await abandonCreate(id)
+      return id
+    }
+    const first = await makeOrphan()
+    const activated = await makeOrphan()
+    const lent = await makeOrphan()
+    const attachedLate = await makeOrphan()
+    const afterDisconnect = await makeOrphan()
+    const attached = new Set<number>()
+    let current = true
+    const remove = stub.chrome.tabs.remove
     stub.chrome.tabs.remove = async (ids) => {
       const list = Array.isArray(ids) ? ids : [ids]
-      if (!failed && list.includes(retry)) {
-        failed = true
-        throw new Error("Tabs cannot be edited right now")
+      if (list.includes(first)) {
+        await stub.chrome.tabs.update(activated, { active: true })
+        TabCleanup.forget(lent)
+        attached.add(attachedLate)
       }
       return remove(ids)
     }
     try {
-      const closed = await TabCleanup.closeUnattached(() => false)
-      expect(closed).toEqual([])
-      expect(open(released)).toBe(true)
-      expect(await TabCleanup.isTracked(released)).toBe(true)
-      expect(open(retry)).toBe(true)
-      expect(await TabCleanup.isTracked(retry)).toBe(true)
+      const closed = await TabCleanup.reconcileCreates((id) => attached.has(id), {
+        isCurrent: () => current,
+      })
+      expect(closed.map((t) => t.tabId)).toEqual([first, afterDisconnect])
+      expect(open(activated)).toBe(true)
+      expect(open(lent)).toBe(true)
+      expect(open(attachedLate)).toBe(true)
     } finally {
       stub.chrome.tabs.remove = remove
     }
-    // Retry succeeds on the next pass, while the released tab stays until idle cleanup.
-    const retried = await TabCleanup.closeUnattached(() => false)
-    expect(retried.map((tab) => tab.tabId)).toEqual([retry])
-    expect(open(released)).toBe(true)
-    // Normal idle cleanup still closes the released tab when its threshold elapses.
-    const idleClosed = await TabCleanup.cleanup({ minutes: 0 })
-    expect(idleClosed.map((tab) => tab.tabId)).toEqual([released])
-    expect(open(released)).toBe(false)
+
+    // Disconnecting mid-reconcile keeps remaining markers for retry without closing their tabs.
+    const a = await makeOrphan()
+    const b = await makeOrphan()
+    stub.chrome.tabs.remove = async (ids) => {
+      const list = Array.isArray(ids) ? ids : [ids]
+      if (list.includes(a)) current = false
+      return remove(ids)
+    }
+    try {
+      const closed = await TabCleanup.reconcileCreates(() => false, { isCurrent: () => current })
+      expect(closed.map((t) => t.tabId)).toEqual([a])
+      expect(open(b)).toBe(true)
+      expect(((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating as { tabId: number }[]).map((m) => m.tabId)).toEqual([b])
+    } finally {
+      stub.chrome.tabs.remove = remove
+    }
   })
 
-  test("preserves released state in chrome.storage.local across a real worker restart", async () => {
-    const released = await agentTab(0)
-    await TabCleanup.setReleased(released, true)
-    // Re-importing with a cache-busting query simulates a fresh MV3 service worker restoring from chrome.storage.
-    const restarted = (await import(`../src/background/tab-cleanup?restart=${Date.now()}`)).TabCleanup
-    const closed = await restarted.closeUnattached(() => false)
-    expect(closed).toEqual([])
-    expect(open(released)).toBe(true)
-    expect(await restarted.isTracked(released)).toBe(true)
+  test("retains grouped WAL markers when tabGroups.query or tabGroups.get fails transiently", async () => {
+    const lost = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const groupId = await stub.chrome.tabs.group({ tabIds: [lost] })
+    await stub.chrome.tabGroups.update(groupId, { title: "opencode\u2063" })
+    await abandonCreate(lost)
+
+    const realQuery = stub.chrome.tabGroups.query
+    stub.chrome.tabGroups.query = async () => {
+      throw new Error("tabGroups.query unavailable")
+    }
+    try {
+      expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+      expect(open(lost)).toBe(true)
+      expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating as unknown[]).toHaveLength(1)
+    } finally {
+      stub.chrome.tabGroups.query = realQuery
+    }
+
+    const realGet = stub.chrome.tabGroups.get
+    stub.chrome.tabGroups.get = async () => {
+      throw new Error("tabGroups.get unavailable")
+    }
+    try {
+      expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+      expect(open(lost)).toBe(true)
+      expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating as unknown[]).toHaveLength(1)
+    } finally {
+      stub.chrome.tabGroups.get = realGet
+    }
+
+    expect((await TabCleanup.reconcileCreates(() => false)).map((t) => t.tabId)).toEqual([lost])
+    expect(open(lost)).toBe(false)
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+  })
+
+  test("does not close a grouped tab when ungroup fails or when it moves into a user group during ungroup", async () => {
+    const userAnchor = (await stub.chrome.tabs.create({ windowId: window, url: "https://user.example/", active: false })).id
+    const userGroup = await stub.chrome.tabs.group({ tabIds: [userAnchor] })
+    await stub.chrome.tabGroups.update(userGroup, { title: "Work" })
+
+    const makeGroupedOrphan = async () => {
+      const id = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+      const gid = await stub.chrome.tabs.group({ tabIds: [id] })
+      await stub.chrome.tabGroups.update(gid, { title: "opencode\u2063" })
+      await abandonCreate(id)
+      return { id, gid }
+    }
+
+    // 1. Ungroup throws: tab stays open and WAL marker is retained for retry (without yanking out of a user group).
+    const failTab = await makeGroupedOrphan()
+    const realUngroup = stub.chrome.tabs.ungroup
+    stub.chrome.tabs.ungroup = async () => {
+      throw new Error("Tabs cannot be edited right now")
+    }
+    try {
+      expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+      expect(open(failTab.id)).toBe(true)
+      expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating as unknown[]).toHaveLength(1)
+    } finally {
+      stub.chrome.tabs.ungroup = realUngroup
+    }
+
+    // 2. Concurrent move into a user group during ungroup: tab stays open in the user's group and WAL marker is pruned.
+    stub.chrome.tabs.ungroup = async (ids) => {
+      await realUngroup(ids)
+      await stub.chrome.tabs.group({ tabIds: [failTab.id], groupId: userGroup })
+    }
+    try {
+      expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+      expect(open(failTab.id)).toBe(true)
+      expect(stub.state.tabs.get(failTab.id)!.groupId).toBe(userGroup)
+      expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+    } finally {
+      stub.chrome.tabs.ungroup = realUngroup
+    }
+
+    // 3. Ungroup silently leaves the tab in the owned group: tab is not removed and WAL marker is retained.
+    const stuck = await makeGroupedOrphan()
+    stub.chrome.tabs.ungroup = async () => {}
+    try {
+      expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+      expect(open(stuck.id)).toBe(true)
+      expect(stub.state.tabs.get(stuck.id)!.groupId).toBe(stuck.gid)
+      expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating as unknown[]).toHaveLength(1)
+    } finally {
+      stub.chrome.tabs.ungroup = realUngroup
+    }
+    expect((await TabCleanup.reconcileCreates(() => false)).map((t) => t.tabId)).toEqual([stuck.id])
+  })
+
+  test("restores sound on same-boot WAL tabs adopted by the user, keeping a user-set mute", async () => {
+    const makeAdopted = async () => {
+      const id = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+      await stub.chrome.tabs.update(id, { muted: true })
+      await abandonCreate(id)
+      return id
+    }
+    const activated = await makeAdopted()
+    const navigated = await makeAdopted()
+    const userMuted = await makeAdopted()
+    await stub.chrome.tabs.update(activated, { active: true })
+    stub.state.tabs.get(navigated)!.url = "https://user-navigated.example/"
+    stub.state.tabs.get(userMuted)!.url = "https://user-muted.example/"
+    stub.state.tabs.get(userMuted)!.mutedInfo = { muted: true, reason: "user" }
+
+    expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+    for (let i = 0; i < 20; i++) await settle()
+    expect(stub.state.tabs.get(activated)!.muted).toBe(false)
+    expect(stub.state.tabs.get(navigated)!.muted).toBe(false)
+    expect(stub.state.tabs.get(userMuted)!.muted).toBe(true)
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
+  })
+
+  test("a creation that finished leaves nothing to reconcile, and touchAndFlush persists the updated clock", async () => {
+    const session = TabCleanup.startCreate("about:blank")
+    const tab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await session.bind(tab)
+    expect(await session.commit()).toBe(true)
+    await session.finish()
+    expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+    expect(open(tab)).toBe(true)
+
+    const before = Date.now()
+    await TabCleanup.touchAndFlush(tab)
+    const saved = (await stub.chrome.storage.local.get("tabCleanup")).tabCleanup as Record<string, { touched: number }>
+    expect(saved[String(tab)]!.touched).toBeGreaterThanOrEqual(before)
+  })
+
+  test("abort rolls back only tracking owned by that create session and spares independently tracked tabs", async () => {
+    // 1. Uncommitted session must not untrack or close an independently tracked tab.
+    const uncommittedTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    TabCleanup.track(uncommittedTab, { keepOpen: true })
+    const uncommitted = TabCleanup.startCreate("about:blank")
+    await uncommitted.bind(uncommittedTab)
+    await uncommitted.abort()
+    expect(open(uncommittedTab)).toBe(true)
+    expect(await TabCleanup.isTracked(uncommittedTab)).toBe(true)
+
+    // 2. Session committing over an already-tracked tab must not claim ownership, overwrite keepOpen, or delete it on abort.
+    const preTrackedTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    TabCleanup.track(preTrackedTab, { keepOpen: true })
+    const overlapping = TabCleanup.startCreate("about:blank", { keepOpen: false })
+    await overlapping.bind(preTrackedTab)
+    expect(await overlapping.commit()).toBe(true)
+    await overlapping.abort()
+    expect(open(preTrackedTab)).toBe(true)
+    expect(await TabCleanup.isTracked(preTrackedTab)).toBe(true)
+    const savedAfterOverlap = (await stub.chrome.storage.local.get("tabCleanup")).tabCleanup as Record<string, { keepOpen?: boolean }>
+    expect(savedAfterOverlap[String(preTrackedTab)]?.keepOpen).toBe(true)
+
+    // 3. Independent track() replacing a session's committed entry keeps the tab tracked and open on abort.
+    const replacedTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const replaced = TabCleanup.startCreate("about:blank")
+    await replaced.bind(replacedTab)
+    expect(await replaced.commit()).toBe(true)
+    TabCleanup.track(replacedTab)
+    await replaced.abort()
+    expect(open(replacedTab)).toBe(true)
+    expect(await TabCleanup.isTracked(replacedTab)).toBe(true)
+
+    // 4. Session aborting its own committed entry still rolls back tracking and closes the orphan.
+    const ownedTab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    const owned = TabCleanup.startCreate("about:blank")
+    await owned.bind(ownedTab)
+    expect(await owned.commit()).toBe(true)
+    await owned.abort()
+    expect(open(ownedTab)).toBe(false)
+    expect(await TabCleanup.isTracked(ownedTab)).toBe(false)
+    expect((await stub.chrome.storage.local.get("tabCleanupCreating")).tabCleanupCreating).toBeUndefined()
   })
 })
-
