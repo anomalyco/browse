@@ -31,11 +31,14 @@ impl Relay {
         let epoch;
         {
             let mut st = self.st();
-            let waiting = st.handoffs.contains_key(&tab);
+            let waiting = st.tabs.has_handoff(tab);
+            let was_crashed = st.tabs.is_crashed(tab);
+            let root = source.is_none();
             target = st.browser_tab(tab);
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
             epoch = entry.attachment_epoch;
-            let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
+            let narrowed = root && method.starts_with("Page.") && target.is_some() && rules(&entry.options).is_some();
+            let Some((ext, meta)) = entry.extension_and_meta_mut() else { return };
             if let Some(source) = &source {
                 if !ext.children.contains_key(source) && !ext.suppressed.contains(source) {
                     return;
@@ -45,26 +48,21 @@ impl Relay {
                     return;
                 }
             }
-            let root = source.is_none();
             let mut forward = true;
             let mut synthetic: Vec<CdpEvent> = Vec::new();
             if root && method.starts_with("Page.") {
-                (forward, synthetic) = observe_protected_frame(tab, entry.main_frame.as_deref(), &entry.target_id, ext, &method, &event_params);
-                look_up_frame = unannounced_frame(entry.main_frame.as_deref(), &entry.target_id, ext, &method, &event_params)
-                    && rules(&entry.options).is_some()
-                    && target.is_some()
+                (forward, synthetic) = observe_protected_frame(tab, meta.main_frame.as_deref(), meta.target_id, ext, &method, &event_params);
+                look_up_frame = unannounced_frame(meta.main_frame.as_deref(), meta.target_id, ext, &method, &event_params)
+                    && narrowed
                     && !std::mem::replace(&mut ext.frame_lookup, true);
             }
             match method.as_str() {
                 "Inspector.targetCrashed" | "Target.targetCrashed" if root => {
-                    entry.crashed = true;
                     crashed = true;
                 }
                 // The user reloaded the crashed page and it runs again in a new renderer. The tab's driver stopped at
                 // the crash, so the next tool call builds a fresh one.
-                "Inspector.targetReloadedAfterCrash" if root && entry.crashed => {
-                    entry.crashed = false;
-                    entry.driver = None;
+                "Inspector.targetReloadedAfterCrash" if root && was_crashed => {
                     recovered = true;
                 }
                 "Target.attachedToTarget" => {
@@ -101,12 +99,12 @@ impl Relay {
                     let Some(info) = event_params.get("targetInfo") else { return };
                     let target_id = info.get("targetId").and_then(Value::as_str).unwrap_or("");
                     let url = info.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-                    if target_id == entry.target_id {
-                        if entry.url != url {
-                            entry.nav_seq += 1;
+                    if target_id == meta.target_id {
+                        if *meta.url != url {
+                            *meta.nav_seq += 1;
                         }
-                        entry.url = url;
-                        entry.title = info.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+                        *meta.url = url;
+                        *meta.title = info.get("title").and_then(Value::as_str).unwrap_or("").to_string();
                     } else if let Some(child_session) = ext.children.iter().find(|(_, c)| c.target_id == target_id).map(|(s, _)| s.clone()) {
                         if is_restricted_url(&url) {
                             ext.children.remove(&child_session);
@@ -122,9 +120,9 @@ impl Relay {
                     let frame = &event_params["frame"];
                     if frame.get("parentId").is_none()
                         && let Some(url) = frame.get("url").and_then(Value::as_str) {
-                            entry.nav_seq += 1;
-                            entry.url = url.to_string();
-                            entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
+                            *meta.nav_seq += 1;
+                            *meta.url = url.to_string();
+                            *meta.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(meta.main_frame.take());
                             committed = Some(url.to_string());
                             if ext.attach.is_focused() && !waiting {
                                 reassert_focus = Some(ext.focus_lock.clone());
@@ -133,10 +131,10 @@ impl Relay {
                 }
                 "Page.navigatedWithinDocument" if root => {
                     let frame = event_params.get("frameId").and_then(Value::as_str);
-                    if (frame.is_none() || frame == entry.main_frame.as_deref())
+                    if (frame.is_none() || frame == meta.main_frame.as_deref())
                         && let Some(url) = event_params.get("url").and_then(Value::as_str) {
-                            entry.nav_seq += 1;
-                            entry.url = url.to_string();
+                            *meta.nav_seq += 1;
+                            *meta.url = url.to_string();
                         }
                 }
                 _ => {}
@@ -146,6 +144,22 @@ impl Relay {
             }
             if forward {
                 let _ = ext.events.send(CdpEvent { method: method.clone(), params: event_params.clone(), session_id: source.clone() });
+            }
+            if crashed
+                && let Some(mut handoff) = st.tabs.mark_crashed(tab)
+                && let Some(done) = handoff.done.take()
+            {
+                let _ = done.send("closed");
+            }
+            if recovered && st.tabs.mark_recovered(tab) {
+                let next_epoch = st.next_epoch();
+                if let Some(entry) = st.tabs.get_mut(&tab) {
+                    entry.driver = None;
+                    entry.attachment_epoch = next_epoch;
+                    if let Some(ext) = entry.extension_mut() {
+                        ext.frame_lookup = false;
+                    }
+                }
             }
         }
         if let Some(lock) = reassert_focus {
@@ -158,29 +172,13 @@ impl Relay {
             self.look_up_main_frame(&link, tab, local, epoch, None);
         }
         if crashed {
-            let link = {
-                let mut st = self.st();
-                if let Some(mut handoff) = st.handoffs.remove(&tab) {
-                    handoff.done.take().map(|d| d.send("closed"));
-                }
-                st.browser_tab(tab)
-            };
+            let link = self.st().browser_tab(tab);
             if let Some((link, local)) = link {
                 link.reject_tab(local, crate::link::CloseCause::TargetCrashed, &format!("Target crashed: tab {tab}"));
             }
             self.refresh_presentation(tab, false);
         }
         if recovered {
-            {
-                let mut st = self.st();
-                let epoch = st.next_epoch();
-                if let Some(entry) = st.tabs.get_mut(&tab) {
-                    entry.attachment_epoch = epoch;
-                    if let Some(ext) = entry.extension_mut() {
-                        ext.frame_lookup = false;
-                    }
-                }
-            }
             rlog!("tab.recovered", tabId = tab);
             self.refresh_presentation(tab, false);
         }
@@ -249,8 +247,7 @@ impl Relay {
                     return;
                 }
                 let judge = {
-                    let Some(entry) = st.tabs.get_mut(&tab) else { return };
-                    let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
+                    let Some((ext, meta)) = st.tabs.get_mut(&tab).and_then(Tab::extension_and_meta_mut) else { return };
                     ext.frame_lookup = false;
                     let tree = tree.as_ref().ok().map(|tree| &tree["frameTree"]);
                     match tree.and_then(|tree| Some((tree, tree["frame"]["id"].as_str()?, tree["frame"]["url"].as_str()?))) {
@@ -262,12 +259,12 @@ impl Relay {
                                 }
                                 children.extend(child["childFrames"].as_array().into_iter().flatten());
                             }
-                            if entry.main_frame.as_deref().unwrap_or(&entry.target_id) != id {
+                            if meta.main_frame.as_deref().unwrap_or(meta.target_id) != id {
                                 rlog!("tab.main_frame", tabId = tab, url = short_url(url));
-                                entry.main_frame = Some(id.to_string());
-                                if entry.url != url {
-                                    entry.nav_seq += 1;
-                                    entry.url = url.to_string();
+                                *meta.main_frame = Some(id.to_string());
+                                if *meta.url != url {
+                                    *meta.nav_seq += 1;
+                                    *meta.url = url.to_string();
                                 }
                                 Some(url.to_string())
                             } else {
@@ -300,7 +297,7 @@ impl Relay {
     pub(crate) fn enforced(&self, tab: i64) -> Option<(Vec<domain::OriginRule>, String)> {
         let st = self.st();
         let entry = st.tabs.get(&tab)?;
-        Some((rules(&entry.options)?, entry.main_frame.clone().unwrap_or_else(|| entry.target_id.clone())))
+        Some((rules(&entry.options)?, entry.main_frame.clone().unwrap_or_else(|| entry.target_id().to_string())))
     }
 
     pub fn check_committed_url(self: &Arc<Self>, tab: i64, url: &str) -> bool {
@@ -408,26 +405,28 @@ impl Relay {
 
     async fn close_popup_fenced(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, epoch: u64) {
         // Validate the epoch fence and enqueue `tabs.remove` under one `State` lock so a replacement cannot be removed.
-        let call = {
+        let (close_token, call) = {
             let mut st = self.st();
             if !same_extension_attachment(&st, link, tab, local, epoch) {
                 return;
             }
-            let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            if entry.owner != Owner::Relay {
+            if st.tabs.get(&tab).is_none_or(|entry| entry.owner != Owner::Relay) {
                 return;
             }
             let Ok(call) = link.enqueue("tabs.remove", json!({ "tabId": local }), None) else {
                 return;
             };
-            entry.closing = true;
-            call
+            let Some((token, _)) = st.tabs.begin_close(tab) else {
+                return;
+            };
+            (token, call)
         };
         match call.wait().await {
             Ok(_) | Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {
                 let (removed, handoff_done) = {
                     let mut st = self.st();
-                    if !same_extension_attachment(&st, link, tab, local, epoch) {
+                    if !same_extension_attachment(&st, link, tab, local, epoch) || !st.tabs.is_closing_with(tab, close_token) {
+                        st.tabs.cancel_close(tab, close_token);
                         return;
                     }
                     crate::tabs::remove_tab_locked(&mut st, tab, "target-closed")
@@ -435,12 +434,7 @@ impl Relay {
                 self.finish_remove_tab(tab, removed, handoff_done, None, Release { gone: true, ..Release::default() }, "target-closed");
             }
             Err(_) => {
-                let mut st = self.st();
-                if same_extension_attachment(&st, link, tab, local, epoch)
-                    && let Some(entry) = st.tabs.get_mut(&tab)
-                {
-                    entry.closing = false;
-                }
+                self.st().tabs.cancel_close(tab, close_token);
             }
         }
     }
@@ -451,8 +445,8 @@ impl Relay {
     pub(crate) fn close_unverified_popup(self: &Arc<Self>, tab: i64, error: &str) {
         {
             let mut st = self.st();
-            let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            if !entry.fresh_popup || entry.closing || entry.owner != Owner::Relay {
+            let Some(entry) = st.tabs.get_open_mut(tab) else { return };
+            if !entry.fresh_popup || entry.owner != Owner::Relay {
                 return;
             }
             entry.fresh_popup = false;

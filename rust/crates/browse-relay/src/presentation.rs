@@ -48,7 +48,7 @@ const IDLE_AFTER_CALL: Duration = Duration::from_millis(1500);
 fn desired(st: &State, tab: i64) -> Option<(Value, Value, Value)> {
     let entry = st.tabs.get(&tab)?;
     let agent = entry.owner == Owner::Relay;
-    let handoff = st.handoff_for_tab(tab);
+    let handoff = st.tabs.handoff(tab);
     let read_only = entry.options.read_only;
     let state = if handoff.is_some() {
         "waiting"
@@ -109,32 +109,37 @@ impl Drop for PendingHandoff {
     }
 }
 
-/// Cleans up a handoff registration if `start_handoff` fails or is aborted before spawning its lifecycle task.
+/// Cleans up a handoff registration and records its terminal `handoff.finished` event if `start_handoff` fails or is
+/// aborted before spawning its lifecycle task (preserving any outcome already sent on `done`).
 struct StartGuard {
     relay: Arc<Relay>,
     id: String,
     tab: i64,
-    armed: bool,
+    terminal: Arc<std::sync::OnceLock<&'static str>>,
+    outcome_rx: Option<oneshot::Receiver<&'static str>>,
 }
 
 impl StartGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
+    fn disarm(mut self) -> oneshot::Receiver<&'static str> {
+        self.outcome_rx.take().expect("StartGuard disarmed once")
     }
 }
 
 impl Drop for StartGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        let Some(mut outcome_rx) = self.outcome_rx.take() else {
             return;
-        }
+        };
         self.relay.remove_handoff_id(self.tab, &self.id);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        // Close before `try_recv` so a concurrent `done.send` either lands in `outcome_rx` (observed here) or fails
+        // and lets that caller finish the orphan; `terminal` deduplicates the winning outcome.
+        outcome_rx.close();
+        let outcome = outcome_rx.try_recv().unwrap_or("cancelled");
+        if tokio::runtime::Handle::try_current().is_ok() {
             self.relay.refresh_presentation(self.tab, false);
-            let relay = self.relay.clone();
-            let tab = self.tab;
-            handle.spawn(async move { relay.reattach_after_handoff(tab).await });
         }
+        rlog!("handoff.finished", tabId = self.tab, outcome = outcome);
+        self.relay.finish_orphaned_handoff(self.tab, self.id.clone(), self.terminal.clone(), outcome);
     }
 }
 
@@ -187,13 +192,15 @@ impl Relay {
             if st.tabs.get(&tab).is_none_or(|t| t.is_direct()) {
                 return;
             }
-            if !st.presented.contains_key(&tab) {
+            if st.tabs.presented(tab).is_some_and(|p| p.epoch == 0) {
                 let epoch = st.next_epoch();
-                st.presented.insert(tab, crate::relay::Presented { epoch, ..Default::default() });
+                if let Some(presented) = st.tabs.presented_mut(tab) {
+                    presented.epoch = epoch;
+                }
             }
             let regroup_epoch = if regroup { Some(st.next_epoch()) } else { None };
-            let next_worker = if st.presented[&tab].busy { None } else { Some(st.next_epoch()) };
-            let presented = st.presented.get_mut(&tab).unwrap();
+            let next_worker = if st.tabs.presented(tab).is_some_and(|p| p.busy) { None } else { Some(st.next_epoch()) };
+            let Some(presented) = st.tabs.presented_mut(tab) else { return };
             presented.dirty = true;
             if let Some(epoch) = regroup_epoch {
                 presented.epoch = epoch;
@@ -213,7 +220,7 @@ impl Relay {
                 let (epoch, status, badge, group) = {
                     let mut st = relay.st();
                     let wanted = desired(&st, tab);
-                    let Some(presented) = st.presented.get_mut(&tab) else { return };
+                    let Some(presented) = st.tabs.presented_mut(tab) else { return };
                     if presented.worker != worker {
                         return;
                     }
@@ -232,14 +239,10 @@ impl Relay {
                     let group = (presented.group.as_ref() != Some(&group)).then(|| group.clone());
                     (epoch, status, badge, group)
                 };
-                let is_current = || {
-                    let st = relay.st();
-                    st.tabs.contains_key(&tab) && st.presented.get(&tab).is_some_and(|p| p.epoch == epoch)
-                };
+                let is_current = || relay.st().tabs.presented(tab).is_some_and(|p| p.epoch == epoch);
                 let record = |apply: fn(&mut crate::relay::Presented, Value), value: Value| {
                     let mut st = relay.st();
-                    if st.tabs.contains_key(&tab)
-                        && let Some(presented) = st.presented.get_mut(&tab)
+                    if let Some(presented) = st.tabs.presented_mut(tab)
                         && presented.epoch == epoch
                     {
                         apply(presented, value);
@@ -355,7 +358,7 @@ impl Relay {
         if !Arc::ptr_eq(&ext.focus_lock, lock) || !ext.attach.is_attached() {
             return None;
         }
-        Some(ext.attach.is_focused() && !st.handoffs.contains_key(&tab))
+        Some(ext.attach.is_focused() && !st.tabs.has_handoff(tab))
     }
 
     /// Drops focus emulation under an existing lock and returns the tab's focus lock if Chromium needs `enabled: false`.
@@ -391,7 +394,7 @@ impl Relay {
         let lock = {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
-            let waiting = st.handoffs.contains_key(&tab);
+            let waiting = st.tabs.has_handoff(tab);
             match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
                 Some(ext) if busy && !waiting && ext.attach.is_attached() && !ext.attach.is_focused() => {
                     ext.apply_attach(crate::relay::AttachEvent::SetFocused(true));
@@ -594,35 +597,43 @@ impl Relay {
         let (ui, cursor, replaced_orphan) = {
             let mut st = self.st();
             let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} isn't attached") };
-            let target_id = entry.target_id.clone();
+            let target_id = entry.target_id().to_string();
             let direct = entry.direct().map(|d| d.raw_driver.clone());
-            let replaced_orphan = st.handoffs.remove(&tab).and_then(|mut previous| {
+            let cursor = format_handoff_cursor(&self.instance_id, st.handoff_event_seq);
+            let previous = st
+                .tabs
+                .start_handoff(
+                    tab,
+                    Handoff {
+                        id: id.clone(),
+                        tab,
+                        target_id,
+                        message: message.to_string(),
+                        started_at: browse_core::time::now_iso(),
+                        pid: client_pid,
+                        done: Some(done),
+                        terminal: terminal.clone(),
+                    },
+                )
+                .map_err(|err| match err {
+                    crate::relay::StartHandoffError::NotAttached => anyhow::anyhow!("Tab {tab} isn't attached"),
+                    crate::relay::StartHandoffError::Crashed => anyhow::anyhow!("Tab {tab} crashed"),
+                    crate::relay::StartHandoffError::Closing => anyhow::anyhow!("Tab {tab} is closing"),
+                })?;
+            let replaced_orphan = previous.and_then(|mut previous| {
                 let no_listener = previous.done.take().is_none_or(|d| d.send("cancelled").is_err());
                 no_listener.then_some((previous.id, previous.terminal))
             });
-            let cursor = format_handoff_cursor(&self.instance_id, st.handoff_event_seq);
-            st.handoffs.insert(
-                tab,
-                Handoff {
-                    id: id.clone(),
-                    tab,
-                    target_id,
-                    message: message.to_string(),
-                    started_at: browse_core::time::now_iso(),
-                    pid: client_pid,
-                    done: Some(done),
-                    terminal: terminal.clone(),
-                },
-            );
             let ui = match direct {
                 Some(raw) => HandoffUi::Direct(raw),
                 None => {
                     let (status, badge, _) = desired(&st, tab).expect("the tab is attached");
                     let epoch = st.next_epoch();
-                    let presented = st.presented.entry(tab).or_default();
-                    presented.epoch = epoch;
-                    presented.status = Some(status.clone());
-                    presented.badge = Some(badge.clone());
+                    if let Some(presented) = st.tabs.presented_mut(tab) {
+                        presented.epoch = epoch;
+                        presented.status = Some(status.clone());
+                        presented.badge = Some(badge.clone());
+                    }
                     let release_focus = Self::clear_focus(&mut st, tab, true);
                     if let Some((link, local)) = st.browser_tab(tab) {
                         self.ext_best_effort_on(&link, tab, local, "action.setBadge", badge);
@@ -632,12 +643,18 @@ impl Relay {
             };
             (ui, cursor, replaced_orphan)
         };
+        let start_guard = StartGuard {
+            relay: self.clone(),
+            id: id.clone(),
+            tab,
+            terminal: terminal.clone(),
+            outcome_rx: Some(outcome_rx),
+        };
         if let Some((prev_id, prev_terminal)) = replaced_orphan
             && prev_terminal.set("cancelled").is_ok()
         {
             self.record_handoff_event(prev_id, tab, "cancelled");
         }
-        let mut start_guard = StartGuard { relay: self.clone(), id: id.clone(), tab, armed: true };
         let (finished_tx, finished_rx) = oneshot::channel();
         let direct = match ui {
             HandoffUi::Extension(status, release_focus) => {
@@ -657,7 +674,7 @@ impl Relay {
                 Some(raw)
             }
         };
-        start_guard.disarm();
+        let outcome_rx = start_guard.disarm();
         let relay = self.clone();
         let task_id = id.clone();
         let message = message.to_string();
@@ -711,36 +728,50 @@ impl Relay {
     }
 
     fn remove_handoff_id(&self, tab: i64, id: &str) {
-        let mut st = self.st();
-        if st.handoffs.get(&tab).is_some_and(|h| h.id == id) {
-            st.handoffs.remove(&tab);
-        }
+        self.st().tabs.take_handoff_if_id(tab, id);
     }
 
     /// Removes a handoff matching `id` and signals its lifecycle task. Returns its terminal cell if no task was listening.
     fn finish_handoff_id(&self, tab: i64, id: &str, outcome: &'static str) -> Option<Arc<std::sync::OnceLock<&'static str>>> {
         let mut st = self.st();
-        if st.handoffs.get(&tab).is_some_and(|h| h.id == id)
-            && let Some(mut handoff) = st.handoffs.remove(&tab)
-        {
-            return handoff.done.take().is_none_or(|d| d.send(outcome).is_err()).then_some(handoff.terminal);
-        }
-        None
+        let mut handoff = st.tabs.take_handoff_if_id(tab, id)?;
+        handoff.done.take().is_none_or(|d| d.send(outcome).is_err()).then_some(handoff.terminal)
     }
 
     /// Cancels the handoffs process `pid` waits for (it exited).
     pub fn finish_client_handoffs(self: &Arc<Self>, pid: u32) {
-        let tabs: Vec<i64> = self.st().handoffs.values().filter(|h| h.pid == Some(pid)).map(|h| h.tab).collect();
-        for tab in tabs {
+        let taken: Vec<_> = {
+            let mut st = self.st();
+            let tabs: Vec<i64> = st.tabs.handoffs().filter(|h| h.pid == Some(pid)).map(|h| h.tab).collect();
+            tabs.into_iter()
+                .filter_map(|tab| {
+                    let mut handoff = st.tabs.take_handoff(tab)?;
+                    let no_listener = handoff.done.take().is_none_or(|d| d.send("cancelled").is_err());
+                    Some((tab, no_listener.then_some((handoff.id, handoff.terminal))))
+                })
+                .collect()
+        };
+        for (tab, orphaned) in taken {
             rlog!("handoff.finished", tabId = tab, outcome = "cancelled", reason = "client exited", pid = pid);
-            self.finish_handoff(tab, "cancelled");
+            self.refresh_presentation(tab, false);
+            if let Some((handoff_id, terminal)) = orphaned {
+                self.finish_orphaned_handoff(tab, handoff_id, terminal, "cancelled");
+            }
         }
     }
 
     pub fn finish_handoff(self: &Arc<Self>, tab: i64, outcome: &'static str) {
+        self.finish_handoff_matching(tab, None, outcome);
+    }
+
+    fn finish_handoff_matching(self: &Arc<Self>, tab: i64, id: Option<&str>, outcome: &'static str) -> bool {
         let orphaned = {
             let mut st = self.st();
-            let Some(mut handoff) = st.handoffs.remove(&tab) else { return };
+            let taken = match id {
+                Some(id) => st.tabs.take_handoff_if_id(tab, id),
+                None => st.tabs.take_handoff(tab),
+            };
+            let Some(mut handoff) = taken else { return false };
             let no_listener = handoff.done.take().is_none_or(|d| d.send(outcome).is_err());
             no_listener.then_some((handoff.id, handoff.terminal))
         };
@@ -749,6 +780,7 @@ impl Relay {
         if let Some((handoff_id, terminal)) = orphaned {
             self.finish_orphaned_handoff(tab, handoff_id, terminal, outcome);
         }
+        true
     }
 
     /// Brings a tab with a handoff waiting on the user to the front: the tab selected and its window raised, as a
@@ -760,10 +792,10 @@ impl Relay {
         let (tab, url, handoff, detached) = {
             let st = self.st();
             let tab = match tab {
-                Some(tab) if st.handoffs.contains_key(&tab) => tab,
+                Some(tab) if st.tabs.has_handoff(tab) => tab,
                 Some(tab) => return Err((404, format!("Tab {tab} isn't waiting on you: only a tab with a handoff waiting can be brought to the front"))),
                 None => {
-                    let mut waiting: Vec<i64> = st.handoffs.keys().copied().collect();
+                    let mut waiting: Vec<i64> = st.tabs.handoffs().map(|h| h.tab).collect();
                     waiting.sort_unstable();
                     match waiting.as_slice() {
                         [] => return Err((404, "No tab is waiting on you".into())),
@@ -775,7 +807,7 @@ impl Relay {
                     }
                 }
             };
-            let handoff = st.handoffs.get(&tab).map(Handoff::info);
+            let handoff = st.tabs.handoff(tab).map(Handoff::info);
             let entry = st.tabs.get(&tab);
             let url = entry.map(|t| t.url.clone()).unwrap_or_default();
             let detached = entry.and_then(crate::relay::Tab::extension).is_some_and(|e| e.attach.is_detached());
@@ -809,10 +841,8 @@ impl Relay {
 
     /// The page's Continue button (`handoff.completed`): only the waiter named by its id and tab.
     pub fn complete_handoff(self: &Arc<Self>, tab: i64, id: &str) {
-        let waiting = self.st().handoffs.get(&tab).is_some_and(|h| h.id == id);
-        if waiting {
+        if self.finish_handoff_matching(tab, Some(id), "continued") {
             rlog!("handoff.completed", tabId = tab, from = "page");
-            self.finish_handoff(tab, "continued");
         }
     }
 

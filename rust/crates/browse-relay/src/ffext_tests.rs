@@ -335,7 +335,7 @@ async fn lent_tab_adopts_as_user_owned_and_releases_without_closing_and_stale_di
 
     let lent_tab_id = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(id) = h.handle.relay.st().tabs.values().find(|t| t.target_id == "77").map(|t| t.id) {
+            if let Some(id) = h.handle.relay.st().tabs.values().find(|t| t.target_id() == "77").map(|t| t.id()) {
                 break id;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -450,7 +450,7 @@ async fn idle_lent_tab_popup_is_not_adopted_and_triggers_extension_release() {
 
     let lent_tab_id = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(id) = h.handle.relay.st().tabs.values().find(|t| t.target_id == "80").map(|t| t.id) {
+            if let Some(id) = h.handle.relay.st().tabs.values().find(|t| t.target_id() == "80").map(|t| t.id()) {
                 break id;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -475,7 +475,7 @@ async fn idle_lent_tab_popup_is_not_adopted_and_triggers_extension_release() {
     assert_eq!(rel_cmd["params"]["tabId"], 81);
     send(&mut ws, json!({ "id": rel_cmd["id"], "result": { "ok": true } })).await;
     assert!(
-        h.handle.relay.st().tabs.values().all(|t| t.target_id != "81"),
+        h.handle.relay.st().tabs.values().all(|t| t.target_id() != "81"),
         "idle lent popup must never be registered in relay tabs"
     );
 
@@ -503,7 +503,7 @@ async fn idle_lent_tab_popup_is_not_adopted_and_triggers_extension_release() {
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if h.handle.relay.st().tabs.values().any(|t| t.target_id == "82") {
+            if h.handle.relay.st().tabs.values().any(|t| t.target_id() == "82") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

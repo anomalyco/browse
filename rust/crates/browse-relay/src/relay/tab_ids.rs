@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{DIRECT_TAB_BASE, SYNTHETIC_TAB_BASE, Tab};
+use super::{DIRECT_TAB_BASE, SYNTHETIC_TAB_BASE, TabTable};
 
 /// Bidirectional `(browser_key, local_tab_id) <-> relay_tab_id` registry, including startup-seeded persistence
 /// mappings and monotonically growing direct-driver tab ids.
@@ -26,7 +26,7 @@ impl TabIdMap {
         }
     }
 
-    pub fn alloc_direct(&mut self, key: &str, live_tabs: &HashMap<i64, Tab>) -> i64 {
+    pub fn alloc_direct(&mut self, key: &str, live_tabs: &TabTable) -> i64 {
         let mut id = self.next_direct_id.max(DIRECT_TAB_BASE);
         while self.from_relay.contains_key(&id) || live_tabs.contains_key(&id) {
             id += 1;
