@@ -181,10 +181,10 @@ pub(crate) fn hover_schema() -> Value {
     )
 }
 
-pub(crate) const DRAG: &str = "Drag from one element or point to another with the mouse (HTML5 drag and drop included). from/to are a ref or selector string, or { ref | selector | x, y }.";
+pub(crate) const DRAG: &str = "Drag from one element or point to another with the mouse (HTML5 drag and drop included). from/to are a ref or selector string, or { ref | selector | x, y }; add position { x, y } to a ref or selector to grab or drop at that point on the element instead of its center.";
 
 pub(crate) fn drag_schema() -> Value {
-    let end = json!({ "anyOf": [{ "type": "string" }, { "type": "object", "properties": { "ref": { "type": "string" }, "selector": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" } }, "additionalProperties": false }] });
+    let end = json!({ "anyOf": [{ "type": "string" }, { "type": "object", "properties": { "ref": { "type": "string" }, "selector": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "position": { "type": "object", "description": "Point on the ref/selector element, from its top-left corner in CSS pixels (default: its center).", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"], "additionalProperties": false } }, "additionalProperties": false }] });
     object(
         props(json!({
             "from": end,

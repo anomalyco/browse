@@ -306,6 +306,35 @@ return result
     assert_eq!(result["aria"], json!([true, false, false]), "{result}");
 }
 
+/// dragTo and dragAndDrop grab and drop at sourcePosition/targetPosition, not the elements' centers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drag_positions_pick_the_points_on_source_and_target() {
+    let h = harness!();
+    let url = h.server.page(
+        "/drag",
+        r###"<!doctype html><style>body{margin:0}#handle{width:40px;height:40px}#track{margin-top:40px;width:400px;height:40px}</style>
+<div id="handle"></div><div id="track"></div>
+<script>
+addEventListener("mousedown", e => { e.preventDefault(); window.down = [e.clientX, e.clientY] })
+addEventListener("mouseup", e => { window.up = [e.clientX, e.clientY - 80] })
+</script>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+await page.locator("#handle").dragTo(page.locator("#track"), {{ sourcePosition: {{ x: 5, y: 6 }}, targetPosition: {{ x: 20, y: 20 }} }})
+const dragTo = await page.evaluate(() => [window.down, window.up])
+await page.dragAndDrop("#handle", "#track", {{ sourcePosition: {{ x: 30, y: 31 }}, targetPosition: {{ x: 370, y: 10 }} }})
+const dragAndDrop = await page.evaluate(() => [window.down, window.up])
+return {{ dragTo, dragAndDrop }}
+"###
+        ))
+        .await;
+    assert_eq!(result["dragTo"], json!([[5, 6], [20, 20]]), "{result}");
+    assert_eq!(result["dragAndDrop"], json!([[30, 31], [370, 10]]), "{result}");
+}
+
 const COUNTER: &str = r###"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="315" height="100">
 <defs><image id="0" href="data:,"/><image id="2" href="data:,"/><image id="6" href="data:,"/></defs>
 <use x="270" xlink:href="#6"/><use x="0" xlink:href="#0"/><use x="45" xlink:href="#0"/><use x="90" xlink:href="#0"/><use x="135" xlink:href="#0"/><use x="180" xlink:href="#2"/><use x="225" xlink:href="#2"/>
