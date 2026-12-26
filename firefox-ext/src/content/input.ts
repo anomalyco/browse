@@ -2,6 +2,8 @@
 // Tracks press target and drag state so non-draggable drag fallback NEVER fires stray clicks on the drop target,
 // reports actual HTML5 drop acceptance (dragover default-prevented), and checks edit/execCommand outcomes.
 
+import { NAVIGATION_KEYS, navigationKey, resetKeyState, scrollNearest, spaceKeyDown, spaceKeyUp } from "./keys"
+
 export type PointerPayload = {
   readonly kind: "move" | "down" | "up" | "wheel"
   readonly x: number
@@ -260,21 +262,6 @@ function applyTextControlEdit(
   return { ok: true }
 }
 
-function scrollNearest(el: Element | null, dx: number, dy: number) {
-  let cur = el
-  while (cur && cur !== document.body && cur !== document.documentElement) {
-    const style = getComputedStyle(cur)
-    const canY = dy !== 0 && (style.overflowY === "auto" || style.overflowY === "scroll") && cur.scrollHeight > cur.clientHeight
-    const canX = dx !== 0 && (style.overflowX === "auto" || style.overflowX === "scroll") && cur.scrollWidth > cur.clientWidth
-    if (canX || canY) {
-      cur.scrollBy(dx, dy)
-      return
-    }
-    cur = cur.parentElement
-  }
-  window.scrollBy(dx, dy)
-}
-
 function chromeOffsetFor(win: Partial<Window>): { readonly dx: number; readonly dy: number } {
   const outerW = Number(win.outerWidth) || 0
   const innerW = Number(win.innerWidth) || 0
@@ -374,6 +361,7 @@ export function resetInputState() {
   pressedButton = null
   dragging = false
   selectAllTarget = null
+  resetKeyState()
 }
 
 export function handlePointer(p: PointerPayload): { ok: true } | { iframe: null } {
@@ -491,6 +479,14 @@ function keyCodeFor(key: string): number {
       return 40
     case "Delete":
       return 46
+    case "PageUp":
+      return 33
+    case "PageDown":
+      return 34
+    case "End":
+      return 35
+    case "Home":
+      return 36
     case " ":
       return 32
     default:
@@ -549,9 +545,12 @@ export function handleKey(k: KeyPayload): InputOutcome {
     ...mods,
   }
   if (!k.down) {
-    target.dispatchEvent(new KeyboardEvent("keyup", init))
+    const notCancelled = target.dispatchEvent(new KeyboardEvent("keyup", init))
+    if (k.key === " ") spaceKeyUp(target, notCancelled, mods)
     return { ok: true }
   }
+  // A Space keydown arms its control afresh, so a cancelled one never lets an older press click on keyup.
+  if (k.key === " ") resetKeyState()
   if (!target.dispatchEvent(new KeyboardEvent("keydown", init))) return { ok: true }
 
   if (k.key === "Tab") {
@@ -641,16 +640,18 @@ export function handleKey(k: KeyPayload): InputOutcome {
     return { ok: true }
   }
 
-  if (
-    k.key === "ArrowLeft" ||
-    k.key === "ArrowRight" ||
-    k.key === "ArrowUp" ||
-    k.key === "ArrowDown" ||
-    k.key === "Home" ||
-    k.key === "End" ||
-    k.key === "Escape"
-  ) {
+  if (NAVIGATION_KEYS.has(k.key)) {
     selectAllTarget = null
+    return navigationKey(target, k.key, mods)
+  }
+
+  if (k.key === "Escape") {
+    selectAllTarget = null
+  }
+
+  if (k.key === " " && !mods.ctrlKey && !mods.metaKey && !mods.altKey && !isEditableElement(target)) {
+    const outcome = spaceKeyDown(target, mods)
+    if (outcome) return outcome
   }
 
   if (k.text && k.text.length > 0 && !mods.ctrlKey && !mods.metaKey && !mods.altKey) {

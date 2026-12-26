@@ -95,6 +95,10 @@ fn rpc_error_maps_missing_tab_and_window_and_resource_types() {
         "Tab focus traversal without native browser input is not supported by this browser driver"
     );
     assert_eq!(
+        unsupported("ArrowLeft key without native browser input"),
+        "this key on the focused element without native browser input is not supported by this browser driver"
+    );
+    assert_eq!(
         unsupported("focused element is not editable"),
         "text input into an element that is not editable is not supported by this browser driver"
     );

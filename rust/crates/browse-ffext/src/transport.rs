@@ -58,6 +58,8 @@ impl RpcError {
                     DriverError::Unsupported("dialog handling")
                 } else if msg.contains("tab focus traversal") {
                     DriverError::Unsupported("Tab focus traversal without native browser input")
+                } else if msg.contains("key without native browser input") {
+                    DriverError::Unsupported("this key on the focused element without native browser input")
                 } else if msg.contains("not editable") {
                     DriverError::Unsupported("text input into an element that is not editable")
                 } else if msg.contains("contenteditable") {
