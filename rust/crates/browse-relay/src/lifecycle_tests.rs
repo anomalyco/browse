@@ -952,3 +952,27 @@ async fn navigation_focus_reassertion_is_discarded_when_handoff_disables_focus()
     events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
     assert_eq!(handoff_task.await.unwrap().unwrap().outcome, "continued");
 }
+
+/// Firefox can announce a popup without an opener twice: once when it opens, and again once the relay subscribes to it
+/// while attaching. The second announcement is the same tab, so it is adopted once, under one id.
+#[tokio::test]
+async fn a_popup_announced_twice_is_adopted_once() {
+    use self::drivers_tests::{FakeBrowser, register};
+
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let info = h.handle.browser().open_tab(Some("https://example.com/"), &TabOptions::default()).await.unwrap();
+    let opener = fake.opened()[0].clone();
+    let popup = fake.popup(&opener);
+    fake.announce(&popup, &opener);
+    let watched = relay.clone();
+    eventually("the popup to be adopted", || watched.st().tabs.values().any(|t| t.opener == Some(info.tab))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let adopted: Vec<i64> = relay.st().tabs.values().filter(|t| t.target_id == popup).map(|t| t.id).collect();
+    assert_eq!(adopted.len(), 1, "one tab, one id: {adopted:?}");
+    fake.announce(&popup, &opener);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(relay.st().tabs.values().filter(|t| t.target_id == popup).count(), 1, "a registered tab isn't adopted again");
+}

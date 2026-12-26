@@ -576,7 +576,7 @@ impl Relay {
     fn adopt_direct_lent(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId) {
         {
             let st = self.st();
-            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
+            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) || !entry.begin_adopt(target.as_str()) {
                 return;
             }
         }
@@ -586,6 +586,7 @@ impl Relay {
             let raw = match entry.driver.attach(&target).await {
                 Ok(raw) => raw,
                 Err(error) => {
+                    entry.end_adopt(target.as_str());
                     rlog!("tab.lent.error", browser = entry.id.clone(), error = error.to_string());
                     return;
                 }
@@ -593,6 +594,7 @@ impl Relay {
             let tab = relay
                 .insert_direct_tab_with_owner(&entry, &target, raw, Owner::User, TabOptions::default(), None, None, false)
                 .await;
+            entry.end_adopt(target.as_str());
             rlog!("tab.lent", tabId = tab, browser = entry.id.clone());
         });
     }
@@ -600,7 +602,9 @@ impl Relay {
     fn adopt_direct_popup(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId, opener: TargetId) {
         let (opener_tab, options) = {
             let st = self.st();
-            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) {
+            // Already registered, or announced again while it's being attached to (Firefox does that for a popup
+            // without an opener): it's the same tab, so it isn't adopted twice.
+            if st.tabs.values().any(|t| is_entry(t, entry) && t.target_id == target.as_str()) || entry.adopting_has(target.as_str()) {
                 return;
             }
             let Some(opener) = st.tabs.values().find(|t| is_entry(t, entry) && t.target_id == opener.as_str() && !t.closing) else {
@@ -620,6 +624,7 @@ impl Relay {
                 });
                 return;
             }
+            entry.begin_adopt(target.as_str());
             (opener.id, opener.options.clone())
         };
         let relay = self.clone();
@@ -628,12 +633,14 @@ impl Relay {
             let raw = match entry.driver.attach(&target).await {
                 Ok(raw) => raw,
                 Err(error) => {
+                    entry.end_adopt(target.as_str());
                     rlog!("tab.opened.error", openerTabId = opener_tab, error = error.to_string());
                     let _ = entry.driver.release(&target).await;
                     return;
                 }
             };
             let tab = relay.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), Some(opener_tab), None, true).await;
+            entry.end_adopt(target.as_str());
             rlog!("tab.opened", tabId = tab, openerTabId = opener_tab, group = options.group.clone());
             match tokio::time::timeout(Duration::from_secs(5), raw.frames()).await {
                 Ok(Ok(frames)) => {

@@ -156,6 +156,9 @@ pub struct DriverEntry {
     pub(crate) open_lock: tokio::sync::Mutex<()>,
     pub(crate) connected: AtomicBool,
     pub(crate) pump: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Targets being attached to as popups or lent tabs, not registered yet: a browser can announce a tab twice
+    /// (Firefox does for a popup without an opener once it's subscribed to), and the second must not adopt it again.
+    pub(crate) adopting: Mutex<HashSet<String>>,
 }
 
 impl DriverEntry {
@@ -174,10 +177,26 @@ impl DriverEntry {
             local,
             connected: AtomicBool::new(true),
             pump: Mutex::new(None),
+            adopting: Mutex::default(),
             windows: Mutex::new(DirectWindows::default()),
             open_lock: tokio::sync::Mutex::new(()),
             driver,
         }
+    }
+
+    /// Claims `target` for adoption; false when it's already being adopted.
+    pub(crate) fn begin_adopt(&self, target: &str) -> bool {
+        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(target.to_string())
+    }
+
+    /// Whether `target` is being adopted.
+    pub(crate) fn adopting_has(&self, target: &str) -> bool {
+        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(target)
+    }
+
+    /// Ends `target`'s adoption, once it's registered or given up.
+    pub(crate) fn end_adopt(&self, target: &str) {
+        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(target);
     }
 
     pub fn connected(&self) -> bool {
