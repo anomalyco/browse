@@ -132,6 +132,14 @@ return {{
     let paid = h.value(r###"await page.frameLocator("iframe[title=Pay]").getByRole("button", { name: "Pay now" }).click(); return await page.frameLocator("iframe").locator("button").textContent()"###).await;
     assert_eq!(paid, "paid");
 
+    // Reads through an iframe that isn't on the page answer at once, as in the main page, instead of waiting and throwing.
+    let absent = h
+        .value(r###"const b = page.frameLocator("#captcha").locator("button"); const start = Date.now(); const r = [await b.isVisible(), await b.isHidden(), await b.count(), (await b.all()).length, await b.allTextContents()]; return { r, fast: Date.now() - start < 2000 }"###)
+        .await;
+    assert_eq!(absent, json!({ "r": [false, true, 0, 0, []], "fast": true }));
+    let inside = h.value(r###"return [await page.frameLocator("iframe[title=Pay]").locator("button").count(), await page.frameLocator("iframe[title=Pay]").locator("#nope").isVisible()]"###).await;
+    assert_eq!(inside, json!([1, false]));
+
     // Strictness and clear errors.
     let (text, output) = h.run(r###"await page.locator("li.item").click({ timeout: 2000 })"###).await;
     assert!(output.is_error && text.contains("matches 3 elements"), "{text}");
