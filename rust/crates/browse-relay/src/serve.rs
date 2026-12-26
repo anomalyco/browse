@@ -654,7 +654,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             let tab = match body.get("tab").filter(|value| !value.is_null()).map(browse_core::tab_argument) {
                 None => None,
                 Some(Ok(browse_core::TabArg::Id(tab))) => Some(tab),
-                Some(Ok(browse_core::TabArg::Chosen(name))) => match relay.resolve_chosen_tab(&name) {
+                Some(Ok(browse_core::TabArg::Chosen(name))) => match relay.await_chosen_tab(&name).await {
                     Ok(tab) => Some(tab),
                     Err(error) => return finish(json_response(StatusCode::NOT_FOUND, &json!({ "error": format!("{error:#}") }))),
                 },
@@ -783,14 +783,14 @@ pub async fn call_tool(relay: &Arc<Relay>, request: ToolCallRequest, client_pid:
 /// Rewrites `tab` (and every entry of `tabs`) from a caller-chosen id like `work-mail` to the relay's numeric id, and
 /// says which chosen id `tab` named. A numeric id sent as a string (some MCP clients do that) becomes the number.
 /// Arguments every tool shares pass through here once.
-fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Option<String>, String> {
+async fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Option<String>, String> {
     let Some(map) = arguments.as_object_mut() else { return Ok(None) };
     let mut chosen = None;
     if let Some(value) = map.get_mut("tab").filter(|value| !value.is_null()) {
         match browse_core::tab_argument(value).map_err(|error| format!("{error:#}"))? {
             browse_core::TabArg::Id(tab) => *value = json!(tab),
             browse_core::TabArg::Chosen(name) => {
-                let tab = relay.resolve_chosen_tab(&name).map_err(|error| format!("{error:#}"))?;
+                let tab = relay.await_chosen_tab(&name).await.map_err(|error| format!("{error:#}"))?;
                 *value = json!(tab);
                 chosen = Some(name);
             }
@@ -801,7 +801,7 @@ fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Op
             match browse_core::tab_argument(value).map_err(|error| format!("{error:#}"))? {
                 browse_core::TabArg::Id(tab) => *value = json!(tab),
                 browse_core::TabArg::Chosen(name) => {
-                    let tab = relay.resolve_chosen_tab(&name).map_err(|error| format!("{error:#}"))?;
+                    let tab = relay.await_chosen_tab(&name).await.map_err(|error| format!("{error:#}"))?;
                     *value = json!(tab);
                 }
             }
@@ -826,7 +826,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         Err(message) => return Ok(ToolOutput::error(message)),
     };
     // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
-    let chosen = match resolve_tab_arguments(relay, &mut arguments) {
+    let chosen = match resolve_tab_arguments(relay, &mut arguments).await {
         Ok(chosen) => chosen,
         Err(message) => return Ok(ToolOutput::error(message)),
     };

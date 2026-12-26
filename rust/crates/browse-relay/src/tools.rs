@@ -68,6 +68,7 @@ impl Tool for TabsTool {
         let action = string(&args, "action").unwrap_or_else(|| "list".into());
         match action.as_str() {
             "list" => {
+                relay.await_inventories().await;
                 refresh_titles(&relay).await;
                 let group = string(&args, "group");
                 let tabs: Vec<_> = relay.tab_infos().into_iter().filter(|t| group.is_none() || t.options.group == group).collect();
@@ -89,6 +90,8 @@ impl Tool for TabsTool {
                 let chosen = chosen_id(&args)?;
                 let options = TabOptions::from_args(&args)?;
                 if let Some(id) = &chosen {
+                    // Right after a relay or worker restart the id's browser is still sending its tabs: wait for it.
+                    let _ = relay.await_chosen_tab(id).await;
                     let existing = relay.st().tab_by_chosen(id);
                     if let Some(tab) = existing {
                         let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab, options.keep_open);
@@ -157,7 +160,7 @@ const RESTRICT_OFF: &str = "Narrowing an open tab's allowed sites is a browse La
 /// page it shows now stays allowed.
 async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     let Some(raw) = args.get("tab").filter(|v| !v.is_null()) else { bail!("restrict needs the tab to narrow: pass tab") };
-    let tab = picked_tab(relay, raw)?;
+    let tab = picked_tab(relay, raw).await?;
     relay.await_tab(tab).await;
     relay.usable_tab(tab)?;
     let (target_id, direct, attachment_epoch, nav_seq, current) = {
@@ -257,23 +260,23 @@ async fn refresh_titles(relay: &Arc<Relay>) {
 }
 
 /// A `tab` or `tabs` entry: the numeric id (possibly sent as a digit string), or a chosen id like `work-mail`.
-fn picked_tab(relay: &Arc<Relay>, value: &Value) -> anyhow::Result<i64> {
+async fn picked_tab(relay: &Arc<Relay>, value: &Value) -> anyhow::Result<i64> {
     match browse_core::tab_argument(value)? {
         browse_core::TabArg::Id(tab) => Ok(tab),
-        browse_core::TabArg::Chosen(chosen) => relay.resolve_chosen_tab(&chosen),
+        browse_core::TabArg::Chosen(chosen) => relay.await_chosen_tab(&chosen).await,
     }
 }
 
 async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutput> {
     let mut picked: Vec<i64> = Vec::new();
     if let Some(tab) = args.get("tab").filter(|v| !v.is_null()) {
-        picked.push(picked_tab(relay, tab)?);
+        picked.push(picked_tab(relay, tab).await?);
     }
     match args.get("tabs") {
         None | Some(Value::Null) => {}
         Some(Value::Array(list)) => {
             for tab in list.iter().filter(|v| !v.is_null()) {
-                picked.push(picked_tab(relay, tab)?);
+                picked.push(picked_tab(relay, tab).await?);
             }
         }
         Some(other) => bail!("tabs must be an array of tab ids, not {other}"),
