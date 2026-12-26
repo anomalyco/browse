@@ -250,22 +250,29 @@ impl SecretRedactor {
     }
 
     /// `from_url` marks values from a URL query or fragment, whose names make them credentials for the body-string
-    /// pass; a form body's values are remembered like any other captured value.
+    /// pass; a form body's values are remembered like any other captured value. Only a secret-named pair's value is
+    /// replaced: every other part stays byte for byte as sent, so the result still matches the original elsewhere.
     fn protect_pairs(&mut self, text: &str, from_url: bool) -> String {
-        let pairs = parse_form(text)
-            .into_iter()
-            .map(|(name, value)| {
-                let value = if value.is_empty() || !is_secret_name(&name) {
-                    value
-                } else if from_url {
-                    self.scrub_url_field(&value, &name)
-                } else {
-                    self.scrub(&value, &name)
-                };
-                (name, value)
+        // A leading `?` isn't part of the first name (so `?code=1` still matches), but it was sent, so it's kept.
+        let (prefix, text) = match text.strip_prefix('?') {
+            Some(rest) => ("?", rest),
+            None => ("", text),
+        };
+        let pairs = text
+            .split('&')
+            .map(|part| {
+                let Some((raw_name, raw_value)) = part.split_once('=') else { return part.to_string() };
+                let name = percent_decode(raw_name, true).unwrap_or_default();
+                let value = percent_decode(raw_value, true).unwrap_or_default();
+                if value.is_empty() || !is_secret_name(&name) {
+                    return part.to_string();
+                }
+                let value = if from_url { self.scrub_url_field(&value, &name) } else { self.scrub(&value, &name) };
+                format!("{raw_name}={value}")
             })
-            .collect::<Vec<_>>();
-        serialize_form(&pairs)
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{prefix}{pairs}")
     }
 
     fn protect_fragment(&mut self, fragment: &str) -> String {
@@ -556,31 +563,6 @@ pub(crate) fn parse_form(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn form_encode(text: &str, out: &mut String) {
-    for b in text.bytes() {
-        match b {
-            b'*' | b'-' | b'.' | b'_' => out.push(b as char),
-            b if b.is_ascii_alphanumeric() => out.push(b as char),
-            b' ' => out.push('+'),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-}
-
-/// URLSearchParams.toString().
-pub(crate) fn serialize_form(pairs: &[(String, String)]) -> String {
-    let mut out = String::new();
-    for (index, (name, value)) in pairs.iter().enumerate() {
-        if index > 0 {
-            out.push('&');
-        }
-        form_encode(name, &mut out);
-        out.push('=');
-        form_encode(value, &mut out);
-    }
-    out
-}
-
 pub(crate) fn encode_uri_component(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
@@ -636,6 +618,33 @@ mod tests {
             "https://x.test/docs/how-to-install-the-extension-now"
         );
         assert_eq!(redactor.protect_url("/relative?session=1"), "/relative?session=[redacted]");
+    }
+
+    #[test]
+    fn query_and_form_pairs_keep_their_bytes_as_sent() {
+        let mut redactor = SecretRedactor::new();
+        for url in [
+            "http://x.test/search?flag",
+            "http://x.test/search?q=caf%E9",
+            "http://x.test/search?from=2026-12-25T10:00:00Z&ids=1,2",
+            "http://x.test/search?a=1&&b=two+words",
+        ] {
+            assert_eq!(redactor.protect_url(url), url);
+        }
+        assert_eq!(
+            redactor.protect_url("http://x.test/s?q=caf%E9&token=abc%E9&flag&t=10:00"),
+            "http://x.test/s?q=caf%E9&token=[redacted]&flag&t=10:00"
+        );
+        assert_eq!(
+            redactor.protect_body("name=caf%E9&flag&password=p%40ss", Some("application/x-www-form-urlencoded")).unwrap(),
+            "name=caf%E9&flag&password=[redacted]"
+        );
+        assert_eq!(redactor.protect_url("http://x.test/s??a=1&token=abc"), "http://x.test/s??a=1&token=[redacted]");
+        assert_eq!(redactor.protect_url("http://x.test/s??code=123456&a=1"), "http://x.test/s??code=[redacted]&a=1");
+        assert_eq!(
+            redactor.protect_body("?code=123456&a=1", Some("application/x-www-form-urlencoded")).unwrap(),
+            "?code=[redacted]&a=1"
+        );
     }
 
     #[test]
