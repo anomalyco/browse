@@ -155,6 +155,30 @@ return {{
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatch_event_uses_the_class_for_its_type() {
+    let h = harness!();
+    let url = h.server.page(
+        "/dispatch",
+        r###"<!doctype html><title>Dispatch</title>
+<form onsubmit="event.preventDefault(); log.textContent += 'submitted '"><input type="checkbox" id="terms"><button id="save">Save</button></form>
+<input id="q" onkeydown="log.textContent += 'key=' + event.key + ' '">
+<pre id="log"></pre>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?})
+await page.locator("#terms").dispatchEvent("click")
+await page.locator("#save").dispatchEvent("click")
+await page.dispatchEvent("#q", "keydown", {{ key: "Enter" }})
+return {{ checked: await page.locator("#terms").isChecked(), log: await page.locator("#log").textContent() }}
+"###
+        ))
+        .await;
+    assert_eq!(result, json!({ "checked": true, "log": "submitted key=Enter " }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn helpers_tabs_files_and_images() {
     let h = harness!();
     let url = h.server.page("/form", FORM);

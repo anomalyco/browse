@@ -405,7 +405,25 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     isEditable(options) { return this._read((el) => !el.matches(":disabled") && !el.readOnly && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)), options) }
     focus(options) { return this._read((el) => { el.focus() }, options) }
     blur(options) { return this._read((el) => { el.blur() }, options) }
-    dispatchEvent(type, init, options) { return this.evaluate((el, [t, i]) => { el.dispatchEvent(new Event(t, { bubbles: true, cancelable: true, ...(i || {}) })) }, [type, init || {}], options) }
+    // Like Playwright: the event class follows the type, so `key` reaches a keydown and a dispatched click runs its default
+    // action (submit, toggle), which browsers only do for a MouseEvent.
+    dispatchEvent(type, init, options) {
+      return this.evaluate((el, [t, i]) => {
+        const kinds = {
+          MouseEvent: ["auxclick", "click", "dblclick", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout", "mouseover", "mouseup", "contextmenu"],
+          KeyboardEvent: ["keydown", "keyup", "keypress"],
+          PointerEvent: ["pointerover", "pointerenter", "pointerdown", "pointermove", "pointerup", "pointercancel", "pointerout", "pointerleave", "gotpointercapture", "lostpointercapture"],
+          FocusEvent: ["focus", "blur", "focusin", "focusout"],
+          DragEvent: ["drag", "dragend", "dragenter", "dragexit", "dragleave", "dragover", "dragstart", "drop"],
+          WheelEvent: ["wheel"],
+          InputEvent: ["beforeinput", "input"],
+          TouchEvent: ["touchstart", "touchend", "touchmove", "touchcancel"],
+        }
+        const name = Object.keys(kinds).find((k) => kinds[k].includes(t))
+        const Kind = (name && typeof globalThis[name] === "function" && globalThis[name]) || Event
+        el.dispatchEvent(new Kind(t, { bubbles: true, cancelable: true, composed: true, ...(i || {}) }))
+      }, [type, init || {}], options)
+    }
     // In main-frame viewport pixels, through any iframes, so it can go straight to page.mouse.
     boundingBox(options) { return hostAsync("box", this._target({ timeout: this._timeout(options) })) }
     scrollIntoViewIfNeeded(options = {}) { return tool("scroll", this._target({ timeout: this._timeout(options) })) }
