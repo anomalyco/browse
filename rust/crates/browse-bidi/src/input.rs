@@ -198,11 +198,21 @@ async fn top_viewport(shared: &Shared, refresh: bool) -> Option<(f64, f64)> {
     }
 }
 
+/// Whether `(x, y)` falls outside a viewport of `(width, height)`.
+fn outside((width, height): (f64, f64), x: f64, y: f64) -> bool {
+    x >= width || y >= height
+}
+
 /// The context under page point `(x, y)`, descending into iframes.
 async fn route(shared: &Shared, x: f64, y: f64) -> Route {
     if !shared.has_child_frames() {
         let mut route = Route::top(&shared.top);
-        if let Some((width, height)) = top_viewport(shared, false).await {
+        let mut size = top_viewport(shared, false).await;
+        if size.is_some_and(|size| outside(size, x, y)) {
+            // The window may have grown since the size was read: clamping to the old size would click elsewhere.
+            size = top_viewport(shared, true).await.or(size);
+        }
+        if let Some((width, height)) = size {
             route.width = width;
             route.height = height;
         }
@@ -694,6 +704,15 @@ mod tests {
         assert_eq!(types(3).len(), 9);
         assert_eq!(types(3)[6..], ["pointerDown", "pause", "pointerUp"]);
         assert!(clicks(2, 40, 2).all(|a| a["type"] == "pause" && a["duration"] == 40 || a["button"] == 2));
+    }
+
+    #[test]
+    fn points_past_a_cached_viewport_are_outside() {
+        assert!(!outside((500.0, 400.0), 0.0, 0.0));
+        assert!(!outside((500.0, 400.0), 499.0, 399.5));
+        assert!(outside((500.0, 400.0), 959.0, 728.0));
+        assert!(outside((500.0, 400.0), 500.0, 10.0));
+        assert!(outside((500.0, 400.0), 10.0, 400.0));
     }
 
     #[test]
