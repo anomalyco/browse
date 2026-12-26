@@ -138,6 +138,17 @@ async fn values_and_logs() {
 }
 
 #[tokio::test]
+async fn typed_arrays_come_back_whole() {
+    // #800: a typed array was cut to its first 1000 elements without a word.
+    let bytes: Vec<u64> = serde_json::from_str(&ok("return new Uint8Array(1500).fill(7)").await).unwrap();
+    assert_eq!((bytes.len(), bytes[1499]), (1500, 7));
+    assert_eq!(ok("return new BigInt64Array([1n, 2n])").await, r#"["1","2"]"#);
+    assert_eq!(ok("return new DataView(new Uint8Array([1, 2, 3]).buffer, 1)").await, "[2,3]");
+    let huge = ok("return new Uint8Array(200000)").await;
+    assert!(huge.contains("more than the 100000"), "{}", &huge[huge.len().saturating_sub(400)..]);
+}
+
+#[tokio::test]
 async fn tools_and_errors() {
     assert_eq!(ok("const r = await browse.echo({ a: 1, skip: undefined }); return r").await, r#"{"a":1}"#);
     let caught = ok("try { await browse.fail({ message: 'Nope: timed out after 5 ms' }) } catch (e) { return e.name + ' ' + e.message }").await;

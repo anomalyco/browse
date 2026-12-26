@@ -1407,6 +1407,10 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     c.page.release().await;
     let (value, hint) = match outcome? {
         eval::Outcome::Value(value) => (value, None),
+        eval::Outcome::Cut => {
+            let note = format!("the result has more than {} values (each typed array element counts); return less, or pick the fields you need", eval::MAX_VALUES);
+            return Ok(ToolOutput { structured_content: Some(json!({ "value": null, "truncated": note })), ..ToolOutput::text(format!("… [truncated: {note}]")) });
+        }
         eval::Outcome::Undefined { block } => {
             let hint = (block && !eval::has_return(&expression)).then_some(
                 "The code ran as statements and returned nothing: statements must `return` their result (e.g. `const t = document.title; return t`).",

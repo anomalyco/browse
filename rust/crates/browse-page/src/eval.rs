@@ -13,9 +13,11 @@ use crate::page::{Element, StaleContext, TabPage, is_stale};
 
 /// Turns any value into JSON-safe data in the page: Map → object, Set → array, Date → ISO string, Error →
 /// {name, message, stack}, DOM nodes → "<tag#id.class>", circular references → "[Circular]", BigInt → "10n",
-/// symbols and functions → descriptive strings. Bounded by a node budget.
+/// symbols and functions → descriptive strings. Returns `{ value }`, or `{ cut: true }` when the value has more than
+/// [MAX_VALUES] values (each typed array element counts): nothing is ever returned half.
 const SERIALIZE: &str = r##"(value) => {
-  let budget = 20000
+  let budget = 100000
+  let cut = false
   const stack = new Set()
   const tag = (v) => Object.prototype.toString.call(v)
   const describeNode = (node) => {
@@ -33,7 +35,8 @@ const SERIALIZE: &str = r##"(value) => {
     return "<" + node.nodeName + ">"
   }
   const walk = (v, depth) => {
-    if (--budget < 0) return "[…]"
+    if (cut) return null
+    if (--budget < 0) { cut = true; return null }
     if (v === null) return null
     switch (typeof v) {
       case "undefined": return undefined
@@ -70,7 +73,12 @@ const SERIALIZE: &str = r##"(value) => {
         return out
       }
       if (v instanceof Set || kind === "[object Set]") return Array.from(v, (item) => { const w = walk(item, depth + 1); return w === undefined ? null : w })
-      if (ArrayBuffer.isView(v)) return Array.from(v.slice ? v.slice(0, 1000) : [], (n) => typeof n === "bigint" ? n + "n" : n)
+      if (ArrayBuffer.isView(v)) {
+        const items = typeof v.length === "number" ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+        budget -= items.length
+        if (budget < 0) { cut = true; return null }
+        return Array.from(items, (n) => typeof n === "bigint" ? n + "n" : n)
+      }
       if (v instanceof ArrayBuffer) return "[ArrayBuffer " + v.byteLength + " bytes]"
       if (typeof v.toJSON === "function") {
         try { return walk(v.toJSON(), depth + 1) } catch {}
@@ -87,15 +95,21 @@ const SERIALIZE: &str = r##"(value) => {
       stack.delete(v)
     }
   }
-  return walk(value, 0)
+  const out = walk(value, 0)
+  return cut ? { cut: true } : { value: out }
 }"##;
+
+/// The most values [SERIALIZE] returns; it must match `budget` there. Each value takes at least a character and a
+/// separator, so a value with more is over the eval's character cap anyway.
+pub const MAX_VALUES: usize = 100_000;
 
 /// Lines of the wrapper before the user's code, to map exception positions back to it.
 const PREFIX_LINES: i64 = 3;
 
 /// A function declaration `async function (__element, __argJson)` running `body` (an async function body built
 /// from the user's code) inside its own function, so declarations never leak into the page's global scope. `this`
-/// is the global object, as for top-level code. It returns `{ value }`, `{ undefined: true }`, `{ function: true }`
+/// is the global object, as for top-level code. It returns `{ value }`, `{ cut: true }` (too many values to return
+/// whole), `{ undefined: true }`, `{ function: true }`
 /// (a function result it may not call) or `{ notFunction: true }` (a ref/selector/arg was given but the code isn't a
 /// function), the value serialized by [SERIALIZE]. Without a ref/selector/arg, a function whose source is the whole
 /// `source` (the code is a function literal, like `() => document.title`) is called with no arguments; any other
@@ -103,7 +117,7 @@ const PREFIX_LINES: i64 = 3;
 pub fn declaration(body: &str, callable: bool, source: &str) -> String {
     let source = serde_json::to_string(source.trim()).unwrap_or_else(|_| "null".into());
     format!(
-        "async function (__element, __argJson) {{\nconst __arg = __argJson === undefined ? undefined : JSON.parse(__argJson);\nlet __value = await (async function () {{ {body} }}).call(globalThis);\nif (typeof __value === \"function\") {{ if ({callable}) __value = await __value(__element, __arg); else if (Function.prototype.toString.call(__value).trim() === {source}) __value = await __value(); else return {{ function: true }} }} else if ({callable}) return {{ notFunction: true }};\nreturn __value === undefined ? {{ undefined: true }} : {{ value: ({SERIALIZE})(__value) }};\n}}"
+        "async function (__element, __argJson) {{\nconst __arg = __argJson === undefined ? undefined : JSON.parse(__argJson);\nlet __value = await (async function () {{ {body} }}).call(globalThis);\nif (typeof __value === \"function\") {{ if ({callable}) __value = await __value(__element, __arg); else if (Function.prototype.toString.call(__value).trim() === {source}) __value = await __value(); else return {{ function: true }} }} else if ({callable}) return {{ notFunction: true }};\nreturn __value === undefined ? {{ undefined: true }} : ({SERIALIZE})(__value);\n}}"
     )
 }
 
@@ -206,6 +220,8 @@ impl Target {
 
 pub enum Outcome {
     Value(Value),
+    /// The value has more than [MAX_VALUES] values; nothing of it is returned.
+    Cut,
     Undefined { block: bool },
 }
 
@@ -299,6 +315,9 @@ where
         }
         if value["notFunction"] == true {
             bail!("With {}, expression must be a function, called as (element, arg) => …; e.g. \"(el) => el.textContent\"", if element { "ref or selector" } else { "arg" });
+        }
+        if value["cut"] == true {
+            return Ok(Outcome::Cut);
         }
         if value["undefined"] == true {
             return Ok(Outcome::Undefined { block: block && !body.contains("return (") });
@@ -473,6 +492,11 @@ pub fn is_lost(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serializer_budget_matches_max_values() {
+        assert!(SERIALIZE.contains(&format!("let budget = {MAX_VALUES}\n")));
+    }
 
     #[test]
     fn eval_does_not_claim_user_activation() {
