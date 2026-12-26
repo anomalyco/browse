@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::BiDiError;
 use crate::tab::Shared;
 
-const HIT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const HIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A press with no release by then is sent on its own, so the page sees it.
 const LONE_PRESS: Duration = Duration::from_millis(1_000);
 const MAX_HOLD_MS: u128 = 10_000;
@@ -71,6 +71,8 @@ pub(crate) struct InputState {
     at: Option<(FrameId, f64, f64)>,
     /// Cached top-frame viewport dimensions on frameless tabs so moves skip per-step `HIT_TEST` evals.
     viewport: Option<(f64, f64)>,
+    /// Documents whose focus behavior browse's sandbox fills in while they have no focus.
+    pub(crate) watched: crate::focus::Watched,
 }
 
 impl InputState {
@@ -307,6 +309,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
             flush(shared).await?;
             let Some(button) = button_code(button) else { return Ok(()) };
             let route = route(shared, x, y).await;
+            crate::focus::watch(shared, &route.context).await;
             let (lx, ly) = route.local(x, y);
             let seq = {
                 let mut state = shared.input.lock().unwrap();
@@ -468,13 +471,17 @@ pub(crate) async fn key(shared: &Arc<Shared>, event: &KeyEvent) -> DriverResult<
     flush(shared).await?;
     let value = key_value(event)?;
     let context = focused(shared).await;
+    crate::focus::watch(shared, &context).await;
     let kind = if event.down { "keyDown" } else { "keyUp" };
-    perform(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])]).await
+    perform(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])]).await?;
+    crate::focus::activate(shared, &context, &event.key).await;
+    Ok(())
 }
 
 pub(crate) async fn insert_text(shared: &Arc<Shared>, text: &str) -> DriverResult<()> {
     flush(shared).await?;
     let context = focused(shared).await;
+    crate::focus::watch(shared, &context).await;
     let inserted = shared.sandbox_call(&context, INSERT_TEXT, &[json!(text)]).await;
     if matches!(&inserted, Ok(result) if result.get("value") == Some(&Value::Bool(true))) {
         return Ok(());

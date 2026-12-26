@@ -788,3 +788,26 @@ async fn quit_closes_firefox() {
     h.driver.quit().await.expect("browser.close");
     assert!(h.firefox.exited_within(Duration::from_secs(30)).await, "Firefox exits after quit");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_and_focus_changes_work_in_a_background_tab() {
+    let h = harness!(Harness::start_background());
+    let url = h.server.page(
+        "/bg-form",
+        r#"<!doctype html><title>log:</title>
+<button id=save onclick="log('save')">Save</button>
+<button id=held onkeypress="event.preventDefault()" onclick="log('held')">Held</button>
+<input type=checkbox id=agree onchange="log('agree')">
+<input id=email onblur="log('blur')" onchange="log('change')"> <input id=city>
+<script>function log(x) { document.title += ' ' + x }</script>"#,
+    );
+    h.json("navigate", json!({ "url": url })).await;
+    h.ok("press", json!({ "selector": "#save", "key": "Enter" })).await;
+    // A key the page cancels activates nothing.
+    h.ok("press", json!({ "selector": "#held", "key": "Enter" })).await;
+    h.ok("press", json!({ "selector": "#agree", "key": "Space" })).await;
+    h.ok("type", json!({ "selector": "#email", "text": "nope" })).await;
+    h.ok("click", json!({ "selector": "#city" })).await;
+    assert_eq!(h.eval("document.title").await, "log: save agree change blur");
+    h.finish().await;
+}
