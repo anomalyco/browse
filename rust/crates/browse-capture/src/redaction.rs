@@ -15,12 +15,17 @@ pub const REDACTED: &str = "[redacted]";
 const SENTINEL: &str = "__browse_redacted__";
 /// Known values shorter than this are not replaced inside unrelated text; short strings collide with ordinary text.
 pub const MINIMUM_KNOWN_SUBSTRING_LENGTH: usize = 8;
+/// A bare `code` field value at least this long, with no spaces, is treated as a one-time code.
+const MINIMUM_BARE_CODE_LENGTH: usize = 6;
 
 static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i-u)auth(?:orization)?|cookie|credential|csrf|xsrf|token|secret|session|password|passwd|pwd|passcode|otp|(?:^|[-_.])code(?:$|[-_.])|(?:api|access|refresh)[-_.]?key|signature|(?:^|[-_.])sig(?:$|[-_.])").unwrap()
 });
+// Other `*_code` names (status, country, error codes) are masked by name but are not one-time codes: replacing their
+// short values at any length would rewrite unrelated text, e.g. every `US` after `{"country_code":"US"}`. A bare `code`
+// counts only when its value is OTP-shaped (see `is_one_time_value`), so `{"code":0}` can't rewrite every `0`.
 static ONE_TIME_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u)pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|otp|totp|(?:^|[-_.])(?:mfa_?|2fa_?|verification_?|auth_?)?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])").unwrap()
+    Regex::new(r"(?i-u)pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|otp|totp|(?:^|[-_.])(?:mfa|2fa|two[-_.]?factor|verification|verify|confirm(?:ation)?|auth|sms|email|login|security|one[-_.]?time|recovery|backup|reset)[-_.]?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])").unwrap()
 });
 static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i-u:boundary=)(?:"([^"]+)"|([^; \t\r\n]+))"#).unwrap());
 static FILENAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u);[ \t]*filename\*?=").unwrap());
@@ -221,7 +226,7 @@ impl SecretRedactor {
             return String::new();
         }
         self.known.insert(value.to_string());
-        if ONE_TIME_FIELD.is_match(field) {
+        if is_one_time_value(field, value) {
             self.always.insert(value.to_string());
         }
         SENTINEL.to_string()
@@ -410,6 +415,15 @@ impl SecretRedactor {
         }
         Some(parts.join(delimiter.as_str()))
     }
+}
+
+/// Passwords and one-time codes, replaced at any length. A bare `code` field is the usual name for a one-time code but
+/// also for status codes, so only an OTP-shaped value counts there.
+fn is_one_time_value(field: &str, value: &str) -> bool {
+    ONE_TIME_FIELD.is_match(field)
+        || field.eq_ignore_ascii_case("code")
+            && value.chars().count() >= MINIMUM_BARE_CODE_LENGTH
+            && !value.chars().any(char::is_whitespace)
 }
 
 /// Only a DocC codeListing/codeVoice `code` value is content; every other secret-looking key stays secret.
@@ -672,6 +686,53 @@ mod tests {
         assert_eq!(redactor.redact_text("longsecretvalue123"), "[redacted]");
         redactor.protect_headers(&[header("X-Token", "short")]);
         assert_eq!(redactor.redact_text("a short word"), "a short word");
+    }
+
+    #[test]
+    fn short_code_values_are_not_replaced_inside_other_text() {
+        let mut redactor = SecretRedactor::new();
+        assert_eq!(
+            redactor
+                .protect_body(
+                    r#"{"code":0,"country_code":"US","status_code":"404","error_code":"E12","msg":"ok"}"#,
+                    Some("application/json")
+                )
+                .unwrap(),
+            r#"{"code":"[redacted]","country_code":"[redacted]","status_code":"[redacted]","error_code":"[redacted]","msg":"ok"}"#
+        );
+        let text = "/orders?page=10&limit=100 USD SUSPENDED 4040 E123";
+        assert_eq!(redactor.redact_known_substrings(text, MINIMUM_KNOWN_SUBSTRING_LENGTH), text);
+    }
+
+    #[test]
+    fn one_time_codes_are_replaced_at_any_length() {
+        let mut redactor = SecretRedactor::new();
+        let names = [
+            "verification_code",
+            "mfa_code",
+            "recovery_code",
+            "backup_code",
+            "two_factor_code",
+            "twofactor_code",
+            "confirmation_code",
+            "reset_code",
+            "email_code",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let value = format!("{}", 7100 + index);
+            redactor.protect_body(&format!(r#"{{"{name}":"{value}"}}"#), Some("application/json"));
+            assert_eq!(
+                redactor.redact_known_substrings(&format!("got {value}"), MINIMUM_KNOWN_SUBSTRING_LENGTH),
+                "got [redacted]",
+                "{name}"
+            );
+        }
+        // A bare `code` with an OTP-shaped value is still a one-time code.
+        redactor.protect_body(r#"{"code":"492817"}"#, Some("application/json"));
+        assert_eq!(
+            redactor.redact_known_substrings("echo 492817", MINIMUM_KNOWN_SUBSTRING_LENGTH),
+            "echo [redacted]"
+        );
     }
 
     #[test]

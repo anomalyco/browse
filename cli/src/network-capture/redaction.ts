@@ -6,14 +6,27 @@ export const redactedPlaceholder = "[redacted]"
 const redactionSentinel = "__browse_redacted__"
 
 const secretNamePattern = /auth(?:orization)?|cookie|credential|csrf|xsrf|token|secret|session|password|passwd|pwd|passcode|otp|(?:^|[-_.])code(?:$|[-_.])|(?:api|access|refresh)[-_.]?key|signature|(?:^|[-_.])sig(?:$|[-_.])/i
-// Values typed into these fields (passwords, one-time codes) are redacted at any length.
-const oneTimeFieldPattern = /pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|otp|totp|(?:^|[-_.])(?:mfa_?|2fa_?|verification_?|auth_?)?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])/i
+// Values typed into these fields (passwords, one-time codes) are redacted at any length. Other `*_code` names (status,
+// country, error codes) are masked by name only, so a short value like US can't rewrite unrelated text. A bare `code`
+// counts only when its value is OTP-shaped (isOneTimeValue), so `{"code":0}` can't rewrite every 0.
+const oneTimeFieldPattern = /pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|otp|totp|(?:^|[-_.])(?:mfa|2fa|two[-_.]?factor|verification|verify|confirm(?:ation)?|auth|sms|email|login|security|one[-_.]?time|recovery|backup|reset)[-_.]?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])/i
 /**
  * Known values shorter than this are not replaced inside unrelated output or
  * captured text: short strings collide with ordinary text. A whole value that
  * equals the known value is still replaced.
  */
 export const minimumKnownSubstringLength = 8
+/** A bare `code` field value at least this long, with no spaces, is treated as a one-time code. */
+const minimumBareCodeLength = 6
+
+/**
+ * Passwords and one-time codes, replaced at any length. A bare `code` field is the usual name for a one-time code but
+ * also for status codes, so only an OTP-shaped value counts there.
+ */
+function isOneTimeValue(fieldName: string, value: string): boolean {
+  if (oneTimeFieldPattern.test(fieldName)) return true
+  return fieldName.toLowerCase() === "code" && [...value].length >= minimumBareCodeLength && !/\s/.test(value)
+}
 const secretHeaders = new Set([
   "authorization",
   "proxy-authorization",
@@ -172,7 +185,7 @@ export class SecretRedactor {
   private scrub(value: string, fieldName = ""): string {
     if (!value) return value
     this.knownValues.add(value)
-    if (oneTimeFieldPattern.test(fieldName)) this.alwaysRedacted.add(value)
+    if (isOneTimeValue(fieldName, value)) this.alwaysRedacted.add(value)
     return redactionSentinel
   }
 
