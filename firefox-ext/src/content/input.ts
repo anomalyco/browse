@@ -530,6 +530,21 @@ export function insertIntoEditable(target: Element | null, text: string): InputO
   }
 }
 
+function breakContentEditable(target: HTMLElement, inputType: "insertParagraph" | "insertLineBreak"): InputOutcome {
+  const bi = new InputEvent("beforeinput", { inputType, bubbles: true, cancelable: true, composed: true })
+  if (!target.dispatchEvent(bi)) {
+    return { ok: false, code: "refused", reason: "line break cancelled by beforeinput" }
+  }
+  try {
+    if (typeof document.execCommand !== "function" || !document.execCommand(inputType, false)) {
+      return { ok: false, code: "unsupported", reason: `contentEditable ${inputType} failed` }
+    }
+  } catch (err) {
+    return { ok: false, code: "unsupported", reason: `contentEditable ${inputType} failed: ${String(err)}` }
+  }
+  return { ok: true }
+}
+
 export function handleKey(k: KeyPayload): InputOutcome {
   const target = deepActiveElement()
   if (!target) return { ok: true }
@@ -633,6 +648,8 @@ export function handleKey(k: KeyPayload): InputOutcome {
       target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: window, detail: 1, ...mods }))
     } else if (isInstance(target, globalThis.HTMLTextAreaElement)) {
       return insertIntoEditable(target, "\n")
+    } else if (isEditableElement(target) && !isTextInput(target)) {
+      return breakContentEditable(target, mods.shiftKey ? "insertLineBreak" : "insertParagraph")
     } else if (isInstance(target, globalThis.HTMLInputElement) && target.form) {
       try {
         target.form.requestSubmit()
