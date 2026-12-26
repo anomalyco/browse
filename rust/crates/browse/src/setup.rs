@@ -71,12 +71,7 @@ fn owned(server: &Value, entry: &Path) -> bool {
     let line: Vec<String> = command.iter().map(|part| part.as_str().unwrap_or_default().to_owned()).collect();
     let Some(flags) = crate::agents::mcp_flags(&line) else { return false };
     let program = &line[..line.len() - flags.len() - 1];
-    if !(1..=2).contains(&program.len()) {
-        return false;
-    }
-    let target = program[program.len() - 1].as_str();
-    let name = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    Path::new(target) == entry || ["browse", "browse.exe", "browse.cmd", "opencode-browser.mjs"].contains(&name) || crate::agents::legacy_entry(target)
+    program.len() <= 2 && crate::agents::browse_program(program, |part| Path::new(part) == entry)
 }
 
 /// Removes the browse server (and the legacy opencode-browser one) an install wrote from an OpenCode config.
@@ -635,6 +630,16 @@ mod tests {
     fn a_direct_browser_shows_its_protocol_endpoint_and_tabs() {
         let browser = json!({ "id": "firefox", "name": "Firefox", "driver": "webdriver-bidi", "protocol": "webdriver-bidi", "endpoint": "ws://127.0.0.1:59834/session", "version": "160.0.1", "tabs": 2, "connected": true });
         assert_eq!(direct_line(&browser), "✓ Firefox 160 (firefox) · webdriver-bidi · 127.0.0.1:59834 · 2 tabs");
+    }
+
+    #[test]
+    fn an_opencode_entry_that_only_mentions_browse_is_not_owned() {
+        let entry = Path::new("/home/me/.local/bin/browse");
+        assert!(owned(&json!({ "command": ["/home/me/.local/bin/browse", "mcp"] }), entry));
+        assert!(owned(&json!({ "command": ["/usr/bin/node", "/x/@opencode/browse/dist/cli.mjs", "mcp", "--tools", "plain"] }), entry));
+        assert!(!owned(&json!({ "command": ["ssh", "browse", "mcp"] }), entry), "a host named browse");
+        assert!(!owned(&json!({ "command": ["env", "/opt/browse", "mcp"] }), entry));
+        assert!(!owned(&json!({ "command": ["ssh", "studio", "browse", "mcp"] }), entry));
     }
 
     fn scratch(name: &str) -> PathBuf {
