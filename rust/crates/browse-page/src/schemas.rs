@@ -248,7 +248,7 @@ pub(crate) fn output_schema(name: &str) -> Option<Value> {
         "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &[]),
         "type" => browse_core::output_schema(with(json!({ "target": string(), "typed": { "type": "integer" } })), &[]),
         "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string(), "dismissed": string() })), &[]),
-        "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &["selected"]),
+        "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &[]),
         "hover" => browse_core::output_schema(with(json!({ "hovered": string() })), &[]),
         "drag" => browse_core::output_schema(with(json!({ "from": {}, "to": {}, "html5": { "type": "boolean" } })), &[]),
         "scroll" => browse_core::output_schema(
