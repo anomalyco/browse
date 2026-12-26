@@ -927,11 +927,7 @@ async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::El
         }
         let mut buf = [0u8; 4];
         input.type_text(ch.encode_utf8(&mut buf), 0.0).await?;
-        let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
-        if landed == Some(target_index as i64) {
-            return Ok(Some(json!([target["value"].clone()])));
-        }
-        return Ok(None);
+        return Ok(key_landed(c, element, target_index).await.then(|| json!([target["value"].clone()])));
     }
     // On macOS, ArrowDown/Up on a closed `<select>` opens the native popup menu instead of moving `selectedIndex`.
     if input.mac() {
@@ -950,11 +946,16 @@ async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::El
         return Ok(None);
     }
     input.press(key).await?;
-    let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
-    if landed != Some(target_index as i64) {
-        return Ok(None);
+    Ok(key_landed(c, element, target_index).await.then(|| json!([target["value"].clone()])))
+}
+
+/// Whether the key press left the select on `target_index`. A select that can no longer be read because its frame
+/// went on to another document (a jump menu navigating on change) counts as landed: setting it again would fail.
+async fn key_landed(c: &Ctx, element: &crate::page::Element, target_index: usize) -> bool {
+    match select_state(c, element).await {
+        Some(state) => state["selectedIndex"].as_i64() == Some(target_index as i64),
+        None => c.page.document_changed(element, Duration::from_millis(500)).await,
     }
-    Ok(Some(json!([target["value"].clone()])))
 }
 
 async fn select(ctx: ToolContext, args: Value) -> Result<ToolOutput> {

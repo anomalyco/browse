@@ -411,6 +411,14 @@ impl TabPage {
         }
     }
 
+    /// Whether `element`'s frame went on to another document (it navigated or re-rendered) or is gone, waiting up to
+    /// `timeout` for the browser to report it.
+    pub async fn document_changed(&self, element: &Element, timeout: Duration) -> bool {
+        let document = element.handle.document;
+        let changed = |page: &TabPage| page.frame(&element.frame).is_none_or(|frame| DocumentId(frame.generation) != document);
+        self.wait_until(timeout, Duration::from_millis(50), changed).await
+    }
+
     pub fn pending_navigation(&self) -> Option<String> {
         self.shared.state.lock().unwrap().pending_navigation.clone()
     }
