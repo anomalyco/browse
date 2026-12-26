@@ -24,6 +24,7 @@ impl Relay {
         let mut reassert_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
         let mut committed: Option<String> = None;
         let mut crashed = false;
+        let mut recovered = false;
         {
             let mut st = self.st();
             let waiting = st.handoffs.contains_key(&tab);
@@ -48,6 +49,13 @@ impl Relay {
                 "Inspector.targetCrashed" | "Target.targetCrashed" if root => {
                     entry.crashed = true;
                     crashed = true;
+                }
+                // The user reloaded the crashed page and it runs again in a new renderer. The tab's driver stopped at
+                // the crash, so the next tool call builds a fresh one.
+                "Inspector.targetReloadedAfterCrash" if root && entry.crashed => {
+                    entry.crashed = false;
+                    entry.driver = None;
+                    recovered = true;
                 }
                 "Target.attachedToTarget" => {
                     let child = event_params.get("sessionId").and_then(Value::as_str).map(str::to_string);
@@ -144,6 +152,17 @@ impl Relay {
             if let Some((link, local)) = link {
                 link.reject_tab(local, &format!("Target crashed: tab {tab}"));
             }
+            self.refresh_presentation(tab, false);
+        }
+        if recovered {
+            {
+                let mut st = self.st();
+                let epoch = st.next_epoch();
+                if let Some(entry) = st.tabs.get_mut(&tab) {
+                    entry.attachment_epoch = epoch;
+                }
+            }
+            rlog!("tab.recovered", tabId = tab);
             self.refresh_presentation(tab, false);
         }
         if source.is_none() {
