@@ -248,7 +248,7 @@ fn redact_known_scalars(value: Value, redactor: &SecretRedactor) -> Value {
             Value::Object(map.into_iter().map(|(key, item)| (key, redact_known_scalars(item, redactor))).collect())
         }
         Value::String(text) => Value::String(redactor.redact_known_body_substrings(&text, MINIMUM_KNOWN_BODY_SUBSTRING_LENGTH)),
-        other => redactor.redact_scalar(&other),
+        other => redactor.redact_body_scalar(&other, MINIMUM_KNOWN_BODY_SUBSTRING_LENGTH),
     }
 }
 
@@ -351,6 +351,29 @@ mod tests {
         let value = serde_json::to_value(&redacted[0]).unwrap();
         assert_eq!(value["request"]["headers"][0]["value"], "sid=[redacted]");
         assert_eq!(value["response"]["body"]["text"], r#"{"note":"sid=abcdef1234"}"#);
+    }
+
+    #[test]
+    fn short_values_from_other_sources_stay_in_body_numbers_and_booleans() {
+        let entries = vec![entry(
+            "https://api.test/x",
+            vec![Header { name: "Cookie".into(), value: "consent=true; visits=1".into() }],
+            None,
+            Some(r#"{"ok":true,"count":1,"ids":[1,2],"text":"true"}"#),
+        )];
+        let (redacted, _) = finish(&entries);
+        let value = serde_json::to_value(&redacted[0]).unwrap();
+        assert_eq!(value["request"]["headers"][0]["value"], "consent=[redacted]; visits=[redacted]");
+        assert_eq!(value["response"]["body"]["text"], r#"{"ok":true,"count":1,"ids":[1,2],"text":"true"}"#);
+    }
+
+    #[test]
+    fn typed_one_time_codes_are_redacted_as_body_numbers() {
+        let entries = vec![entry("https://api.test/verify", vec![], Some(r#"{"otp":"492817"}"#), Some(r#"{"verified":492817}"#))];
+        let (redacted, _) = finish(&entries);
+        let value = serde_json::to_value(&redacted[0]).unwrap();
+        assert_eq!(value["request"]["body"]["text"], r#"{"otp":"[redacted]"}"#);
+        assert_eq!(value["response"]["body"]["text"], r#"{"verified":"[redacted]"}"#);
     }
 
     #[test]

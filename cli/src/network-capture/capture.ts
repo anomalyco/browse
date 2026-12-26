@@ -153,7 +153,7 @@ function redactKnownScalars(value: unknown, redactor: SecretRedactor): unknown {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactKnownScalars(item, redactor)]))
   }
   if (Predicate.isString(value)) return redactor.redactKnownBodySubstrings(value, minimumKnownBodySubstringLength)
-  return redactor.redactValue(value)
+  return redactor.redactBodyScalar(value, minimumKnownBodySubstringLength)
 }
 
 export async function safeHeaders(read: () => Promise<Header[]>): Promise<Header[]> {
