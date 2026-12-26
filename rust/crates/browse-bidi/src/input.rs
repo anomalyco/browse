@@ -6,6 +6,8 @@
 //! - Keys and text go to the context holding focus (following focused `<iframe>`s down).
 //! - A press is held back until its release, and both go out in one `input.performActions` (with the time between
 //!   them as a pause): Firefox only counts consecutive clicks (`dblclick`) within one action sequence.
+//! - A release with a click count of n repeats the click n times in that same `input.performActions`: Firefox resets
+//!   its click count at the start of every command, so clicks sent one command each never count past 2.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -109,6 +111,13 @@ fn move_to(x: f64, y: f64, duration: u64) -> Value {
 
 fn button_action(kind: &str, button: u8) -> Value {
     json!({ "type": kind, "button": button })
+}
+
+/// `count` clicks of `button`, each held for `hold` ms, for one action sequence (so Firefox counts them up to `count`).
+fn clicks(button: u8, hold: u64, count: u32) -> impl Iterator<Item = Value> {
+    (0..count.max(1)).flat_map(move |_| {
+        [button_action("pointerDown", button), json!({ "type": "pause", "duration": hold }), button_action("pointerUp", button)]
+    })
 }
 
 fn keyboard(actions: Vec<Value>) -> Value {
@@ -327,7 +336,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
             });
             Ok(())
         }
-        PointerEvent::Up { x, y, button, .. } => {
+        PointerEvent::Up { x, y, button, click_count, .. } => {
             let Some(button) = button_code(button) else { return Ok(()) };
             let press = {
                 let mut state = shared.input.lock().unwrap();
@@ -346,11 +355,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
                 let hold = press.at.elapsed().as_millis().min(MAX_HOLD_MS) as u64;
                 let mut actions: Vec<Value> =
                     shared.input.lock().unwrap().move_to(&press.route.context, press.x, press.y).into_iter().collect();
-                actions.extend([
-                    button_action("pointerDown", button),
-                    json!({ "type": "pause", "duration": hold }),
-                    button_action("pointerUp", button),
-                ]);
+                actions.extend(clicks(button, hold, click_count));
                 return perform(shared, &press.route.context, vec![mouse(actions)]).await;
             }
             flush(shared).await?;
@@ -619,6 +624,16 @@ mod tests {
         assert_eq!(route.local(10.0, 10.0), (0.0, 0.0));
         assert_eq!(route.local(1000.0, 1000.0), (299.0, 149.0));
         assert_eq!(Route::top(&FrameId::from("t")).local(5000.0, -3.0), (5000.0, 0.0));
+    }
+
+    #[test]
+    fn a_click_count_repeats_the_click_in_one_sequence() {
+        let types = |count| clicks(0, 40, count).map(|a| a["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(types(1), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(0), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(3).len(), 9);
+        assert_eq!(types(3)[6..], ["pointerDown", "pause", "pointerUp"]);
+        assert!(clicks(2, 40, 2).all(|a| a["type"] == "pause" && a["duration"] == 40 || a["button"] == 2));
     }
 
     #[test]
