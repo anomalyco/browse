@@ -262,7 +262,7 @@ impl FakeBrowser {
         self.windows.lock().unwrap()[target].clone()
     }
 
-    fn opened(&self) -> Vec<String> {
+    pub(super) fn opened(&self) -> Vec<String> {
         self.opened.lock().unwrap().clone()
     }
 
@@ -271,11 +271,15 @@ impl FakeBrowser {
     }
 
     /// A page in `opener` opens a popup (window.open, target=_blank), in the opener's window.
-    fn popup(&self, opener: &str) -> String {
-        let window = self.window_of(opener);
-        let target = self.add_in(Some(&window));
-        let _ = self.events.send(BrowserEvent::TabOpened { target: TargetId::from(target.as_str()), opener: Some(TargetId::from(opener)), url: String::new(), lent: false });
+    pub(super) fn popup(&self, opener: &str) -> String {
+        let target = self.add_in(Some(&self.window_of(opener)));
+        self.announce(&target, opener);
         target
+    }
+
+    /// The browser announces `target` as a popup of `opener` (again, for a tab it already announced).
+    pub(super) fn announce(&self, target: &str, opener: &str) {
+        let _ = self.events.send(BrowserEvent::TabOpened { target: TargetId::from(target), opener: Some(TargetId::from(opener)), url: String::new(), lent: false });
     }
 }
 
