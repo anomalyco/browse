@@ -284,6 +284,40 @@ return {{ clicks: await page.evaluate(() => window.clicks), held: await page.eva
     assert!(result["held"].as_f64().unwrap() < 1000.0, "no long press while the lab is off: {result}");
 }
 
+/// `boundingBox()` of an element in an iframe is in main-frame viewport pixels, like Playwright's, so `page.mouse`
+/// clicks it and not what sits at the same spot on the outer page; a hidden element has no box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounding_box_in_an_iframe_is_relative_to_the_page() {
+    let h = harness!();
+    let style = "body{margin:0} button{position:absolute;left:20px;top:200px;width:120px;height:40px}";
+    let pay = h.server.page("/pay", &format!(r###"<!doctype html><style>{style}</style><button onclick="this.textContent='Paid'">Pay</button>"###));
+    let url = h.server.page(
+        "/shop",
+        &format!(
+            r###"<!doctype html><style>{style}</style><button onclick="log.textContent='Order deleted'">Delete order</button>
+<iframe src="{pay}" style="position:absolute;left:300px;top:50px;width:300px;height:300px;border:0"></iframe>
+<p id="log">nothing clicked</p><p id="gone" style="display:none">hidden</p>"###
+        ),
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+const pay = page.frameLocator("iframe").locator("button");
+const box = await pay.boundingBox();
+await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+return {{ box, frame: await pay.textContent(), page: await page.locator("#log").textContent(), outer: await page.locator("button").boundingBox(), hidden: await page.locator("#gone").boundingBox() }}
+"###
+        ))
+        .await;
+    let rect = |v: &Value| ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap_or(f64::NAN));
+    assert_eq!(rect(&result["box"]), [320.0, 250.0, 120.0, 40.0], "{result}");
+    assert_eq!(rect(&result["outer"]), [20.0, 200.0, 120.0, 40.0], "{result}");
+    assert_eq!(result["frame"], "Paid", "{result}");
+    assert_eq!(result["page"], "nothing clicked", "{result}");
+    assert_eq!(result["hidden"], Value::Null, "{result}");
+}
+
 /// Controls disabled by an enclosing `<fieldset disabled>` read as disabled, like directly disabled ones; a control
 /// in the fieldset's first legend stays enabled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

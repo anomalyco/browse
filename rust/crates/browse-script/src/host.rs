@@ -924,6 +924,7 @@ async fn run_async(ctx: ToolContext, tools: Arc<HashMap<String, Arc<dyn Tool>>>,
             ctx.browser.bring_to_front(tab).await.map(|_| Value::Null).map_err(|e| format!("{e:#}"))
         }
         "query" => crate::query::run(&ctx, &payload).await.map_err(|e| format!("{e:#}")),
+        "box" => crate::query::bounding_box(&ctx, &payload).await.map_err(|e| format!("{e:#}")),
         other => Err(format!("unknown operation {other}")),
     }
 }

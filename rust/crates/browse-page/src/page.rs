@@ -781,14 +781,24 @@ impl TabPage {
             // Inside an iframe only what its own viewport shows is painted.
             let _ = self.scroll_element_into_view(element).await;
         }
+        let (x, y, width, height) = self.element_box(element).await?;
+        if width <= 0.0 || height <= 0.0 {
+            browse_core::bail_user!("the element has no visible size");
+        }
+        Ok((x, y, width, height))
+    }
+
+    /// The element's bounding box in main-frame viewport CSS pixels as it is now (nothing scrolls), walking through any
+    /// enclosing iframes; a zero size is returned as is.
+    pub async fn element_box(&self, element: &Element) -> Result<(f64, f64, f64, f64)> {
         let rect = self.call_element(element, "rect", vec![], false).await?;
         let (Some(x), Some(y), Some(width), Some(height)) =
             (rect["x"].as_f64(), rect["y"].as_f64(), rect["width"].as_f64(), rect["height"].as_f64())
         else {
             browse_core::bail_user!("the element has no box");
         };
-        if width <= 0.0 || height <= 0.0 {
-            browse_core::bail_user!("the element has no visible size");
+        if element.frame == self.main_frame() {
+            return Ok((x, y, width, height));
         }
         let (origin, _) = self.offset_to_page(element, crate::human::Point { x, y }).await?;
         let (corner, _) = self.offset_to_page(element, crate::human::Point { x: x + width, y: y + height }).await?;
