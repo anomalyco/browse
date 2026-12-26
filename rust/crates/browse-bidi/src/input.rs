@@ -158,6 +158,16 @@ const DRAGGABLE: &str = "function (x, y) { let el = document.elementFromPoint(x,
 /// `input.performActions` starts.
 const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
 
+/// The first half of a drag between two documents: `dragstart` on the source, which is kept (with its `DataTransfer`)
+/// for `DRAG_END`. Answers the status, then `effectAllowed` and the data as type/value pairs for `DRAG_DROP`.
+const DRAG_START: &str = "function (fx, fy) { let src = document.elementFromPoint(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return [\"not-draggable\"]; const dt = new DataTransfer(); if (!src.dispatchEvent(new DragEvent(\"dragstart\", { bubbles: true, cancelable: true, composed: true, clientX: fx, clientY: fy, dataTransfer: dt }))) return [\"cancelled\"]; globalThis.__browseDrag = { src, dt }; const out = [\"started\", dt.effectAllowed]; for (const type of dt.types) if (type !== \"Files\") out.push(type, dt.getData(type)); return out; }";
+
+/// The drop in the target document, with a `DataTransfer` carrying the source's data.
+const DRAG_DROP: &str = "function (tx, ty, effect, data) { const dt = new DataTransfer(); for (let i = 0; i + 1 < data.length; i += 2) dt.setData(data[i], data[i + 1]); try { dt.effectAllowed = effect; } catch {} const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: tx, clientY: ty, dataTransfer: dt })); const dst = document.elementFromPoint(tx, ty) || document.body; fire(dst, \"dragenter\"); const accepted = !fire(dst, \"dragover\"); if (accepted) fire(dst, \"drop\"); return accepted ? \"dropped\" : \"rejected\"; }";
+
+/// `dragend` on the source `DRAG_START` kept.
+const DRAG_END: &str = "function (x, y) { const drag = globalThis.__browseDrag; delete globalThis.__browseDrag; if (drag) drag.src.dispatchEvent(new DragEvent(\"dragend\", { bubbles: true, cancelable: false, composed: true, clientX: x, clientY: y, dataTransfer: drag.dt })); }";
+
 /// Cached top-frame viewport dimensions, read once via a lightweight eval (no `elementFromPoint`/`getComputedStyle`).
 async fn top_viewport(shared: &Shared, refresh: bool) -> Option<(f64, f64)> {
     if !refresh && let Some(size) = shared.input.lock().unwrap().viewport {
@@ -513,14 +523,53 @@ pub(crate) async fn drag(
         return Ok(DragOutcome::NotDraggable);
     }
     perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await?;
-    let outcome = shared
-        .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
-        .await?;
-    perform(shared, &route.context, vec![mouse(vec![move_to(tx, ty, 0)])]).await?;
-    Ok(match outcome.get("value").and_then(Value::as_str) {
-        Some("not-draggable") => DragOutcome::NotDraggable,
-        _ => DragOutcome::Dropped,
-    })
+    let end = if shared.has_child_frames() { self::route(shared, to.0, to.1).await } else { route.clone() };
+    let outcome = if end.context == route.context {
+        let outcome = shared
+            .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
+            .await?;
+        outcome.get("value").and_then(Value::as_str).unwrap_or_default().to_string()
+    } else {
+        cross_frame_drag(shared, &route, &end, (fx, fy), to).await?
+    };
+    let (ex, ey) = end.local(to.0, to.1);
+    perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await?;
+    drag_outcome(&outcome)
+}
+
+/// A drag whose drop target is in another document than its source: each document gets its own `DataTransfer`, the
+/// target's carrying the data the source's `dragstart` set (files aside).
+async fn cross_frame_drag(shared: &Shared, from: &Route, to: &Route, (fx, fy): (f64, f64), page_to: (f64, f64)) -> DriverResult<String> {
+    let started = shared.sandbox_call(&from.context, DRAG_START, &[json!(fx), json!(fy)]).await?;
+    let items: Vec<String> = started
+        .get("value")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(|item| item.get("value").and_then(Value::as_str).unwrap_or_default().to_string()).collect())
+        .unwrap_or_default();
+    let Some((status, rest)) = items.split_first() else { return Ok(String::new()) };
+    if status != "started" {
+        return Ok(status.clone());
+    }
+    let (effect, data) = rest.split_first().map(|(effect, data)| (effect.clone(), data.to_vec())).unwrap_or_default();
+    let (tx, ty) = to.local(page_to.0, page_to.1);
+    let dropped = shared.sandbox_call(&to.context, DRAG_DROP, &[json!(tx), json!(ty), json!(effect), json!(data)]).await;
+    let (sx, sy) = from.local(page_to.0, page_to.1);
+    let ended = shared.sandbox_call(&from.context, DRAG_END, &[json!(sx), json!(sy)]).await;
+    let dropped = dropped?;
+    ended?;
+    Ok(dropped.get("value").and_then(Value::as_str).unwrap_or_default().to_string())
+}
+
+/// What the drag scripts answered, as the caller sees it: a drop the page cancelled or didn't accept is an error, not a
+/// drop.
+fn drag_outcome(outcome: &str) -> DriverResult<DragOutcome> {
+    match outcome {
+        "dropped" => Ok(DragOutcome::Dropped),
+        "not-draggable" => Ok(DragOutcome::NotDraggable),
+        "cancelled" => Err(DriverError::Refused("the page cancelled the drag".into())),
+        "rejected" => Err(DriverError::Refused("nothing under the drop point accepted the drop".into())),
+        _ => Err(DriverError::Protocol("unexpected drag outcome".into())),
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +601,15 @@ mod tests {
         assert!(matches!(key_value(&key("CapsLock", "CapsLock")), Err(DriverError::Unsupported(_))));
         assert!(matches!(key_value(&key("ContextMenu", "ContextMenu")), Err(DriverError::Unsupported(_))));
         assert!(matches!(key_value(&key("AudioVolumeUp", "")), Err(DriverError::Unsupported(_))));
+    }
+
+    #[test]
+    fn only_accepted_drops_count_as_dropped() {
+        assert_eq!(drag_outcome("dropped").unwrap(), DragOutcome::Dropped);
+        assert_eq!(drag_outcome("not-draggable").unwrap(), DragOutcome::NotDraggable);
+        assert!(matches!(drag_outcome("rejected"), Err(DriverError::Refused(_))));
+        assert!(matches!(drag_outcome("cancelled"), Err(DriverError::Refused(_))));
+        assert!(matches!(drag_outcome(""), Err(DriverError::Protocol(_))));
     }
 
     #[test]
