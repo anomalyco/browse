@@ -944,6 +944,10 @@ impl TabDriver for BiDiTabDriver {
         true
     }
 
+    fn releases_outside_page(&self) -> bool {
+        false
+    }
+
     async fn frames(&self) -> DriverResult<Vec<Frame>> {
         if let Some(reason) = self.shared.closed() {
             return Err(DriverError::Closed(reason));

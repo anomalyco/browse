@@ -60,11 +60,11 @@ pub async fn run(ctx: &ToolContext, payload: &Value) -> Result<Value> {
 /// (through any iframes, as Playwright gives it, so it can go straight to `page.mouse`), or null when it has no size.
 pub async fn bounding_box(ctx: &ToolContext, payload: &Value) -> Result<Value> {
     let Some(spec) = browse_page::target::Spec::from_args(payload) else { anyhow::bail!("boundingBox needs a locator") };
-    let timeout = Duration::from_millis(payload["timeout"].as_u64().unwrap_or(5_000));
+    let timeout = std::time::Duration::from_millis(payload["timeout"].as_u64().unwrap_or(5_000));
     let tab = crate::host::tab_argument(ctx, payload)?;
     let tab_state = browse_page::state::tab(ctx, tab).await?;
     let page = tab_state.page(ctx).await?;
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     let options = browse_page::target::ResolveOptions { timeout, act: false };
     let found = browse_page::target::resolve(&page, &tab_state, &spec, options).await;
     let rect = match found {

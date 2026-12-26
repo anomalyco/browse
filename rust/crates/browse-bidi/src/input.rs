@@ -355,6 +355,11 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
                 }
             };
             if let Some(press) = press {
+                // A release outside the page lets go of a button whose press was cut off. Firefox keeps the pointer
+                // on the page, so a held-back press is dropped instead: the page never saw it, so it never clicks.
+                if x < 0.0 || y < 0.0 {
+                    return Ok(());
+                }
                 let hold = press.at.elapsed().as_millis().min(MAX_HOLD_MS) as u64;
                 let mut actions: Vec<Value> =
                     shared.input.lock().unwrap().move_to(&press.route.context, press.x, press.y).into_iter().collect();
@@ -363,6 +368,12 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
             }
             flush(shared).await?;
             let held = shared.input.lock().unwrap().held.take();
+            if x < 0.0 || y < 0.0 {
+                // The press already went out. Moving toward the point would only clamp it onto the frame's corner,
+                // dragging from the press to there with the button down, so the button is let go where it is.
+                let context = held.map(|route| route.context).unwrap_or_else(|| shared.top.clone());
+                return perform(shared, &context, vec![mouse(vec![button_action("pointerUp", button)])]).await;
+            }
             let route = match held {
                 Some(route) => route,
                 None => route(shared, x, y).await,

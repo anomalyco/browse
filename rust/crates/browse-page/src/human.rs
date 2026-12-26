@@ -31,8 +31,9 @@ pub struct InputState {
     pub buttons: i64,
     /// Pressed buttons left behind by a cancelled input future that bypassed `reset()`.
     pub(crate) abandoned_buttons: i64,
-    /// Where a failed drag started, while its left button is still abandoned: the pointer goes back there before
-    /// the release, so the drag doesn't drop on its target.
+    /// Where a failed drag started, while its left button is still abandoned. The pointer leaves the page before the
+    /// release, so the drag neither drops on its target nor clicks where it started; drivers that can't reach outside
+    /// the page go back to the start instead.
     pub(crate) drag_start: Option<Point>,
     aim: Option<Aim>,
     pre_aimed: Option<Point>,
