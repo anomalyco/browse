@@ -695,3 +695,69 @@ async fn a_history_step_to_another_document_is_left_to_its_events() {
     assert!(tab.traverse_history(-1).await.unwrap());
     assert_eq!(tab.frames().await.unwrap()[0].url, "http://a/#x");
 }
+
+#[tokio::test]
+async fn a_release_outside_the_page_drops_a_held_back_press_without_clicking() {
+    use browse_core::{Modifiers, MouseButton, PointerEvent};
+
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 1000 }, { "type": "number", "value": 700 }] }
+        }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    let press = PointerEvent::Down { x: 50.0, y: 60.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+    let up = |x, y| PointerEvent::Up { x, y, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+    let buttons = |fake: &Fake| -> Vec<String> {
+        fake.sent("input.performActions")
+            .iter()
+            .flat_map(|p| p["actions"][0]["actions"].as_array().cloned().unwrap_or_default())
+            .filter_map(|a| a["type"].as_str().filter(|t| t.starts_with("pointerDown") || t.starts_with("pointerUp")).map(str::to_string))
+            .collect()
+    };
+
+    // A cut-off click is let go of outside the page: the press never went out, and nothing does now.
+    tab.pointer(press).await.unwrap();
+    tab.pointer(up(-1.0, -1.0)).await.unwrap();
+    assert!(buttons(&fake).is_empty(), "{:?}", buttons(&fake));
+
+    // A release on the page still clicks.
+    tab.pointer(press).await.unwrap();
+    tab.pointer(up(50.0, 60.0)).await.unwrap();
+    assert_eq!(buttons(&fake), ["pointerDown", "pointerUp"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_outside_the_page_lets_go_of_a_sent_press_where_it_is() {
+    use browse_core::{Modifiers, MouseButton, PointerEvent};
+
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 1000 }, { "type": "number", "value": 700 }] }
+        }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    tab.pointer(PointerEvent::Down { x: 50.0, y: 60.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    // A long press (a hold, say) has gone out on its own by now.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    tab.pointer(PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    let actions: Vec<(String, Option<f64>, Option<f64>)> = fake
+        .sent("input.performActions")
+        .iter()
+        .flat_map(|p| p["actions"][0]["actions"].as_array().cloned().unwrap_or_default())
+        .map(|a| (a["type"].as_str().unwrap_or_default().to_string(), a["x"].as_f64(), a["y"].as_f64()))
+        .collect();
+    let down = actions.iter().position(|a| a.0 == "pointerDown").expect("the press went out");
+    let after: Vec<&str> = actions[down + 1..].iter().map(|a| a.0.as_str()).collect();
+    assert_eq!(after, ["pointerUp"], "no move with the button down before the release: {actions:?}");
+}
