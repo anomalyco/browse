@@ -437,6 +437,8 @@ const captureSnapshotInBrowser = (
 
   const structuralTags = new Set(["fieldset", "dialog", "details", "table", "tr", "ul", "ol", "li", "pre"])
   const structuralRoles = new Set(["group", "radiogroup", "dialog", "alertdialog", "listbox", "menu", "tablist", "table", "row", "list", "listitem"])
+  // The structural roles a controls-only snapshot keeps, as the containers its controls are in.
+  const interactiveContainerRoles = new Set(["group", "radiogroup", "dialog", "alertdialog", "listbox", "menu", "tablist"])
   const interactiveTags = new Set(["button", "input", "textarea", "select", "summary"])
   const interactiveRoles = new Set([
     "button", "link", "tab",
@@ -850,6 +852,9 @@ const captureSnapshotInBrowser = (
     }
     if (!isHeading && !isInteractive && !isSafetyText && !isStructural && (settings.interactive || !isParagraph)) continue
     if (settings.interactive && isParagraph && !isSafetyText) continue
+    // A controls-only snapshot has no headings, lists or tables: they used to outrank the controls when the output was
+    // cut to maxItems (#792). Frames and the containers controls live in (dialogs, menus, groups) stay.
+    if (settings.interactive && !isSafetyText && (isHeading || (isStructural && !isFrame && !interactiveContainerRoles.has(role)))) continue
     if (
       settings.compact &&
       isParagraph &&
@@ -881,7 +886,8 @@ const captureSnapshotInBrowser = (
     const unnamed = !displayName && (!isInteractive || fallbackName === role)
     const details = isHeading ? `level=${headingDepth(element) + 1}` : isFrame ? frameSource(element) : detailsFor(element)
     const primaryLink = (role === "link" && isPrimaryLink(element)) || headerCandidateSet.has(element)
-    const baseDepth = headingDepth(element)
+    // With no headings shown, indenting controls under them would only nest them under lines that aren't there.
+    const baseDepth = settings.interactive ? 0 : headingDepth(element)
     const parentKeys = structuralParentKeys(element)
     const overlayAncestor = element.closest?.("dialog, [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']") ?? null
     const inActiveOverlay = Boolean(
