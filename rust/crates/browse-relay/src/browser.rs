@@ -102,8 +102,13 @@ impl Relay {
     /// A tab a call names that isn't attached yet comes back with a reconnecting browser's inventory (after a relay
     /// or worker restart): wait for that, briefly, instead of failing at once.
     pub async fn await_tab(&self, tab: i64) {
-        // A direct tab never comes back with an extension's inventory.
+        // A direct tab never comes back with an extension's inventory: one a previous relay held comes back as its
+        // browser reconnects, just after the relay starts.
         if tab >= DIRECT_TAB_BASE {
+            let held = |st: &crate::relay::State| !st.tabs.contains_key(&tab) && st.restorable.values().any(|r| r.tab == tab);
+            if self.started.elapsed() < Duration::from_secs(60) && held(&self.st()) {
+                self.wait_until(TAB_WAIT, |st| !held(st)).await;
+            }
             return;
         }
         let reconnecting = {

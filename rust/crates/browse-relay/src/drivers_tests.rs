@@ -266,7 +266,7 @@ impl FakeBrowser {
         self.opened.lock().unwrap().clone()
     }
 
-    fn closed(&self) -> Vec<String> {
+    pub(super) fn closed(&self) -> Vec<String> {
         self.closed.lock().unwrap().clone()
     }
 
@@ -681,20 +681,25 @@ async fn disconnect_shuts_down_a_driver_when_quit_times_out() {
 }
 
 #[tokio::test]
-async fn relay_shutdown_closes_direct_tabs_and_ends_each_session_once() {
-    let h = harness().await;
+async fn a_relay_restart_keeps_direct_tabs_and_ends_each_session_once() {
+    let (h, fake) = (harness().await, FakeBrowser::new());
     let relay = h.handle.relay.clone();
-    let fake = FakeBrowser::new();
     register(&relay, &fake).await;
-    h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap();
+    let kept = h.handle.browser().open_tab(None, &TabOptions { keep_open: true, ..TabOptions::default() }).await.unwrap().tab;
+    let gone = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let gone_target = TargetId::from(relay.st().tabs[&gone].target_id.as_str());
     let started = std::time::Instant::now();
     h.handle.stop();
-    let finished = relay.clone();
-    eventually("the relay to finish", || finished.finished.load(Ordering::SeqCst)).await;
+    eventually("the relay to finish", || relay.finished.load(Ordering::SeqCst)).await;
     assert!(started.elapsed() < Duration::from_millis(1500));
     assert_eq!(fake.shutdowns.load(Ordering::SeqCst), 1);
-    assert_eq!(fake.closed(), fake.opened());
-    assert!(relay.st().drivers.is_empty());
+    assert!(fake.closed().is_empty() && relay.st().drivers.is_empty(), "agent tabs stay open for the next relay");
+    fake.close(&gone_target).await.unwrap();
+    let next = super::harness_at(h.paths.clone()).await;
+    register(&next.handle.relay, &fake).await;
+    let st = next.handle.relay.st();
+    assert!(st.tabs.get(&kept).is_some_and(|t| t.options.keep_open), "the tab comes back with its id and options");
+    assert!(!st.tabs.contains_key(&gone) && st.restorable.is_empty(), "a tab closed meanwhile is forgotten");
 }
 
 #[tokio::test]
@@ -807,7 +812,7 @@ async fn a_connect_racing_relay_stop_ends_its_session() {
 }
 
 #[tokio::test]
-async fn direct_tabs_stay_out_of_the_tab_registry() {
+async fn direct_tabs_are_saved_in_the_tab_registry() {
     let (h, _seen, _events) = connected("profile-direct-registry", 950).await;
     let relay = h.handle.relay.clone();
     let fake = FakeBrowser::new();
@@ -820,7 +825,7 @@ async fn direct_tabs_stay_out_of_the_tab_registry() {
     relay.persist_now();
     let saved = crate::registry::load(&h.paths.tab_registry(relay.configured_port));
     assert!(saved.iter().any(|t| t.tab == chrome.tab), "{saved:?}");
-    assert!(!saved.iter().any(|t| t.tab == direct.tab), "{saved:?}");
+    assert!(saved.iter().any(|t| t.tab == direct.tab && t.browser_key == "driver:fake:1"), "{saved:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

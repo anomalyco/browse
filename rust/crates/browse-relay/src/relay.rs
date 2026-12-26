@@ -453,6 +453,12 @@ impl TabIdMap {
         id
     }
 
+    /// Gives a direct tab a previous relay's id back (it was seeded from `tabs.json`, or is free).
+    pub fn claim_direct(&mut self, key: &str, id: i64) {
+        self.seeded_mappings.remove(&id);
+        self.from_relay.insert(id, (key.to_string(), id));
+    }
+
     pub fn release_direct(&mut self, id: i64) {
         if id >= DIRECT_TAB_BASE {
             self.from_relay.remove(&id);
@@ -680,6 +686,21 @@ impl State {
     /// Any browser is connected: an extension link or a direct driver. (`connected` is the extension's alone.)
     pub fn any_connected(&self) -> bool {
         self.connected() || self.drivers.iter().any(|d| d.connected())
+    }
+
+    /// A tab as the tab registry (`tabs.json`) keeps it.
+    pub fn persisted_tab(&self, t: &Tab) -> PersistedTab {
+        PersistedTab {
+            tab: t.id,
+            local_tab: self.local_tab_id(t.id).filter(|&local| local != t.id || t.id >= SYNTHETIC_TAB_BASE),
+            target_id: t.target_id.clone(),
+            browser_key: t.link_key.clone(),
+            opener: t.opener,
+            options: t.options.clone(),
+            created_at: t.created_at.clone(),
+            chosen: t.chosen.clone(),
+            lent: t.owner == Owner::User,
+        }
     }
 
     /// A new id for a direct tab, never one a Chrome tab has or will be given, nor one an earlier relay handed out.
@@ -1336,22 +1357,13 @@ impl Relay {
         }
         let entries: Vec<PersistedTab> = {
             let st = self.st();
+            // A WebDriver BiDi tab's context id lasts as long as the browser runs, so the next relay takes it back; other
+            // direct tabs don't outlive their session.
             let mut entries: Vec<PersistedTab> = st
                 .tabs
                 .values()
-                // A direct tab's context id doesn't outlive its session, so a later relay can't give it back.
-                .filter(|t| !t.closing && !t.is_direct())
-                .map(|t| PersistedTab {
-                    tab: t.id,
-                    local_tab: st.local_tab_id(t.id).filter(|&local| local != t.id || t.id >= SYNTHETIC_TAB_BASE),
-                    target_id: t.target_id.clone(),
-                    browser_key: t.link_key.clone(),
-                    opener: t.opener,
-                    options: t.options.clone(),
-                    created_at: t.created_at.clone(),
-                    chosen: t.chosen.clone(),
-                    lent: t.owner == Owner::User,
-                })
+                .filter(|t| !t.closing && (!t.is_direct() || crate::drivers::outlives_relay(t)))
+                .map(|t| st.persisted_tab(t))
                 .collect();
             entries.extend(st.reconnect_owners.iter().map(|(target, k)| PersistedTab {
                 tab: k.tab,
