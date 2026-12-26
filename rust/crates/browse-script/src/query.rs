@@ -54,3 +54,26 @@ pub async fn run(ctx: &ToolContext, payload: &Value) -> Result<Value> {
     )
     .await
 }
+
+/// `{ ref | selector, tab, timeout? }`: `locator.boundingBox()`, the element's box in main-frame viewport CSS pixels
+/// (through any iframes, as Playwright gives it, so it can go straight to `page.mouse`), or null when it has no size.
+pub async fn bounding_box(ctx: &ToolContext, payload: &Value) -> Result<Value> {
+    let Some(spec) = browse_page::target::Spec::from_args(payload) else { anyhow::bail!("boundingBox needs a locator") };
+    let timeout = Duration::from_millis(payload["timeout"].as_u64().unwrap_or(5_000));
+    let tab = crate::host::tab_argument(ctx, payload)?;
+    let tab_state = browse_page::state::tab(ctx, tab).await?;
+    let page = tab_state.page(ctx).await?;
+    page.ensure_no_dialog()?;
+    let options = browse_page::target::ResolveOptions { timeout, act: false };
+    let found = browse_page::target::resolve(&page, &tab_state, &spec, options).await;
+    let rect = match found {
+        Ok(found) => page.element_box(&found.element).await,
+        Err(error) => Err(error),
+    };
+    page.release().await;
+    let (x, y, width, height) = rect?;
+    if width <= 0.0 && height <= 0.0 {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::json!({ "x": x, "y": y, "width": width, "height": height }))
+}

@@ -388,7 +388,8 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     focus(options) { return this._read((el) => { el.focus() }, options) }
     blur(options) { return this._read((el) => { el.blur() }, options) }
     dispatchEvent(type, init, options) { return this.evaluate((el, [t, i]) => { el.dispatchEvent(new Event(t, { bubbles: true, cancelable: true, ...(i || {}) })) }, [type, init || {}], options) }
-    boundingBox(options) { return this._read((el) => { const r = el.getBoundingClientRect(); return r.width || r.height ? { x: r.x, y: r.y, width: r.width, height: r.height } : null }, options) }
+    // In main-frame viewport pixels, through any iframes, so it can go straight to page.mouse.
+    boundingBox(options) { return hostAsync("box", this._target({ timeout: this._timeout(options) })) }
     scrollIntoViewIfNeeded(options = {}) { return tool("scroll", this._target({ timeout: this._timeout(options) })) }
     highlight() { return Promise.resolve() }
     async isVisible() {
