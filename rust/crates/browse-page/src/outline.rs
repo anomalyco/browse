@@ -221,6 +221,7 @@ mod tests {
     fn field_values_are_left_out() {
         assert_eq!(without_values(r#"readonly value="a \"b\" c" disabled"#), "readonly disabled");
         assert_eq!(without_values(r#"selected="One" 3 options"#), "3 options");
+        assert_eq!(without_values(r#"selected="Ham" selected="Onion" 4 options"#), "4 options");
         assert_eq!(without_values("checked"), "checked");
         assert_eq!(without_values(r#"value="x""#), "");
     }

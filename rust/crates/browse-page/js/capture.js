@@ -406,13 +406,15 @@ return ((rootOrSettings, locatorSettings, naming) => {
       }
     }
     if (element instanceof HTMLSelectElement) {
-      const selected = element.selectedOptions[0]?.textContent;
-      if (selected)
-        details.push(`selected="${quote(normalize(selected).slice(0, 80))}"`);
+      const selected = [...element.selectedOptions].map((option) => normalize(option.textContent ?? "")).filter(Boolean);
+      for (const text of selected.slice(0, 5))
+        details.push(`selected="${quote(text.slice(0, 80))}"`);
+      if (selected.length > 5)
+        details.push(`+${selected.length - 5} more selected`);
       details.push(`${element.options.length} options`);
     }
     if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) {
-      if (element.disabled)
+      if (element.matches(":disabled"))
         details.push("disabled");
     }
     if (element.getAttribute("aria-disabled") === "true" && !details.includes("disabled"))
@@ -1012,7 +1014,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const displayName = isFrame ? frameName(element) : isStructural ? structuralName(element, role) : accessibleName(element);
     if (isInteractive && isDuplicateCardLink(element, displayName))
       continue;
-    const identityName = isInteractive ? identityNameFor(element, role) : displayName, isDisabled = element.disabled === !0 || element.getAttribute("aria-disabled") === "true";
+    const identityName = isInteractive ? identityNameFor(element, role) : displayName, isDisabled = element.matches(":disabled") || element.getAttribute("aria-disabled") === "true";
     if (isInteractive && isDisabled && !displayName && !element.getAttribute("name") && !isNativeTextControl(element))
       continue;
     const fallbackName = role === "group" ? "Group" : role === "dialog" || role === "alertdialog" ? "Dialog" : role === "listbox" ? "Listbox" : role === "menu" ? "Menu" : role === "table" ? "Table" : role === "list" ? "List" : role === "tablist" ? "Tab list" : isInteractive ? element.getAttribute("name") || element.getAttribute("data-testid") || element.getAttribute("data-test-id") || element.getAttribute("data-test") || role : "", name = truncate(displayName || fallbackName, isParagraph || isSafetyText || isStructural ? 180 : 120);
