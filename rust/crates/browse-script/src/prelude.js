@@ -910,6 +910,8 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     path: (name) => hostSync("files", { op: "path", target: String(name) }),
     async write(name, data) {
       const payload = { op: "write", target: String(name) }
+      // A screenshot comes back as { width, height, format, image }: write its image, not the object as JSON.
+      if (data && data.constructor === Object && data.image instanceof BrowseImage) data = data.image
       if (typeof data === "string") payload.text = data
       else if (data instanceof BrowseImage) payload.base64 = data.toString("base64")
       else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) payload.base64 = bytesToBase64(new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength))
