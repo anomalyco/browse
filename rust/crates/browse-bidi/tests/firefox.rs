@@ -346,6 +346,44 @@ async fn dialogs_pause_and_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn html5_drags_between_a_page_and_its_iframes() {
+    let h = harness!();
+    let zone = |id: &str| format!(r#"<div id="{id}" style="width:200px;height:60px;border:1px solid" ondragover="event.preventDefault()" ondrop="event.preventDefault(); this.textContent = 'got ' + event.dataTransfer.getData('text/plain')">zone</div>"#);
+    let card = |id: &str, data: &str| format!(r#"<div id="{id}" draggable="true" style="width:120px;padding:20px;border:1px solid" ondragstart="event.dataTransfer.setData('text/plain', '{data}')">card</div>"#);
+    let inner = h.server.page("/inner", &format!("<!doctype html>{}{}", card("innercard", "inner card"), zone("innerzone")));
+    let cross = h.server.other_origin("/inner");
+    let url = h.server.page(
+        "/board",
+        &format!(
+            r#"<!doctype html>{}{}<div id="deaf" style="width:200px;height:60px">deaf</div>
+<iframe title="Same" src="{inner}" width="300" height="200"></iframe><iframe title="Cross" src="{cross}" width="300" height="200"></iframe>"#,
+            card("card", "card"),
+            zone("zone")
+        ),
+    );
+    h.json("navigate", json!({ "url": url, "waitUntil": "settle" })).await;
+
+    for frame in ["iframe[title=Same]", "iframe[title=Cross]"] {
+        let into = h.json("drag", json!({ "from": "#card", "to": format!("{frame} >> frame >> #innerzone") })).await;
+        assert_eq!(into["html5"], true, "{into}");
+        let got = h.ok("eval", json!({ "expression": "document.getElementById('innerzone').textContent", "frame": frame })).await;
+        assert_eq!(got, "\"got card\"", "{frame}");
+
+        h.ok("eval", json!({ "expression": "document.getElementById('zone').textContent = 'zone'" })).await;
+        let out = h.json("drag", json!({ "from": format!("{frame} >> frame >> #innercard"), "to": "#zone" })).await;
+        assert_eq!(out["html5"], true, "{out}");
+        assert_eq!(h.eval("document.getElementById('zone').textContent").await, "got inner card", "{frame}");
+    }
+
+    // A drop nothing accepts is an error, not a drop.
+    let error = h.err("drag", json!({ "from": "#card", "to": "#deaf" })).await;
+    assert!(error.contains("accepted the drop"), "{error}");
+    let error = h.err("drag", json!({ "from": "iframe[title=Same] >> frame >> #innercard", "to": "#deaf" })).await;
+    assert!(error.contains("accepted the drop"), "{error}");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keys_scroll_waits_hover_select_and_drag() {
     let h = harness!(Harness::start_with(true, true));
     let url = h.server.page(
