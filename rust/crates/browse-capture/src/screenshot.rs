@@ -95,9 +95,10 @@ fn clamp_clip((x, y, width, height): (f64, f64, f64, f64), (vx, vy, vw, vh): (f6
     (left, top, width, height)
 }
 
-/// The page a capture uses; element regions are resolved here into viewport clips. An element outside the viewport
-/// that would fit is scrolled into view first, so capturing it doesn't resize the page. Fails with the dialog's
-/// message while one pauses the page.
+/// The page a capture uses; element regions are resolved here into viewport clips. An element that would fit the
+/// viewport is scrolled into view first (its scroll containers included), so capturing it doesn't resize the page and
+/// doesn't capture whatever is painted where a scroll container hides it. Fails with the dialog's message while one
+/// pauses the page.
 async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Result<(Arc<TabPage>, Region)> {
     match region {
         Region::Element { reference, selector } => {
@@ -106,8 +107,9 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
                 browse_page::resolve_element(ctx, target_tab(args)?, reference.as_deref(), selector.as_deref(), timeout).await?;
             let mut rect = page.element_rect_in_page(&element).await?;
             let viewport = page::viewport(page.driver().as_ref()).await?;
-            if outside(&viewport, rect)
-                && rect.2 <= viewport.width
+            // Scrolled even when its box is inside the viewport: a scroll container can still clip it, and the
+            // helper leaves an element that is already fully visible where it is.
+            if rect.2 <= viewport.width
                 && rect.3 <= viewport.height
                 && page.scroll_element_into_view(&element).await.is_ok()
             {
