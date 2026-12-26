@@ -16,11 +16,14 @@ const SENTINEL: &str = "__browse_redacted__";
 /// Known values shorter than this are not replaced inside unrelated text; short strings collide with ordinary text.
 pub const MINIMUM_KNOWN_SUBSTRING_LENGTH: usize = 8;
 
+// Terms that rarely occur inside ordinary words match anywhere in a name. auth, otp, session and secret are checked
+// against each word of the name by `is_secret_word` instead, so `authors`, `spotPrice`, `sessions` and `secretary` stay
+// readable.
 static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u)auth(?:orization)?|cookie|credential|csrf|xsrf|token|secret|session|password|passwd|pwd|passcode|otp|(?:^|[-_.])code(?:$|[-_.])|(?:api|access|refresh)[-_.]?key|signature|(?:^|[-_.])sig(?:$|[-_.])").unwrap()
+    Regex::new(r"(?i-u)cookie|credential|csrf|xsrf|token|password|passwd|pwd|passcode|(?:^|[-_.])code(?:$|[-_.])|(?:api|access|refresh)[-_.]?key|signature|(?:^|[-_.])sig(?:$|[-_.])").unwrap()
 });
 static ONE_TIME_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u)pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|otp|totp|(?:^|[-_.])(?:mfa_?|2fa_?|verification_?|auth_?)?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])").unwrap()
+    Regex::new(r"(?i-u)pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|(?:^|[-_.])(?:mfa_?|2fa_?|verification_?|auth_?)?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])").unwrap()
 });
 static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i-u:boundary=)(?:"([^"]+)"|([^; \t\r\n]+))"#).unwrap());
 static FILENAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u);[ \t]*filename\*?=").unwrap());
@@ -56,7 +59,63 @@ pub struct Header {
 }
 
 pub fn is_secret_name(name: &str) -> bool {
-    SECRET_NAME.is_match(name)
+    SECRET_NAME.is_match(name) || name_words(name).iter().any(|word| is_secret_word(word))
+}
+
+fn is_one_time_field(name: &str) -> bool {
+    ONE_TIME_FIELD.is_match(name) || name_words(name).iter().any(|word| is_otp_word(word))
+}
+
+/// Lowercase words of a name, split at separators and camelCase humps (`authToken` → auth, token; `APIKey` → api, key).
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (index, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if c.is_uppercase() && !current.is_empty() {
+            let previous = chars[index - 1];
+            let next_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
+            if previous.is_lowercase() || previous.is_ascii_digit() || (previous.is_uppercase() && next_lower) {
+                words.push(std::mem::take(&mut current));
+            }
+        }
+        current.extend(c.to_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// `otp`, `otpCode`, `totp`, `hotp`, `smsotp`; not `spotPrice` (split into spot, price) or `hotpink`.
+fn is_otp_word(word: &str) -> bool {
+    word.starts_with("otp") || word.ends_with("otp")
+}
+
+/// One word of a name (see `name_words`) that names a credential.
+fn is_secret_word(word: &str) -> bool {
+    let prefix = word.strip_prefix("o").unwrap_or(word);
+    // `author`, `authors` and `authority` name people and hosts; `authorization` and `authorize` are credentials.
+    let auth = word.ends_with("auth")
+        || prefix.starts_with("auth")
+            && (!prefix.starts_with("author") || prefix.starts_with("authoriz") || prefix.starts_with("authoris"));
+    // `session`, `sessionid`, `jsessionid`, `usersession`; not `sessions` (a list, such as talks), `obsession` or
+    // `possession`.
+    let session = word.find("session").is_some_and(|index| {
+        let before = &word[..index];
+        let after = &word[index + "session".len()..];
+        !before.ends_with("ob")
+            && !before.ends_with("os")
+            && matches!(after, "" | "id" | "key" | "token" | "secret" | "cookie" | "hash")
+    });
+    let secret = word.contains("secret") && !word.contains("secretar");
+    auth || session || secret || is_otp_word(word)
 }
 
 #[derive(Default)]
@@ -221,7 +280,7 @@ impl SecretRedactor {
             return String::new();
         }
         self.known.insert(value.to_string());
-        if ONE_TIME_FIELD.is_match(field) {
+        if is_one_time_field(field) {
             self.always.insert(value.to_string());
         }
         SENTINEL.to_string()
@@ -661,6 +720,39 @@ mod tests {
             redactor.protect_body(r#"{"type":"codeListing","code":["let x = 1"]}"#, Some("application/json")).unwrap(),
             r#"{"type":"codeListing","code":["let x = 1"]}"#
         );
+    }
+
+    #[test]
+    fn secret_terms_inside_ordinary_words_are_not_secret() {
+        for name in [
+            "authors", "author", "authority", "spotPrice", "footprint", "screenshotPath", "hotpink", "secretary", "sessions",
+            "obsession", "possession",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+        for name in [
+            "auth", "authToken", "userOtp", "otp_code", "totp", "OAuth", "authorization", "x-goog-authuser", "sessionId",
+            "session_id", "JSESSIONID", "clientSecret", "client_secret", "csrftoken", "APIKey", "WWW-Authenticate",
+            "userotp", "smsotp", "emailotp", "basicauth", "xauth", "usersession", "sessionStorage",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in ["userotp", "smsotp", "emailotp", "userOtp", "totp"] {
+            assert!(is_one_time_field(name), "{name}");
+        }
+        let mut sessions = SecretRedactor::new();
+        assert_eq!(
+            sessions.protect_body(r#"{"sessions":[{"city":"Oslo"}]}"#, Some("application/json")).unwrap(),
+            r#"{"sessions":[{"city":"Oslo"}]}"#
+        );
+        let mut redactor = SecretRedactor::new();
+        let body = r#"{"authors":[{"id":3,"name":"Jane Doe"}],"spotPrice":5,"note":"5 of 15 items","userOtp":"4821"}"#;
+        assert_eq!(
+            redactor.protect_body(body, Some("application/json")).unwrap(),
+            r#"{"authors":[{"id":3,"name":"Jane Doe"}],"spotPrice":5,"note":"5 of 15 items","userOtp":"[redacted]"}"#
+        );
+        assert_eq!(redactor.redact_text("5 of 15 items, code 4821"), "5 of 15 items, code [redacted]");
+        assert_eq!(redactor.protect_url("/posts?author=jane"), "/posts?author=jane");
     }
 
     #[test]
