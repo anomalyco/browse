@@ -493,7 +493,9 @@ const captureSnapshotInBrowser = (
     const cached = parentChainCache.get(node)
     if (cached !== undefined) return cached
     const tail = structuralChainFrom(parentElementOrHost(node))
-    const result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail
+    // A layout table and its rows get no line, so they don't count toward depth either: a control inside nested layout
+    // tables is printed just below its heading and must not be cut by depth as if every table were a level.
+    const result = isStructuralElement(node) && !isLayoutTablePart(node, roleFor(node)) ? [structuralKey(node), ...tail] : tail
     parentChainCache.set(node, result)
     return result
   }
@@ -571,6 +573,14 @@ const captureSnapshotInBrowser = (
     layoutTableCache.set(table, result)
     return result
   }
+  // Tables used for layout, and their rows, are left out of the outline.
+  const isLayoutTablePart = (element: Element, role: string): boolean => {
+    if (role === "table") return isLayoutTable(element)
+    if (role !== "row") return false
+    const parentTable = element.closest?.("table, [role='table']") ?? null
+    const holdsTable = Boolean(element.querySelector?.("table, [role='table']"))
+    return parentTable ? isLayoutTable(parentTable) || (hasNestedTable(parentTable) && holdsTable) : holdsTable
+  }
   const isRedundantHeadingForLink = (element: Element): boolean => {
     if (!settings.compact || element === root) return false
     const parentInteractive = element.closest?.("a[href], button, [role='button'], [role='option'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox']")
@@ -642,8 +652,13 @@ const captureSnapshotInBrowser = (
   type PendingEntry = BrowserEntry & { readonly interactiveElement?: Element; readonly frameElement?: Element }
   const entries: PendingEntry[] = []
   let truncated = false
+  // Lines left out because they sit deeper than settings.depth, so the snapshot can say so instead of cutting silently.
+  let tooDeep = 0
   const add = (entry: PendingEntry): boolean => {
-    if (entry.depth > settings.depth) return false
+    if (entry.depth > settings.depth) {
+      tooDeep++
+      return false
+    }
     if (entries.length >= settings.maxCandidates) {
       truncated = true
       return false
@@ -838,14 +853,8 @@ const captureSnapshotInBrowser = (
       if (role === "listitem" && isRedundantListItem(element)) {
         continue
       }
-      if (role === "table" && isLayoutTable(element)) {
+      if (isLayoutTablePart(element, role)) {
         continue
-      }
-      if (role === "row") {
-        const parentTable = element.closest?.("table, [role='table']") ?? null
-        if (parentTable ? (isLayoutTable(parentTable) || (hasNestedTable(parentTable) && Boolean(element.querySelector?.("table, [role='table']")))) : Boolean(element.querySelector?.("table, [role='table']"))) {
-          continue
-        }
       }
     }
     if (!isHeading && !isInteractive && !isSafetyText && !isStructural && (settings.interactive || !isParagraph)) continue
@@ -900,8 +909,9 @@ const captureSnapshotInBrowser = (
       const hit = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2)
       return hit === element ? undefined : label
     })()
+    const depth = baseDepth + parentKeys.length
     const added = add({
-      depth: baseDepth + parentKeys.length,
+      depth,
       baseDepth,
       ...(isStructural ? { key: structuralKey(element) } : {}),
       ...(parentKeys.length > 0 ? { parentKeys } : {}),
@@ -927,8 +937,9 @@ const captureSnapshotInBrowser = (
           (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10))),
       }),
     })
-    // The text note is the only reader of this coverage; a child frame's notes are discarded.
-    if (added && displayName && !settings.discardNotes) {
+    // The text note is the only reader of this coverage; a child frame's notes are discarded. A line cut by depth is
+    // covered by the depth note, so its text isn't counted again as plain text.
+    if ((added || depth > settings.depth) && displayName && !settings.discardNotes) {
       shownNames.add(displayName)
       // Lists, tables, groups and dialogs are named by a label, not by the text inside them.
       if (!isFrame && (!isStructural || role === "listitem" || role === "row")) coveringElements.add(element)
@@ -1046,7 +1057,15 @@ const captureSnapshotInBrowser = (
     if (count === 0) return undefined
     return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`
   })()
-  const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : []), ...(textNote ? [textNote] : [])]
+  const depthNote = tooDeep > 0 && !(settings.discardNotes && selected.length > 0)
+    ? `${tooDeep} ${tooDeep === 1 ? "element is" : "elements are"} nested deeper than depth ${settings.depth} and not shown (${settings.depth < 16 ? "raise depth, up to 16, or narrow" : "narrow it"} with within)`
+    : undefined
+  const notes = [
+    ...(rootNote ? [rootNote] : []),
+    ...(scopeNote ? [scopeNote] : []),
+    ...(depthNote ? [depthNote] : []),
+    ...(textNote ? [textNote] : []),
+  ]
   return {
     entries: selected,
     truncated: truncated || selected.length < entries.length,
