@@ -34,6 +34,8 @@ pub(crate) fn enable_params() -> Value {
 pub(crate) struct NetworkDomain {
     pub capture: bool,
     pub offline: bool,
+    /// Whether emulation overrides are in force that new child targets must get before they run, so they start paused.
+    pub emulating: bool,
     /// Child sessions whose `Network.enable` finished, so `CdpTabDriver` does not resume a paused child target before
     /// capture is listening on it.
     pub enabled_sessions: HashSet<String>,
@@ -45,6 +47,7 @@ impl Default for NetworkDomain {
         Self {
             capture: false,
             offline: false,
+            emulating: false,
             enabled_sessions: HashSet::new(),
             session_ready: watch::channel(0).0,
         }
@@ -546,17 +549,17 @@ pub(crate) async fn start(
 
     let cleanup = Box::new(move || {
         Box::pin(async move {
-            let should_disable = {
+            let (should_disable, wait_for_debugger) = {
                 let mut guard = domain.lock().unwrap();
                 guard.capture = false;
                 guard.enabled_sessions.clear();
                 guard.session_ready.send_modify(|n| *n += 1);
-                !guard.offline
+                (!guard.offline, guard.emulating)
             };
             let _ = cdp
                 .send(
                     "Target.setAutoAttach",
-                    json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                    json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
                     None,
                 )
                 .await;
