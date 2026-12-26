@@ -211,6 +211,35 @@ try {
     loneControl,
   )
 
+  // A modal dialog in a web component's shadow root scopes the snapshot like a light DOM one does, including content
+  // the dialog slots in from the light DOM (#782).
+  const lightModal = [
+    '- dialog "Delete 3 files?" [open=true]',
+    '  - heading "Delete 3 files?" [level=2]',
+    '    - button "Delete" [ref=e1]',
+    '    - button "Keep" [ref=e2]',
+  ].join("\n")
+  const shadowModal = (tag: string, shadow: string, light = "") => `
+    <main><h1>Files</h1><button>New file</button></main>
+    <${tag}>${light}</${tag}>
+    <script>customElements.define("${tag}", class extends HTMLElement {
+      connectedCallback() {
+        this.attachShadow({ mode: "open" }).innerHTML = ${JSON.stringify(shadow)}
+        this.shadowRoot.querySelector("dialog")?.showModal()
+      }
+    })</script>`
+  for (const [tag, shadow, light] of [
+    ["shadow-modal", "<dialog><h2>Delete 3 files?</h2><button>Delete</button><button>Keep</button></dialog>", ""],
+    ["slotted-modal", "<dialog><slot></slot></dialog>", "<h2>Delete 3 files?</h2><button>Delete</button><button>Keep</button>"],
+  ] as const) {
+    await page.setContent(shadowModal(tag, shadow, light))
+    const helpers = createSnapshotHelpers(page, registry())
+    assert.equal(await helpers.snapshot(), lightModal, tag)
+    assert.equal(await helpers.ref("e1").textContent(), "Delete", tag)
+  }
+  await page.setContent(shadowModal("aria-modal", '<div role="dialog" aria-modal="true" aria-label="Confirm"><button>Delete</button></div>'))
+  assert.match(await createSnapshotHelpers(page, registry()).snapshot(), /^- dialog "Confirm"\n {2}- button "Delete" \[ref=e1\]$/)
+
   // An explicit within disables auto main scoping, so the whole page, nav rows included, is captured.
   await page.setContent(scopedPage)
   const wholePage = await createSnapshotHelpers(page, registry()).snapshot({ within: "body" })

@@ -304,8 +304,10 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return normalize(element.caption?.textContent ?? "");
     if (element instanceof HTMLDetailsElement)
       return normalize(element.querySelector(":scope > summary")?.textContent ?? "");
-    if (role === "dialog" || role === "alertdialog" || role === "group")
-      return normalize(element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']")?.textContent ?? "");
+    if (role === "dialog" || role === "alertdialog" || role === "group") {
+      const heading = element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']") ?? (element === root ? slottedHeadings[0] : void 0);
+      return normalize(heading?.textContent ?? "") || (heading ? safeText(heading) : "");
+    }
     if (role === "code")
       return normalize(element.textContent ?? "");
     if (role === "row") {
@@ -337,6 +339,40 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (role === "listitem")
       return safeText(element);
     return "";
+  }, isShadowRoot = (node) => typeof ShadowRoot < "u" && node instanceof ShadowRoot, parentElementOrHost = (node) => {
+    if (!node)
+      return null;
+    if (node.parentElement)
+      return node.parentElement;
+    const rootNode = node.getRootNode?.();
+    return isShadowRoot(rootNode) ? rootNode.host : null;
+  }, closestDeep = (element, selector) => {
+    let current = element;
+    while (current) {
+      const match = current.closest?.(selector) ?? null;
+      if (match)
+        return match;
+      const rootNode = current.getRootNode?.();
+      current = isShadowRoot(rootNode) ? rootNode.host : null;
+    }
+    return null;
+  }, querySelectorAllDeep = (scope, selector) => {
+    if (!scope.children)
+      return Array.from(scope.querySelectorAll(selector));
+    const results = [], visit = (node) => {
+      for (let child = node.firstElementChild;child; child = child.nextElementSibling) {
+        if (child.matches(selector))
+          results.push(child);
+        if (child.shadowRoot)
+          visit(child.shadowRoot);
+        if (child.firstElementChild)
+          visit(child);
+      }
+    };
+    if (scope instanceof Element && scope.shadowRoot)
+      visit(scope.shadowRoot);
+    visit(scope);
+    return results;
   };
   let autoScopedMain = !1, rootNote;
   const root = rootOrSettings instanceof Element ? rootOrSettings : (() => {
@@ -357,7 +393,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const fallbackRoot = document.body ?? document.documentElement;
     if (!fallbackRoot)
       return null;
-    const dialogs = Array.from(document.querySelectorAll("dialog, [role='dialog'], [role='alertdialog']")).filter(isVisible), modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true']") || Boolean(dialog.closest?.("[data-focus-lock-disabled='false']")));
+    const dialogs = querySelectorAllDeep(document, "dialog, [role='dialog'], [role='alertdialog']").filter(isVisible), modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true']") || Boolean(closestDeep(dialog, "[data-focus-lock-disabled='false']")));
     if (modals.length === 1)
       return modals[0];
     const isOpenListboxOrMenu = (menu) => {
@@ -380,7 +416,12 @@ return ((rootOrSettings, locatorSettings, naming) => {
     return { entries: [], truncated: !1, ...rootNote ? { notes: [rootNote] } : {} };
   if (settings.rootRole && roleFor(root) !== settings.rootRole || settings.rootName && accessibleName(root) !== settings.rootName)
     throw Error("Snapshot ref no longer identifies the captured element; call snapshot() again");
-  const nonTextInputTypes = new Set(["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"]), isNativeTextControl = (element) => element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement && !nonTextInputTypes.has(element.type), hiddenReadonlyAutocompleteTokens = new Set([
+  const rootTree = root.getRootNode?.(), slotInRoot = (node) => {
+    if (!isShadowRoot(rootTree))
+      return null;
+    const slot = node.assignedSlot;
+    return slot && slot.getRootNode() === rootTree && root.contains(slot) ? slot : null;
+  }, slottedIntoRoot = (slot) => isShadowRoot(rootTree) && slot instanceof HTMLSlotElement && slot.getRootNode() === rootTree ? slot.assignedElements({ flatten: !0 }) : [], nonTextInputTypes = new Set(["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"]), isNativeTextControl = (element) => element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement && !nonTextInputTypes.has(element.type), hiddenReadonlyAutocompleteTokens = new Set([
     "current-password",
     "new-password",
     "one-time-code",
@@ -447,40 +488,6 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (element instanceof HTMLFieldSetElement)
       details.push(`${element.elements.length} controls`);
     return details.length ? details.join(" ") : void 0;
-  }, isShadowRoot = (node) => typeof ShadowRoot < "u" && node instanceof ShadowRoot, parentElementOrHost = (node) => {
-    if (!node)
-      return null;
-    if (node.parentElement)
-      return node.parentElement;
-    const rootNode = node.getRootNode?.();
-    return isShadowRoot(rootNode) ? rootNode.host : null;
-  }, closestDeep = (element, selector) => {
-    let current = element;
-    while (current) {
-      const match = current.closest?.(selector) ?? null;
-      if (match)
-        return match;
-      const rootNode = current.getRootNode?.();
-      current = isShadowRoot(rootNode) ? rootNode.host : null;
-    }
-    return null;
-  }, querySelectorAllDeep = (scope, selector) => {
-    if (!scope.children)
-      return Array.from(scope.querySelectorAll(selector));
-    const results = [], visit = (node) => {
-      for (let child = node.firstElementChild;child; child = child.nextElementSibling) {
-        if (child.matches(selector))
-          results.push(child);
-        if (child.shadowRoot)
-          visit(child.shadowRoot);
-        if (child.firstElementChild)
-          visit(child);
-      }
-    };
-    if (scope instanceof Element && scope.shadowRoot)
-      visit(scope.shadowRoot);
-    visit(scope);
-    return results;
   }, uniqueSelectorCache = new WeakMap, isUniqueSelector = (scope, selector) => {
     let bySelector = uniqueSelectorCache.get(scope);
     if (!bySelector) {
@@ -616,7 +623,29 @@ return ((rootOrSettings, locatorSettings, naming) => {
     }
     const tagLevel = /^H([1-6])$/.exec(element.tagName)?.[1];
     return tagLevel ? Number(tagLevel) : void 0;
-  }, rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => ({
+  }, headingSelector = "h1, h2, h3, h4, h5, h6, [role='heading']", positionInRootTree = (element) => {
+    let current = element;
+    while (current) {
+      const rootNode = current.getRootNode?.();
+      if (rootNode === rootTree || !isShadowRoot(rootTree) && !isShadowRoot(rootNode))
+        return current;
+      current = slotInRoot(current) ?? parentElementOrHost(current);
+    }
+    return element;
+  }, precedes = (earlier, later) => {
+    const earlierPosition = positionInRootTree(earlier), laterPosition = positionInRootTree(later);
+    if (earlierPosition !== laterPosition)
+      return (earlierPosition.compareDocumentPosition(laterPosition) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    return earlier !== later && earlier.getRootNode() === later.getRootNode() && (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  }, slottedHeadings = Array.from(root.querySelectorAll("slot")).flatMap((slot) => slottedIntoRoot(slot).flatMap((element) => [
+    ...element.matches(headingSelector) ? [element] : [],
+    ...Array.from(element.querySelectorAll(headingSelector))
+  ])), rootHeadingElements = Array.from(root.querySelectorAll(headingSelector));
+  if (slottedHeadings.length > 0) {
+    rootHeadingElements.push(...slottedHeadings);
+    rootHeadingElements.sort((left, right) => left === right ? 0 : precedes(left, right) ? -1 : 1);
+  }
+  const rootHeadings = rootHeadingElements.map((heading) => ({
     heading,
     level: ownHeadingLevel(heading) ?? 1
   })), headingDepthCache = new WeakMap, headingDepth = (element) => {
@@ -629,13 +658,10 @@ return ((rootOrSettings, locatorSettings, naming) => {
       headingDepthCache.set(element, depth);
       return depth;
     }
-    let treeTarget = element;
-    while (isShadowRoot(treeTarget.getRootNode?.()))
-      treeTarget = treeTarget.getRootNode().host;
     let low = 0, high = rootHeadings.length - 1, best = -1;
     while (low <= high) {
       const mid = low + high >>> 1, { heading } = rootHeadings[mid];
-      if (heading !== treeTarget && (heading.compareDocumentPosition(treeTarget) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+      if (precedes(heading, element)) {
         best = mid;
         low = mid + 1;
       } else
@@ -706,7 +732,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const cached = parentChainCache.get(node);
     if (cached !== void 0)
       return cached;
-    const tail = structuralChainFrom(parentElementOrHost(node)), result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail;
+    const tail = structuralChainFrom(slotInRoot(node) ?? parentElementOrHost(node)), result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail;
     parentChainCache.set(node, result);
     return result;
   }, structuralParentKeys = (element) => structuralChainFrom(parentElementOrHost(element)), primaryLinks = new WeakMap, isPrimaryLink = (element) => {
@@ -945,6 +971,13 @@ return ((rootOrSettings, locatorSettings, naming) => {
           yield* visit(child.shadowRoot);
         if (child.firstElementChild)
           yield* visit(child);
+        for (const slotted of slottedIntoRoot(child)) {
+          if (isCandidateElement(slotted))
+            yield slotted;
+          if (slotted.shadowRoot)
+            yield* visit(slotted.shadowRoot);
+          yield* visit(slotted);
+        }
       }
     }
     if (scope.shadowRoot)
