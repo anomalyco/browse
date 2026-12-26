@@ -37,6 +37,8 @@ const IDLE_MAX_ACTIVE: usize = 2;
 const IDLE_STALE_REQUEST: Duration = Duration::from_secs(30);
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(400);
 const CACHE_RESTORE: Duration = Duration::from_secs(10);
+/// How long a history step with no navigation event is watched for a fragment-only URL change.
+const TRAVERSE_SETTLE: Duration = Duration::from_millis(500);
 
 pub(crate) fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
@@ -836,6 +838,55 @@ impl BiDiTabDriver {
             .map_err(|error| DriverError::Protocol(format!("invalid screenshot data: {error}")))
     }
 
+    /// Firefox sends no event when a history step only drops the fragment (`/a#x` back to `/a`), although the
+    /// document's URL changes. After a step with no navigation event, read the document's URL and report a
+    /// fragment-only change as a same-document navigation.
+    async fn settle_traversal(&self, before: &str, events: &mut broadcast::Receiver<BiDiEvent>) {
+        let top = self.shared.top.as_str();
+        let deadline = Instant::now() + TRAVERSE_SETTLE;
+        loop {
+            loop {
+                match events.try_recv() {
+                    Ok(event)
+                        if str_of(&event.params, "context") == top
+                            && matches!(
+                                event.method.as_str(),
+                                "browsingContext.navigationStarted"
+                                    | "browsingContext.navigationCommitted"
+                                    | "browsingContext.fragmentNavigated"
+                                    | "browsingContext.historyUpdated"
+                            ) =>
+                    {
+                        return;
+                    }
+                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => return,
+                }
+            }
+            let Ok(href) = self.shared.sandbox_call(&self.shared.top, "() => location.href", &[]).await else { return };
+            let href = href.get("value").and_then(Value::as_str).unwrap_or("").to_string();
+            if !href.is_empty() && href != before && same_document_url(before, &href) {
+                {
+                    let mut state = self.shared.state.lock().unwrap();
+                    let Some(entry) = state.frames.get_mut(&self.shared.top) else { return };
+                    // An event updated the frame meanwhile, or a navigation started: the events tell the story.
+                    if entry.frame.url != before || entry.pending.is_some() {
+                        return;
+                    }
+                    entry.frame.url = href.clone();
+                }
+                self.shared.emit(PageEvent::UrlChanged { frame: self.shared.top.clone(), url: href });
+                self.shared.bump();
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     async fn emulation(&self, method: &str, params: Value, what: &'static str) -> DriverResult<()> {
         match self.shared.transport.send(method, params).await {
             Ok(_) => Ok(()),
@@ -866,6 +917,11 @@ impl Drop for BiDiTabDriver {
             });
         }
     }
+}
+
+/// Whether `next` is `current` with only its fragment added, changed or removed.
+fn same_document_url(current: &str, next: &str) -> bool {
+    !current.is_empty() && current.split('#').next() == next.split('#').next()
 }
 
 fn navigation_error(message: &str) -> DriverError {
@@ -1014,16 +1070,20 @@ impl TabDriver for BiDiTabDriver {
     }
 
     async fn traverse_history(&self, delta: i32) -> DriverResult<bool> {
+        let before = self.shared.top_url();
+        let mut events = self.shared.transport.events();
         match self
             .shared
             .transport
             .send("browsingContext.traverseHistory", json!({ "context": self.shared.top.as_str(), "delta": delta }))
             .await
         {
-            Ok(_) => Ok(true),
-            Err(error) if error.code() == Some("no such history entry") => Ok(false),
-            Err(error) => Err(self.shared.frame_error(error, &self.shared.top)),
+            Ok(_) => {}
+            Err(error) if error.code() == Some("no such history entry") => return Ok(false),
+            Err(error) => return Err(self.shared.frame_error(error, &self.shared.top)),
         }
+        self.settle_traversal(&before, &mut events).await;
+        Ok(true)
     }
 
     async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval {
