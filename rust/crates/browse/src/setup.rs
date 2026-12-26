@@ -76,7 +76,7 @@ fn owned(server: &Value, entry: &Path) -> bool {
     }
     let target = program[program.len() - 1].as_str();
     let name = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    Path::new(target) == entry || ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs"].contains(&name)
+    Path::new(target) == entry || ["browse", "browse.exe", "browse.cmd", "opencode-browser.mjs"].contains(&name) || crate::agents::legacy_entry(target)
 }
 
 /// Removes the browse server (and the legacy opencode-browser one) an install wrote from an OpenCode config.
@@ -704,6 +704,21 @@ mod tests {
         let config = jsonc::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(config["mcp"]["servers"]["browse"]["command"], json!(["/usr/bin/browse", "mcp", "--tools", "execute"]));
         assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::UpToDate));
+        assert!(remove_opencode(&file).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn another_tools_cli_mjs_named_browse_is_left_alone() {
+        let dir = scratch("foreign-cli");
+        let file = dir.join("opencode.json");
+        let original = r#"{"mcp":{"servers":{"browse":{"type":"local","command":["node","/opt/inventory/cli.mjs","mcp"]}}}}"#;
+        std::fs::write(&file, original).unwrap();
+        assert!(!remove_opencode(&file).unwrap());
+        assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::Conflict));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let legacy = r#"{"mcp":{"servers":{"browse":{"type":"local","command":["node","/n/@opencode/browse/dist/cli.mjs","mcp"]}}}}"#;
+        std::fs::write(&file, legacy).unwrap();
         assert!(remove_opencode(&file).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
