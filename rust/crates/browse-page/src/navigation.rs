@@ -114,9 +114,10 @@ enum LifecycleWait {
     TimedOut,
 }
 
+/// The main frame holds `navigation`, or the navigation a script redirect committed in its place.
 fn is_right_document(page: &TabPage, navigation: Option<&NavigationId>) -> bool {
     let Some(frame) = page.frame(&page.main_frame()) else { return false };
-    navigation.map(|id| frame.navigation.as_ref() == Some(id)).unwrap_or(true)
+    navigation.map(|id| frame.navigation == Some(page.latest_navigation(id))).unwrap_or(true)
 }
 
 /// Polls `page` until `ready` holds, `deadline` expires, or a periodic `frameInfo` probe either satisfies
@@ -212,7 +213,7 @@ async fn wait_for_state(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option
         WaitUntil::Commit => {
             let Some(navigation) = navigation else { return true };
             page.wait_until(deadline.saturating_duration_since(Instant::now()), Duration::from_millis(50), |page| {
-                page.frame(&page.main_frame()).map(|f| f.navigation.as_ref() == Some(navigation)).unwrap_or(false) || page.blocking_dialog().is_some()
+                is_right_document(page, Some(navigation)) || page.blocking_dialog().is_some()
             })
             .await
         }
@@ -292,7 +293,7 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
         return Ok(NavResult::default());
     };
     let ok = wait_for_state(page, wait, Some(&navigation), deadline).await;
-    let committed = page.frame(&page.main_frame()).map(|f| f.navigation.as_ref() == Some(&navigation)).unwrap_or(false);
+    let committed = is_right_document(page, Some(&navigation));
     Ok(NavResult { timed_out: !ok, pending: (!committed && !ok).then(|| url.to_string()) })
 }
 

@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, watch};
 use crate::scripts;
 
 const MAX_EVENTS: usize = 200;
+const MAX_REPLACED: usize = 32;
 
 /// Marker error indicating a frame, world, or handle was invalidated by a navigation or re-render.
 #[derive(Debug)]
@@ -101,6 +102,9 @@ struct TabState {
     seq: u64,
     platform: Option<String>,
     pending_navigation: Option<String>,
+    /// Recent main-frame commits as (replaced navigation, new navigation), oldest first, so a wait for a navigation
+    /// can follow a script redirect (`location.replace()` while loading) that committed in its place.
+    replaced: Vec<(NavigationId, NavigationId)>,
     media: MediaEmulation,
     transient: Vec<RemoteRef>,
     closed: bool,
@@ -413,6 +417,19 @@ impl TabPage {
 
     pub fn pending_navigation(&self) -> Option<String> {
         self.shared.state.lock().unwrap().pending_navigation.clone()
+    }
+
+    /// The main-frame navigation that took the place of `navigation`: itself, or the last of the navigations that
+    /// committed after it, one replacing the next (a page redirecting by script while it was still loading).
+    pub fn latest_navigation(&self, navigation: &NavigationId) -> NavigationId {
+        let state = self.shared.state.lock().unwrap();
+        let mut current = navigation;
+        for (old, new) in &state.replaced {
+            if old == current {
+                current = new;
+            }
+        }
+        current.clone()
     }
 
     pub fn lifecycle_has(&self, frame: &str, state: LoadState) -> bool {
@@ -1045,7 +1062,7 @@ impl Shared {
                 });
                 entry.url = url.clone();
                 entry.name = name;
-                entry.navigation = navigation;
+                let replaced = std::mem::replace(&mut entry.navigation, navigation.clone());
                 if entry.generation != document.0 {
                     entry.generation = document.0;
                     entry.lifecycle.clear();
@@ -1053,6 +1070,14 @@ impl Shared {
                 }
                 state.worlds.remove(&id);
                 if is_main {
+                    if let (Some(old), Some(new)) = (replaced, navigation)
+                        && old != new
+                    {
+                        state.replaced.push((old, new));
+                        if state.replaced.len() > MAX_REPLACED {
+                            state.replaced.remove(0);
+                        }
+                    }
                     state.pending_navigation = None;
                     self.push(&mut state, TabEvent::Navigated { url, same_document: false });
                 }
@@ -1321,6 +1346,37 @@ mod tests {
             })
             .collect();
         assert_eq!(closes, vec![(true, true)]);
+    }
+
+    /// Issue #809: a page that redirects by script while it is still loading replaces the navigation being waited
+    /// for; the wait follows the redirect instead of running out its timeout. A navigation that never committed
+    /// isn't taken for the document it would replace.
+    #[tokio::test]
+    async fn a_lifecycle_wait_follows_a_script_redirect_that_replaced_its_navigation() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        let commit = |document: u64, navigation: &str, url: &str| {
+            let frame = FrameId::from("top");
+            let navigation = Some(NavigationId::from(navigation.to_string()));
+            tab.events.send(PageEvent::Committed { frame, document: DocumentId(document), navigation, url: url.into(), name: String::new() }).unwrap();
+        };
+        let load = |document: u64| {
+            tab.events.send(PageEvent::Loaded { frame: FrameId::from("top"), document: DocumentId(document), state: LoadState::Load }).unwrap();
+        };
+        commit(2, "old", "https://a.example/done");
+        load(2);
+        let deadline = || std::time::Instant::now() + Duration::from_millis(600);
+        let redirect = NavigationId::from("redirect".to_string());
+        assert!(!crate::navigation::wait_lifecycle(&page, LoadState::Load, Some(&redirect), deadline()).await);
+
+        commit(3, "redirect", "https://a.example/redirect");
+        commit(4, "done", "https://a.example/done");
+        load(4);
+        let started = std::time::Instant::now();
+        assert!(crate::navigation::wait_lifecycle(&page, LoadState::Load, Some(&redirect), deadline()).await);
+        assert!(started.elapsed() < Duration::from_millis(500), "took {:?}", started.elapsed());
+        assert_eq!(page.latest_navigation(&redirect), NavigationId::from("done".to_string()));
+        assert_eq!(page.latest_navigation(&NavigationId::from("elsewhere".to_string())), NavigationId::from("elsewhere".to_string()));
     }
 
     #[tokio::test]
