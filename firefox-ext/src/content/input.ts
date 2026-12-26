@@ -194,6 +194,19 @@ function setNativeControlValue(target: HTMLInputElement | HTMLTextAreaElement, n
   }
 }
 
+// Script-set values bypass maxlength, so trim insertions the way user typing is trimmed.
+function clampToMaxLength(target: HTMLInputElement | HTMLTextAreaElement, text: string, keptLength: number): string {
+  const max = target.maxLength
+  if (typeof max !== "number" || !Number.isFinite(max) || max < 0) return text
+  const room = max - keptLength
+  if (room <= 0) return ""
+  if (text.length <= room) return text
+  let cut = text.slice(0, room)
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  return cut
+}
+
 function applyTextControlEdit(
   target: HTMLInputElement | HTMLTextAreaElement,
   inputType: string,
@@ -506,10 +519,10 @@ export function insertIntoEditable(target: Element | null, text: string): InputO
     return { ok: false, code: "unsupported", reason: "focused element is not editable" }
   }
   if (isTextInput(target)) {
-    return applyTextControlEdit(target, "insertText", text, (_prev, start, end) => ({
+    return applyTextControlEdit(target, "insertText", text, (prev, start, end) => ({
       rangeStart: start,
       rangeEnd: end,
-      replacement: text,
+      replacement: clampToMaxLength(target, text, prev.length - (end - start)),
     }))
   }
   const bi = new InputEvent("beforeinput", { data: text, inputType: "insertText", bubbles: true, cancelable: true, composed: true })
