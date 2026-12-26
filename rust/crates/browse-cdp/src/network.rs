@@ -7,7 +7,7 @@
 //! - `DataReceived` byte accumulation and `CHILD_DOCUMENT_GRACE` completion
 //! - Per-request CDP session lookup for `getRequestPostData` and `getResponseBody`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,19 +54,46 @@ impl Default for NetworkDomain {
     }
 }
 
+/// Finished requests whose body ids are kept, so their bodies can still be fetched after they finish.
+const MAX_FINISHED_BODIES: usize = 2_000;
+/// All body ids kept, in-flight ones included. Only a request that never finishes (its tab navigated away, capture
+/// stopped) waits for this many newer requests before it is dropped.
+const MAX_BODY_ENTRIES: usize = 20_000;
+
 #[derive(Default)]
 pub(crate) struct NetworkBodyMap {
     /// `event_id` -> `(cdp_request_id, request_session, response_body_session)`
     sessions: HashMap<String, (String, Option<String>, Option<String>)>,
+    /// Event ids in the order they started, to bound requests that never finish.
+    started: VecDeque<String>,
+    /// Event ids in the order they finished; the oldest are dropped first.
+    finished: VecDeque<String>,
 }
 
 impl NetworkBodyMap {
     pub(crate) fn record_request(&mut self, event_id: &str, cdp_request_id: &str, session: Option<String>) {
-        if self.sessions.len() > 2_000 {
-            self.sessions.clear();
+        let entry = (cdp_request_id.to_string(), session.clone(), session);
+        if self.sessions.insert(event_id.to_string(), entry).is_none() {
+            self.started.push_back(event_id.to_string());
         }
-        self.sessions
-            .insert(event_id.to_string(), (cdp_request_id.to_string(), session.clone(), session));
+        while self.started.len() > MAX_BODY_ENTRIES {
+            if let Some(oldest) = self.started.pop_front() {
+                self.sessions.remove(&oldest);
+            }
+        }
+    }
+
+    /// The request is done: its id is kept until `MAX_FINISHED_BODIES` later requests have finished too.
+    pub(crate) fn record_finished(&mut self, event_id: &str) {
+        if !self.sessions.contains_key(event_id) {
+            return;
+        }
+        self.finished.push_back(event_id.to_string());
+        while self.finished.len() > MAX_FINISHED_BODIES {
+            if let Some(oldest) = self.finished.pop_front() {
+                self.sessions.remove(&oldest);
+            }
+        }
     }
 
     pub(crate) fn record_body_session(&mut self, event_id: &str, session: Option<String>) {
@@ -736,6 +763,7 @@ fn handle_event(
                 st.set_hop_expectations(&previous.cdp_request_id, previous.hop, redirect_has_extra);
                 let head = response_head(redirect);
                 let previous_id = previous.event_id.clone();
+                bodies.lock().unwrap().record_finished(&previous_id);
                 let _ = tx.send(NetworkEvent::Response {
                     id: RequestId::from(previous_id.clone()),
                     head,
@@ -859,6 +887,7 @@ fn handle_event(
                     .lock()
                     .unwrap()
                     .record_body_session(&pending.event_id, event.session_id.clone());
+                bodies.lock().unwrap().record_finished(&pending.event_id);
                 let event_id = pending.event_id.clone();
                 st.finishing.insert(
                     event_id.clone(),
@@ -891,6 +920,7 @@ fn handle_event(
                 // headers its extra info reported — which CDP may deliver slightly after `loadingFailed`.
                 let wants_extra = failure_extra_expected(&pending, params);
                 let event_id = pending.event_id.clone();
+                bodies.lock().unwrap().record_finished(&event_id);
                 st.finishing.insert(
                     event_id.clone(),
                     Finishing {
@@ -1199,6 +1229,30 @@ mod tests {
         // Body lookup for the redirected hop maps back to the real CDP requestId.
         let (cdp_id, _) = bodies.lock().unwrap().lookup("R#redirect-1", BodyKind::Response);
         assert_eq!(cdp_id, "R");
+    }
+
+    /// A busy tab must not forget where a request still in flight belongs: its redirected hop maps to the CDP id and
+    /// its child session, however many requests finish around it.
+    #[test]
+    fn body_map_keeps_in_flight_requests_past_the_finished_cap() {
+        let mut bodies = NetworkBodyMap::default();
+        bodies.record_request("R", "R", Some("worker".into()));
+        bodies.record_finished("R");
+        bodies.record_request("R#redirect-1", "R", Some("worker".into()));
+        for i in 0..MAX_FINISHED_BODIES * 2 {
+            let id = format!("n{i}");
+            bodies.record_request(&id, &id, None);
+            bodies.record_finished(&id);
+        }
+        assert_eq!(
+            bodies.lookup("R#redirect-1", BodyKind::Response),
+            ("R".to_string(), Some("worker".to_string()))
+        );
+        let last = format!("n{}", MAX_FINISHED_BODIES * 2 - 1);
+        assert_eq!(bodies.lookup(&last, BodyKind::Response), (last.clone(), None));
+        // The oldest finished requests are the ones dropped.
+        assert_eq!(bodies.lookup("n0", BodyKind::Response), ("n0".to_string(), None));
+        assert!(bodies.sessions.len() <= MAX_FINISHED_BODIES + 1);
     }
 
     /// CDP may send `requestWillBeSentExtraInfo` slightly after `loadingFailed` for an aborted request.
