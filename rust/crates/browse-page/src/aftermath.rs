@@ -103,6 +103,53 @@ pub async fn describe(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, o
     describe_aftermath(ctx, page, before, options, false, None, Duration::ZERO).await
 }
 
+/// The page's title, or the warning when a protected browser UI covers the page.
+async fn insert_title(page: &TabPage, out: &mut Map<String, Value>) {
+    match tokio::time::timeout(Duration::from_secs(2), page.call_value(&page.main_frame(), "frameInfo", vec![], false)).await {
+        Ok(Ok(info)) => {
+            out.insert("title".into(), info["title"].clone());
+        }
+        Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => {
+            out.insert("warning".into(), json!(error.to_string()));
+        }
+        _ => {}
+    }
+}
+
+/// The tab's url with the title of that same document, read again if a navigation (a meta refresh) commits in between.
+pub(crate) async fn read_url_and_title(page: &TabPage, out: &mut Map<String, Value>) {
+    for _ in 0..3 {
+        let generation_before = generation(page);
+        out.insert("url".into(), json!(page.main_url()));
+        out.remove("title");
+        out.remove("warning");
+        insert_title(page, out).await;
+        if generation(page) == generation_before {
+            break;
+        }
+    }
+}
+
+/// `describe` for navigate, which always reports a title: when the aftermath has none (nothing navigated, or the
+/// page could not be read), it reads one, and describes again if a navigation committed meanwhile.
+pub async fn describe_with_title(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before) -> Map<String, Value> {
+    let mut attempts = 0;
+    loop {
+        // Taken before describe: a navigation can commit after it read the url, while it looks for popups or a challenge.
+        let generation_before = generation(page);
+        let mut out = describe(ctx, page, before, AfterOptions::default()).await;
+        // While a navigation is pending Chrome holds commands for the page until it commits; don't wait on it.
+        if page.dialog().is_some() || out.contains_key("title") || out.contains_key("warning") || page.pending_navigation().is_some() {
+            return out;
+        }
+        insert_title(page, &mut out).await;
+        attempts += 1;
+        if generation(page) == generation_before || attempts >= 3 {
+            return out;
+        }
+    }
+}
+
 async fn frame_info(page: &TabPage, dcl_timed_out: bool, waited_gen: Option<u64>) -> anyhow::Result<(Value, bool)> {
     // Only evidence for a timeout belongs to a particular document. Metadata follows redirects.
     let main = page.main_frame();
@@ -118,19 +165,14 @@ async fn frame_info(page: &TabPage, dcl_timed_out: bool, waited_gen: Option<u64>
     Ok((info, loading))
 }
 
-async fn describe_aftermath(
-    ctx: &ToolContext,
+/// The url, pending navigation, redirects, title and status after an action, plus whether the document is still
+/// loading and whether a protected browser UI covered it.
+async fn read_navigation(
     page: &Arc<TabPage>,
     before: &Before,
-    options: AfterOptions,
-    mut dcl_timed_out: bool,
-    mut waited_gen: Option<u64>,
-    mut waited: Duration,
-) -> Map<String, Value> {
-    // A dialog browse answers by itself (auto policy, beforeunload) is being handled in the background.
-    if page.dialog().is_some() && page.blocking_dialog().is_none() {
-        page.wait_until(Duration::from_secs(2), Duration::from_millis(25), |page| page.dialog().is_none()).await;
-    }
+    dcl_timed_out: bool,
+    waited_gen: Option<u64>,
+) -> (Vec<TabEvent>, Map<String, Value>, bool, bool, bool) {
     let events = page.events_since(before.seq);
     let mut out = Map::new();
     let url = page.main_url();
@@ -182,6 +224,33 @@ async fn describe_aftermath(
             _ => {}
         }
     }
+    (events, out, navigated, ready_state_loading, protected_ui)
+}
+
+async fn describe_aftermath(
+    ctx: &ToolContext,
+    page: &Arc<TabPage>,
+    before: &Before,
+    options: AfterOptions,
+    mut dcl_timed_out: bool,
+    mut waited_gen: Option<u64>,
+    mut waited: Duration,
+) -> Map<String, Value> {
+    // A dialog browse answers by itself (auto policy, beforeunload) is being handled in the background.
+    if page.dialog().is_some() && page.blocking_dialog().is_none() {
+        page.wait_until(Duration::from_secs(2), Duration::from_millis(25), |page| page.dialog().is_none()).await;
+    }
+    // A navigation (a meta refresh, a script redirect) can commit while the page is being read: read again so the
+    // url, title and status all describe the same document.
+    let mut attempts = 0;
+    let (events, mut out, navigated, mut ready_state_loading, protected_ui) = loop {
+        let generation_before = generation(page);
+        let read = read_navigation(page, before, dcl_timed_out, waited_gen).await;
+        attempts += 1;
+        if generation(page) == generation_before || attempts >= 3 {
+            break read;
+        }
+    };
     let handled: Vec<Value> = events.iter().filter_map(|e| match e { TabEvent::DialogClosed { accepted, auto: true } => Some(json!(if *accepted { "accepted" } else { "dismissed" })), _ => None }).collect();
     let opened: Vec<Value> = events.iter().filter_map(|e| match e { TabEvent::Dialog(d) => Some(json!({ "type": d.kind, "message": d.message })), _ => None }).collect();
     if let Some(dialog) = page.dialog() {
@@ -315,6 +384,8 @@ mod tests {
         Fail,
         PauseFrameInfo,
         Challenge,
+        /// frameInfo fails on the first document; a navigation commits during the challenge probe, after the read.
+        CommitAfterRead,
     }
 
     struct FakeTab {
@@ -413,6 +484,13 @@ mod tests {
                     json!({"url": url})
                 })));
             }
+            if declaration.contains("this.probe(") && matches!(self.mode, Mode::CommitAfterRead) {
+                if self.first_probe.swap(false, Ordering::SeqCst) {
+                    self.commit(3, PRODUCT);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                return Ok(Ok(Evaluated::Json(json!({"url": url}))));
+            }
             if !declaration.contains("this.frameInfo(") {
                 return Ok(Ok(Evaluated::Json(Value::Null)));
             }
@@ -425,10 +503,14 @@ mod tests {
                 }),
                 Mode::ProtectedUi => return Err(DriverError::Protocol("Another extension's popup is covering the page.".into())),
                 Mode::Fail => return Err(DriverError::Unsupported("frameInfo")),
+                Mode::CommitAfterRead if doc == 3 => json!({"title": "Product", "readyState": "complete"}),
+                Mode::CommitAfterRead => return Err(DriverError::Unsupported("frameInfo")),
                 Mode::PauseFrameInfo => {
-                    self.probed.notify_one();
-                    self.resume.notified().await;
-                    json!({"readyState": "loading"})
+                    if self.first_probe.swap(false, Ordering::SeqCst) {
+                        self.probed.notify_one();
+                        self.resume.notified().await;
+                    }
+                    json!({"title": if doc == 3 { "Product" } else { "Submitted" }, "readyState": "loading"})
                 }
                 Mode::Challenge if self.loaded.load(Ordering::SeqCst) != doc => json!({"title": "", "readyState": "loading"}),
                 Mode::Challenge => {
@@ -724,7 +806,22 @@ mod tests {
             tab.resume.notify_one();
         });
         assert_eq!(page.main_url(), PRODUCT);
+        // The url, title and redirects describe the document that committed while the page was being read.
+        assert_eq!(out["url"], PRODUCT);
+        assert_eq!(out["title"], "Product");
+        assert_eq!(out["redirects"], 1);
         assert!(!out.contains_key("warning"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn describe_with_title_reads_again_when_a_commit_lands_after_the_url_was_read() {
+        let (ctx, tab, page, before) = setup(Mode::CommitAfterRead).await;
+        navigate(&tab, &page).await;
+        let out = describe_with_title(&ctx, &page, &before).await;
+        assert_eq!(page.main_url(), PRODUCT);
+        assert_eq!(out["url"], PRODUCT, "{out:?}");
+        assert_eq!(out["title"], "Product");
+        assert_eq!(out["redirects"], 1);
     }
 
     #[tokio::test]

@@ -265,17 +265,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         let c = open_tab(&ctx, info.tab).await?;
         let mut out = Map::new();
         out.insert("tab".into(), json!(info.tab));
-        out.insert("url".into(), json!(c.page.main_url()));
-        let main = c.page.main_frame();
-        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            Ok(Ok(info)) => {
-                out.insert("title".into(), info["title"].clone());
-            }
-            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
-                out.insert("warning".into(), json!(error.to_string()));
-            }
-            _ => {}
-        }
+        aftermath::read_url_and_title(&c.page, &mut out).await;
         c.page.release().await;
         return Ok(output(out));
     }
@@ -359,21 +349,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
         }
         _ => {}
     }
-    let extra = aftermath::describe(&c.ctx, &c.page, &before, AfterOptions::default()).await;
-    let mut extra = extra;
-    // While a navigation is pending Chrome holds commands for the page until it commits; don't wait on it.
-    if c.page.dialog().is_none() && !extra.contains_key("title") && !extra.contains_key("warning") && c.page.pending_navigation().is_none() {
-        let main = c.page.main_frame();
-        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            Ok(Ok(info)) => {
-                extra.insert("title".into(), info["title"].clone());
-            }
-            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
-                extra.insert("warning".into(), json!(error.to_string()));
-            }
-            _ => {}
-        }
-    }
+    let mut extra = aftermath::describe_with_title(&c.ctx, &c.page, &before).await;
     if let Some(warning) = out.remove("warning") {
         extra.entry("warning").or_insert(warning);
     }
