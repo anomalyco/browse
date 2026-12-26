@@ -246,7 +246,21 @@ return { __browsePrelude: function (host, configJson, stateJson) {
   // ---------------------------------------------------------------- selectors
 
   const escapeAttribute = (value, exact) => `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"${exact ? "s" : "i"}`
-  const regexSelector = (re) => String(re)
+  // A quote in the regex would open a quoted string for the selector parser, and a `>>` would split it, so both are
+  // escaped (the page drops the backslash before a quote again). u/v regexes reject `\'`, so they stay as written.
+  function regexSelector(re) {
+    const source = String(re)
+    if (re.unicode || re.unicodeSets) return source
+    let out = ""
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i]
+      if (ch === "\\") { out += ch + (source[i + 1] ?? ""); i++ }
+      else if (ch === "'" || ch === '"' || ch === "`") out += "\\" + ch
+      else if (ch === ">" && source[i + 1] === ">") { out += "\\>\\>"; i++ }
+      else out += ch
+    }
+    return out
+  }
   const textSelector = (text, exact) => text instanceof RegExp ? regexSelector(text) : JSON.stringify(String(text)) + (exact ? "s" : "i")
   const attributeValue = (value, exact) => value instanceof RegExp ? regexSelector(value) : escapeAttribute(value, exact)
   function roleSelector(role, options = {}) {
