@@ -1,5 +1,5 @@
 //! `browse uninstall` leaves nothing behind: a stopping relay is done with its files (the final tab write, the
-//! shutdown log and relay.json) before uninstall deletes its folders.
+//! shutdown log and relay.json) before uninstall deletes its folders, and every agent config install wrote is cleaned.
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -93,6 +93,36 @@ fn uninstall_leaves_no_browse_files_behind_the_relay() {
     assert!(!paths.config.exists(), "a stopping relay recreated {}", paths.config.display());
     assert!(!paths.tab_registry(port).exists(), "the relay recreated its tab registry");
     assert!(!paths.relay_log().exists(), "the relay recreated its log");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn uninstall_removes_browse_from_every_codex_home_it_was_installed_into() {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let home = std::env::temp_dir().join(format!("browse-uninstall-profiles-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let port = free_port();
+    let profiles = [home.join("personal"), home.join("work")];
+
+    for profile in &profiles {
+        let output = browse(&home, port)
+            .env("CODEX_HOME", profile)
+            .args(["install", "-a", "codex", "--no-open", "--no-wait", "--no-modify-path"])
+            .output()
+            .expect("browse install runs");
+        assert!(output.status.success(), "install failed:\n{}", String::from_utf8_lossy(&output.stdout));
+        let config = std::fs::read_to_string(profile.join("config.toml")).unwrap();
+        assert!(config.contains("mcp_servers.browse"), "install didn't add browse to {}:\n{config}", profile.display());
+    }
+
+    let output = browse(&home, port).env("CODEX_HOME", &profiles[1]).arg("uninstall").output().expect("browse uninstall runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "uninstall failed:\n{stdout}");
+    for profile in &profiles {
+        let config = std::fs::read_to_string(profile.join("config.toml")).unwrap_or_default();
+        assert!(!config.contains("mcp_servers.browse"), "uninstall left browse in {}:\n{stdout}", profile.display());
+    }
 
     let _ = std::fs::remove_dir_all(&home);
 }
