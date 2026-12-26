@@ -25,6 +25,7 @@ impl Relay {
         let mut committed: Option<String> = None;
         let mut crashed = false;
         let mut recovered = false;
+        let mut look_up_frame = false;
         {
             let mut st = self.st();
             let waiting = st.handoffs.contains_key(&tab);
@@ -44,6 +45,9 @@ impl Relay {
             let mut synthetic: Vec<CdpEvent> = Vec::new();
             if root && method.starts_with("Page.") {
                 (forward, synthetic) = observe_protected_frame(tab, entry.main_frame.as_deref(), &entry.target_id, ext, &method, &event_params);
+                look_up_frame = unannounced_frame(entry.main_frame.as_deref(), &entry.target_id, ext, &method, &event_params)
+                    && rules(&entry.options).is_some()
+                    && !std::mem::replace(&mut ext.frame_lookup, true);
             }
             match method.as_str() {
                 "Inspector.targetCrashed" | "Target.targetCrashed" if root => {
@@ -141,6 +145,9 @@ impl Relay {
             self.reassert_focus(tab, lock);
         }
         return_follow_up(self, tab, follow_up);
+        if look_up_frame {
+            self.look_up_main_frame(tab, None);
+        }
         if crashed {
             let link = {
                 let mut st = self.st();
@@ -212,6 +219,50 @@ impl Relay {
                 }
             }
         }
+    }
+
+    /// Chrome swaps a prerendered page into the tab without a `Page.frameNavigated`: its main frame has a new id that
+    /// only later events name. Asks the frame tree for the main frame, and judges its URL when it changed. A tab just
+    /// taken over passes `always`, the URL its target reported: its page is judged either way, by that URL when the
+    /// frame tree can't be read.
+    pub(crate) fn look_up_main_frame(self: &Arc<Self>, tab: i64, always: Option<String>) {
+        let relay = self.clone();
+        tokio::spawn(async move {
+            let tree = relay.debugger(tab, None, "Page.getFrameTree", json!({}), Some(Duration::from_secs(5))).await;
+            let judge = {
+                let mut st = relay.st();
+                let Some(entry) = st.tabs.get_mut(&tab) else { return };
+                let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
+                ext.frame_lookup = false;
+                let tree = tree.as_ref().ok().map(|tree| &tree["frameTree"]);
+                match tree.and_then(|tree| Some((tree, tree["frame"]["id"].as_str()?, tree["frame"]["url"].as_str()?))) {
+                    Some((tree, id, url)) => {
+                        let mut children: Vec<&Value> = tree["childFrames"].as_array().into_iter().flatten().collect();
+                        while let Some(child) = children.pop() {
+                            if let Some(child_id) = child["frame"]["id"].as_str() {
+                                ext.child_frames.insert(child_id.to_string());
+                            }
+                            children.extend(child["childFrames"].as_array().into_iter().flatten());
+                        }
+                        if entry.main_frame.as_deref().unwrap_or(&entry.target_id) != id {
+                            rlog!("tab.main_frame", tabId = tab, url = short_url(url));
+                            entry.main_frame = Some(id.to_string());
+                            if entry.url != url {
+                                entry.nav_seq += 1;
+                                entry.url = url.to_string();
+                            }
+                            Some(url.to_string())
+                        } else {
+                            always.map(|_| url.to_string())
+                        }
+                    }
+                    None => always,
+                }
+            };
+            if let Some(url) = judge.filter(|url| real_url(url)) {
+                relay.check_committed_url(tab, &url);
+            }
+        });
     }
 
     /// Ends the navigate calls running in `tab` with `message` as their error; returns how many.
@@ -413,6 +464,25 @@ fn observe_protected_frame(
         rlog!("tab.protected_ui", tabId = tab, blocked = true, frame = "extension");
     }
     (false, vec![event("Page.frameDetached", json!({ "frameId": frame_id, "reason": "remove" }))])
+}
+
+/// Whether a top-level `Page` event names a frame that is neither the main frame nor a child frame browse has seen.
+/// A frame the event says has a parent is remembered as a child instead.
+fn unannounced_frame(main_frame: Option<&str>, target_id: &str, ext: &mut crate::relay::ExtensionTab, method: &str, params: &Value) -> bool {
+    let frame = params.get("frame");
+    let Some(frame_id) = params.get("frameId").and_then(Value::as_str).or_else(|| frame.and_then(|f| f.get("id")).and_then(Value::as_str)) else {
+        return false;
+    };
+    if method == "Page.frameDetached" || frame_id == main_frame.unwrap_or(target_id) || ext.child_frames.contains(frame_id) || ext.protected_frames.contains(frame_id) {
+        return false;
+    }
+    let parent = params.get("parentFrameId").or_else(|| frame.and_then(|f| f.get("parentId")));
+    if parent.and_then(Value::as_str).is_some() {
+        ext.child_frames.insert(frame_id.to_string());
+        return false;
+    }
+    // A main-frame `Page.frameNavigated` carries its own id and URL.
+    method != "Page.frameNavigated"
 }
 
 fn return_follow_up(relay: &Arc<Relay>, tab: i64, commands: Vec<(Option<String>, &'static str, Value)>) {

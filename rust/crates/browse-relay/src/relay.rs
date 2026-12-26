@@ -74,6 +74,8 @@ pub struct ExtensionTab {
     pub reattach_epoch: u64,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
+    /// A `Page.getFrameTree` is asking for the main frame after an event named a frame nobody announced.
+    pub frame_lookup: bool,
     /// The one CDP handle tools get for this attachment.
     pub cdp: Option<Arc<crate::cdp::TabCdp>>,
     /// Bumped when the tab's last call ends, so a later call cancels the pending "idle" presentation.
@@ -96,6 +98,7 @@ impl ExtensionTab {
             reattach_lock: Arc::new(tokio::sync::Mutex::new(())),
             reattach_epoch: 0,
             child_frames: HashSet::new(),
+            frame_lookup: false,
             cdp,
             idle_epoch: 0,
         }

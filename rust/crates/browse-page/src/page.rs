@@ -1399,7 +1399,7 @@ mod tests {
     /// isn't taken for the document it would replace.
     #[tokio::test]
     async fn a_lifecycle_wait_follows_a_script_redirect_that_replaced_its_navigation() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         let commit = |document: u64, navigation: &str, url: &str| {
             let frame = FrameId::from("top");

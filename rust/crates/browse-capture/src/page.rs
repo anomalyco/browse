@@ -36,17 +36,17 @@ pub(crate) async fn evaluate(driver: &dyn TabDriver, expression: &str) -> anyhow
 /// doesn't answer screenshots or capture setup, which would otherwise wait for the driver's timeout.
 pub(crate) async fn unpaused(ctx: &ToolContext, tab: TabId) -> anyhow::Result<(Arc<TabPage>, Arc<dyn TabDriver>)> {
     let page = browse_page::state::tab(ctx, tab).await?.page(ctx).await?;
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     let driver = page.driver().clone();
     Ok((page, driver))
 }
 
 /// Runs `work` on `page`, failing with the dialog's message as soon as one opens instead of waiting on a paused page.
 pub(crate) async fn while_unpaused<T>(page: &TabPage, work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     tokio::select! {
         result = work => result,
-        _ = page.dialog_opened() => Err(page.ensure_no_dialog().err().unwrap_or_else(|| anyhow::anyhow!("The page opened a dialog; answer it with the dialog tool and try again."))),
+        _ = page.dialog_opened() => Err(page.ensure_no_dialog().await.err().unwrap_or_else(|| anyhow::anyhow!("The page opened a dialog; answer it with the dialog tool and try again."))),
     }
 }
 

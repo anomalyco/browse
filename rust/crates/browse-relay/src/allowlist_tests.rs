@@ -276,14 +276,14 @@ async fn a_navigation_that_detaches_the_debugger_counts_even_at_the_same_url() {
     }
 }
 
-#[tokio::test]
-async fn a_narrowed_lent_tab_keeps_its_list_across_a_relay_restart() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lent-restrict-{}", browse_core::rand::random_hex(6))));
+/// Narrows lent tab 710 to example.com, restarts the relay, and reconnects an extension answering from `urls`.
+async fn restart_with_a_narrowed_lent_tab(profile: &str, urls: TargetUrls) -> (Harness, Arc<Seen>) {
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-{profile}-{}", browse_core::rand::random_hex(6))));
     let first = harness_at(paths.clone()).await;
-    let socket = pair_with_token(first.handle.port(), &paths, "profile-lent-restrict").await;
-    let urls = TargetUrls::default();
-    urls.lock().unwrap().queued.insert(710, std::iter::repeat_n("https://example.com/form".to_string(), 20).collect());
-    let (_seen, events) = fake_extension_with_urls(socket, 710, urls);
+    let socket = pair_with_token(first.handle.port(), &paths, profile).await;
+    let first_urls = TargetUrls::default();
+    first_urls.lock().unwrap().queued.insert(710, std::iter::repeat_n("https://example.com/form".to_string(), 20).collect());
+    let (_seen, events) = fake_extension_with_urls(socket, 710, first_urls);
     events.send(json!({ "method": "ready" })).unwrap();
     events.send(json!({ "method": "settings", "params": { "humanInput": "on", "labs": { "restrictTabs": "on" }, "idleMinutes": 10 } })).unwrap();
     events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 710 } })).unwrap();
@@ -297,14 +297,131 @@ async fn a_narrowed_lent_tab_keeps_its_list_across_a_relay_restart() {
     std::mem::forget(first);
 
     let second = harness_at(paths.clone()).await;
-    let socket = pair_with_token(second.handle.port(), &paths, "profile-lent-restrict").await;
-    let (_seen, events) = fake_extension(socket, 710);
+    let socket = pair_with_token(second.handle.port(), &paths, profile).await;
+    let (seen, events) = fake_extension_with_urls(socket, 710, urls);
     events.send(json!({ "method": "debugger.attached", "params": { "tabId": 710 } })).unwrap();
     events.send(json!({ "method": "ready" })).unwrap();
     let relay = second.handle.relay.clone();
     eventually("the lent tab to come back", || relay.st().tabs.contains_key(&710)).await;
-    let st = relay.st();
+    (second, seen)
+}
+
+#[tokio::test]
+async fn a_narrowed_lent_tab_keeps_its_list_across_a_relay_restart() {
+    let (h, seen) = restart_with_a_narrowed_lent_tab("profile-lent-restrict", TargetUrls::default()).await;
+    let st = h.handle.relay.st();
     let entry = st.tabs.get(&710).unwrap();
     assert_eq!(entry.owner, crate::relay::Owner::User, "still the user's tab");
     assert_eq!(entry.options.allowed_origins, Some(vec!["example.com".to_string()]), "the narrowed list comes back");
+    drop(st);
+    eventually("the main frame lookup", || !seen.cdp("Page.getFrameTree").is_empty()).await;
+}
+
+/// Issue #960, after a relay restart: the page a prerender swapped into the narrowed tab is judged when the tab is
+/// taken over, though it is the user's tab and nothing on it moves.
+#[tokio::test]
+async fn a_narrowed_lent_tab_on_a_prerendered_page_is_blanked_after_a_relay_restart() {
+    let urls = TargetUrls::default();
+    urls.lock().unwrap().queued.insert(710, VecDeque::from(["https://example.com/form".to_string()]));
+    urls.lock().unwrap().frame_trees.insert(710, json!({ "frameTree": { "frame": { "id": "PRERENDERED", "url": "http://localhost:9001/target" } } }));
+    let (h, seen) = restart_with_a_narrowed_lent_tab("profile-lent-prerender", urls).await;
+    let relay = &h.handle.relay;
+    eventually("the tab to be sent back", || seen.cdp("Page.navigate").iter().any(|c| c["params"]["tabId"] == 710 && c["params"]["params"]["url"] == "about:blank")).await;
+    let st = relay.st();
+    assert_eq!(st.tabs[&710].main_frame.as_deref(), Some("PRERENDERED"));
+    assert_eq!(st.tabs[&710].owner, crate::relay::Owner::User);
+    assert!(st.tabs[&710].warnings.iter().any(|w| w.contains("Domain allowlist")));
+}
+
+/// Issue #960: Chrome swaps a page prerendered before the tab was lent into it without a `Page.frameNavigated`; only
+/// later events name its new main frame. browse asks for the frame tree then, and judges that page like any other.
+#[tokio::test]
+async fn a_prerendered_page_swapped_into_a_narrowed_tab_is_checked() {
+    let urls = TargetUrls::default();
+    let (h, seen, events) = tab_to_restrict(&urls).await;
+    let relay = &h.handle.relay;
+    urls.lock().unwrap().queued.insert(720, VecDeque::from(["https://example.com/form".to_string()]));
+    let narrowed = restrict_to_example(&h).await;
+    assert!(!narrowed.is_error, "{}", tool_text(&narrowed));
+    let tree = |main: &str, url: &str| json!({ "frameTree": { "frame": { "id": main, "url": url }, "childFrames": [{ "frame": { "id": "AD", "parentId": main, "url": "https://example.com/ad" } }] } });
+    let event = |frame: &str| json!({ "method": "debugger.event", "params": { "tabId": 720, "method": "Page.lifecycleEvent", "params": { "frameId": frame, "name": "load" } } });
+    let lookups = || seen.cdp("Page.getFrameTree").len();
+
+    // An iframe that was there before the tab was lent: one lookup, and the same main frame is left alone.
+    urls.lock().unwrap().frame_trees.insert(720, tree("T720", "https://example.com/form"));
+    events.send(event("AD")).unwrap();
+    eventually("the frame tree", || lookups() == 1 && relay.st().tabs[&720].extension().is_some_and(|e| !e.frame_lookup)).await;
+    events.send(event("AD")).unwrap();
+    events.send(event("T720")).unwrap();
+
+    urls.lock().unwrap().frame_trees.insert(720, tree("PRERENDERED", "http://localhost:9001/target"));
+    events.send(event("PRERENDERED")).unwrap();
+    eventually("the tab to be sent back", || seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")).await;
+    assert_eq!(lookups(), 2, "known frames don't ask again");
+    assert_eq!(relay.st().tabs[&720].main_frame.as_deref(), Some("PRERENDERED"));
+    assert!(relay.st().tabs[&720].warnings.iter().any(|w| w.contains("Domain allowlist")));
+}
+
+/// A popup attaches before its first navigation commits and reports no URL yet: that is nothing to check, so it stays
+/// open and the first document that really commits decides. Once one did, a later disallowed navigation blanks it
+/// rather than closing it (cli/src/session-manager/navigation-guard.ts).
+#[tokio::test]
+async fn a_popup_without_a_committed_document_stays_open() {
+    let urls = TargetUrls::default();
+    urls.lock().unwrap().queued.insert(101, VecDeque::from(["".to_string(), "".to_string()]));
+    let (h, seen, events) = connected_with_urls("profile-popup-blank", 100, urls).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+    let opener = browser.open_tab(None, &options).await.unwrap().tab;
+    events.send(json!({ "method": "tabs.opened", "params": { "tabId": 101, "openerTabId": opener } })).unwrap();
+    eventually("the popup to attach", || seen.commands("debugger.attach").iter().any(|c| c["params"]["tabId"] == 101)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(relay.st().tabs.contains_key(&101), "a popup whose first document hasn't committed is not closed");
+    assert!(seen.commands("tabs.remove").iter().all(|c| c["params"]["tabId"] != 101));
+    let asked = |see: &Seen| see.cdp("Target.getTargetInfo").iter().filter(|c| c["params"]["tabId"] == 101).count();
+    assert!(asked(&seen) >= 2, "the attach URL is asked again now that the tab's events are routed");
+    events.send(json!({ "method": "debugger.event", "params": { "tabId": 101, "method": "Page.frameNavigated", "params": { "frame": { "id": "T101", "url": "https://example.com/shop" } } } })).unwrap();
+    eventually("the committed url", || relay.st().tabs.get(&101).is_some_and(|t| t.url == "https://example.com/shop")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(relay.st().tabs.contains_key(&101), "an allowed first document keeps the popup open");
+    events.send(json!({ "method": "debugger.event", "params": { "tabId": 101, "method": "Page.frameNavigated", "params": { "frame": { "id": "T101", "url": "https://evil.test/" } } } })).unwrap();
+    eventually("the popup to be blanked", || seen.cdp("Page.navigate").iter().any(|c| c["params"]["tabId"] == 101 && c["params"]["params"]["url"] == "about:blank")).await;
+    assert!(relay.st().tabs.contains_key(&101), "a popup that already committed is blanked, not closed");
+    assert!(seen.commands("tabs.remove").iter().all(|c| c["params"]["tabId"] != 101));
+}
+
+/// Once a popup's first document commits, the allowlist decides it as before: a disallowed one closes the popup.
+#[tokio::test]
+async fn a_popups_first_document_must_be_allowed() {
+    let urls = TargetUrls::default();
+    urls.lock().unwrap().queued.insert(106, VecDeque::from(["".to_string()]));
+    let (h, seen, events) = connected_with_urls("profile-popup-refused", 105, urls).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+    let opener = browser.open_tab(None, &options).await.unwrap().tab;
+    events.send(json!({ "method": "tabs.opened", "params": { "tabId": 106, "openerTabId": opener } })).unwrap();
+    eventually("the popup to attach", || relay.st().tabs.contains_key(&106)).await;
+    events.send(json!({ "method": "debugger.event", "params": { "tabId": 106, "method": "Page.frameNavigated", "params": { "frame": { "id": "T106", "url": "https://evil.test/" } } } })).unwrap();
+    eventually("the popup to close", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 106)).await;
+    eventually("the popup to leave the tabs list", || !relay.st().tabs.contains_key(&106)).await;
+    assert!(relay.st().tabs[&opener].warnings.iter().any(|w| w.contains("Domain allowlist")), "a closed popup's news goes to its opener");
+}
+
+/// A disallowed commit in the gap between setup_tab's snapshot and the tab being in st.tabs never reaches
+/// observe_navigation: asking Target.getTargetInfo again after the attach catches it.
+#[tokio::test]
+async fn a_commit_before_the_popup_is_routed_still_closes_it() {
+    let urls = TargetUrls::default();
+    urls.lock().unwrap().queued.insert(111, VecDeque::from(["".to_string(), "https://evil.test/".to_string()]));
+    let (h, seen, events) = connected_with_urls("profile-popup-gap", 110, urls).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+    let opener = browser.open_tab(None, &options).await.unwrap().tab;
+    events.send(json!({ "method": "tabs.opened", "params": { "tabId": 111, "openerTabId": opener } })).unwrap();
+    eventually("the popup to close", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 111)).await;
+    eventually("the popup to leave the tabs list", || !relay.st().tabs.contains_key(&111)).await;
+    assert!(relay.st().tabs[&opener].warnings.iter().any(|w| w.contains("Domain allowlist")), "a closed popup's news goes to its opener");
 }
