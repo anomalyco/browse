@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { finishCapture } from "../src/network-capture/capture.ts"
-import { looksLikeTokenSegment, SecretRedactor } from "../src/network-capture/redaction.ts"
+import { looksLikeTokenSegment, minimumKnownSubstringLength, SecretRedactor } from "../src/network-capture/redaction.ts"
 import type { ActiveCapture, CapturedEntry } from "../src/network-capture/types.ts"
 
 // The stop result protects each entry structurally (names that look secret), then replaces known values wherever
@@ -133,6 +133,33 @@ describe("SecretRedactor", () => {
     expect(redactor.redactText("code 123456 ok")).toBe(`code ${redacted} ok`)
     expect(redactor.redactText("username=bob&password=hunter1")).not.toContain("hunter1")
     expect(redactor.redactText("code 123456 ok")).not.toContain("123456")
+  })
+
+  test("masks short code, status and country codes without replacing them inside other text", () => {
+    const redactor = new SecretRedactor()
+    const body = { code: 0, country_code: "US", status_code: "404", error_code: "E12", msg: "ok" }
+    const json = redactor.protectBody(JSON.stringify(body), "application/json")
+    expect(JSON.parse(json ?? "{}")).toEqual({
+      code: redacted, country_code: redacted, status_code: redacted, error_code: redacted, msg: "ok",
+    })
+    const text = "/orders?page=10&limit=100 USD SUSPENDED 4040 E123"
+    expect(redactor.redactKnownSubstrings(text, minimumKnownSubstringLength)).toBe(text)
+  })
+
+  test("replaces one-time codes inside other text at any length", () => {
+    const redactor = new SecretRedactor()
+    const names = [
+      "verification_code", "mfa_code", "recovery_code", "backup_code", "two_factor_code",
+      "twofactor_code", "confirmation_code", "reset_code", "email_code",
+    ]
+    names.forEach((name, index) => {
+      const value = String(7100 + index)
+      redactor.protectBody(JSON.stringify({ [name]: value }), "application/json")
+      expect(redactor.redactKnownSubstrings(`got ${value}`, minimumKnownSubstringLength)).toBe(`got ${redacted}`)
+    })
+    // A bare `code` with an OTP-shaped value is still a one-time code.
+    redactor.protectBody(JSON.stringify({ code: "492817" }), "application/json")
+    expect(redactor.redactKnownSubstrings("echo 492817", minimumKnownSubstringLength)).toBe(`echo ${redacted}`)
   })
 
   test("keeps replacing long captured values inside unrelated execute output", () => {
