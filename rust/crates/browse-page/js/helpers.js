@@ -43,7 +43,11 @@
     return `"${short.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
   }
   const hiddenFromAria = (element) => {
-    if (element.closest("[aria-hidden='true']")) return true
+    for (let current = element; current; ) {
+      if (current.closest("[aria-hidden='true' i]")) return true
+      const treeRoot = current.getRootNode?.()
+      current = typeof ShadowRoot !== "undefined" && treeRoot instanceof ShadowRoot ? treeRoot.host : null
+    }
     const visible = element.checkVisibility?.({ visibilityProperty: true })
     if (visible !== undefined) return !visible
     const style = getComputedStyle(element)
@@ -431,11 +435,11 @@
     },
     refStale(id, role, name, selector) {
       const naming = createNaming()
+      const was = name === "" ? `unnamed ${role}` : `${role} ${quoted(name ?? "")}`
       const remembered = this.refElements?.get(id)?.deref()
       if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
-        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
+        return `ref ${id} is stale: ${was} is still on the page, but the page reused its row for another item; call snapshot again`
       }
-      const was = `${role} ${quoted(name ?? "")}`
       if (this.refLostTwin(id, remembered)) return `ref ${id} is stale: ${was} is gone; the page removed or re-rendered it; call snapshot again`
       const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const current = bySelector.length === 1 ? bySelector[0] : undefined

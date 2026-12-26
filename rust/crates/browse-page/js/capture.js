@@ -36,15 +36,15 @@ const naming = (() => {
     visibleCache.set(element, result);
     return result;
   }, explicitAriaName = (element) => {
-    const ariaLabel = element.getAttribute("aria-label");
-    if (ariaLabel)
-      return normalize(ariaLabel);
     const labelledBy = element.getAttribute("aria-labelledby");
     if (labelledBy) {
       const rootNode = element.getRootNode(), labelled = normalize(labelledBy.split(/\s+/).map((id) => (rootNode.getElementById?.(id) ?? document.getElementById(id))?.textContent ?? "").join(" "));
       if (labelled)
         return labelled;
     }
+    const ariaLabel = element.getAttribute("aria-label");
+    if (ariaLabel)
+      return normalize(ariaLabel);
     return "";
   }, titleName = (element) => normalize(element.getAttribute("title") ?? ""), labelledName = (element) => explicitAriaName(element) || titleName(element), safeTextCache = new WeakMap, safeText = (element) => {
     const cached = safeTextCache.get(element);
@@ -142,6 +142,8 @@ const naming = (() => {
       if (buttonValue)
         return buttonValue;
     }
+    if (element instanceof HTMLInputElement && element.type === "image")
+      return normalize(element.getAttribute("alt") ?? "") || titleName(element) || "Submit";
     const title = titleName(element);
     if (title)
       return title;
@@ -163,7 +165,7 @@ const naming = (() => {
     else if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)
       result = authorAccessibleName(element);
     else {
-      const raw = element.getAttribute("alt") || safeText(element) || titleName(element) || element.querySelector?.("[aria-label]")?.getAttribute("aria-label") || element.querySelector?.("svg title")?.textContent || "";
+      const alt = element.getAttribute("alt"), label = element instanceof HTMLButtonElement ? element.labels?.[0] : void 0, raw = alt || safeText(element) || (label ? safeText(label) : "") || titleName(element) || element.querySelector?.("[aria-label]")?.getAttribute("aria-label") || element.querySelector?.("svg title")?.textContent || "";
       result = normalize(raw);
     }
     accessibleNameCache.set(element, result);
@@ -174,7 +176,7 @@ const naming = (() => {
       return explicit;
     if (/^H[1-6]$/.test(element.tagName))
       return "heading";
-    if (element instanceof HTMLAnchorElement || element.tagName.toLowerCase() === "a" && element.hasAttribute("href"))
+    if (element.tagName.toLowerCase() === "a" && element.hasAttribute("href"))
       return "link";
     if (element instanceof HTMLButtonElement)
       return "button";
@@ -200,7 +202,7 @@ const naming = (() => {
       }
       if (element.type === "search")
         return "searchbox";
-      if (element.type === "button" || element.type === "submit" || element.type === "reset" || element.type === "file")
+      if (element.type === "button" || element.type === "submit" || element.type === "reset" || element.type === "image" || element.type === "file")
         return "button";
       return "textbox";
     }
@@ -376,7 +378,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
   })();
   if (!root)
     return { entries: [], truncated: !1, ...rootNote ? { notes: [rootNote] } : {} };
-  if (settings.rootRole && roleFor(root) !== settings.rootRole || settings.rootName && accessibleName(root) !== settings.rootName)
+  if (settings.rootRole && (roleFor(root) !== settings.rootRole || settings.rootName != null && identityNameFor(root, settings.rootRole) !== settings.rootName))
     throw Error("Snapshot ref no longer identifies the captured element; call snapshot() again");
   const nonTextInputTypes = new Set(["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"]), isNativeTextControl = (element) => element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement && !nonTextInputTypes.has(element.type), hiddenReadonlyAutocompleteTokens = new Set([
     "current-password",
@@ -412,7 +414,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       details.push(`${element.options.length} options`);
     }
     if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) {
-      if (element.disabled)
+      if (element.matches(":disabled"))
         details.push("disabled");
     }
     if (element.getAttribute("aria-disabled") === "true" && !details.includes("disabled"))
@@ -1012,7 +1014,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const displayName = isFrame ? frameName(element) : isStructural ? structuralName(element, role) : accessibleName(element);
     if (isInteractive && isDuplicateCardLink(element, displayName))
       continue;
-    const identityName = isInteractive ? identityNameFor(element, role) : displayName, isDisabled = element.disabled === !0 || element.getAttribute("aria-disabled") === "true";
+    const identityName = isInteractive ? identityNameFor(element, role) : displayName, isDisabled = element.matches(":disabled") || element.getAttribute("aria-disabled") === "true";
     if (isInteractive && isDisabled && !displayName && !element.getAttribute("name") && !isNativeTextControl(element))
       continue;
     const fallbackName = role === "group" ? "Group" : role === "dialog" || role === "alertdialog" ? "Dialog" : role === "listbox" ? "Listbox" : role === "menu" ? "Menu" : role === "table" ? "Table" : role === "list" ? "List" : role === "tablist" ? "Tab list" : isInteractive ? element.getAttribute("name") || element.getAttribute("data-testid") || element.getAttribute("data-test-id") || element.getAttribute("data-test") || role : "", name = truncate(displayName || fallbackName, isParagraph || isSafetyText || isStructural ? 180 : 120);
@@ -1030,7 +1032,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       if (styleOf(element).opacity !== "0")
         return;
       return document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) === element ? void 0 : label;
-    })();
+    })(), checkName = identityName !== "" || interactiveRoles.has(role) || role === "listbox";
     if (add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
@@ -1040,7 +1042,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       name,
       ...unnamed ? { unnamed: !0 } : {},
       ...element === root ? { root: !0 } : {},
-      ...isInteractive && identityName && !labelProxy ? { identityName } : {},
+      ...isInteractive && checkName && !labelProxy ? { identityName } : {},
       ...labelProxy ? { selectorRole: "label" } : {},
       ...isInteractive ? { interactiveElement: labelProxy ?? element } : isFrame ? { frameElement: element } : {},
       ...details ? { details } : {},

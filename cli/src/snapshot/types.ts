@@ -48,6 +48,7 @@ export type SnapshotEntry = {
   readonly name: string
   /** `name` is a stand-in (the role, or "List" for a list), not the element's own; the line shows no name. */
   readonly unnamed?: boolean
+  /** An empty string must still match. Omit when the ref has no name check, e.g. a label proxy. */
   readonly identityName?: string
   readonly details?: string
   readonly selector?: string

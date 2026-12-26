@@ -91,7 +91,7 @@ function renderSnapshotCapture(capture: SnapshotCaptureResult): RenderedCapture 
         prefix: `${"  ".repeat(Math.max(0, depthOf(entry) - depthOffset))}- ${entry.role} "${name}"`,
         ...(entry.details ? { details: entry.details } : {}),
         ...(entry.selector ? { selector: entry.selector, role: entry.selectorRole ?? entry.role } : {}),
-        ...(entry.identityName ? { identityName: entry.identityName } : {}),
+        ...(entry.identityName != null ? { identityName: entry.identityName } : {}),
       }
     }),
     depths: capture.entries.map((entry) => Math.max(0, depthOf(entry) - depthOffset)),
@@ -374,7 +374,7 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
       registry.selectors.set(id, {
         selector: entry.selector,
         role: entry.role,
-        ...(entry.identityName ? { name: entry.identityName } : {}),
+        ...(entry.identityName != null ? { name: entry.identityName } : {}),
         ...(owner ? { frame: owner.frame, frameGeneration: owner.generation } : {}),
       })
     }
@@ -440,9 +440,10 @@ export function createSnapshotHelpers(page: Page, registry: SnapshotRefRegistry)
     }
     const scope = frame ?? page
     const role = snapshotRefAriaRole(snapshotRef.role)
-    const resolved = (role && snapshotRef.name && !snapshotRef.selector.includes(" >> ")
+    const resolved = (role && snapshotRef.name != null
       ? refLocator(page, scope, normalized, { selector: snapshotRef.selector, role: snapshotRef.role, name: snapshotRef.name })
       : undefined) ?? (role
+      // Without refSelector registered, getByRole names unlabeled file inputs "Choose File", so only pass non-empty names.
       ? scope.locator(snapshotRef.selector).and(scope.getByRole(role, snapshotRef.name ? { name: snapshotRef.name, exact: true } : undefined))
       : scope.locator(snapshotRef.selector))
     refRoots.set(resolved, snapshotRef)
