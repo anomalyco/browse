@@ -424,7 +424,10 @@ pub fn install(args: &[String]) -> anyhow::Result<i32> {
                 status = 1;
             }
         }
-        receipts.retain(|r| r["name"].as_str() != Some(location.name));
+        // One receipt per agent and file: the same agent set up under another profile (CODEX_HOME, say) keeps its own,
+        // so uninstall finds every config browse was added to.
+        let file_str = location.file.to_string_lossy();
+        receipts.retain(|r| r["name"].as_str() != Some(location.name) || r["file"].as_str() != Some(file_str.as_ref()));
         receipts.push(json!({ "name": location.name, "file": location.file, "entry": entry }));
     }
     if selected.is_empty() {
