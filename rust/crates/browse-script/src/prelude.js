@@ -959,7 +959,11 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       seen.add(v)
       try {
         if (Array.isArray(v) || v instanceof Set) return Array.from(v, (x) => { const w = walk(x, depth + 1); return w === undefined ? null : w })
-        if (ArrayBuffer.isView(v)) return Array.from(v.slice(0, 1000))
+        // Whole, as far as the result can go: past 100000 elements the text is over the result's cap, which says so.
+        if (ArrayBuffer.isView(v)) {
+          const items = typeof v.length === "number" ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+          return Array.from(items.length > 100001 ? items.subarray(0, 100001) : items, (n) => typeof n === "bigint" ? String(n) : n)
+        }
         if (v instanceof Map) { const o = {}; for (const [k, x] of v) { const w = walk(x, depth + 1); if (w !== undefined) o[String(k)] = w } return o }
         if (v instanceof Date) return v.toISOString()
         if (v instanceof Error) return { name: v.name, message: v.message }
