@@ -283,16 +283,22 @@ fn ask(name: &str) -> anyhow::Result<Choice> {
 const DEDICATED_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
 user_pref("remote.prefs.recommended", false);
 "#;
 
-/// The pref a dedicated profile made before browse set it may lack; `start` appends it to an existing user.js too.
-const RECOMMENDED_OFF: &str = "user_pref(\"remote.prefs.recommended\", false);";
+/// Prefs a dedicated profile made before browse set them may lack; `start` appends the missing ones to an existing
+/// user.js too. The bypass line keeps Firefox's first-run Terms of Use screen away: while it's up, Firefox doesn't
+/// answer `browsingContext.activate`, so `keepVisible` tabs stay hidden.
+const LATER_PREFS: [&str; 2] = [
+    "user_pref(\"remote.prefs.recommended\", false);",
+    "user_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);",
+];
 
-/// Writes a dedicated profile's user.js, or adds the recommended-prefs line to one made before browse set it.
+/// Writes a dedicated profile's user.js, or adds the later prefs to one made before browse set them.
 fn ensure_dedicated_prefs(profile: &Path) -> std::io::Result<()> {
     browse_relay::paths::ensure_private_dir(profile)?;
     let user = profile.join("user.js");
@@ -300,13 +306,18 @@ fn ensure_dedicated_prefs(profile: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::write(&user, DEDICATED_PREFS),
         Err(error) => Err(error),
         Ok(text) if text.trim().is_empty() => std::fs::write(&user, DEDICATED_PREFS),
-        Ok(text) if text.lines().any(|line| line.trim() == RECOMMENDED_OFF) => Ok(()),
         Ok(mut text) => {
+            let missing: Vec<&str> = LATER_PREFS.into_iter().filter(|pref| !text.lines().any(|line| line.trim() == *pref)).collect();
+            if missing.is_empty() {
+                return Ok(());
+            }
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str(RECOMMENDED_OFF);
-            text.push('\n');
+            for pref in missing {
+                text.push_str(pref);
+                text.push('\n');
+            }
             std::fs::write(&user, text)
         }
     }
@@ -949,7 +960,14 @@ mod tests {
         ensure_dedicated_prefs(&profile).unwrap();
         assert_eq!(
             std::fs::read_to_string(profile.join("user.js")).unwrap(),
-            "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\n"
+            "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n"
+        );
+        // One that already had the recommended-prefs line gets only the Terms of Use bypass.
+        std::fs::write(profile.join("user.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
+        ensure_dedicated_prefs(&profile).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(profile.join("user.js")).unwrap(),
+            "user_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
