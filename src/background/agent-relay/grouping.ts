@@ -158,9 +158,9 @@ export function createRelayGrouping(ctx: RelayContext) {
   /**
    * The relay is done with a tab. A tab an agent opened closes with its group rather than spilling into the
    * user's tabs; a tab the user lent an agent just leaves the group. With grouping off an agent's tab has no group:
-   * it closes when the relay detaches it (`finished`, the toolbar button on it) like a grouped one does. A tab in a
-   * group of the user's own is theirs and stays. `released` is the user taking the tab back from the browser's
-   * debugging bar: it leaves the group and idle cleanup tracks it no more, but it stays open.
+   * it closes when the relay finishes with it (`finished`) like a grouped one does. A tab in a group of the user's
+   * own is theirs and stays. `released` is the user taking the tab back (the toolbar button, or the browser's
+   * debugging bar for a lent tab): it leaves the group and idle cleanup tracks it no more, but it stays open.
    */
   const ungroup = async (tabId: number, options: { finished?: boolean; released?: boolean } = {}) => {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)

@@ -276,7 +276,7 @@ describe("grouping: one shared group for all agents (default)", () => {
     expect((await command("tabs.group", { tabId: after.tabId, sessionId: "github" })).groupId).toBe(after.groupId)
   })
 
-  test("the relay detaching a tab (toolbar kill switch) closes an agent's tab and gives a lent tab back", async () => {
+  test("the relay finishing with a tab closes an agent's tab and gives a lent tab back", async () => {
     await stub.chrome.storage.local.set({ agentTabsGrouping: "shared" })
     const { userTab } = await userWindow()
     const agent = await agentTab("github")
@@ -286,6 +286,19 @@ describe("grouping: one shared group for all agents (default)", () => {
     expect(stub.state.tabs.has(agent.tabId)).toBe(false)
     await command("debugger.detach", { tabId: userTab })
     expect(tab(userTab).groupId).toBe(-1)
+  })
+
+  test("the user taking an agent's tab back (toolbar button) keeps it open as an ordinary tab", async () => {
+    await stub.chrome.storage.local.set({ agentTabsGrouping: "shared" })
+    await userWindow()
+    const agent = await agentTab("github")
+    await command("debugger.detach", { tabId: agent.tabId, takenBack: true })
+    expect(stub.state.tabs.has(agent.tabId)).toBe(true)
+    expect(tab(agent.tabId).groupId).toBe(-1)
+    expect(await TabCleanup.isTracked(agent.tabId)).toBe(false)
+    // The relay's tabs.ungroup that follows leaves it alone.
+    await command("tabs.ungroup", { tabId: agent.tabId })
+    expect(stub.state.tabs.has(agent.tabId)).toBe(true)
   })
 
   test("a released agent tab stays open, grouped and on idle cleanup", async () => {

@@ -458,7 +458,15 @@ impl Relay {
         }
     }
 
-    /// The user takes a tab back: the debugger lets go and it is theirs again.
+    /// The user takes a tab back with the toolbar button: the debugger lets go and the tab stays open as theirs, even
+    /// one an agent opened (`takenBack`; an older extension ignores it and closes an agent's tab).
+    pub async fn take_back_tab(self: &Arc<Self>, tab: i64) -> anyhow::Result<()> {
+        self.ext_tab(tab, "debugger.detach", json!({ "takenBack": true })).await?;
+        self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, "taken-back-by-user");
+        Ok(())
+    }
+
+    /// The relay is done with a tab: the debugger lets go, a lent tab is the user's again and an agent's tab closes.
     pub async fn detach_tab(self: &Arc<Self>, tab: i64, reason: &str) -> anyhow::Result<()> {
         self.ext_tab(tab, "debugger.detach", json!({})).await?;
         self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, reason);
@@ -815,7 +823,7 @@ impl Relay {
                 rlog!("call.stopped", tabId = tab, from = "toolbar");
                 self.stop_calls(tab, &format!("The user took tab {tab} back (browse toolbar button) while this ran, so it was stopped. Don't use that tab again unless the user lends it back; ask the user how to continue."));
             }
-            if let Err(error) = self.detach_tab(tab, "taken-back-by-user").await {
+            if let Err(error) = self.take_back_tab(tab).await {
                 rlog!("toolbar.toggle_failed", tabId = tab, error = error.to_string());
             }
             return;
