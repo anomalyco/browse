@@ -289,14 +289,30 @@ async function lastTabReplacement(tab: chrome.tabs.Tab): Promise<LastTab> {
 /**
  * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an explicit
  * cleanup without a time still closes only tabs idle for the default 10 minutes). Skips a tab that is the active tab
- * of the focused window, is playing audio, or is guarded. `minutes: 0` closes every unguarded tracked tab.
+ * of the focused window, is playing audio, is guarded, or was opened with keepOpen. `minutes: 0` closes every other
+ * tracked tab.
  */
 export async function cleanup(options: { minutes?: number } = {}) {
-  await restore()
   const minutes = options.minutes ?? ((await idleMinutes()) || DEFAULT_IDLE_MINUTES)
+  return (await sweep(minutes, false)).closed
+}
+
+/**
+ * The status page's "Close agent tabs": the user closing agent tabs, so keepOpen tabs close too. Still skips a tab
+ * the user is on, one playing audio and a guarded one (a call running, a handoff waiting, a recording); `left` counts
+ * those, and any tab that failed to close.
+ */
+export async function closeAll() {
+  const { closed, left } = await sweep(0, true)
+  return { closed: closed.length, left }
+}
+
+async function sweep(minutes: number, includeKeepOpen: boolean) {
+  await restore()
   const now = Date.now()
   const focused = await chrome.windows.getLastFocused().catch(() => undefined)
   const closed: Closed[] = []
+  let left = 0
   for (const [tabId, entry] of Array.from(tracked)) {
     const idle = now - entry.touched
     if (idle < minutes * 60_000) continue
@@ -310,21 +326,30 @@ export async function cleanup(options: { minutes?: number } = {}) {
       forget(tabId)
       continue
     }
-    if (tab.active && tab.windowId === focused?.id && focused?.focused) continue
-    if (tab.audible || guards.some((check) => check(tabId))) continue
+    if (
+      (tab.active && tab.windowId === focused?.id && focused?.focused) ||
+      tab.audible ||
+      guards.some((check) => check(tabId))
+    ) {
+      left++
+      continue
+    }
     // `tabs new` with keepOpen: the tab stays until an agent or the user closes it.
-    if (entry.keepOpen) continue
+    if (entry.keepOpen && !includeKeepOpen) continue
     const removed = await closeAgentTab(tabId).then(
       () => true,
       () => false,
     )
     // Keep a tab that failed to close, so a later cleanup retries it.
-    if (!removed) continue
+    if (!removed) {
+      left++
+      continue
+    }
     tracked.delete(tabId)
     closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: Math.round(idle / 60_000) })
   }
   save()
-  return closed
+  return { closed, left }
 }
 
 /**

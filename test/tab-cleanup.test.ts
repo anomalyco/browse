@@ -118,6 +118,21 @@ describe("idle tab cleanup", () => {
     TabCleanup.keepOpen(kept, false)
     expect((await TabCleanup.cleanup({ minutes: 0 })).map((tab) => tab.tabId)).toEqual([kept])
   })
+
+  test("Close agent tabs closes keepOpen tabs too and counts the busy ones it leaves", async () => {
+    const kept = await agentTab(0)
+    const normal = await agentTab(0)
+    const busy = await agentTab(0)
+    TabCleanup.keepOpen(kept, true)
+    guarded.add(busy)
+    expect(await TabCleanup.closeAll()).toEqual({ closed: 2, left: 1 })
+    expect(open(kept)).toBe(false)
+    expect(open(normal)).toBe(false)
+    expect(open(busy)).toBe(true)
+    guarded.delete(busy)
+    expect(await TabCleanup.closeAll()).toEqual({ closed: 1, left: 0 })
+    expect(await TabCleanup.closeAll()).toEqual({ closed: 0, left: 0 })
+  })
 })
 
 describe("closing a tab in an agent group", () => {

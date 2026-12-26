@@ -67,3 +67,12 @@ export function describeStatus(state: AgentRelayState, unpacked: boolean) {
 
 /** Text split into plain parts and `code` parts, for rendering. */
 export const richParts = (text: string) => text.split(/`([^`]+)`/).map((part, index) => ({ code: index % 2 === 1, text: part }))
+
+/** What "Close agent tabs" did: the tabs it closed, and the ones it left (in use, playing audio, or busy). */
+export function cleanupToast(closed: number, left: number) {
+  const tabs = (count: number) => `${count} agent ${count === 1 ? "tab" : "tabs"}`
+  const title = closed ? `Closed ${tabs(closed)}` : left ? "No agent tabs closed" : "No agent tabs to close"
+  if (!left) return { title, variant: "success" as const }
+  const why = left === 1 ? "it's the tab you're on, playing audio, or still busy" : "they're the tab you're on, playing audio, or still busy"
+  return { title, description: `${tabs(left)} stayed open: ${why}.`, variant: "default" as const }
+}
