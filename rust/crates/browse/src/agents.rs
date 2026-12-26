@@ -528,12 +528,27 @@ fn fill(table: &mut toml_edit::Table, server: &Value) {
     }
 }
 
+/// Vibe's `mcp_servers` as a list of tables, whether written as `[[mcp_servers]]` or inline (`mcp_servers = []`,
+/// `mcp_servers = [{ name = "x", ... }]`).
+fn server_list(item: toml_edit::Item) -> Option<toml_edit::ArrayOfTables> {
+    if item.as_array().is_some_and(toml_edit::Array::is_empty) {
+        return Some(toml_edit::ArrayOfTables::new());
+    }
+    item.into_array_of_tables().ok()
+}
+
 fn edit_toml(before: &str, expected: &Value, remove: bool, list: bool) -> anyhow::Result<(Option<String>, Edit)> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
     let mut doc: DocumentMut = before.parse()?;
     if list {
-        if doc.get("mcp_servers").is_some_and(|i| !i.is_array_of_tables()) {
-            bail!("mcp_servers is not a list of tables");
+        // Vibe also writes the list inline, `mcp_servers = []` once its last server is removed.
+        if let Some(item) = doc.get_mut("mcp_servers").filter(|i| !i.is_array_of_tables()) {
+            let list = server_list(std::mem::take(item)).context("mcp_servers is not a list of tables")?;
+            *item = Item::ArrayOfTables(list);
+            // The spacing before ` = ` would otherwise end up inside `[[mcp_servers ]]`.
+            if let Some(mut key) = doc.key_mut("mcp_servers") {
+                key.leaf_decor_mut().clear();
+            }
         }
         let entries = doc.get("mcp_servers").and_then(Item::as_array_of_tables);
         let index = entries.and_then(|a| a.iter().position(|t| t.get("name").and_then(Item::as_str) == Some("browse")));
@@ -732,7 +747,7 @@ pub fn current(location: &Location) -> Option<Value> {
         }
         Format::TomlList => {
             let doc: toml_edit::DocumentMut = text.parse().ok()?;
-            let list = doc.get("mcp_servers")?.as_array_of_tables()?;
+            let list = server_list(doc.get("mcp_servers")?.clone())?;
             list.iter().find(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some("browse")).map(|t| toml_to_json(&toml_edit::Item::Table(t.clone())))
         }
         Format::Yaml(key) => serde_json::to_value(yaml_value(&text).ok()?.get(key)?.get("browse")?).ok(),
@@ -846,6 +861,19 @@ mod tests {
         assert_eq!(edit(&vibe, &command("/bin/browse"), false, None).unwrap(), Edit::Unchanged);
         assert_eq!(edit(&vibe, &command("/bin/browse"), true, None).unwrap(), Edit::Removed);
         assert!(!std::fs::read_to_string(&vibe.file).unwrap().contains("browse"));
+        // Vibe writes the list inline too: empty once its last server is removed, or with inline tables.
+        std::fs::write(&vibe.file, "mcp_servers = []\n").unwrap();
+        assert_eq!(edit(&vibe, &command("/bin/browse"), false, None).unwrap(), Edit::Added);
+        assert!(current(&vibe).is_some());
+        assert_eq!(edit(&vibe, &command("/bin/browse"), true, None).unwrap(), Edit::Removed);
+        std::fs::write(&vibe.file, "mcp_servers = [{ name = \"other\", transport = \"stdio\", command = \"x\" }]\n").unwrap();
+        assert_eq!(edit(&vibe, &command("/bin/browse"), false, None).unwrap(), Edit::Added);
+        let text = std::fs::read_to_string(&vibe.file).unwrap();
+        assert!(text.contains("[[mcp_servers]]") && text.contains("name = \"other\"") && text.contains("name = \"browse\""), "{text}");
+        assert_eq!(edit(&vibe, &command("/bin/browse"), true, None).unwrap(), Edit::Removed);
+        assert!(std::fs::read_to_string(&vibe.file).unwrap().contains("name = \"other\""));
+        std::fs::write(&vibe.file, "mcp_servers = [1]\n").unwrap();
+        assert!(edit(&vibe, &command("/bin/browse"), false, None).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
