@@ -97,8 +97,8 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
         }
         console.active = None;
     }
-    let driver = ctx.browser.tab_driver(tab).await?;
-    let mut sub = driver.capture().console().await?;
+    let (page, driver) = crate::page::unpaused(ctx, tab).await?;
+    let mut sub = crate::page::while_unpaused(&page, async { Ok(driver.capture().console().await?) }).await?;
     let buffer = Arc::new(SyncMutex::new(Buffer::default()));
     let sink = buffer.clone();
     let (stop_tx, mut stopped) = oneshot::channel::<()>();

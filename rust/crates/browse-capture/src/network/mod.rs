@@ -474,10 +474,11 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     if network.active.is_some() {
         bail_user!("network capture is already active in tab {tab}; stop or cancel it first");
     }
-    let driver = ctx.browser.tab_driver(tab).await?;
+    let (page, driver) = crate::page::unpaused(ctx, tab).await?;
     let effective_bodies = explicit_bodies.unwrap_or_else(|| driver.capture().default_network_bodies());
     let filters = Filters { url, resource_types, methods, bodies: effective_bodies };
-    let mut sub = driver.capture().network(NetworkOptions { bodies: explicit_bodies }).await?;
+    let subscribe = async { Ok(driver.capture().network(NetworkOptions { bodies: explicit_bodies }).await?) };
+    let mut sub = crate::page::while_unpaused(&page, subscribe).await?;
     let shared = Arc::new(Shared {
         driver,
         filters,

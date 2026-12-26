@@ -124,8 +124,8 @@ impl Tool for PdfTool {
                 let path = tokio::task::spawn_blocking(move || files::output_path(&roots, &raw, "pdf path"))
                     .await
                     .map_err(|e| anyhow::anyhow!("pdf path check failed: {e}"))??;
-                let driver = ctx.browser.tab_driver(tab).await?;
-                let bytes = driver.print_pdf(options).await?;
+                let (page, driver) = crate::page::unpaused(&ctx, tab).await?;
+                let bytes = crate::page::while_unpaused(&page, async { Ok(driver.print_pdf(options).await?) }).await?;
                 let len = bytes.len();
                 let roots = ctx.file_roots.clone();
                 let write_path = path.clone();
