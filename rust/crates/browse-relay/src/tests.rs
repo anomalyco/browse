@@ -1909,6 +1909,14 @@ async fn a_numeric_tab_id_sent_as_a_string_is_the_tab() {
     }
 }
 
+/// Stands in for the page crate's `dialog`, which the relay's own tools don't include.
+struct DialogStub;
+#[async_trait::async_trait]
+impl browse_core::Tool for DialogStub {
+    fn spec(&self) -> browse_core::ToolSpec { browse_core::ToolSpec { name: "dialog".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None } }
+    async fn call(&self, _: ToolContext, _: Value) -> anyhow::Result<browse_core::ToolOutput> { Ok(browse_core::ToolOutput::error("answered")) }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_call_on_a_chosen_tab_says_it_is_busy() {
     let (h, _seen, _events) = connected("profile-chosen-busy", 410).await;
@@ -1923,6 +1931,10 @@ async fn a_second_call_on_a_chosen_tab_says_it_is_busy() {
     assert!(second.is_error, "{}", tool_text(&second));
     assert!(tool_text(&second).contains("work-mail is busy"), "{}", tool_text(&second));
     assert!(relay.st().tabs.contains_key(&tab), "the busy call changed nothing");
+    // `dialog` is never refused: the dialog it answers can be what keeps the running call from finishing.
+    relay.tools.write().unwrap().push(Arc::new(DialogStub));
+    let dialog = tool(&relay, "dialog", json!({ "action": "accept", "tab": "work-mail" })).await;
+    assert_eq!(tool_text(&dialog), "answered");
     relay.finish_handoff(tab, "continued");
     tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
