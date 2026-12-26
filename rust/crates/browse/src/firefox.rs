@@ -221,7 +221,16 @@ enum Choice {
 fn run(target: Target, relaunch: bool) -> anyhow::Result<i32> {
     let name = target.app.name.clone();
     match firefox::state(&target.profile) {
-        ProfileState::Listening { url, .. } => attach(&target, &url, false),
+        ProfileState::Listening { url, pid } => match connect_driver(&target, &url, false)? {
+            Some(code) => Ok(code),
+            // An earlier session (a crashed relay's, or another tool's) still holds the browser.
+            None if target.dedicated => restart_dedicated(&target),
+            None if relaunch => relaunch_now(&target, pid),
+            None => {
+                busy(&target);
+                Ok(1)
+            }
+        },
         ProfileState::Unreadable(detail) => {
             eprintln!("{}", unreadable(&name, &detail));
             Ok(1)
@@ -479,21 +488,64 @@ fn relaunch_now(target: &Target, pid: Option<u32>) -> anyhow::Result<i32> {
 
 /// Connects a listening browser to the relay and records it.
 fn attach(target: &Target, url: &str, prefs_added: bool) -> anyhow::Result<i32> {
+    match connect_driver(target, url, prefs_added)? {
+        Some(code) => Ok(code),
+        None => {
+            busy(target);
+            Ok(1)
+        }
+    }
+}
+
+/// What to do when the browser already has a WebDriver BiDi session browse can't take over.
+fn busy(target: &Target) {
+    let name = &target.app.name;
+    if target.dedicated {
+        let mode = if target.headless { "--headless" } else { "--dedicated" };
+        eprintln!(
+            "! browse's {name} profile ({}) already has a WebDriver BiDi session that browse couldn't end. Quit that {name}, then run `browse firefox {mode}{}` again.",
+            tilde(&target.profile),
+            target.app_flag()
+        );
+    } else {
+        eprintln!(
+            "! {name} already has a WebDriver BiDi session: another tool holds it, or an earlier one wasn't ended. Close that tool, or run `browse firefox --relaunch{}` to restart {name} (ask first: private windows won't restore).",
+            target.app_flag()
+        );
+    }
+}
+
+/// Restarts browse's own dedicated browser when an earlier session (e.g. a relay that crashed) still holds it: its
+/// tabs are browse's, so nothing of the user's is lost.
+fn restart_dedicated(target: &Target) -> anyhow::Result<i32> {
+    if !cfg!(unix) {
+        busy(target);
+        return Ok(1);
+    }
+    println!("browse's {} still holds an earlier session; restarting it…", target.app.name);
+    wait_for_quit(&target.profile, Duration::ZERO);
+    let deadline = Instant::now() + WAIT;
+    while firefox::state(&target.profile).running() {
+        if Instant::now() > deadline {
+            busy(target);
+            return Ok(1);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    start(target)
+}
+
+/// Connects a listening browser to the relay and records it; None when the browser's session is taken.
+fn connect_driver(target: &Target, url: &str, prefs_added: bool) -> anyhow::Result<Option<i32>> {
     let key = firefox::driver_key(&target.profile);
     let body = json!({ "protocol": "webdriver-bidi", "url": url, "key": key, "name": target.app.name });
     let (status, answer) = relay::drivers("connect", &body)?;
     if status == 409 && answer["code"] == "driver-session-busy" {
-        eprintln!(
-            "! {} already has a WebDriver BiDi session: another tool holds it, or an earlier one wasn't ended. Close that tool, or run `browse firefox --relaunch{}` to restart {} (ask first: private windows won't restore).",
-            target.app.name,
-            target.app_flag(),
-            target.app.name
-        );
-        return Ok(1);
+        return Ok(None);
     }
     if status != 200 {
         eprintln!("! Couldn't connect {}: {}", target.app.name, answer["error"].as_str().unwrap_or("the relay refused"));
-        return Ok(1);
+        return Ok(Some(1));
     }
     let record = RecordedFirefox {
         app: target.app.kind.id().into(),
@@ -509,7 +561,7 @@ fn attach(target: &Target, url: &str, prefs_added: bool) -> anyhow::Result<i32> 
     let browser = &answer["browser"];
     println!("✓ Connected {} ({}) to browse as `{}`. Ask your agent to open a page.", target.app.name, tilde(&target.profile), text(browser, "id"));
     println!("  While browse drives it, {} shows a robot icon in the address bar and pages see navigator.webdriver = true.", target.app.name);
-    Ok(0)
+    Ok(Some(0))
 }
 
 /// Fallback when the OS (e.g. macOS App Data Protection) blocks reading Firefox's profile folder: let Firefox
@@ -532,7 +584,15 @@ fn connect_without_profile_dir(
         .and_then(|r| r.endpoint.as_deref())
         .filter(|u| firefox::live_endpoint(u))
     {
-        return attach_default_profile(&app, &key, url);
+        match attach_default_profile(&app, &key, url)? {
+            Some(code) => return Ok(code),
+            // Busy: --relaunch falls through to quitting and restarting it below.
+            None if relaunch && running_app_pid(&app).is_some() => {}
+            None => {
+                default_profile_busy(&app, &flag);
+                return Ok(1);
+            }
+        }
     }
     if let Some(pid) = running_app_pid(&app) {
         let choice = if relaunch {
@@ -576,7 +636,10 @@ fn connect_without_profile_dir(
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
         if firefox::live_endpoint(&url) {
-            return attach_default_profile(&app, &key, &url);
+            return Ok(attach_default_profile(&app, &key, &url)?.unwrap_or_else(|| {
+                default_profile_busy(&app, &flag);
+                1
+            }));
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -612,20 +675,23 @@ fn launch_default_profile(app: &App, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn attach_default_profile(app: &App, key: &str, url: &str) -> anyhow::Result<i32> {
-    let flag = if app.kind == AppKind::Firefox { String::new() } else { format!(" --app {}", app.kind.id()) };
+fn default_profile_busy(app: &App, flag: &str) {
+    eprintln!(
+        "! {} already has a WebDriver BiDi session: another tool holds it, or an earlier one wasn't ended. Close that tool, or run `browse firefox --relaunch{flag}` to restart {}.",
+        app.name, app.name
+    );
+}
+
+/// Connects the default profile's browser and records it; None when its session is taken.
+fn attach_default_profile(app: &App, key: &str, url: &str) -> anyhow::Result<Option<i32>> {
     let body = json!({ "protocol": "webdriver-bidi", "url": url, "key": key, "name": app.name });
     let (status, answer) = relay::drivers("connect", &body)?;
     if status == 409 && answer["code"] == "driver-session-busy" {
-        eprintln!(
-            "! {} already has a WebDriver BiDi session: another tool holds it, or an earlier one wasn't ended. Close that tool, or run `browse firefox --relaunch{flag}` to restart {}.",
-            app.name, app.name
-        );
-        return Ok(1);
+        return Ok(None);
     }
     if status != 200 {
         eprintln!("! Couldn't connect {}: {}", app.name, answer["error"].as_str().unwrap_or("the relay refused"));
-        return Ok(1);
+        return Ok(Some(1));
     }
     let record = RecordedFirefox {
         app: app.kind.id().into(),
@@ -641,7 +707,7 @@ fn attach_default_profile(app: &App, key: &str, url: &str) -> anyhow::Result<i32
     let browser = &answer["browser"];
     println!("✓ Connected {} (default profile) to browse as `{}`. Ask your agent to open a page.", app.name, text(browser, "id"));
     println!("  While browse drives it, {} shows a robot icon in the address bar and pages see navigator.webdriver = true.", app.name);
-    Ok(0)
+    Ok(Some(0))
 }
 
 #[cfg(target_os = "macos")]

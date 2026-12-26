@@ -123,6 +123,19 @@ fn browse_firefox_connects_reports_disconnects_and_uninstalls_a_headless_firefox
     assert!(out.contains("✓ Firefox") && out.contains("(firefox) · webdriver-bidi · 127.0.0.1:"), "{out}");
     assert!(!out.contains("chromewebstore"), "no extension next step while Firefox is connected: {out}");
 
+    // A relay that dies while Firefox is connected leaves Firefox holding its session: browse restarts its own
+    // dedicated Firefox instead of failing on the busy session (Unix only; elsewhere it says to quit Firefox).
+    if cfg!(unix) {
+        let mut relay = guard.0.remove(0);
+        relay.kill().unwrap();
+        relay.wait().unwrap();
+        guard.0.push(browse(&home, port).arg("serve").stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("browse serve restarts"));
+        wait_for("the restarted relay", &profile, Duration::from_secs(15), || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let (code, out) = run(&home, port, &["firefox", "--headless", "--app", &app]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("restarting it") && out.contains("✓ Connected Firefox"), "{out}");
+    }
+
     let (code, out) = run(&home, port, &["disconnect"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Disconnected Firefox (firefox) and quit it"), "{out}");
