@@ -19,6 +19,8 @@
     let result = !0;
     if (style.display === "none" || style.visibility === "hidden")
       result = !1;
+    else if (style.display !== "contents" && element.checkVisibility?.() === !1)
+      result = !1;
     else if (style.opacity === "0")
       result = Boolean(visibleAssociatedLabel(element));
     else if (style.display === "contents")
