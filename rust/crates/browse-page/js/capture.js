@@ -609,19 +609,23 @@ return ((rootOrSettings, locatorSettings, naming) => {
         return candidate;
     }
     return cssPath(element);
-  }, rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => {
-    const candidate = /^H([1-6])$/.exec(heading.tagName)?.[1];
-    return {
-      heading,
-      level: candidate ? Number(candidate) : Number(heading.getAttribute("aria-level") ?? 1)
-    };
-  }), headingDepthCache = new WeakMap, headingDepth = (element) => {
+  }, ownHeadingLevel = (element) => {
+    if (element.getAttribute("role") === "heading") {
+      const level = Number.parseInt(element.getAttribute("aria-level") ?? "", 10);
+      return Number.isFinite(level) && level >= 1 ? level : 2;
+    }
+    const tagLevel = /^H([1-6])$/.exec(element.tagName)?.[1];
+    return tagLevel ? Number(tagLevel) : void 0;
+  }, rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => ({
+    heading,
+    level: ownHeadingLevel(heading) ?? 1
+  })), headingDepthCache = new WeakMap, headingDepth = (element) => {
     const cached = headingDepthCache.get(element);
     if (cached !== void 0)
       return cached;
-    const ownLevel = /^H([1-6])$/.exec(element.tagName)?.[1];
-    if (ownLevel) {
-      const depth = Number(ownLevel) - 1;
+    const ownLevel = ownHeadingLevel(element);
+    if (ownLevel !== void 0) {
+      const depth = ownLevel - 1;
       headingDepthCache.set(element, depth);
       return depth;
     }
