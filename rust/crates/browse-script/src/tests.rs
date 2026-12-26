@@ -860,3 +860,22 @@ async fn a_target_error_keeps_the_page_outline_whole_and_last() {
     let (head, _) = text.split_once("The page now").unwrap();
     assert!(head.contains("execute.js:"), "{text}");
 }
+
+#[tokio::test]
+async fn regex_quotes_and_double_angles_are_escaped_in_selectors() {
+    // An unescaped quote opened a string for the selector parser and swallowed the chained ` >> nth=0`.
+    let code = r##"
+      return [
+        String(page.getByRole("button", { name: /don't show/i }).first()),
+        String(page.getByText(/a"b`c''d/).first()),
+        String(page.locator("button").filter({ hasText: /x\'y>>z/ })),
+        String(page.getByText(/don't/u)),
+      ].join("\n")
+    "##;
+    let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
+    assert!(!output.is_error, "{text}");
+    assert!(text.contains(r#"locator(internal:role=button[name=/don\'t show/i] >> nth=0)"#), "{text}");
+    assert!(text.contains(r#"locator(internal:text=/a\"b\`c\'\'d/ >> nth=0)"#), "{text}");
+    assert!(text.contains(r#"locator(button >> internal:has-text=/x\'y\>\>z/)"#), "{text}");
+    assert!(text.contains(r#"locator(internal:text=/don't/u)"#), "{text}");
+}
