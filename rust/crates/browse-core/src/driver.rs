@@ -988,6 +988,9 @@ pub trait TabDriver: Send + Sync {
 
     /// Whether a hidden-tab pointer `Move` ack is flushed by a following `Down` (Chromium CDP).
     fn flushes_move_on_down(&self) -> bool { false }
+    /// Whether one `Down`/`Up` pair with a `click_count` of n makes all n clicks (Firefox over WebDriver BiDi, which
+    /// only counts consecutive clicks within one command), instead of one pair per click.
+    fn clicks_at_once(&self) -> bool { false }
     /// Whether keyboard events go through the browser's native input pipeline (so intermediate states like `"12."`
     /// or `"-"` on `<input type="number">` stay in the widget). False for the Firefox WebExtension, which assigns
     /// `input.value` synthetically and rejects sanitized intermediates.
@@ -1117,6 +1120,7 @@ macro_rules! guarded_tab_driver {
             fn events(&self) -> broadcast::Receiver<PageEvent> { self.inner.events() }
             fn prepare_file_chooser_interception(&self) -> FileChooserArm { self.inner.prepare_file_chooser_interception() }
             fn flushes_move_on_down(&self) -> bool { self.inner.flushes_move_on_down() }
+            fn clicks_at_once(&self) -> bool { self.inner.clicks_at_once() }
             fn native_keyboard(&self) -> bool { self.inner.native_keyboard() }
             fn reports_dialogs(&self) -> bool { self.inner.reports_dialogs() }
             fn attachment(&self) -> u64 { self.inner.attachment() }

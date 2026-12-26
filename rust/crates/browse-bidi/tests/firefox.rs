@@ -33,6 +33,7 @@ const FORM: &str = r#"<!doctype html><html><head><title>Form</title></head><body
 <select id="plan"><option value="free">Free</option><option value="pro">Pro plan</option></select>
 <button id="save" onclick="document.getElementById('out').textContent = 'saved ' + document.getElementById('email').value">Save</button>
 <button id="twice" ondblclick="this.textContent = 'double clicked'">Twice</button>
+<input id="subject" value="old draft text">
 <p id="out">nothing yet</p>
 <a href="/next">Next page</a>
 </main>
@@ -63,6 +64,10 @@ async fn snapshot_click_fill_and_refs() {
 
     h.ok("click", json!({ "selector": "#twice", "clickCount": 2 })).await;
     assert_eq!(h.eval("document.getElementById('twice').textContent").await, "double clicked");
+    // Firefox restarts its click count with every command: the three clicks must go out in one to select the line.
+    h.ok("click", json!({ "selector": "#subject", "clickCount": 3 })).await;
+    let selected = "(() => { const s = document.getElementById('subject'); return s.selectionStart + '-' + s.selectionEnd })()";
+    assert_eq!(h.eval(selected).await, "0-14");
 
     let again = h.ok("snapshot", json!({})).await;
     assert_eq!(ref_of(&again, "button \"Save\""), save);

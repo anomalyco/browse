@@ -884,6 +884,10 @@ impl TabDriver for BiDiTabDriver {
         self.shared.page_events()
     }
 
+    fn clicks_at_once(&self) -> bool {
+        true
+    }
+
     async fn frames(&self) -> DriverResult<Vec<Frame>> {
         if let Some(reason) = self.shared.closed() {
             return Err(DriverError::Closed(reason));

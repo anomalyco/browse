@@ -900,7 +900,9 @@ impl<'a> Input<'a> {
     /// Presses and releases at the pointer's current position, after a caller has moved it there.
     pub async fn click_after_move(&mut self, button: &str, count: i64) -> Result<()> {
         let new_tab = Self::is_new_tab_click(button, self.modifiers);
-        for n in 1..=count.max(1) {
+        // A driver that makes every click of a double or triple click from one press and release gets just that.
+        let (first, count) = if count > 1 && self.page.driver().clicks_at_once() { (count, count) } else { (1, count.max(1)) };
+        for n in first..=count {
             self.down(button, n).await?;
             self.bounded |= new_tab;
             self.up(button, n).await?;
