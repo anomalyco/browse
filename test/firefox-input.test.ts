@@ -444,4 +444,70 @@ describe("Firefox WebExtension input blockers: fill replace, disabled/readOnly, 
       g.PointerEvent = prevPointer
     }
   })
+
+  test("Enter in a contenteditable inserts a paragraph (Shift+Enter a line break) and fails honestly when it can't", () => {
+    const g = globalThis as Record<string, unknown>
+    const prev = { document: g.document, HTMLInputElement: g.HTMLInputElement, HTMLTextAreaElement: g.HTMLTextAreaElement, KeyboardEvent: g.KeyboardEvent, InputEvent: g.InputEvent }
+
+    class FakeEvent {
+      type: string
+      defaultPrevented = false
+      constructor(public eventType: string, public init?: Record<string, unknown>) {
+        this.type = eventType
+      }
+      preventDefault() {
+        this.defaultPrevented = true
+      }
+    }
+    const editor = {
+      nodeType: 1,
+      tagName: "DIV",
+      isContentEditable: true,
+      events: [] as FakeEvent[],
+      cancel: "",
+      dispatchEvent(ev: FakeEvent) {
+        this.events.push(ev)
+        if (ev.type === this.cancel) ev.preventDefault()
+        return !ev.defaultPrevented
+      },
+    }
+    const commands: string[] = []
+    let applied = true
+    g.HTMLInputElement = class {}
+    g.HTMLTextAreaElement = class {}
+    g.KeyboardEvent = FakeEvent
+    g.InputEvent = FakeEvent
+    g.document = {
+      activeElement: editor,
+      execCommand(cmd: string) {
+        commands.push(cmd)
+        return applied
+      },
+    }
+
+    try {
+      resetInputState()
+      expect(handleKey({ down: true, key: "Enter" })).toEqual({ ok: true })
+      expect(handleKey({ down: true, key: "Enter", modifiers: 8 })).toEqual({ ok: true })
+      expect(commands).toEqual(["insertParagraph", "insertLineBreak"])
+      expect(editor.events.filter((e) => e.type === "beforeinput").map((e) => e.init?.inputType)).toEqual([
+        "insertParagraph",
+        "insertLineBreak",
+      ])
+
+      applied = false
+      expect(handleKey({ down: true, key: "Enter" }).ok).toBe(false)
+
+      applied = true
+      commands.length = 0
+      editor.cancel = "beforeinput"
+      expect(handleKey({ down: true, key: "Enter" })).toMatchObject({ ok: false, code: "refused" })
+      editor.cancel = "keydown"
+      expect(handleKey({ down: true, key: "Enter" })).toEqual({ ok: true })
+      expect(commands).toEqual([])
+    } finally {
+      resetInputState()
+      Object.assign(g, prev)
+    }
+  })
 })
