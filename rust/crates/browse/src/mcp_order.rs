@@ -1,7 +1,9 @@
 //! Per-tab call order for `browse mcp`. Clients often send several tool calls at once, and each runs on its own
 //! thread; without this, calls for one tab reach the page in whatever order those threads get there (a click before
 //! the fill sent ahead of it, a snapshot before the click). Calls that name a tab take a ticket in the order they
-//! arrive and run one at a time in that order; calls for other tabs, and calls without a tab, stay parallel.
+//! arrive and run one at a time in that order; calls for other tabs, and calls without a tab, stay parallel. A `tabs`
+//! close that names several tabs takes a place in each of their lines; one that closes a `group` waits behind every
+//! call already in line, since which tabs are in the group is only known when it runs.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,14 +21,35 @@ enum Mode {
     Start,
 }
 
-/// The mode for a tool call, or None when it takes no part: no tab, or `dialog`, which answers a dialog that can be
-/// what keeps an earlier call from finishing.
-fn mode(name: &str, arguments: &Value) -> Option<(String, Mode)> {
-    let key = tab_key(arguments.get("tab")?)?;
+/// Which lines a call joins.
+#[derive(Debug, PartialEq, Eq)]
+enum Places {
+    /// These tabs' lines.
+    Tabs(Vec<String>),
+    /// These tabs' lines and every line that has calls in it when the call arrives.
+    Every(Vec<String>),
+}
+
+/// The lines and mode for a tool call, or None when it takes no part: no tab, or `dialog`, which answers a dialog that
+/// can be what keeps an earlier call from finishing.
+fn mode(name: &str, arguments: &Value) -> Option<(Places, Mode)> {
+    let mut keys: Vec<String> = arguments.get("tab").and_then(tab_key).into_iter().collect();
+    let mut group = false;
+    if name == "tabs" && arguments.get("action").and_then(Value::as_str) == Some("close") {
+        if let Some(Value::Array(list)) = arguments.get("tabs") {
+            keys.extend(list.iter().filter_map(tab_key));
+        }
+        group = arguments.get("group").and_then(Value::as_str).is_some_and(|g| !g.is_empty());
+    }
+    let places = match (group, keys.is_empty()) {
+        (true, _) => Places::Every(keys),
+        (false, true) => return None,
+        (false, false) => Places::Tabs(keys),
+    };
     match name {
         "dialog" => None,
-        "handoff" | "demonstrate" => Some((key, Mode::Start)),
-        _ => Some((key, Mode::Hold)),
+        "handoff" | "demonstrate" => Some((places, Mode::Start)),
+        _ => Some((places, Mode::Hold)),
     }
 }
 
@@ -55,18 +78,31 @@ struct State {
 /// A call's place in its tab's queue. Dropping it lets the next call for the tab go.
 pub(crate) struct Ticket {
     order: Arc<TabOrder>,
-    place: Option<(String, u64, Mode)>,
+    place: Option<(Vec<String>, u64, Mode)>,
 }
 
 impl TabOrder {
     /// Takes the call's place in line. Called on the thread that reads requests, so places follow arrival order.
     pub(crate) fn enqueue(self: &Arc<Self>, name: &str, arguments: &Value) -> Ticket {
-        let place = mode(name, arguments).map(|(key, mode)| {
+        let place = mode(name, arguments).map(|(places, mode)| {
             let mut state = self.state.lock().unwrap();
             let seq = state.next;
             state.next += 1;
-            state.queues.entry(key.clone()).or_default().push_back(seq);
-            (key, seq, mode)
+            let mut keys = match places {
+                Places::Tabs(keys) => keys,
+                Places::Every(mut keys) => {
+                    keys.extend(state.queues.keys().cloned());
+                    keys
+                }
+            };
+            keys.sort();
+            keys.dedup();
+            // One number in every line it joins, taken under one lock: later calls sit behind it in each line, so two
+            // calls never wait on each other.
+            for key in &keys {
+                state.queues.entry(key.clone()).or_default().push_back(seq);
+            }
+            (keys, seq, mode)
         });
         Ticket { order: self.clone(), place }
     }
@@ -76,12 +112,14 @@ impl TabOrder {
         self.turn.notify_all();
     }
 
-    fn leave(&self, key: &str, seq: u64) {
+    fn leave(&self, keys: &[String], seq: u64) {
         let mut state = self.state.lock().unwrap();
-        if let Some(queue) = state.queues.get_mut(key) {
-            queue.retain(|each| *each != seq);
-            if queue.is_empty() {
-                state.queues.remove(key);
+        for key in keys {
+            if let Some(queue) = state.queues.get_mut(key) {
+                queue.retain(|each| *each != seq);
+                if queue.is_empty() {
+                    state.queues.remove(key);
+                }
             }
         }
         drop(state);
@@ -93,10 +131,10 @@ impl Ticket {
     /// Blocks until every call that arrived before this one for the same tab has finished. Returns false, and gives
     /// up the place, when `cancelled` says the call was cancelled while it waited.
     pub(crate) fn wait(&mut self, cancelled: impl Fn() -> bool) -> bool {
-        let Some((key, seq, mode)) = self.place.clone() else { return true };
+        let Some((keys, seq, mode)) = self.place.clone() else { return true };
         let mut state = self.order.state.lock().unwrap();
         loop {
-            if state.queues.get(&key).and_then(VecDeque::front) == Some(&seq) {
+            if first_in_every(&state, &keys, seq) {
                 break;
             }
             if cancelled() {
@@ -114,11 +152,20 @@ impl Ticket {
         true
     }
 
+    #[cfg(test)]
+    fn is_turn(&self) -> bool {
+        self.place.as_ref().is_none_or(|(keys, seq, _)| first_in_every(&self.order.state.lock().unwrap(), keys, *seq))
+    }
+
     fn release(&mut self) {
-        if let Some((key, seq, _)) = self.place.take() {
-            self.order.leave(&key, seq);
+        if let Some((keys, seq, _)) = self.place.take() {
+            self.order.leave(&keys, seq);
         }
     }
+}
+
+fn first_in_every(state: &State, keys: &[String], seq: u64) -> bool {
+    keys.iter().all(|key| state.queues.get(key).and_then(VecDeque::front) == Some(&seq))
 }
 
 impl Drop for Ticket {
@@ -190,6 +237,31 @@ mod tests {
         assert!(order.enqueue("dialog", &json!({ "tab": 1 })).place.is_none());
         assert!(order.enqueue("navigate", &json!({ "url": "https://example.com" })).place.is_none());
         let mut labelled = order.enqueue("click", &json!({ "tab": "work-mail" }));
-        assert_eq!(labelled.place.take().map(|p| p.0).as_deref(), Some("id:work-mail"));
+        assert_eq!(labelled.place.take().map(|p| p.0), Some(vec!["id:work-mail".to_string()]));
+    }
+
+    #[test]
+    fn closing_by_tabs_or_group_waits_for_the_calls_sent_before_it() {
+        let order = Arc::new(TabOrder::default());
+        let fill = order.enqueue("fill", &json!({ "tab": 1 }));
+        let other = order.enqueue("click", &json!({ "tab": 3 }));
+        let by_tabs = order.enqueue("tabs", &json!({ "action": "close", "tabs": [1, "2"] }));
+        let by_group = order.enqueue("tabs", &json!({ "action": "close", "group": "order" }));
+        let later = order.enqueue("snapshot", &json!({ "tab": 2 }));
+        assert!(order.enqueue("snapshot", &json!({ "tab": 4 })).is_turn(), "a tab no earlier call named stays parallel");
+        assert!(order.enqueue("tabs", &json!({ "action": "list", "group": "order" })).place.is_none());
+        assert!(fill.is_turn() && other.is_turn());
+        assert!(!by_tabs.is_turn(), "closing tab 1 waits for the fill before it");
+        drop(fill);
+        assert!(by_tabs.is_turn());
+        assert!(!by_group.is_turn() && !later.is_turn());
+        drop(by_tabs);
+        assert!(!by_group.is_turn(), "closing a group waits for every call already in line");
+        drop(other);
+        assert!(by_group.is_turn() && !later.is_turn());
+        drop(by_group);
+        assert!(later.is_turn());
+        drop(later);
+        assert!(order.state.lock().unwrap().queues.is_empty());
     }
 }
