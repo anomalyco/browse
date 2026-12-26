@@ -553,6 +553,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     async goBack(options = {}) { return new Response(await tool("navigate", this._args({ action: "back", waitUntil: waitUntil(options.waitUntil), timeout: options.timeout }))) }
     async goForward(options = {}) { return new Response(await tool("navigate", this._args({ action: "forward", waitUntil: waitUntil(options.waitUntil), timeout: options.timeout }))) }
     url() { return this._hasTab() ? hostSync("url", { tab: this._tab }) : "about:blank" }
+    _document() { return this._hasTab() ? hostSync("document", { tab: this._tab }) : { url: "about:blank", generation: null } }
     title() { return this.evaluate("document.title") }
     content() { return this.evaluate("(document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + document.documentElement.outerHTML") }
     async evaluate(fn, arg, isolated) {
@@ -631,10 +632,17 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       await tool("wait_for", this._args({ load: waitUntil(state), timeout: options.timeout ?? this._navigationTimeout }))
     }
     async waitForNavigation(options = {}) {
-      const before = this.url()
+      // A new document counts even at the same URL (a form that posts to its own address), and so does a URL change
+      // within the document; nothing happening before the timeout throws, like Playwright.
       const timeout = options.timeout ?? this._navigationTimeout ?? 30000
       const deadline = deadlineAfter(timeout)
-      while (this.url() === before && Date.now() < deadline) await sleep(100)
+      const before = this._document()
+      for (;;) {
+        await sleep(100)
+        const now = this._document()
+        if (now.url !== before.url || now.generation !== before.generation) break
+        if (Date.now() >= deadline) throw makeError(`waitForNavigation timed out after ${timeout} ms`)
+      }
       if (options.url) await this.waitForURL(options.url, { timeout: remaining(deadline, 1) })
       await this.waitForLoadState(options.waitUntil || "load", { timeout: remaining(deadline, 1000) })
       return null

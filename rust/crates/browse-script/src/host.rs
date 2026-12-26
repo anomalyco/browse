@@ -413,6 +413,16 @@ impl RunHost {
                     .map_err(|e| format!("{e:#}"))?;
                 Ok(Value::String(page.main_url()))
             }
+            // The main document's URL and generation: a navigation that replaced the document changes the
+            // generation even when the URL stays the same (a form that posts to its own address).
+            "document" => {
+                let tab = tab_argument(&self.ctx, &payload).map_err(|e| format!("{e:#}"))?;
+                let page = async { browse_page::state::tab(&self.ctx, tab).await?.page(&self.ctx).await }
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let generation = page.frame(&page.main_frame()).map(|f| f.generation);
+                Ok(json!({ "url": page.main_url(), "generation": generation }))
+            }
             "image" => {
                 let id = payload["id"].as_u64().unwrap_or(u64::MAX) as usize;
                 let col = self.collected.lock().unwrap_or_else(|p| p.into_inner());
