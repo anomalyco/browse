@@ -387,14 +387,16 @@ const captureSnapshotInBrowser = (
     const host = frameHost(element)
     return host ? `src=${truncate(host, 80)}` : undefined
   }
-  // A readable frame selector survives small DOM changes better than `iframe:nth-of-type(3)`.
+  // A readable frame selector survives small DOM changes better than `iframe:nth-of-type(3)`. It is read with
+  // document.querySelector, which doesn't enter shadow roots, so its one match must be this frame: an iframe in a
+  // shadow root that shares its title, name or src with one in the document would otherwise get the other's selector.
   const frameSelector = (element: Element): string => {
     const tag = element.localName
     for (const attribute of ["title", "name", "src"]) {
       const value = element.getAttribute(attribute)
       if (!value) continue
       const candidate = `${tag}[${attribute}="${quote(value)}"]`
-      if (isUniqueSelector(document, candidate)) return candidate
+      if (isUniqueSelector(document, candidate) && document.querySelector(candidate) === element) return candidate
     }
     return cssPath(element)
   }

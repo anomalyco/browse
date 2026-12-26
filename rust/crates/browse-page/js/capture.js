@@ -605,7 +605,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       if (!value)
         continue;
       const candidate = `${tag}[${attribute}="${quote(value)}"]`;
-      if (isUniqueSelector(document, candidate))
+      if (isUniqueSelector(document, candidate) && document.querySelector(candidate) === element)
         return candidate;
     }
     return cssPath(element);
