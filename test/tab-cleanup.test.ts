@@ -109,6 +109,25 @@ describe("idle tab cleanup", () => {
     expect(await TabCleanup.idleMinutes()).toBe(10)
   })
 
+  test("a tab the user works in longer than the time doesn't close as soon as they leave it", async () => {
+    const worked = await agentTab(0)
+    await stub.chrome.tabs.update(worked, { active: true })
+    ;(chrome.tabs.onActivated as unknown as StubEvent).emit({ tabId: worked, windowId: window })
+    for (let minute = 0; minute < 11; minute++) {
+      now += 60_000
+      await runAlarm()
+    }
+    expect(open(worked)).toBe(true)
+    const other = await stub.chrome.tabs.create({ windowId: window, url: "https://user.example/2", active: true })
+    ;(chrome.tabs.onActivated as unknown as StubEvent).emit({ tabId: other.id, windowId: window })
+    now += 9 * 60_000
+    await runAlarm()
+    expect(open(worked)).toBe(true)
+    now += 2 * 60_000
+    await runAlarm()
+    expect(open(worked)).toBe(false)
+  })
+
   test("keepOpen keeps a tab past the time (and turns off again); a normal tab still closes", async () => {
     const kept = await agentTab(60)
     const normal = await agentTab(60)
