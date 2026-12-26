@@ -628,6 +628,30 @@ async fn a_link_the_relay_closes_is_dropped_even_if_the_extension_never_answers(
     drop(socket);
 }
 
+/// A send that stalls (the network stops taking data from the relay) ends the writer. The extension keeps sending, so
+/// the stream never ends; the link still has to go, or it stays listed as connected while every command fails.
+#[tokio::test]
+async fn a_link_the_relay_can_no_longer_send_to_is_dropped_while_the_extension_keeps_sending() {
+    use futures_util::{SinkExt, StreamExt};
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let mut socket = pair_with_token(h.handle.port(), &h.paths, "profile-stalled").await;
+    send(&mut socket, json!({ "method": "ready" })).await;
+    eventually("the browser to connect", || relay.st().connected()).await;
+    let link = relay.st().links[0].clone();
+    // Larger than the socket buffers, and never read by this side: the relay's send stalls.
+    link.send_raw(&json!({ "method": "filler", "params": "x".repeat(32 << 20) }));
+    let (mut sink, _stream) = socket.split();
+    let keepalive = tokio::spawn(async move {
+        while sink.send(Message::Text(json!({ "method": "pong" }).to_string().into())).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    eventually_within("the stalled link to leave", Duration::from_secs(15), || relay.st().links.is_empty()).await;
+    assert_eq!(relay.extension_status()["connected"], false);
+    keepalive.abort();
+}
+
 /// Chrome drops the debugger (another extension's frame in the page) and the extension attaches it again: the new
 /// attachment has nothing enabled, so the relay tells the tab's listeners, and a running network capture ends with
 /// that reason instead of staying active and seeing nothing.
