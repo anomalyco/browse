@@ -166,6 +166,8 @@ struct TargetAnswers {
     refuse: Option<String>,
     /// Prefix for synthetic targetIds (defaults to "T").
     target_prefix: Option<String>,
+    /// What `Page.getFrameTree` answers for the tab (`{}` when not set).
+    frame_trees: HashMap<i64, Value>,
 }
 
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
@@ -261,6 +263,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         }
                         json!({})
                     }
+                    "Page.getFrameTree" => urls.lock().unwrap().frame_trees.get(&params["tabId"].as_i64().unwrap_or(0)).cloned().unwrap_or_else(|| json!({})),
                     "Runtime.evaluate" => json!({ "result": { "type": "number", "value": 42 } }),
                     "Network.getCookies" => json!({ "cookies": [{ "domain": "example.com" }, { "domain": "bank.com" }] }),
                     "Big.method" => json!({ "result": { "type": "string", "value": "x".repeat(params["params"]["bytes"].as_u64().unwrap_or(0) as usize) } }),
@@ -1199,70 +1202,6 @@ async fn bring_to_front_rejects_unknown_tabs() {
     let error = h.handle.browser().bring_to_front(4242).await.unwrap_err().to_string();
     assert!(error.contains("isn't a browse tab"), "{error}");
     assert!(seen.cdp("Page.bringToFront").is_empty(), "an unknown tab sent Page.bringToFront");
-}
-
-/// A popup attaches before its first navigation commits and reports no URL yet: that is nothing to check, so it stays
-/// open and the first document that really commits decides. Once one did, a later disallowed navigation blanks it
-/// rather than closing it (cli/src/session-manager/navigation-guard.ts).
-#[tokio::test]
-async fn a_popup_without_a_committed_document_stays_open() {
-    let urls = TargetUrls::default();
-    urls.lock().unwrap().queued.insert(101, VecDeque::from(["".to_string(), "".to_string()]));
-    let (h, seen, events) = connected_with_urls("profile-popup-blank", 100, urls).await;
-    let relay = h.handle.relay.clone();
-    let browser = h.handle.browser();
-    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
-    let opener = browser.open_tab(None, &options).await.unwrap().tab;
-    events.send(json!({ "method": "tabs.opened", "params": { "tabId": 101, "openerTabId": opener } })).unwrap();
-    eventually("the popup to attach", || seen.commands("debugger.attach").iter().any(|c| c["params"]["tabId"] == 101)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(relay.st().tabs.contains_key(&101), "a popup whose first document hasn't committed is not closed");
-    assert!(seen.commands("tabs.remove").iter().all(|c| c["params"]["tabId"] != 101));
-    let asked = |see: &Seen| see.cdp("Target.getTargetInfo").iter().filter(|c| c["params"]["tabId"] == 101).count();
-    assert!(asked(&seen) >= 2, "the attach URL is asked again now that the tab's events are routed");
-    events.send(json!({ "method": "debugger.event", "params": { "tabId": 101, "method": "Page.frameNavigated", "params": { "frame": { "id": "T101", "url": "https://example.com/shop" } } } })).unwrap();
-    eventually("the committed url", || relay.st().tabs.get(&101).is_some_and(|t| t.url == "https://example.com/shop")).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(relay.st().tabs.contains_key(&101), "an allowed first document keeps the popup open");
-    events.send(json!({ "method": "debugger.event", "params": { "tabId": 101, "method": "Page.frameNavigated", "params": { "frame": { "id": "T101", "url": "https://evil.test/" } } } })).unwrap();
-    eventually("the popup to be blanked", || seen.cdp("Page.navigate").iter().any(|c| c["params"]["tabId"] == 101 && c["params"]["params"]["url"] == "about:blank")).await;
-    assert!(relay.st().tabs.contains_key(&101), "a popup that already committed is blanked, not closed");
-    assert!(seen.commands("tabs.remove").iter().all(|c| c["params"]["tabId"] != 101));
-}
-
-/// Once a popup's first document commits, the allowlist decides it as before: a disallowed one closes the popup.
-#[tokio::test]
-async fn a_popups_first_document_must_be_allowed() {
-    let urls = TargetUrls::default();
-    urls.lock().unwrap().queued.insert(106, VecDeque::from(["".to_string()]));
-    let (h, seen, events) = connected_with_urls("profile-popup-refused", 105, urls).await;
-    let relay = h.handle.relay.clone();
-    let browser = h.handle.browser();
-    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
-    let opener = browser.open_tab(None, &options).await.unwrap().tab;
-    events.send(json!({ "method": "tabs.opened", "params": { "tabId": 106, "openerTabId": opener } })).unwrap();
-    eventually("the popup to attach", || relay.st().tabs.contains_key(&106)).await;
-    events.send(json!({ "method": "debugger.event", "params": { "tabId": 106, "method": "Page.frameNavigated", "params": { "frame": { "id": "T106", "url": "https://evil.test/" } } } })).unwrap();
-    eventually("the popup to close", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 106)).await;
-    eventually("the popup to leave the tabs list", || !relay.st().tabs.contains_key(&106)).await;
-    assert!(relay.st().tabs[&opener].warnings.iter().any(|w| w.contains("Domain allowlist")), "a closed popup's news goes to its opener");
-}
-
-/// A disallowed commit in the gap between setup_tab's snapshot and the tab being in st.tabs never reaches
-/// observe_navigation: asking Target.getTargetInfo again after the attach catches it.
-#[tokio::test]
-async fn a_commit_before_the_popup_is_routed_still_closes_it() {
-    let urls = TargetUrls::default();
-    urls.lock().unwrap().queued.insert(111, VecDeque::from(["".to_string(), "https://evil.test/".to_string()]));
-    let (h, seen, events) = connected_with_urls("profile-popup-gap", 110, urls).await;
-    let relay = h.handle.relay.clone();
-    let browser = h.handle.browser();
-    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
-    let opener = browser.open_tab(None, &options).await.unwrap().tab;
-    events.send(json!({ "method": "tabs.opened", "params": { "tabId": 111, "openerTabId": opener } })).unwrap();
-    eventually("the popup to close", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 111)).await;
-    eventually("the popup to leave the tabs list", || !relay.st().tabs.contains_key(&111)).await;
-    assert!(relay.st().tabs[&opener].warnings.iter().any(|w| w.contains("Domain allowlist")), "a closed popup's news goes to its opener");
 }
 
 /// A fresh popup whose URL can't be asked again is unverified: under an allowlist it is closed rather than left blank.

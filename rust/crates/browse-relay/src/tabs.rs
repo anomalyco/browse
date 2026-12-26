@@ -278,6 +278,7 @@ impl Relay {
         }
         self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
         let keep_open = options.keep_open;
+        let narrowed = rules(&options).is_some();
         let committed_url = url.clone();
         {
             let mut st = self.st();
@@ -368,6 +369,12 @@ impl Relay {
         self.refresh_presentation(tab, true);
         if is_reattach && real_url(&committed_url) {
             self.check_committed_url(tab, &committed_url);
+        }
+        // The main frame is taken to be the target's, which a prerendered page swapped in before the takeover
+        // (issue #960) makes wrong: a tab with an allowlist asks for it once. A tab taken over at startup was never
+        // judged here, whoever owns it, so its page is judged now.
+        if is_reattached && narrowed {
+            self.look_up_main_frame(tab, (!is_reattach).then(|| committed_url.clone()));
         }
         rlog!("target.attached", tabId = tab, owner = owner.name());
         Ok(tab)

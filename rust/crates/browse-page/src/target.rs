@@ -382,7 +382,7 @@ pub async fn selector_frame_now(page: &Arc<TabPage>, selector: &str) -> Result<O
     let mut frame = page.main_frame();
     for part in &parts[..parts.len() - 1] {
         let part = normalize_selector(if part.is_empty() { "iframe" } else { part });
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         let element = match page.call_element_result(&frame, "query", vec![v(&part), v(true)], true).await {
             Ok(ElementOr::Element(element)) => element,
             Ok(ElementOr::Status(status)) => match selector_error(selector, &status) {
