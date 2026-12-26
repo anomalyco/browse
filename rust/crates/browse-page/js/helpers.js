@@ -708,6 +708,11 @@
       }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
+    // The least scrolling that brings the element into view, so what is on screen with it mostly stays (drag brings its
+    // source back this way after scrolling to the target).
+    scrollIntoViewNearest(element) {
+      element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" })
+    },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
     clickPoint(element, position) {
       const rects = Array.from(element.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0)

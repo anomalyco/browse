@@ -1022,23 +1022,13 @@ async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            let from = match &from_spec {
-                Some(spec) => {
-                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
-                    out.insert("from".into(), target_label(spec, &resolved.label));
-                    at
+            let (from, to) = actions::drag_ends(&c.page, &c.tab_state, input, (from_spec.as_ref(), from_point), (to_spec.as_ref(), to_point), options).await?;
+            for (key, end) in [("from", &from), ("to", &to)] {
+                if let Some(label) = &end.label {
+                    out.insert(key.into(), label.clone());
                 }
-                None => from_point.unwrap(),
-            };
-            let to = match &to_spec {
-                Some(spec) => {
-                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { hit_test: false, ..options }).await?;
-                    out.insert("to".into(), target_label(spec, &resolved.label));
-                    at
-                }
-                None => to_point.unwrap(),
-            };
-            let outcome = input.drag(from, to, steps).await?;
+            }
+            let outcome = input.drag(from.at, to.at, steps).await?;
             if outcome == DragOutcome::Dropped {
                 out.insert("html5".into(), json!(true));
             }
