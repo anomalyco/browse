@@ -928,3 +928,31 @@ async fn navigation_focus_reassertion_is_discarded_when_handoff_disables_focus()
     events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
     assert_eq!(handoff_task.await.unwrap().unwrap().outcome, "continued");
 }
+
+/// A chosen id and the tab list wait for a browser reconnecting after a relay restart too, instead of saying the
+/// browser isn't connected or listing no tabs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_id_and_the_tab_list_wait_for_the_reconnecting_browser() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let held = crate::registry::PersistedTab { tab: 42, local_tab: Some(42), target_id: "T42".into(), browser_key: "profile-restart-chosen".into(), opener: None, options: TabOptions::default(), created_at: String::new(), chosen: Some("order-tab".into()), lent: false };
+    relay.st().restorable.insert("T42".into(), held);
+    let spawn = |arguments: Value| {
+        let relay = relay.clone();
+        tokio::spawn(async move { text(&serde_json::to_value(tool(&relay, "tabs", arguments).await).unwrap()) })
+    };
+    let reopened = spawn(json!({ "action": "new", "id": "order-tab" }));
+    let listed = spawn(json!({}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!reopened.is_finished() && !listed.is_finished(), "the calls wait for the reconnect");
+    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-restart-chosen").await;
+    let (_seen, events) = fake_extension(socket, 150);
+    events.send(json!({ "method": "debugger.attached", "params": { "tabId": 42, "agent": true } })).unwrap();
+    events.send(json!({ "method": "ready" })).unwrap();
+    let reopened = tokio::time::timeout(Duration::from_secs(10), reopened).await.unwrap().unwrap();
+    assert_eq!(reopened["tab"], 42, "{reopened}");
+    assert_eq!(reopened["existed"], true, "{reopened}");
+    let listed = tokio::time::timeout(Duration::from_secs(10), listed).await.unwrap().unwrap();
+    assert_eq!(listed["tabs"][0]["id"], "order-tab", "{listed}");
+    assert_eq!(relay.await_chosen_tab("order-tab").await.unwrap(), 42);
+}

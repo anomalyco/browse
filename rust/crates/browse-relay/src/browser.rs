@@ -112,15 +112,48 @@ impl Relay {
                 return;
             }
             let known = st.reconnect_owners.values().any(|k| k.tab == tab) || st.restorable.values().any(|r| r.tab == tab);
-            let recent = self.started.elapsed() < Duration::from_secs(60) || st.last_connected.is_some_and(|at| at.elapsed() < Duration::from_secs(120));
-            st.links.iter().any(|l| !l.is_ready() || l.inventory_pending()) || (st.links.is_empty() && (recent || known))
+            self.reconnecting(&st, known)
         };
         if reconnecting {
-            self.wait_until(TAB_WAIT, |st| {
-                st.tabs.contains_key(&tab) || (!st.links.is_empty() && st.links.iter().all(|l| l.is_ready() && !l.inventory_pending()))
-            })
-            .await;
+            self.wait_until(TAB_WAIT, |st| st.tabs.contains_key(&tab) || Self::inventories_in(st)).await;
         }
+    }
+
+    /// A chosen id whose browser is away right after a relay or worker restart comes back with that browser's
+    /// inventory too: wait for it like [Relay::await_tab], then resolve it.
+    pub async fn await_chosen_tab(&self, chosen: &str) -> anyhow::Result<TabId> {
+        let away = {
+            let st = self.st();
+            if st.tab_by_chosen(chosen).is_some() { None } else { st.away_tab_by_chosen(chosen) }
+        };
+        if let Some(tab) = away {
+            self.await_tab(tab).await;
+        }
+        self.resolve_chosen_tab(chosen)
+    }
+
+    /// Listing tabs while a browser is reconnecting with tabs browse remembers waits for its inventory, briefly, so
+    /// the list isn't empty only because the browser hasn't reported its tabs yet.
+    pub async fn await_inventories(&self) {
+        let reconnecting = {
+            let st = self.st();
+            let known = !st.reconnect_owners.is_empty() || !st.restorable.is_empty();
+            known && self.reconnecting(&st, false)
+        };
+        if reconnecting {
+            self.wait_until(TAB_WAIT, Self::inventories_in).await;
+        }
+    }
+
+    /// A browser is connecting or sending its tabs, or none is connected yet and one is expected back soon.
+    fn reconnecting(&self, st: &State, known: bool) -> bool {
+        let recent = self.started.elapsed() < Duration::from_secs(60) || st.last_connected.is_some_and(|at| at.elapsed() < Duration::from_secs(120));
+        st.links.iter().any(|l| !l.is_ready() || l.inventory_pending()) || (st.links.is_empty() && (recent || known))
+    }
+
+    /// Every connected browser has sent its tabs (and at least one is connected).
+    fn inventories_in(st: &State) -> bool {
+        !st.links.is_empty() && st.links.iter().all(|l| l.is_ready() && !l.inventory_pending())
     }
 
     /// Whether calls can use the tab, or why not. A tab the user didn't lend is not attached at all, so it is not a
