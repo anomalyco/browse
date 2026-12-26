@@ -197,6 +197,25 @@ async fn screenshots_inside_the_viewport_do_not_resize_the_page() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// An element scrolled out of its own scroll box is scrolled into it before capture, even though its box is inside the
+/// viewport; otherwise the capture is whatever paints there instead (#779).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn element_screenshots_scroll_hidden_elements_into_their_scroll_box() {
+    let Some((_chrome, cdp)) = launch().await else {
+        eprintln!("skipping: no Chromium found");
+        return;
+    };
+    let port = serve().await;
+    let (ctx, root, _) = context(&cdp);
+    goto(&cdp, &format!("http://127.0.0.1:{port}/scrollbox")).await;
+    call(&ctx, "screenshot", json!({ "selector": "#row9", "path": "row9.png" })).await;
+    assert!(evaluate(&cdp, "list.scrollTop").await.as_f64().unwrap() > 0.0, "the list was not scrolled to the row");
+    evaluate(&cdp, "list.scrollTop = 0; row9.style.background = 'yellow'").await;
+    let changed = text(&call(&ctx, "screenshot_diff", json!({ "baseline": "row9.png", "selector": "#row9" })).await);
+    assert_eq!(changed["matches"], json!(false), "{changed}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// An out-of-process iframe's document is requested on the page's CDP session and answered on the iframe's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_capture_completes_out_of_process_iframe_documents() {
