@@ -669,6 +669,30 @@ async fn a_renewed_debugger_ends_the_tabs_network_capture() {
     eventually("the tab to be set up again", || relay.st().tabs.contains_key(&tab)).await;
 }
 
+/// A crashed page refuses commands, but once the user reloads it Chrome reports the recovery: the tab works again,
+/// with a fresh driver instead of the one that stopped at the crash.
+#[tokio::test]
+async fn a_crashed_tab_works_again_after_the_user_reloads_it() {
+    let (h, _seen, events) = connected("profile-crash-reload", 59).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let before = browser.tab_driver(tab).await.unwrap();
+    let page = |method: &str| json!({ "method": "debugger.event", "params": { "tabId": tab, "method": method, "params": {} } });
+
+    events.send(page("Inspector.targetCrashed")).unwrap();
+    eventually("the tab to be marked crashed", || relay.st().tabs.get(&tab).is_some_and(|t| t.crashed)).await;
+    let cdp = browser.cdp(tab).await.unwrap();
+    let refused = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap_err();
+    assert!(refused.to_string().contains("Target crashed"), "{refused}");
+
+    events.send(page("Inspector.targetReloadedAfterCrash")).unwrap();
+    eventually("the tab to recover", || relay.st().tabs.get(&tab).is_some_and(|t| !t.crashed)).await;
+    cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
+    let after = browser.tab_driver(tab).await.unwrap();
+    assert!(!Arc::ptr_eq(&before, &after), "the driver that stopped at the crash is replaced");
+}
+
 /// Chrome can keep the extension's attachment through a reattach (an "already attached" answer, a worker restart) and
 /// doesn't announce the frames it already auto-attached there: the relay turns auto-attach off and on again, so
 /// cross-origin iframes come back instead of going missing from snapshots.
