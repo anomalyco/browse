@@ -83,7 +83,10 @@ const captureSnapshotInBrowser = (
     if (element instanceof HTMLTableElement) return normalize(element.caption?.textContent ?? "")
     if (element instanceof HTMLDetailsElement) return normalize(element.querySelector(":scope > summary")?.textContent ?? "")
     if (role === "dialog" || role === "alertdialog" || role === "group") {
-      return normalize(element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']")?.textContent ?? "")
+      const heading = element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']") ??
+        (element === root ? slottedHeadings[0] : undefined)
+      // A shadow heading's text can come in through a slot, which textContent doesn't follow.
+      return normalize(heading?.textContent ?? "") || (heading ? safeText(heading) : "")
     }
     if (role === "code") return normalize(element.textContent ?? "")
     if (role === "row") {
@@ -118,6 +121,40 @@ const captureSnapshotInBrowser = (
     if (role === "listitem") return safeText(element)
     return ""
   }
+  const isShadowRoot = (node: unknown): node is ShadowRoot =>
+    typeof ShadowRoot !== "undefined" && node instanceof ShadowRoot
+  const parentElementOrHost = (node: Element | null): Element | null => {
+    if (!node) return null
+    if (node.parentElement) return node.parentElement
+    const rootNode = node.getRootNode?.()
+    return isShadowRoot(rootNode) ? rootNode.host : null
+  }
+  const closestDeep = (element: Element, selector: string): Element | null => {
+    let current: Element | null = element
+    while (current) {
+      const match = current.closest?.(selector) ?? null
+      if (match) return match
+      const rootNode = current.getRootNode?.()
+      current = isShadowRoot(rootNode) ? rootNode.host : null
+    }
+    return null
+  }
+  const querySelectorAllDeep = (scope: Element | Document | ShadowRoot, selector: string): Element[] => {
+    if (!scope.children) {
+      return Array.from(scope.querySelectorAll(selector))
+    }
+    const results: Element[] = []
+    const visit = (node: Element | Document | ShadowRoot) => {
+      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+        if (child.matches(selector)) results.push(child)
+        if (child.shadowRoot) visit(child.shadowRoot)
+        if (child.firstElementChild) visit(child)
+      }
+    }
+    if (scope instanceof Element && scope.shadowRoot) visit(scope.shadowRoot)
+    visit(scope)
+    return results
+  }
   let autoScopedMain = false
   let rootNote: string | undefined
   const root = rootOrSettings instanceof Element
@@ -140,8 +177,9 @@ const captureSnapshotInBrowser = (
         }
         const fallbackRoot = (document.body ?? document.documentElement) as Element | null
         if (!fallbackRoot) return null
-        const dialogs = Array.from(document.querySelectorAll("dialog, [role='dialog'], [role='alertdialog']")).filter(isVisible)
-        const modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true']") || Boolean(dialog.closest?.("[data-focus-lock-disabled='false']")))
+        // A web component's dialog lives in its shadow root, where document.querySelectorAll doesn't look.
+        const dialogs = querySelectorAllDeep(document, "dialog, [role='dialog'], [role='alertdialog']").filter(isVisible)
+        const modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true']") || Boolean(closestDeep(dialog, "[data-focus-lock-disabled='false']")))
         if (modals.length === 1) return modals[0] as Element
         const isOpenListboxOrMenu = (menu: Element): boolean => {
           if (!isVisible(menu)) return false
@@ -168,6 +206,16 @@ const captureSnapshotInBrowser = (
   if ((settings.rootRole && roleFor(root) !== settings.rootRole) || (settings.rootName && accessibleName(root) !== settings.rootName)) {
     throw new Error("Snapshot ref no longer identifies the captured element; call snapshot() again")
   }
+  // A root inside a shadow root (a web component's modal dialog) renders light DOM content its slots pull in, which
+  // isn't among the root's descendants. Such content is placed where its slot is.
+  const rootTree = root.getRootNode?.()
+  const slotInRoot = (node: Element): HTMLSlotElement | null => {
+    if (!isShadowRoot(rootTree)) return null
+    const slot = node.assignedSlot
+    return slot && slot.getRootNode() === rootTree && root.contains(slot) ? slot : null
+  }
+  const slottedIntoRoot = (slot: Element): Element[] =>
+    isShadowRoot(rootTree) && slot instanceof HTMLSlotElement && slot.getRootNode() === rootTree ? slot.assignedElements({ flatten: true }) : []
   const nonTextInputTypes = new Set(["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"])
   const isNativeTextControl = (element: Element): element is HTMLInputElement | HTMLTextAreaElement =>
     element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement && !nonTextInputTypes.has(element.type))
@@ -224,40 +272,6 @@ const captureSnapshotInBrowser = (
     if (element instanceof HTMLUListElement || element instanceof HTMLOListElement) details.push(`${element.children.length} items`)
     if (element instanceof HTMLFieldSetElement) details.push(`${element.elements.length} controls`)
     return details.length ? details.join(" ") : undefined
-  }
-  const isShadowRoot = (node: unknown): node is ShadowRoot =>
-    typeof ShadowRoot !== "undefined" && node instanceof ShadowRoot
-  const parentElementOrHost = (node: Element | null): Element | null => {
-    if (!node) return null
-    if (node.parentElement) return node.parentElement
-    const rootNode = node.getRootNode?.()
-    return isShadowRoot(rootNode) ? rootNode.host : null
-  }
-  const closestDeep = (element: Element, selector: string): Element | null => {
-    let current: Element | null = element
-    while (current) {
-      const match = current.closest?.(selector) ?? null
-      if (match) return match
-      const rootNode = current.getRootNode?.()
-      current = isShadowRoot(rootNode) ? rootNode.host : null
-    }
-    return null
-  }
-  const querySelectorAllDeep = (scope: Element | Document | ShadowRoot, selector: string): Element[] => {
-    if (!scope.children) {
-      return Array.from(scope.querySelectorAll(selector))
-    }
-    const results: Element[] = []
-    const visit = (node: Element | Document | ShadowRoot) => {
-      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
-        if (child.matches(selector)) results.push(child)
-        if (child.shadowRoot) visit(child.shadowRoot)
-        if (child.firstElementChild) visit(child)
-      }
-    }
-    if (scope instanceof Element && scope.shadowRoot) visit(scope.shadowRoot)
-    visit(scope)
-    return results
   }
   const uniqueSelectorCache = new WeakMap<Document | ShadowRoot, Map<string, boolean>>()
   const isUniqueSelector = (scope: Document | ShadowRoot, selector: string): boolean => {
@@ -409,7 +423,34 @@ const captureSnapshotInBrowser = (
     const tagLevel = /^H([1-6])$/.exec(element.tagName)?.[1]
     return tagLevel ? Number(tagLevel) : undefined
   }
-  const rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => ({
+  const headingSelector = "h1, h2, h3, h4, h5, h6, [role='heading']"
+  // The element an element is ordered by among the root's headings: itself in the root's tree, else the shadow host
+  // or (for slotted content under a shadow root) the slot it renders in.
+  const positionInRootTree = (element: Element): Element => {
+    let current: Element | null = element
+    while (current) {
+      const rootNode = current.getRootNode?.()
+      if (rootNode === rootTree || (!isShadowRoot(rootTree) && !isShadowRoot(rootNode))) return current
+      current = slotInRoot(current) ?? parentElementOrHost(current)
+    }
+    return element
+  }
+  const precedes = (earlier: Element, later: Element): boolean => {
+    const earlierPosition = positionInRootTree(earlier)
+    const laterPosition = positionInRootTree(later)
+    if (earlierPosition !== laterPosition) return (earlierPosition.compareDocumentPosition(laterPosition) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    return earlier !== later && earlier.getRootNode() === later.getRootNode() && (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+  }
+  const slottedHeadings = Array.from(root.querySelectorAll("slot")).flatMap((slot) => slottedIntoRoot(slot).flatMap((element) => [
+    ...(element.matches(headingSelector) ? [element] : []),
+    ...Array.from(element.querySelectorAll(headingSelector)),
+  ]))
+  const rootHeadingElements = Array.from(root.querySelectorAll(headingSelector))
+  if (slottedHeadings.length > 0) {
+    rootHeadingElements.push(...slottedHeadings)
+    rootHeadingElements.sort((left, right) => left === right ? 0 : precedes(left, right) ? -1 : 1)
+  }
+  const rootHeadings = rootHeadingElements.map((heading) => ({
     heading,
     level: ownHeadingLevel(heading) ?? 1,
   }))
@@ -423,17 +464,13 @@ const captureSnapshotInBrowser = (
       headingDepthCache.set(element, depth)
       return depth
     }
-    let treeTarget = element
-    while (isShadowRoot(treeTarget.getRootNode?.())) {
-      treeTarget = (treeTarget.getRootNode() as ShadowRoot).host
-    }
     let low = 0
     let high = rootHeadings.length - 1
     let best = -1
     while (low <= high) {
       const mid = (low + high) >>> 1
       const { heading } = rootHeadings[mid]!
-      if (heading !== treeTarget && (heading.compareDocumentPosition(treeTarget) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+      if (precedes(heading, element)) {
         best = mid
         low = mid + 1
       } else {
@@ -502,7 +539,7 @@ const captureSnapshotInBrowser = (
     if (!node || node === root) return []
     const cached = parentChainCache.get(node)
     if (cached !== undefined) return cached
-    const tail = structuralChainFrom(parentElementOrHost(node))
+    const tail = structuralChainFrom(slotInRoot(node) ?? parentElementOrHost(node))
     const result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail
     parentChainCache.set(node, result)
     return result
@@ -762,6 +799,11 @@ const captureSnapshotInBrowser = (
         if (collapsedNavigation.has(child)) continue
         if (child.shadowRoot) yield* visit(child.shadowRoot)
         if (child.firstElementChild) yield* visit(child)
+        for (const slotted of slottedIntoRoot(child)) {
+          if (isCandidateElement(slotted)) yield slotted
+          if (slotted.shadowRoot) yield* visit(slotted.shadowRoot)
+          yield* visit(slotted)
+        }
       }
     }
     if (scope.shadowRoot) yield* visit(scope.shadowRoot)
