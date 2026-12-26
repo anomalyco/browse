@@ -69,7 +69,8 @@ impl Tool for Fake {
             "echo" => ToolOutput::text(args.to_string()),
             "fail" => ToolOutput::error(args["message"].as_str().unwrap_or("failed").to_string()),
             "picture" => ToolOutput { content: vec![Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }], is_error: false, structured_content: None },
-            // Without a tab, navigate opens tab 7.
+            // Without a tab, navigate opens tab 7. A url with "hang" times out: still pending, no status, the tab on about:blank.
+            "navigate" if args["url"].as_str().is_some_and(|u| u.contains("hang")) => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": "about:blank", "title": "", "navigated": false, "pending": true, "warning": "did not finish" }).to_string()),
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
             // Echo the upload args so a test can see what setInputFiles hands the tool.
             "upload" | "pdf" | "click" => ToolOutput::text(args.to_string()),
@@ -197,6 +198,9 @@ async fn navigation_and_images() {
     assert!(text.contains(r#""status":200"#) && text.contains(r#""shot":{"type":"image","mimeType":"image/png""#), "{text}");
     assert!(text.contains("1 navigation"), "{text}");
     assert_eq!(output.content.len(), 2);
+    // A goto that timed out before the server answered has no status and isn't ok.
+    let pending = ok("const r = await page.goto('http://127.0.0.1:8001/hang', { timeout: 1000 }); return { status: r.status(), ok: r.ok() }").await;
+    assert!(pending.contains(r#"{"status":null,"ok":false}"#), "{pending}");
     // Images not returned aren't attached.
     let (_, output) = run_in(&context(), json!({ "code": "await browse.picture(); return 1" })).await;
     assert_eq!(output.content.len(), 1);
