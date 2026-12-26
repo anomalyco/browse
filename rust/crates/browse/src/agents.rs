@@ -309,13 +309,28 @@ pub fn mcp_flags(line: &[String]) -> Option<&[String]> {
 pub fn owned(server: &Value) -> bool {
     let line = command_line(server);
     let Some(flags) = mcp_flags(&line) else { return false };
-    let program = &line[..line.len() - flags.len() - 1];
-    !program.is_empty() && program.iter().any(|part| {
-        let name = Path::new(part).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        ["browse", "browse.exe", "browse.cmd", "opencode-browser.mjs", "opencode-browser"].contains(&name)
-            || legacy_entry(part)
-            || part.starts_with("@opencode/browse")
-    })
+    browse_program(&line[..line.len() - flags.len() - 1], |_| false)
+}
+
+/// Whether the words before `mcp` start browse itself, and not a command that only mentions it (`ssh host browse`,
+/// `docker run browse`, `env A=1 browse`): a browse executable or entry script (or one `entry` accepts) on its own or
+/// after node, or a package runner with flags and `@opencode/browse`.
+pub fn browse_program(program: &[String], entry: impl Fn(&str) -> bool) -> bool {
+    let name = |part: &str| part.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    let browse = |part: &str| {
+        entry(part) || ["browse", "browse.exe", "browse.cmd", "opencode-browser.mjs", "opencode-browser", "opencode-browser.cmd"].contains(&name(part).as_str()) || legacy_entry(part)
+    };
+    let package = |part: &str| part == "@opencode/browse" || part.starts_with("@opencode/browse@");
+    match program {
+        [program] => browse(program),
+        [node, script] if ["node", "node.exe", "nodejs", "bun", "bun.exe"].contains(&name(node).as_str()) => browse(script),
+        [runner, rest @ ..] => {
+            ["npx", "npx.cmd", "bunx", "bunx.cmd"].contains(&name(runner).as_str())
+                && rest.iter().filter(|part| package(part)).count() == 1
+                && rest.iter().all(|part| package(part) || part.starts_with('-'))
+        }
+        [] => false,
+    }
 }
 
 /// Whether a path is a `cli.mjs` an older install pointed agents at: the npm package's `<browse>/dist/cli.mjs`
@@ -959,6 +974,20 @@ mod tests {
         assert!(!owned(&json!({ "command": "/bin/browse", "args": ["mcp", "--tools"] })), "a flag without its value");
         assert!(!owned(&json!({ "command": "/bin/browse", "args": ["mcp", "--verbose"] })));
         assert!(!owned(&json!({ "command": "mcp", "args": [] })));
+    }
+
+    #[test]
+    fn a_command_that_only_mentions_browse_is_not_owned() {
+        assert!(!owned(&json!({ "command": "ssh", "args": ["studio", "browse", "mcp"] })));
+        assert!(!owned(&json!({ "command": "ssh", "args": ["browse", "mcp"] })), "a host named browse");
+        assert!(!owned(&json!({ "command": "docker", "args": ["run", "-i", "--rm", "browse", "mcp"] })));
+        assert!(!owned(&json!({ "command": "docker", "args": ["exec", "-i", "browse", "node", "server.js", "mcp"] })));
+        assert!(!owned(&json!({ "command": "env", "args": ["A=1", "/opt/browse", "mcp"] })));
+        assert!(!owned(&json!({ "command": "npx", "args": ["-y", "@opencode/browser-tools", "mcp"] })));
+        assert!(!owned(&json!({ "command": "npx", "args": ["-y", "@opencode/browse", "other", "mcp"] })));
+        assert!(owned(&json!({ "command": "npx", "args": ["@opencode/browse", "mcp"] })));
+        assert!(owned(&json!({ "command": "C:\\Program Files\\nodejs\\node.exe", "args": ["C:\\npm\\node_modules\\@opencode\\browse\\dist\\cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["/home/u/.local/share/opencode-browser/bin/opencode-browser.mjs", "mcp"] })));
     }
 
     #[test]
