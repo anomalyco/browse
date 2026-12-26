@@ -306,6 +306,37 @@ return result
     assert_eq!(result["aria"], json!([true, false, false]), "{result}");
 }
 
+/// State reads on a label follow it to its control, as `check()` does and as in Playwright.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_reads_on_a_label_follow_it_to_its_control() {
+    let h = harness!();
+    let url = h.server.page(
+        "/label",
+        r###"<!doctype html><label><input type="checkbox" id="terms"> I accept the terms</label>
+<label>Coupon <input id="coupon" value="SAVE10" disabled></label><label for="code">Code</label><input id="code" value="X1">"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+const terms = page.getByText("I accept the terms")
+const before = await terms.isChecked()
+await terms.check()
+const coupon = page.getByText("Coupon")
+const code = page.getByText("Code")
+return {{
+  terms: [before, await terms.isChecked()],
+  coupon: [await coupon.isDisabled(), await coupon.isEditable(), await coupon.inputValue()],
+  code: [await code.isDisabled(), await code.isEditable(), await code.inputValue()],
+}}
+"###
+        ))
+        .await;
+    assert_eq!(result["terms"], json!([false, true]), "{result}");
+    assert_eq!(result["coupon"], json!([true, false, "SAVE10"]), "{result}");
+    assert_eq!(result["code"], json!([false, true, "X1"]), "{result}");
+}
+
 const COUNTER: &str = r###"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="315" height="100">
 <defs><image id="0" href="data:,"/><image id="2" href="data:,"/><image id="6" href="data:,"/></defs>
 <use x="270" xlink:href="#6"/><use x="0" xlink:href="#0"/><use x="45" xlink:href="#0"/><use x="90" xlink:href="#0"/><use x="135" xlink:href="#0"/><use x="180" xlink:href="#2"/><use x="225" xlink:href="#2"/>
