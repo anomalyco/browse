@@ -65,6 +65,9 @@ describe("classifyChallenge", () => {
     expect(classifyChallenge(probe({ title: "Security", text: "Please verify you are a human to continue." }))).toMatchObject({ vendor: "generic", kind: "interactive" })
     const article = `How bot detection works: sites ask you to verify you are human. ${"Long article text. ".repeat(200)}`
     expect(classifyChallenge(probe({ title: "Bot detection explained", text: article.slice(0, 3000), textLength: article.length }))).toBeUndefined()
+    expect(classifyChallenge(probe({ title: "Robot", text: "Press & Hold to confirm you are a human" }))).toMatchObject({ vendor: "perimeterx", kind: "interactive" })
+    const guide = `Press and hold the reset button for 10 seconds. ${"Check the power light. ".repeat(100)}`
+    expect(classifyChallenge(probe({ title: "How to reset your router", text: guide.slice(0, 3000), textLength: guide.length }))).toBeUndefined()
     // A login form with an embedded reCAPTCHA is not a wall.
     expect(classifyChallenge(probe({ title: "Sign in", text: "Email\nPassword\nSign in", frameUrls: ["https://www.google.com/recaptcha/api2/anchor?k=x"] }))).toBeUndefined()
     expect(classifyChallenge(probe({ title: "Example Domain", text: "This domain is for use in documentation examples." }))).toBeUndefined()

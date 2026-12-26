@@ -133,7 +133,7 @@ pub fn classify(probe: &Probe) -> Option<Detection> {
     }
 
     // PerimeterX / HUMAN
-    if has("#px-captcha") || has("#px-captcha-wrapper") || has("[id^='px-captcha']") || re("press (?:&|and) hold").is_match(&text) {
+    if has("#px-captcha") || has("#px-captcha-wrapper") || has("[id^='px-captcha']") || (short(probe) && re("press (?:&|and) hold").is_match(&text)) {
         return d("perimeterx", "interactive", if has("#px-captcha") { "element #px-captcha".into() } else { "text: Press & Hold".into() });
     }
 
@@ -337,6 +337,8 @@ mod tests {
     #[test]
     fn perimeterx_and_google_sorry() {
         assert_eq!(classify(&probe("x", "Press & Hold to confirm")).unwrap().vendor, "perimeterx");
+        let article = format!("Press and hold the reset button for 10 seconds. {}", "Check the power light. ".repeat(100));
+        assert!(classify(&probe("How to reset your router", &article)).is_none());
         let mut sorry = probe("Sorry", "unusual traffic");
         sorry.url = "https://www.google.com/sorry/index".into();
         assert_eq!(classify(&sorry).unwrap().signal, "url: google.com/sorry");

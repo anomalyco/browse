@@ -151,7 +151,7 @@ export function classifyChallenge(probe: ChallengeProbe): ChallengeDetection | u
   }
 
   // PerimeterX / HUMAN
-  if (has(probe, "#px-captcha") || has(probe, "#px-captcha-wrapper") || has(probe, "[id^='px-captcha']") || /press (?:&|and) hold/.test(text)) {
+  if (has(probe, "#px-captcha") || has(probe, "#px-captcha-wrapper") || has(probe, "[id^='px-captcha']") || (shortPage(probe) && /press (?:&|and) hold/.test(text))) {
     return { vendor: "perimeterx", kind: "interactive", signal: has(probe, "#px-captcha") ? "element #px-captcha" : "text: Press & Hold" }
   }
 
