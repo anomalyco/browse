@@ -103,6 +103,8 @@ struct TabState {
     pending_navigation: Option<String>,
     media: MediaEmulation,
     transient: Vec<RemoteRef>,
+    /// Calls running on the tab ([TabPage::busy]); while more than one runs, [TabPage::release] keeps the handles.
+    busy: usize,
     closed: bool,
 }
 
@@ -118,6 +120,16 @@ struct Shared {
     state: Mutex<TabState>,
     changed: watch::Sender<u64>,
     dialog_open: watch::Sender<bool>,
+}
+
+/// Counts a call as running on its tab until dropped, so another call's [TabPage::release] keeps its handles.
+pub struct Busy(Arc<Shared>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.busy = state.busy.saturating_sub(1);
+    }
 }
 
 pub struct TabPage {
@@ -419,6 +431,12 @@ impl TabPage {
         self.frame(frame)
             .map(|f| f.lifecycle.contains(&state))
             .unwrap_or(false)
+    }
+
+    /// Marks a call as running until the guard drops. Calls can run together on one tab (`Promise.all` in a script).
+    pub fn busy(&self) -> Busy {
+        self.shared.state.lock().unwrap().busy += 1;
+        Busy(self.shared.clone())
     }
 
     pub fn track_transient(&self, handle: RemoteRef) {
@@ -807,11 +825,20 @@ impl TabPage {
         self.shared.driver.release(vec![element.handle.clone()]).await;
     }
 
+    /// Releases the tab's transient handles at the end of a call. While other calls still run, the handles they may be
+    /// using are kept: the last call to finish releases them all. If two calls reach this while both are still counted,
+    /// both skip it, and the handles stay until the tab's next call releases them.
     pub async fn release(&self) {
         if self.dialog().is_some() || self.pending_navigation().is_some() {
             return;
         }
-        let handles = std::mem::take(&mut self.shared.state.lock().unwrap().transient);
+        let handles = {
+            let mut state = self.shared.state.lock().unwrap();
+            if state.busy > 1 {
+                return;
+            }
+            std::mem::take(&mut state.transient)
+        };
         if !handles.is_empty() {
             self.shared.driver.release(handles).await;
         }
@@ -1410,6 +1437,22 @@ mod tests {
         tab.events.send(PageEvent::DialogClosed { accepted: true }).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         next_dialog_closes(&tab, &page).await;
+    }
+
+    #[tokio::test]
+    async fn a_call_finishing_keeps_the_handles_of_a_call_still_running() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
+        let page = TabPage::attach(1, tab).await.unwrap();
+        let held = || page.shared.state.lock().unwrap().transient.len();
+        let running = page.busy();
+        let finishing = page.busy();
+        page.track_transient(RemoteRef::new(FrameId::from("top"), World::Isolated, DocumentId(1), "h1"));
+        page.release().await;
+        drop(finishing);
+        assert_eq!(held(), 1, "the running call's element is kept");
+        page.release().await;
+        drop(running);
+        assert_eq!(held(), 0, "the last call to finish releases it");
     }
 
     #[test]
