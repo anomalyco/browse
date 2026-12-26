@@ -67,6 +67,33 @@
   const nextTask = () => typeof MessageChannel === "function"
     ? new Promise((resolve) => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(null) })
     : Promise.resolve()
+  // The rendered text of every open shadow root under `root`, nested ones included. innerText doesn't cross into
+  // shadow roots, and gives an unrendered element's textContent, so hidden parts and display:contents wrappers are
+  // checked here.
+  const shadowText = (root, parts = []) => {
+    const addNodes = (nodes) => {
+      for (const node of nodes) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          const range = document.createRange()
+          range.selectNodeContents(node)
+          if (range.getClientRects().length) parts.push(node.data)
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+          // A slot shows its light-DOM nodes (already in the body's text) or else its fallback content.
+          if (node.localName === "slot" && node.assignedNodes().length) continue
+          if (getComputedStyle(node).display === "contents") addNodes(node.childNodes)
+          else if (node.checkVisibility?.() !== false) parts.push(node.innerText ?? "")
+        }
+      }
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    for (let element = walker.nextNode(); element; element = walker.nextNode()) {
+      const shadow = element.shadowRoot
+      if (!shadow) continue
+      addNodes(shadow.childNodes)
+      shadowText(shadow, parts)
+    }
+    return parts
+  }
   // The text a selector value asks for: a quoted string, /regex/flags (its literal characters), or bare text.
   const selectorText = (value) => {
     const raw = value.trim()
@@ -1012,11 +1039,12 @@
       }
       return info
     },
-    // Like Playwright's text=: whitespace-normalized, case-insensitive substring unless exact.
+    // Like Playwright's text=: whitespace-normalized, case-insensitive substring unless exact. The body's innerText
+    // leaves out open shadow roots (text= looks inside them), so their rendered text is added.
     hasText(text, exact) {
       const body = document.body
       if (!body) return false
-      const content = body.innerText || ""
+      const content = [body.innerText || "", ...shadowText(document)].join("\n")
       if (exact) return content.includes(text)
       const normalize = (value) => value.replace(/\s+/g, " ").trim().toLowerCase()
       return normalize(content).includes(normalize(text))
