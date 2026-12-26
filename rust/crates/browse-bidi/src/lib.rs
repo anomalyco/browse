@@ -14,6 +14,7 @@
 //! - errors are mapped by WebDriver error code, never by message
 
 mod capture;
+mod focus;
 mod image;
 mod input;
 mod quiet;

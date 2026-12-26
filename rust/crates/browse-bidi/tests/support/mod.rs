@@ -180,9 +180,18 @@ impl Harness {
         Self::start_in(launch_with_prefs(prefs).await?, false, true).await
     }
 
+    /// A harness whose tab opens in the background, as agent tabs do by default.
+    pub async fn start_background() -> Option<Harness> {
+        Self::start_tab(launch().await?, false, true, false).await
+    }
+
     async fn start_in(firefox: Firefox, human: bool, connected_locally: bool) -> Option<Harness> {
+        Self::start_tab(firefox, human, connected_locally, true).await
+    }
+
+    async fn start_tab(firefox: Firefox, human: bool, connected_locally: bool, keep_visible: bool) -> Option<Harness> {
         let driver = BiDiBrowserDriver::connect(&firefox.ws).await.expect("a WebDriver BiDi session");
-        let target = driver.open(None, &TabOptions { keep_visible: true, ..TabOptions::default() }).await.unwrap();
+        let target = driver.open(None, &TabOptions { keep_visible, ..TabOptions::default() }).await.unwrap();
         let tab = driver.attach(&target).await.unwrap();
         let state = Arc::new(TabState::default());
         let busy: Arc<Mutex<HashMap<String, bool>>> = Arc::default();
