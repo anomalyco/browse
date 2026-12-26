@@ -468,9 +468,11 @@ return { __browsePrelude: function (host, configJson, stateJson) {
   class Response {
     constructor(result) { this._result = result || {} }
     url() { return this._result.url }
-    status() { return this._result.status ?? 200 }
+    // A navigation still loading when the timeout hit has no response yet: no status, and not ok. A finished one
+    // without an HTTP status (data:, file:, about:blank) counts as 200.
+    status() { return this._result.status ?? (this._result.pending ? null : 200) }
     statusText() { return "" }
-    ok() { const s = this.status(); return s >= 200 && s < 400 }
+    ok() { const s = this.status(); return s !== null && s >= 200 && s < 400 }
     headers() { return {} }
     allHeaders() { return Promise.resolve({}) }
     request() { unsupported("response.request()", "use network.start() / network.stop() to see requests") }
