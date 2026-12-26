@@ -183,17 +183,25 @@ fn write_beside(file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 fn path_line(dir: &Path) -> (Vec<PathBuf>, String) {
     let shell = std::env::var("SHELL").unwrap_or_default();
     let shell = shell.rsplit('/').next().unwrap_or("sh");
+    (startup_files(shell), path_line_for(shell, dir))
+}
+
+/// The startup files `add_to_path` picks from for `shell`.
+fn startup_files(shell: &str) -> Vec<PathBuf> {
     let home = home();
     let zdot = std::env::var_os("ZDOTDIR").map(PathBuf::from).unwrap_or_else(|| home.clone());
-    let candidates = match shell {
+    match shell {
         "fish" => vec![config_home().join("fish/config.fish")],
         "zsh" => vec![zdot.join(".zshrc"), zdot.join(".zshenv")],
         "bash" => vec![home.join(".bashrc"), home.join(".bash_profile"), home.join(".profile")],
         _ => vec![home.join(".profile")],
-    };
+    }
+}
+
+/// The line that puts `dir` on PATH in `shell`'s startup file.
+fn path_line_for(shell: &str, dir: &Path) -> String {
     let quoted = format!("'{}'", dir.to_string_lossy().replace('\'', "'\\''"));
-    let line = if shell == "fish" { format!("fish_add_path {quoted}") } else { format!("export PATH={quoted}:\"$PATH\"") };
-    (candidates, line)
+    if shell == "fish" { format!("fish_add_path {quoted}") } else { format!("export PATH={quoted}:\"$PATH\"") }
 }
 
 /// Where `add_to_path` notes the folder it put on the Windows user PATH, so uninstall takes out only an entry browse
@@ -209,16 +217,34 @@ pub fn remove_from_path(dir: &Path) -> Option<String> {
         let removed = win_path::remove(&mut win_path::Registry, &windows_path_marker(), &dir.to_string_lossy());
         return removed.then(|| "Windows user PATH".into());
     }
-    let (candidates, line) = path_line(dir);
-    for file in candidates {
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let block = format!("\n# browse\n{line}\n");
-        if text.contains(&block) {
-            std::fs::write(&file, text.replacen(&block, "", 1)).ok()?;
-            return Some(tilde(&file));
+    // Every shell's files, not just the current `$SHELL`'s: the shell may have changed since install.
+    let mut files: Vec<PathBuf> = Vec::new();
+    for shell in ["fish", "zsh", "bash", "sh"] {
+        for file in startup_files(shell) {
+            if !files.contains(&file) {
+                files.push(file);
+            }
         }
     }
-    None
+    let lines = [path_line_for("sh", dir), path_line_for("fish", dir)];
+    let removed: Vec<String> = files.iter().filter(|file| remove_path_line(file, &lines)).map(|file| tilde(file)).collect();
+    (!removed.is_empty()).then(|| removed.join(", "))
+}
+
+/// Takes the `# browse` block for any of `lines` out of a shell startup file. Bytes, not text, like
+/// `append_path_line`: the rest of a file that isn't UTF-8 is kept as it was.
+fn remove_path_line(file: &Path, lines: &[String]) -> bool {
+    let Ok(bytes) = std::fs::read(file) else { return false };
+    for line in lines {
+        let block = format!("\n# browse\n{line}\n");
+        let block = block.as_bytes();
+        let Some(at) = bytes.windows(block.len()).position(|w| w == block) else { continue };
+        let mut kept = bytes[..at].to_vec();
+        kept.extend_from_slice(&bytes[at + block.len()..]);
+        // Written in place, not renamed over, so a startup file that is a symlink (dotfile managers) stays one.
+        return std::fs::write(file, &kept).is_ok();
+    }
+    false
 }
 
 /// Adds the bin folder to PATH in the shell's startup file (or the Windows user PATH). Returns where.
@@ -664,6 +690,26 @@ mod tests {
         let fresh = dir.join("new/.profile");
         assert!(append_path_line(&fresh, line));
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), format!("\n# browse\n{line}\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn path_line_is_removed_from_a_startup_file_that_isnt_utf8_or_for_another_shell() {
+        let dir = scratch("rm");
+        let rc = dir.join(".bashrc");
+        let original = b"# caf\xe9 (Latin-1)\nexport A=1\n".to_vec();
+        std::fs::write(&rc, &original).unwrap();
+        let bin = Path::new("/home/me/.local/bin");
+        let lines = [path_line_for("sh", bin), path_line_for("fish", bin)];
+        assert!(append_path_line(&rc, &lines[0]));
+        assert!(remove_path_line(&rc, &lines));
+        assert_eq!(std::fs::read(&rc).unwrap(), original);
+        assert!(!remove_path_line(&rc, &lines), "nothing left to remove");
+        let fish = dir.join("config.fish");
+        std::fs::write(&fish, b"set -x A 1\n").unwrap();
+        assert!(append_path_line(&fish, &lines[1]));
+        assert!(remove_path_line(&fish, &lines));
+        assert_eq!(std::fs::read(&fish).unwrap(), b"set -x A 1\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
