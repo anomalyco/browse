@@ -166,6 +166,39 @@
     }
     return true
   }
+  // The part of box (viewport coordinates) left after clipping to the element's scrolling and overflow-clipping
+  // ancestors' padding boxes, or null when they clip all of it. A tall editor inside a short scroll box shows only
+  // the part inside the box, so the click point has to come from there.
+  const clipToScrollers = (element, box) => {
+    let { left, top, right, bottom } = box
+    const rootClipsBody = getComputedStyle(document.documentElement).overflowY !== "visible"
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const root = cur.getRootNode?.()
+      const parent = cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
+      if (!parent || parent === document.documentElement) break
+      if (parent !== document.body || rootClipsBody) {
+        const style = getComputedStyle(parent)
+        const clipX = CLIP_OVERFLOW.test(style.overflowX) || CLIP_OVERFLOW.test(style.overflow)
+        const clipY = CLIP_OVERFLOW.test(style.overflowY) || CLIP_OVERFLOW.test(style.overflow)
+        if (clipX || clipY) {
+          const cr = parent.getBoundingClientRect()
+          if (clipX) {
+            left = Math.max(left, cr.left + parent.clientLeft)
+            right = Math.min(right, cr.left + parent.clientLeft + parent.clientWidth)
+          }
+          if (clipY) {
+            top = Math.max(top, cr.top + parent.clientTop)
+            bottom = Math.min(bottom, cr.top + parent.clientTop + parent.clientHeight)
+          }
+          if (right - left < 1 || bottom - top < 1) return null
+        }
+      }
+      cur = parent
+    }
+    return { left, top, right, bottom }
+  }
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
@@ -684,14 +717,22 @@
         const box = element.getBoundingClientRect()
         return { x: box.left + position.x, y: box.top + position.y, inViewport: true, viewport }
       }
+      // Prefer a box that shows inside its scroll containers; one that only shows in the viewport (an absolutely
+      // positioned popup escaping an overflow parent, say) is the fallback.
+      let fallback = null
       for (const rect of rects) {
-        const left = Math.max(rect.left, 0)
-        const top = Math.max(rect.top, 0)
-        const right = Math.min(rect.right, viewport.width)
-        const bottom = Math.min(rect.bottom, viewport.height)
-        if (right - left >= 1 && bottom - top >= 1) {
+        const inView = { left: Math.max(rect.left, 0), top: Math.max(rect.top, 0), right: Math.min(rect.right, viewport.width), bottom: Math.min(rect.bottom, viewport.height) }
+        if (inView.right - inView.left < 1 || inView.bottom - inView.top < 1) continue
+        fallback = fallback || inView
+        const shown = clipToScrollers(element, inView)
+        if (shown) {
+          const { left, top, right, bottom } = shown
           return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
         }
+      }
+      if (fallback) {
+        const { left, top, right, bottom } = fallback
+        return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
       }
       const rect = rects[0]
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height, inViewport: false, viewport }

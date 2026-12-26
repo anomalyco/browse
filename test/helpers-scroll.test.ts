@@ -289,6 +289,18 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(offPt!.inViewport).toBe(false)
   })
 
+  test("clickPoint aims inside the scroll box around an element taller than it", () => {
+    const { helpers, body } = loadHelpers("visible")
+    const scroller = makeElement(makeRect(10, 100, 600, 200), { parent: body, overflow: "auto" })
+    const editor = makeElement(makeRect(10, 100, 600, 2000), { parent: scroller })
+    const pt = helpers.clickPoint(editor)
+    expect(pt).toMatchObject({ x: 310, y: 200, width: 600, height: 200, inViewport: true })
+
+    // A box clipped away by its overflow parent but drawn in the viewport keeps the viewport-only point.
+    const escaped = makeElement(makeRect(10, 400, 100, 40), { parent: scroller })
+    expect(helpers.clickPoint(escaped)).toMatchObject({ x: 60, y: 420, width: 100, height: 40 })
+  })
+
   test("hidden background tab checkStates(stable) yields one unthrottled task without rAF or 120 ms timer stall", async () => {
     const { helpers, body, getRafCalled } = loadHelpers("hidden")
     const el = Object.assign(makeElement(makeRect(100, 200, 120, 40), { parent: body }), { isConnected: true })
