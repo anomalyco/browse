@@ -927,9 +927,10 @@
 
     // Scrolling.
     scrollState(element) {
-      if (element) return { x: element.scrollLeft, y: element.scrollTop, width: element.scrollWidth, height: element.scrollHeight, clientWidth: element.clientWidth, clientHeight: element.clientHeight }
+      const hidden = document.visibilityState === "hidden"
+      if (element) return { x: element.scrollLeft, y: element.scrollTop, width: element.scrollWidth, height: element.scrollHeight, clientWidth: element.clientWidth, clientHeight: element.clientHeight, hidden }
       const root = document.scrollingElement || document.documentElement
-      return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight }
+      return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight, hidden }
     },
     // Scroll positions of the element, every ancestor (through shadow hosts) and the page, so a wheel over the
     // element counts as moved whichever of them it scrolled.

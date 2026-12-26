@@ -17,6 +17,7 @@ use crate::input::{Input, Interrupted};
 use crate::eval;
 use crate::emulate::emulate;
 use crate::schemas::*;
+use crate::scrolling;
 use crate::upload::upload;
 use crate::webmcp::webmcp;
 use crate::navigation::{self, NavResult, WaitUntil};
@@ -1117,28 +1118,30 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     }
                 };
                 let chain_start = chain().await?;
+                let room = scrolling::has_room(&start, dx, dy);
+                let goal = if element.is_none() { scrolling::goal(&start, dx, dy) } else { None };
                 input.wheel(at, dx, dy).await?;
-                let chain_moved = settle_scroll(&chain, &chain_start).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
-                // once, when nothing moved but there was room to.
-                let room = if dy > 0.0 {
-                    start["y"].as_f64().unwrap_or(0.0) + start["clientHeight"].as_f64().unwrap_or(0.0) < start["height"].as_f64().unwrap_or(0.0) - 2.0
-                } else if dy < 0.0 {
-                    start["y"].as_f64().unwrap_or(0.0) > 0.0
-                } else if dx > 0.0 {
-                    start["x"].as_f64().unwrap_or(0.0) + start["clientWidth"].as_f64().unwrap_or(0.0) < start["width"].as_f64().unwrap_or(0.0) - 2.0
-                } else {
-                    start["x"].as_f64().unwrap_or(0.0) > 0.0
-                };
-                if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] && room {
-                    input.wheel_direct(at, dx, dy).await?;
+                // once, when nothing moved but there was room to. A hidden tab gets its wheel late, so it waits
+                // longer before calling it dropped.
+                if room {
+                    let chain_moved = scrolling::settle_scroll(&chain, &chain_start, goal, scrolling::Patience::for_tab(&start)).await?;
+                    if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] {
+                        input.wheel_direct(at, dx, dy).await?;
+                    }
                 }
             } else if let Some(resolved) = &element {
                 actions::scroll_into_view(&c.page, input, &resolved.element).await?;
             } else {
                 bail!("scroll needs deltaX/deltaY, to, or a ref/selector to scroll into view");
             }
-            let state = settle_scroll(&read, &start).await?;
+            // A wheel that can move what `read` reports is waited for as long as the tab needs, until it lands.
+            let wheeled = to.is_none() && (dx != 0.0 || dy != 0.0) && (element.is_none() || scrolls_itself) && scrolling::has_room(&start, dx, dy);
+            let (goal, patience) = match wheeled {
+                true => (scrolling::goal(&start, dx, dy), scrolling::Patience::for_tab(&start)),
+                false => (None, scrolling::Patience::VISIBLE),
+            };
+            let state = scrolling::settle_scroll(&read, &start, goal, patience).await?;
             let y = state["y"].as_f64().unwrap_or(0.0);
             let height = state["height"].as_f64().unwrap_or(0.0);
             let client = state["clientHeight"].as_f64().unwrap_or(0.0);
@@ -1151,34 +1154,6 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         })
     })
     .await
-}
-
-/// The scroll position once scrolling settles: it moved from `start` and held still for 150 ms, or it never moved
-/// within 400 ms; at most about 1.2 s.
-async fn settle_scroll<F, Fut>(read: &F, start: &Value) -> Result<Value>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<Value>>,
-{
-    let began = std::time::Instant::now();
-    let mut state = read().await?;
-    let mut still_since = std::time::Instant::now();
-    while began.elapsed() < Duration::from_millis(1_200) {
-        let moved = state["x"] != start["x"] || state["y"] != start["y"];
-        if moved && still_since.elapsed() >= Duration::from_millis(150) {
-            break;
-        }
-        if !moved && began.elapsed() >= Duration::from_millis(400) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let next = read().await?;
-        if next["x"] != state["x"] || next["y"] != state["y"] {
-            still_since = std::time::Instant::now();
-        }
-        state = next;
-    }
-    Ok(state)
 }
 
 // eval
