@@ -384,10 +384,17 @@ fn kind(name: &str) -> &'static str {
     }
 }
 
+/// Fields browse only writes into a new entry: the user may turn the server off (Goose's `enabled`) or narrow which
+/// tools the agent may call (Copilot CLI's `tools`), and a later install keeps that.
+const DEFAULTS: [&str; 2] = ["enabled", "tools"];
+
 /// The entry with browse's fields set over what's there. An environment gains browse's variables and keeps the user's.
 fn merged(current: Option<&Value>, expected: &Value) -> Value {
     let mut server = current.filter(|c| c.is_object()).cloned().unwrap_or_else(|| json!({}));
     for (key, value) in expected.as_object().into_iter().flatten() {
+        if DEFAULTS.contains(&key.as_str()) && server.get(key).is_some() {
+            continue;
+        }
         let merge = matches!((server.get(key), value), (Some(Value::Object(_)), Value::Object(_)));
         if merge {
             if let (Some(Value::Object(existing)), Value::Object(added)) = (server.get_mut(key), value) {
@@ -784,6 +791,15 @@ mod tests {
         let new = dir.join("new/.claude.json");
         assert_eq!(edit(&loc("claude", new.clone()), &command("/bin/browse"), false, None).unwrap(), Edit::Added);
         assert_eq!(jsonc::parse(&std::fs::read_to_string(&new).unwrap()).unwrap()["mcpServers"]["browse"]["type"], "stdio");
+        // Copilot CLI's tool list, narrowed by the user, stays narrowed.
+        let copilot = loc("copilot", dir.join("mcp-config.json"));
+        assert_eq!(edit(&copilot, &command("/bin/browse"), false, None).unwrap(), Edit::Added);
+        let narrowed = std::fs::read_to_string(&copilot.file).unwrap().replace("\"*\"", "\"status\", \"tabs\"");
+        std::fs::write(&copilot.file, narrowed).unwrap();
+        assert_eq!(edit(&copilot, &command("/bin/browse"), false, None).unwrap(), Edit::Unchanged);
+        assert_eq!(edit(&copilot, &command("/usr/bin/browse"), false, None).unwrap(), Edit::Updated);
+        let parsed = jsonc::parse(&std::fs::read_to_string(&copilot.file).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["browse"]["tools"], json!(["status", "tabs"]));
         std::fs::write(&file, "{ not json").unwrap();
         assert!(edit(&loc("claude", file), &command("/bin/browse"), false, None).is_err());
         let _ = std::fs::remove_dir_all(dir);
@@ -835,6 +851,13 @@ mod tests {
         assert_eq!(edit(&goose, &command("/usr/bin/browse"), false, None).unwrap(), Edit::Updated);
         let parsed: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(parsed["extensions"]["browse"]["cmd"].as_str(), Some("/usr/bin/browse"));
+        // Turned off in Goose: a later install leaves it off.
+        let off = std::fs::read_to_string(&file).unwrap().replace("name: browse\n    enabled: true", "name: browse\n    enabled: false");
+        std::fs::write(&file, &off).unwrap();
+        assert_eq!(edit(&goose, &command("/usr/bin/browse"), false, None).unwrap(), Edit::Unchanged);
+        assert_eq!(edit(&goose, &command("/bin/browse"), false, None).unwrap(), Edit::Updated);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(parsed["extensions"]["browse"]["enabled"].as_bool(), Some(false), "{off}");
         assert_eq!(edit(&goose, &command("x"), true, None).unwrap(), Edit::Removed);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         // No key yet, an empty mapping, a new file.
