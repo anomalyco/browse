@@ -421,8 +421,8 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       return tool("screenshot", this._target({ path: options.path, format: options.type, quality: options.quality, timeoutMs: this._timeout(options) }))
     }
     dragTo(target, options = {}) {
-      const end = target._ref ? { ref: target._ref } : { selector: selectorOf(target) }
-      const start = this._ref ? { ref: this._ref } : { selector: this._selector }
+      const end = { ...(target._ref ? { ref: target._ref } : { selector: selectorOf(target) }), position: options.targetPosition }
+      const start = { ...(this._ref ? { ref: this._ref } : { selector: this._selector }), position: options.sourcePosition }
       return tool("drag", pageOf.get(this)._args({ from: start, to: end, force: options.force, timeout: this._timeout(options) }))
     }
     evaluateHandle() { unsupported("locator.evaluateHandle", "use locator.evaluate and return plain data") }
@@ -579,7 +579,9 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     isDisabled(selector, options) { return this._first(selector).isDisabled(options) }
     isEditable(selector, options) { return this._first(selector).isEditable(options) }
     dispatchEvent(selector, type, init, options) { return this._first(selector).dispatchEvent(type, init, options) }
-    dragAndDrop(source, target, options = {}) { return tool("drag", this._args({ from: source, to: target, force: options.force, timeout: options.timeout })) }
+    dragAndDrop(source, target, options = {}) {
+      return tool("drag", this._args({ from: { selector: source, position: options.sourcePosition }, to: { selector: target, position: options.targetPosition }, force: options.force, timeout: options.timeout }))
+    }
 
     waitForTimeout(ms) { return sleep(ms) }
     async waitForSelector(selector, options = {}) {

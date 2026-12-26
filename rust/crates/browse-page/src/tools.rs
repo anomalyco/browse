@@ -996,43 +996,46 @@ async fn select(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
 
 // drag
 
-fn endpoint(value: Option<&Value>, name: &str) -> Result<(Option<Spec>, Option<Point>)> {
+/// A drag end: an element, with an optional `position` from its top-left corner, or a viewport point.
+enum End {
+    On(Spec, Option<Point>),
+    At(Point),
+}
+
+fn endpoint(value: Option<&Value>, name: &str) -> Result<End> {
     let value = value.ok_or_else(|| anyhow!("drag needs {name}: a ref, a selector, or x and y"))?;
-    if let Some(r) = value.as_str() {
-        return Ok((Some(if target::is_compact_ref(r) || target::parse_aria_ref(r).is_some() { Spec::Ref(r.into()) } else { Spec::Selector(r.into()) }), None));
+    let spec_of = |r: &str| if target::is_compact_ref(r) || target::parse_aria_ref(r).is_some() { Spec::Ref(r.into()) } else { Spec::Selector(r.into()) };
+    // An object's selector reads like the string form, so page.dragAndDrop(ref, ..., { targetPosition }) finds refs.
+    let spec = value.as_str().map(spec_of).or_else(|| match Spec::from_args(value)? { Spec::Selector(s) => Some(spec_of(&s)), r => Some(r) });
+    let position = value.get("position").filter(|p| !p.is_null()).map(|p| actions::point_arg(p).ok_or_else(|| anyhow!("drag {name}.position needs x and y"))).transpose()?;
+    match (spec, actions::point_arg(value), position) {
+        (Some(_), Some(_), _) => bail!("drag {name} takes a ref or selector, or x and y, not both; use position for a point on the element"),
+        (Some(spec), None, position) => Ok(End::On(spec, position)),
+        (None, Some(point), None) => Ok(End::At(point)),
+        (None, Some(_), Some(_)) => bail!("drag {name}.position needs a ref or selector; x and y alone are already a viewport point"),
+        (None, None, _) => bail!("drag {name} needs a ref, a selector, or x and y"),
     }
-    let spec = Spec::from_args(value);
-    let point = actions::point_arg(value);
-    if spec.is_none() && point.is_none() {
-        bail!("drag {name} needs a ref, a selector, or x and y");
-    }
-    Ok((spec, point))
 }
 
 async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let c = open_input(&ctx, &args, "drag").await?;
-    let (from_spec, from_point) = endpoint(args.get("from"), "from")?;
-    let (to_spec, to_point) = endpoint(args.get("to"), "to")?;
+    let ends = [endpoint(args.get("from"), "from")?, endpoint(args.get("to"), "to")?];
     let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(10).clamp(1, 100) as usize;
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            let from = match &from_spec {
-                Some(spec) => {
-                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
-                    out.insert("from".into(), target_label(spec, &resolved.label));
-                    at
-                }
-                None => from_point.unwrap(),
-            };
-            let to = match &to_spec {
-                Some(spec) => {
-                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { hit_test: false, ..options }).await?;
-                    out.insert("to".into(), target_label(spec, &resolved.label));
-                    at
-                }
-                None => to_point.unwrap(),
-            };
+            let mut points = Vec::with_capacity(2);
+            for (end, (name, hit_test)) in ends.iter().zip([("from", true), ("to", false)]) {
+                points.push(match end {
+                    End::On(spec, position) => {
+                        let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { hit_test, position: *position, ..options }).await?;
+                        out.insert(name.into(), target_label(spec, &resolved.label));
+                        at
+                    }
+                    End::At(point) => *point,
+                });
+            }
+            let (from, to) = (points[0], points[1]);
             let outcome = input.drag(from, to, steps).await?;
             if outcome == DragOutcome::Dropped {
                 out.insert("html5".into(), json!(true));
@@ -1500,6 +1503,21 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabState};
+
+    #[test]
+    fn drag_endpoints_keep_a_position_on_the_element() {
+        let end = endpoint(Some(&json!({ "selector": "#track", "position": { "x": 20, "y": 5 } })), "to").unwrap();
+        assert!(matches!(end, End::On(Spec::Selector(ref s), Some(p)) if s == "#track" && (p.x, p.y) == (20.0, 5.0)));
+        let by_ref = endpoint(Some(&json!({ "selector": "e5", "position": { "x": 1, "y": 2 } })), "from").unwrap();
+        assert!(matches!(by_ref, End::On(Spec::Ref(ref r), Some(_)) if r == "e5"));
+        assert!(matches!(endpoint(Some(&json!({ "selector": "#a" })), "to").unwrap(), End::On(_, None)));
+        assert!(matches!(endpoint(Some(&json!({ "selector": "#a", "position": null })), "to").unwrap(), End::On(_, None)));
+        assert!(matches!(endpoint(Some(&json!("#a")), "to").unwrap(), End::On(Spec::Selector(_), None)));
+        assert!(matches!(endpoint(Some(&json!({ "x": 3, "y": 4 })), "to").unwrap(), End::At(_)));
+        assert!(endpoint(Some(&json!({ "selector": "#a", "x": 1, "y": 2 })), "to").err().unwrap().to_string().contains("use position"));
+        assert!(endpoint(Some(&json!({ "x": 1, "y": 2, "position": { "x": 1, "y": 2 } })), "to").is_err());
+        assert!(endpoint(Some(&json!({ "selector": "#a", "position": { "x": 1 } })), "to").is_err());
+    }
 
     /// A browser whose only tab is read-only; CDP work is counted, so a refusal can be shown to come before it.
     #[derive(Default)]
