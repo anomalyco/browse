@@ -261,7 +261,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
     let mut first_miss: Option<Instant> = None;
     let mut hidden;
     loop {
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         let result = page
             .call_element_result(&frame, "refResolve", vec![v(&normalized), v(&role), v(&name), v(&target.selector)], injected)
             .await?;
@@ -324,7 +324,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
     let frame = page.frame_by_seq(seq).ok_or_else(|| detached_frame(format!("Aria ref {id} was captured in an iframe that is gone; call snapshot again")))?;
     let deadline = Instant::now() + options.timeout.min(if options.act { STALE_GRACE } else { options.timeout });
     loop {
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         match page.call_element_result(&frame, "ariaRef", vec![v(playwright_ref)], true).await? {
             ElementOr::Element(element) => return Ok(element),
             ElementOr::Status(_) => {}
@@ -377,7 +377,7 @@ pub async fn selector_frame(page: &Arc<TabPage>, selector: &str, timeout: Durati
 
 async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, deadline: Instant, timeout: Duration, tab_state: Option<&PageTab>) -> Result<Element> {
     loop {
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         match page.call_element_result(frame, "query", vec![v(part), v(true)], true).await {
             Ok(ElementOr::Element(element)) => return Ok(element),
             Ok(ElementOr::Status(status)) => {

@@ -344,8 +344,6 @@ const BOUNDED_REPLY: std::time::Duration = std::time::Duration::from_millis(800)
 /// Hidden Chromium tabs pause BeginMainFrame so `mouseMoved` stalls 5 s until `mousePressed` flushes it;
 /// active tabs ack in ~1–3 ms so `mouseenter` dialogs still pause before `down`.
 const MOVE_ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(15);
-/// How long input waits for a dialog browse answers itself to close before treating it as paused.
-const AUTO_DIALOG_CLOSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl<'a> Input<'a> {
     pub async fn new(page: &'a Arc<TabPage>, human: bool) -> Input<'a> {
@@ -401,7 +399,7 @@ impl<'a> Input<'a> {
             let outcome = tokio::select! {
                 biased;
                 result = driver.pointer(event) => result.map_err(crate::page::driver_error),
-                _ = Self::dialog_pauses_on(self.page) => {
+                _ = self.page.dialog_pauses() => {
                     let remaining = std::mem::take(&mut self.state.abandoned_buttons);
                     self.state.buttons &= !remaining;
                     self.state.drag_start = None;
@@ -446,7 +444,7 @@ impl<'a> Input<'a> {
         let mut move_fut = driver.pointer(PointerEvent::Move { x: start.x, y: start.y, modifiers });
         let mut move_done = tokio::select! {
             biased;
-            _ = Self::dialog_pauses_on(self.page) => return Err(Interrupted.into()),
+            _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
             result = &mut move_fut => { result.map_err(crate::page::driver_error)?; true }
             _ = tokio::time::sleep(MOVE_ACK_WAIT) => false,
         };
@@ -457,7 +455,7 @@ impl<'a> Input<'a> {
         let released = loop {
             tokio::select! {
                 biased;
-                _ = Self::dialog_pauses_on(self.page) => return Err(Interrupted.into()),
+                _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
                 // Polled only to drive it; the release's answer is what counts, and it comes after the move's.
                 _ = &mut move_fut, if !move_done => move_done = true,
                 result = &mut up_fut => break result.map_err(crate::page::driver_error),
@@ -507,21 +505,6 @@ impl<'a> Input<'a> {
         self.released
     }
 
-    /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
-    /// is not the caller's to answer and closes on its own: wait for that and keep going, so the action finishes
-    /// and reports what it did. A dialog the caller must answer stops input; so does one that never closes.
-    async fn dialog_pauses_on(page: &TabPage) {
-        loop {
-            page.dialog_opened().await;
-            if page.blocking_dialog().is_some() {
-                return;
-            }
-            if !page.wait_until(AUTO_DIALOG_CLOSE, std::time::Duration::from_millis(25), |page| page.dialog().is_none()).await {
-                return;
-            }
-        }
-    }
-
     async fn dispatch<F, Fut>(&self, send: F) -> Result<()>
     where
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
@@ -551,7 +534,7 @@ impl<'a> Input<'a> {
         tokio::select! {
             biased;
             result = &mut fut => result.map_err(crate::page::driver_error).map(|()| DispatchOutcome::Acked),
-            _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
+            _ = page.dialog_pauses() => Err(Interrupted.into()),
             _ = held => Ok(DispatchOutcome::TimedOut),
         }
     }
@@ -654,7 +637,7 @@ impl<'a> Input<'a> {
         let mut move_fut = driver.pointer(PointerEvent::Move { x: at.x, y: at.y, modifiers });
         let move_pending = tokio::select! {
             biased;
-            _ = Self::dialog_pauses_on(self.page) => return Err(Interrupted.into()),
+            _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
             result = &mut move_fut => { result.map_err(crate::page::driver_error)?; false }
             _ = tokio::time::sleep(MOVE_ACK_WAIT) => true,
         };
@@ -686,7 +669,7 @@ impl<'a> Input<'a> {
             };
             tokio::select! {
                 biased;
-                _ = Self::dialog_pauses_on(page) => {
+                _ = page.dialog_pauses() => {
                     down_armed.store(false, std::sync::atomic::Ordering::Relaxed);
                     // Only mark pressed if Move finished cleanly before the dialog; otherwise pointer arrival
                     // (e.g. mouseenter) opened the dialog before the press.
@@ -884,7 +867,7 @@ impl<'a> Input<'a> {
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
         let paused = tokio::select! {
             biased;
-            _ = Self::dialog_pauses_on(page) => true,
+            _ = page.dialog_pauses() => true,
             _ = human::sleep_ms(ms as f64) => false,
         };
         armed.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1126,7 +1109,7 @@ impl<'a> Input<'a> {
         let outcome = tokio::select! {
             biased;
             result = drag_fut => result.map_err(crate::page::driver_error),
-            _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
+            _ = page.dialog_pauses() => Err(Interrupted.into()),
         };
         match outcome {
             Ok(drag_outcome) => {

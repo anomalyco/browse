@@ -799,7 +799,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     if options.aria {
         return aria_snapshot(page, tab_state, options).await;
     }
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     if options.diff && options.delta {
         bail!("snapshot accepts either diff or delta, not both");
     }
@@ -1127,7 +1127,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
 /// Playwright's AI-mode aria snapshot with refs, iframe documents merged under their iframe nodes. Refs are shown
 /// as `a<n>` (`f<frame>a<n>` inside iframes) so they never collide with compact snapshot refs.
 async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<String> {
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     if options.diff || options.delta {
         bail!("diff and delta work with the compact snapshot only; leave mode unset");
     }

@@ -15,7 +15,7 @@ pub(crate) async fn webmcp(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
     let c = open(&ctx, &args).await?;
     let action = str_arg(&args, "action").unwrap_or("list");
     let timeout = timeout_arg(&args, 5_000);
-    c.page.ensure_no_dialog()?;
+    c.page.ensure_no_dialog().await?;
     let frames = c.page.frames();
     let mut counts = std::collections::HashMap::new();
     for frame in &frames {

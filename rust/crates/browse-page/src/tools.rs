@@ -190,7 +190,7 @@ pub(crate) async fn run_action<F>(c: &Ctx, options: AfterOptions, action: F) -> 
 where
     F: for<'a, 'b> FnOnce(&'a Ctx, &'a mut Input<'b>, &'a mut Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>,
 {
-    c.page.ensure_no_dialog()?;
+    c.page.ensure_no_dialog().await?;
     let before = aftermath::before(&c.ctx, &c.page).await;
     let human = human_enabled(&c.ctx, &c.page).await;
     let layouts = c.ctx.browser.lab_enabled(c.page.tab(), crate::input::LAYOUTS_LAB).await;
@@ -326,7 +326,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     if c.page.dialog().is_some() && c.page.blocking_dialog().is_none() {
         c.page.wait_until(Duration::from_secs(3), Duration::from_millis(50), |page| page.dialog().is_none()).await;
     }
-    c.page.ensure_no_dialog()?;
+    c.page.ensure_no_dialog().await?;
     let before = aftermath::before(&c.ctx, &c.page).await;
     let mut out = Map::new();
     let nav = match action {
@@ -1228,7 +1228,7 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let main_world = world == "main";
     let timeout = timeout_arg(&args, 30_000);
-    c.page.ensure_no_dialog()?;
+    c.page.ensure_no_dialog().await?;
     let spec = Spec::from_args(&args);
     let arg = args.get("arg").cloned();
     let element = match &spec {
