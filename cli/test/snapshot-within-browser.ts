@@ -371,6 +371,25 @@ try {
   assert.match(enabledSnapshot, /textbox "Name" \[ref=e\d+\]/, enabledSnapshot)
   assert.match(enabledSnapshot, /button "Cancel" \[ref=e\d+ disabled\]/, enabledSnapshot)
 
+  // A native checkbox in the indeterminate state reads as mixed, like aria-checked="mixed" (#790).
+  await page.setContent(`
+    <main>
+      <label><input type="checkbox" id="all">Select all</label>
+      <label><input type="checkbox" id="some" checked>Select some</label>
+      <div role="checkbox" aria-checked="mixed" aria-label="Select page" tabindex="0">-</div>
+    </main>
+  `)
+  await page.evaluate(() => {
+    for (const id of ["all", "some"]) (document.getElementById(id) as HTMLInputElement).indeterminate = true
+  })
+  const mixedSnapshot = await createSnapshotHelpers(page, registry()).snapshot()
+  assert.match(mixedSnapshot, /checkbox "Select all" \[ref=e\d+ checked=mixed\]/, mixedSnapshot)
+  assert.match(mixedSnapshot, /checkbox "Select some" \[ref=e\d+ checked=mixed\]/, mixedSnapshot)
+  assert.match(mixedSnapshot, /checkbox "Select page" \[ref=e\d+ checked=mixed\]/, mixedSnapshot)
+  await page.evaluate(() => { (document.getElementById("all") as HTMLInputElement).indeterminate = false })
+  const clearedSnapshot = await createSnapshotHelpers(page, registry()).snapshot()
+  assert.match(clearedSnapshot, /checkbox "Select all" \[ref=e\d+ unchecked\]/, clearedSnapshot)
+
   // A fresh CDP context: the redaction selector has to be registered before the page's first evaluate.
   const readonlyConnection = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`)
   try {
