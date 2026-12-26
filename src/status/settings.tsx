@@ -50,7 +50,7 @@ import {
   type RelayLab,
 } from "../shared/protocol"
 import { unpackedExtensionId } from "../agent-relay/protocol"
-import { cliUpdateText, describeStatus } from "./describe"
+import { cleanupToast, cliUpdateText, describeStatus } from "./describe"
 import { RelayForm } from "./relay-form"
 import { applyColorScheme, Brand, CopyBox, createRelay, createStored, Note, Rich } from "./ui"
 import "./settings.css"
@@ -89,6 +89,20 @@ function Settings() {
   }
 
   const reconnect = () => relay.send({ type: "agents.reconnect" })
+
+  // "Close agent tabs" says what it did once the worker answers: tabs in use, playing audio or busy stay open.
+  let closingTabs = false
+  const closeAgentTabs = () => {
+    closingTabs = true
+    relay.send({ type: "tabs.cleanup" })
+  }
+  relay.onMessage((message) => {
+    if (!closingTabs || (message && message.type !== "tabs.cleanup.result")) return
+    closingTabs = false
+    if (!message) return void showToast({ title: "Couldn't close agent tabs", description: "Try again.", variant: "error" })
+    showToast(cleanupToast(message.closed, message.left))
+  })
+
   const action = () => primaryAction(state())
 
   // The pairing code fields live in Advanced; the pair action opens it and brings them into view.
@@ -431,10 +445,7 @@ function Settings() {
               </Button>
               <Button
                 variant="neutral"
-                onClick={() => {
-                  relay.send({ type: "tabs.cleanup" })
-                  showToast({ title: "Agent tabs closed", variant: "success" })
-                }}
+                onClick={closeAgentTabs}
               >
                 Close agent tabs
               </Button>

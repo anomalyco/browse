@@ -43,7 +43,8 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener((message: FromStatusPage) => {
     if (typeof message !== "object" || message === null) return
     if (message.type === "agents.reconnect") agents.reconnect()
-    if (message.type === "tabs.cleanup") void TabCleanup.cleanup({ minutes: 0 })
+    if (message.type === "tabs.cleanup")
+      void TabCleanup.closeAll().then((result) => post(port, { type: "tabs.cleanup.result", ...result }))
     if (message.type === "autoUpdate.set") agents.setAutoUpdate(message.mode)
     if (message.type === "pairing.link")
       void agents.pairLink(message.code, message.port).then((ok) => post(port, { type: "pairing.link.result", ok }))
