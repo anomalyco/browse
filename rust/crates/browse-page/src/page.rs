@@ -1104,10 +1104,11 @@ impl Shared {
                 self.push(&mut state, TabEvent::Dialog(dialog.clone()));
                 drop(state);
                 self.dialog_open.send_replace(true);
+                // beforeunload is always accepted, whatever the policy: dismissing it traps the tab on the page.
                 let auto = match policy {
+                    _ if dialog.kind == DialogKind::BeforeUnload => Some(true),
                     Some(DialogPolicy::Accept) => Some(true),
                     Some(DialogPolicy::Dismiss) => Some(false),
-                    _ if dialog.kind == DialogKind::BeforeUnload => Some(true),
                     _ => None,
                 };
                 self.state.lock().unwrap().answering_auto = auto.is_some();
@@ -1321,6 +1322,21 @@ mod tests {
             })
             .collect();
         assert_eq!(closes, vec![(true, true)]);
+    }
+
+    #[tokio::test]
+    async fn a_beforeunload_dialog_is_accepted_even_when_the_policy_dismisses() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        page.set_dialog_policy(Some(DialogPolicy::Dismiss), None);
+        let leave = Dialog { kind: DialogKind::BeforeUnload, message: String::new(), default_prompt: String::new(), url: "about:blank".into() };
+        tab.events.send(PageEvent::DialogOpened(leave)).unwrap();
+        let closed = |p: &TabPage| p.events_since(0).iter().find_map(|e| match e {
+            TabEvent::DialogClosed { accepted, .. } => Some(*accepted),
+            _ => None,
+        });
+        assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| closed(p).is_some()).await, "the dialog never closed");
+        assert_eq!(closed(&page), Some(true));
     }
 
     #[tokio::test]
