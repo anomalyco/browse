@@ -111,7 +111,7 @@ fn overall_limit(name: &str, args: &Value) -> Duration {
         "upload" => 120_000,
         _ => ACTION_TIMEOUT_MS,
     };
-    let mut ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms).max(default_ms.min(10_000));
+    let mut ms = (timeout_arg(args, default_ms).as_millis() as u64).max(default_ms.min(10_000));
     if name == "wait_for" {
         ms += args.get("ms").and_then(Value::as_u64).unwrap_or(0).min(120_000);
     }
@@ -125,7 +125,9 @@ fn overall_limit(name: &str, args: &Value) -> Duration {
 }
 
 pub(crate) fn timeout_arg(args: &Value, default_ms: u64) -> Duration {
-    Duration::from_millis(args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms).clamp(0, 300_000))
+    // 0 means no limit, as in Playwright: wait as long as any single call may (5 minutes).
+    let ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms);
+    Duration::from_millis(if ms == 0 { 300_000 } else { ms.min(300_000) })
 }
 
 pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -1476,6 +1478,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabState};
+
+    #[test]
+    fn zero_timeout_means_no_limit() {
+        let ms = |args: Value| timeout_arg(&args, ACTION_TIMEOUT_MS).as_millis() as u64;
+        assert_eq!([ms(json!({ "timeout": 0 })), ms(json!({ "timeout": 5000 })), ms(json!({})), ms(json!({ "timeout": 999_999 }))], [300_000, 5000, ACTION_TIMEOUT_MS, 300_000]);
+        assert!(overall_limit("click", &json!({ "timeout": 0 })) > Duration::from_secs(300));
+    }
 
     /// A browser whose only tab is read-only; CDP work is counted, so a refusal can be shown to come before it.
     #[derive(Default)]

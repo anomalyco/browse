@@ -314,6 +314,36 @@ return result
     assert_eq!(result["aria"], json!([true, false, false]), "{result}");
 }
 
+/// A timeout of 0 means no limit, as in Playwright: calls wait for an element that appears later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zero_timeout_waits_without_a_limit() {
+    let h = harness!();
+    let url = h.server.page(
+        "/late",
+        r###"<!doctype html><h1>Loading</h1>
+<script>setTimeout(() => document.body.insertAdjacentHTML("beforeend", '<button id="late">Continue</button>'), 800)</script>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+const out = {{}}
+const cases = {{
+  click: () => page.click("#late", {{ timeout: 0 }}),
+  waitForSelector: () => page.waitForSelector("#late", {{ timeout: 0 }}),
+  waitForFunction: () => page.waitForFunction(() => !!document.querySelector("#late"), null, {{ timeout: 0 }}),
+  setDefaultTimeout: async () => {{ page.setDefaultTimeout(0); await page.click("#late") }},
+}}
+for (const [name, run] of Object.entries(cases)) {{
+  await page.goto({url:?})
+  out[name] = await run().then(() => "ok", (error) => error.message)
+}}
+return out
+"###
+        ))
+        .await;
+    assert_eq!(result, json!({ "click": "ok", "waitForSelector": "ok", "waitForFunction": "ok", "setDefaultTimeout": "ok" }));
+}
+
 const COUNTER: &str = r###"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="315" height="100">
 <defs><image id="0" href="data:,"/><image id="2" href="data:,"/><image id="6" href="data:,"/></defs>
 <use x="270" xlink:href="#6"/><use x="0" xlink:href="#0"/><use x="45" xlink:href="#0"/><use x="90" xlink:href="#0"/><use x="135" xlink:href="#0"/><use x="180" xlink:href="#2"/><use x="225" xlink:href="#2"/>
