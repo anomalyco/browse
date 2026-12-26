@@ -27,9 +27,13 @@ const line = lines.find((candidate) => candidate.trim().startsWith("source4 = ")
 const source = eval(line.slice("source4 = ".length, -1))
 if (!source.includes("var InjectedScript = class")) throw new Error("injectedScriptSource not found")
 if (/sourceURL/.test(source)) throw new Error("injectedScriptSource has a sourceURL marker")
+// selectOptions clears with `select.value = undefined`, which selects an option whose value is "undefined" (#762).
+const clearSelect = "    select.value = void 0;\n    selectedOptions.forEach"
+if (source.split(clearSelect).length !== 2) throw new Error("selectOptions clear not found")
+const patched = source.replace(clearSelect, "    select.selectedIndex = -1;\n    selectedOptions.forEach")
 const notice = `/*
  * Playwright InjectedScript, from patchright-core ${version} (packages/playwright-core/src/generated/injectedScriptSource.ts).
- * Vendored by rust/crates/browse-page/js/generate.sh. Do not edit.
+ * Vendored by rust/crates/browse-page/js/generate.sh, which patches selectOptions to clear with selectedIndex. Do not edit.
  *
  * Copyright (c) Microsoft Corporation. Modifications copyright (c) Patchright contributors.
  *
@@ -46,5 +50,5 @@ const notice = `/*
  * limitations under the License.
  */
 `
-fs.writeFileSync(`${out}/injected-script.js`, notice + source)
+fs.writeFileSync(`${out}/injected-script.js`, notice + patched)
 ' "$cli/node_modules/patchright-core/lib/coreBundle.js" "$cli/node_modules/patchright-core/package.json" "$here"

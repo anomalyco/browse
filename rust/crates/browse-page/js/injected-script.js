@@ -1,6 +1,6 @@
 /*
  * Playwright InjectedScript, from patchright-core 1.63.0 (packages/playwright-core/src/generated/injectedScriptSource.ts).
- * Vendored by rust/crates/browse-page/js/generate.sh. Do not edit.
+ * Vendored by rust/crates/browse-page/js/generate.sh, which patches selectOptions to clear with selectedIndex. Do not edit.
  *
  * Copyright (c) Microsoft Corporation. Modifications copyright (c) Patchright contributors.
  *
@@ -7535,7 +7535,7 @@ var InjectedScript = class {
     }
     if (remainingOptionsToSelect.length)
       return "error:optionsnotfound";
-    select.value = void 0;
+    select.selectedIndex = -1;
     selectedOptions.forEach((option) => option.selected = true);
     select.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     select.dispatchEvent(new Event("change", { bubbles: true }));
