@@ -216,7 +216,7 @@ async fn restrict_rejects_a_reply_after_the_tab_reconnects_or_is_lent_again() {
                 eventually("the restored tab", || relay.st().tabs.contains_key(&720)).await;
             } else {
                 relay.close_or_release(720).await.unwrap();
-                relay.toolbar_clicked(720).await;
+                relay.toolbar_clicked(720, false).await;
             }
             let st = relay.st();
             let entry = &st.tabs[&720];

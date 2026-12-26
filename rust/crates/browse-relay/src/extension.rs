@@ -57,8 +57,10 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         "toolbar.clicked" => {
             if let Some(tab) = tab {
                 link.announced.lock().unwrap().insert(tab);
+                // A click queued while the relay was away says whether it lends; only a take-back changes anything.
+                let take_back = params.get("lending") == Some(&Value::Bool(false));
                 let relay = relay.clone();
-                tokio::spawn(async move { relay.toolbar_clicked(tab).await });
+                tokio::spawn(async move { relay.toolbar_clicked(tab, take_back).await });
             }
         }
         "handoff.completed" => {

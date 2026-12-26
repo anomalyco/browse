@@ -102,7 +102,8 @@ export function createPendingClicks(ctx: RelayContext) {
     ctx.log.add("attach.flush", { tabs: queued.length })
     for (const [tabId, lending] of queued) {
       if (lending) ToolbarNotice.expect(tabId)
-      ctx.send({ method: "toolbar.clicked", params: { tabId } })
+      // Say which the click was: the relay may not have set the tab up again yet, and must not lend a taken-back tab.
+      ctx.send({ method: "toolbar.clicked", params: { tabId, lending } })
     }
   }
 
