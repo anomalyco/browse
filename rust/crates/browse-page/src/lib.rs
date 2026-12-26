@@ -28,7 +28,7 @@ mod upload;
 mod webmcp;
 
 pub use outline::{MISS_HEADING, in_script, split as split_page_outline};
-pub use page::{Element, TabPage};
+pub use page::{Busy, Element, TabPage};
 pub use scripts::{helpers as helpers_source, install_injected as install_injected_source, parse_install_injected_frame_seq};
 pub use tools::tools;
 
@@ -45,17 +45,19 @@ pub fn wayland_session() -> bool {
 pub const WAYLAND_FRAME_HINT: &str = "Wayland may pause frames on inactive workspaces. Move the browser to a visible workspace or use Hyprland's render_unfocused window rule.";
 
 /// For other crates (screenshots with ref labels, element screenshots): the tab page and an element for a snapshot
-/// ref (of the tab's latest snapshot) or selector, resolved exactly as the page tools resolve it.
-pub async fn resolve_element(ctx: &ToolContext, tab: TabId, reference: Option<&str>, selector: Option<&str>, timeout: Duration) -> anyhow::Result<(Arc<TabPage>, Element, String)> {
+/// ref (of the tab's latest snapshot) or selector, resolved exactly as the page tools resolve it. Keep the [Busy] guard
+/// while using the element, so another call finishing on the tab doesn't release its handle.
+pub async fn resolve_element(ctx: &ToolContext, tab: TabId, reference: Option<&str>, selector: Option<&str>, timeout: Duration) -> anyhow::Result<(Arc<TabPage>, Busy, Element, String)> {
     let tab_state = state::tab(ctx, tab).await?;
     let page = tab_state.page(ctx).await?;
+    let busy = page.busy();
     let spec = match (reference, selector) {
         (Some(r), _) => target::Spec::Ref(r.to_string()),
         (None, Some(s)) => target::Spec::Selector(s.to_string()),
         (None, None) => anyhow::bail!("pass a ref or a selector"),
     };
     let resolved = target::resolve(&page, &tab_state, &spec, target::ResolveOptions { timeout, act: false }).await?;
-    Ok((page, resolved.element, resolved.label))
+    Ok((page, busy, resolved.element, resolved.label))
 }
 
 /// The refs of the tab's latest compact snapshot: id, role and accessible name.

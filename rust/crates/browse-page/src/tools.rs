@@ -141,6 +141,8 @@ pub(crate) struct Ctx {
     /// browse-page's part of the tab's state (refs).
     pub(crate) tab_state: Arc<PageTab>,
     pub(crate) page: Arc<TabPage>,
+    /// Keeps other calls on the tab from releasing this call's handles while it runs.
+    _busy: crate::page::Busy,
 }
 
 /// The tab a call names (`tab` is required) and its page.
@@ -158,7 +160,8 @@ pub(crate) async fn open_input(ctx: &ToolContext, args: &Value, name: &str) -> R
 async fn open_tab(ctx: &ToolContext, tab: i64) -> Result<Ctx> {
     let tab_state = state::tab(ctx, tab).await?;
     let page = tab_state.page(ctx).await?;
-    Ok(Ctx { ctx: ctx.clone(), tab_state, page })
+    let _busy = page.busy();
+    Ok(Ctx { ctx: ctx.clone(), tab_state, page, _busy })
 }
 
 pub(crate) async fn human_enabled(ctx: &ToolContext, page: &TabPage) -> bool {

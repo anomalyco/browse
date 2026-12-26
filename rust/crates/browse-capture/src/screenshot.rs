@@ -100,7 +100,8 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
     match region {
         Region::Element { reference, selector } => {
             let timeout = Duration::from_millis(arg_int(args, "timeoutMs", 0, 60_000)?.unwrap_or(5_000) as u64);
-            let (page, element, _) =
+            // `_busy` keeps the element's handle alive while it is measured and scrolled.
+            let (page, _busy, element, _) =
                 browse_page::resolve_element(ctx, target_tab(args)?, reference.as_deref(), selector.as_deref(), timeout).await?;
             let mut rect = page.element_rect_in_page(&element).await?;
             let viewport = page::viewport(page.driver().as_ref()).await?;
