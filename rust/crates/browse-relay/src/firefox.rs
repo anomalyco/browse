@@ -750,6 +750,9 @@ pub fn select_profile(
 /// The comment above the pref browse adds to a real profile.
 pub const PREFS_MARKER: &str = "// browse: keeps Firefox's defaults (password autofill, Safe Browsing, extension updates, Sync) while browse drives it; browse uninstall removes it";
 const RECOMMENDED_OFF: &str = "user_pref(\"remote.prefs.recommended\", false);";
+/// One of the recommended remote prefs browse still needs: without it a dialog opened right after another one gets
+/// Firefox's "don't allow more dialogs" variant, which WebDriver BiDi never reports, and the tab stops answering.
+pub const DIALOG_LIMIT_OFF: &str = "user_pref(\"dom.successive_dialog_time_limit\", 0);";
 const RESUME_ONCE: &str = "user_pref(\"browser.sessionstore.resume_session_once\", true);";
 
 /// A pref's value as prefs.js sets it (the last line wins).
@@ -793,14 +796,25 @@ fn append_prefs(profile: &Path, text: &str, lines: &[&str]) -> io::Result<()> {
 /// `--remote-debugging-port` leaves its password autofill, Safe Browsing, extension updates and Sync alone (and a
 /// page doesn't see the test-only remote prefs). A profile that sets the pref to `true` itself gets browse's line
 /// after its own, which wins: the last line of prefs.js is the value Firefox uses. Only while the profile isn't
-/// running. Returns whether it was added (false: the profile turns the pref off already).
+/// running. It also sets `dom.successive_dialog_time_limit` to 0 (one recommended pref browse still needs, so a
+/// dialog right after another is reported). Returns whether anything was added (false: the profile has both already).
 pub fn ensure_real_profile_prefs(profile: &Path) -> io::Result<bool> {
     refuse_running(profile)?;
     let text = read_prefs(profile)?;
-    if pref_value(&text, "remote.prefs.recommended").as_deref() == Some("false") {
+    let mut lines = Vec::new();
+    if pref_value(&text, "remote.prefs.recommended").as_deref() != Some("false") {
+        lines.push(RECOMMENDED_OFF);
+    }
+    if pref_value(&text, "dom.successive_dialog_time_limit").as_deref() != Some("0") {
+        lines.push(DIALOG_LIMIT_OFF);
+    }
+    if lines.is_empty() {
         return Ok(false);
     }
-    append_prefs(profile, &text, &[PREFS_MARKER, RECOMMENDED_OFF])?;
+    if !text.lines().any(|line| line.trim() == PREFS_MARKER) {
+        lines.insert(0, PREFS_MARKER);
+    }
+    append_prefs(profile, &text, &lines)?;
     Ok(true)
 }
 
@@ -816,12 +830,12 @@ pub fn ensure_resume_once(profile: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Takes browse's `remote.prefs.recommended` line (and its marker) out of prefs.js, only while the profile isn't
-/// running. Returns whether anything was removed.
+/// Takes browse's `remote.prefs.recommended` and `dom.successive_dialog_time_limit` lines (and their marker) out of
+/// prefs.js, only while the profile isn't running. Returns whether anything was removed.
 pub fn remove_browse_prefs(profile: &Path) -> io::Result<bool> {
     refuse_running(profile)?;
     let text = read_prefs(profile)?;
-    let kept: Vec<&str> = text.lines().filter(|line| line.trim() != PREFS_MARKER && line.trim() != RECOMMENDED_OFF).collect();
+    let kept: Vec<&str> = text.lines().filter(|line| ![PREFS_MARKER, RECOMMENDED_OFF, DIALOG_LIMIT_OFF].contains(&line.trim())).collect();
     if kept.len() == text.lines().count() {
         return Ok(false);
     }

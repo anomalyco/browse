@@ -279,7 +279,8 @@ fn ask(name: &str) -> anyhow::Result<Choice> {
 /// First-run noise a dedicated profile doesn't need, plus `remote.prefs.recommended` off: its defaults are the
 /// test-only remote prefs, which a page can see (`typeof window.dump`, `focusmanager.testmode`,
 /// `dom.permissions.testing.enabled`, a lax `security.fileuri.strict_origin_policy`). Real profiles get the same
-/// pref from `ensure_real_profile_prefs`.
+/// pref from `ensure_real_profile_prefs`. `dom.successive_dialog_time_limit` 0 is the one recommended pref kept: without
+/// it a dialog opened right after another is never reported over WebDriver BiDi and the tab stops answering.
 const DEDICATED_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
@@ -288,14 +289,17 @@ user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
 user_pref("remote.prefs.recommended", false);
+user_pref("dom.successive_dialog_time_limit", 0);
 "#;
 
 /// Prefs a dedicated profile made before browse set them may lack; `start` appends the missing ones to an existing
 /// user.js too. The bypass line keeps Firefox's first-run Terms of Use screen away: while it's up, Firefox doesn't
-/// answer `browsingContext.activate`, so `keepVisible` tabs stay hidden.
-const LATER_PREFS: [&str; 2] = [
+/// answer `browsingContext.activate`, so `keepVisible` tabs stay hidden. The dialog line lets a dialog opened right
+/// after another be reported.
+const LATER_PREFS: [&str; 3] = [
     "user_pref(\"remote.prefs.recommended\", false);",
     "user_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);",
+    firefox::DIALOG_LIMIT_OFF,
 ];
 
 /// Writes a dedicated profile's user.js, or adds the later prefs to one made before browse set them.
@@ -833,9 +837,13 @@ pub fn uninstall() -> i32 {
     for record in recorded.iter().filter(|r| !r.dedicated && r.prefs_added) {
         let prefs = record.profile.join("prefs.js");
         match firefox::remove_browse_prefs(&record.profile) {
-            Ok(true) => println!("✓ Took browse's remote.prefs.recommended line out of {}", tilde(&prefs)),
+            Ok(true) => println!("✓ Took browse's prefs out of {}", tilde(&prefs)),
             Ok(false) => {}
-            Err(_) => println!("! {} still has browse's line user_pref(\"remote.prefs.recommended\", false); remove it once {} is closed.", tilde(&prefs), record.display_name()),
+            Err(_) => println!(
+                "! {} still has browse's lines user_pref(\"remote.prefs.recommended\", false); and user_pref(\"dom.successive_dialog_time_limit\", 0); remove them once {} is closed.",
+                tilde(&prefs),
+                record.display_name()
+            ),
         }
     }
     status
@@ -960,14 +968,14 @@ mod tests {
         ensure_dedicated_prefs(&profile).unwrap();
         assert_eq!(
             std::fs::read_to_string(profile.join("user.js")).unwrap(),
-            "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n"
+            "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\nuser_pref(\"dom.successive_dialog_time_limit\", 0);\n"
         );
-        // One that already had the recommended-prefs line gets only the Terms of Use bypass.
+        // One that already had the recommended-prefs line gets only the lines added after it.
         std::fs::write(profile.join("user.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
         ensure_dedicated_prefs(&profile).unwrap();
         assert_eq!(
             std::fs::read_to_string(profile.join("user.js")).unwrap(),
-            "user_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n"
+            "user_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\nuser_pref(\"dom.successive_dialog_time_limit\", 0);\n"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
