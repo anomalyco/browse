@@ -396,20 +396,26 @@ const captureSnapshotInBrowser = (
     }
     return cssPath(element)
   }
-  const rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => {
-    const candidate = /^H([1-6])$/.exec(heading.tagName)?.[1]
-    return {
-      heading,
-      level: candidate ? Number(candidate) : Number(heading.getAttribute("aria-level") ?? 1),
+  // An element's own heading level: aria-level on a role=heading element (2 when missing, as ARIA says), else h1-h6.
+  const ownHeadingLevel = (element: Element): number | undefined => {
+    if (element.getAttribute("role") === "heading") {
+      const level = Number.parseInt(element.getAttribute("aria-level") ?? "", 10)
+      return Number.isFinite(level) && level >= 1 ? level : 2
     }
-  })
+    const tagLevel = /^H([1-6])$/.exec(element.tagName)?.[1]
+    return tagLevel ? Number(tagLevel) : undefined
+  }
+  const rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => ({
+    heading,
+    level: ownHeadingLevel(heading) ?? 1,
+  }))
   const headingDepthCache = new WeakMap<Element, number>()
   const headingDepth = (element: Element): number => {
     const cached = headingDepthCache.get(element)
     if (cached !== undefined) return cached
-    const ownLevel = /^H([1-6])$/.exec(element.tagName)?.[1]
-    if (ownLevel) {
-      const depth = Number(ownLevel) - 1
+    const ownLevel = ownHeadingLevel(element)
+    if (ownLevel !== undefined) {
+      const depth = ownLevel - 1
       headingDepthCache.set(element, depth)
       return depth
     }
