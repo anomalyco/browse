@@ -10,6 +10,7 @@ mod aftermath;
 pub mod challenge;
 mod emulate;
 mod eval;
+mod hidden;
 pub mod human;
 pub mod input;
 mod navigation;

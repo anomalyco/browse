@@ -2,6 +2,8 @@
 //! exactly one element, so locators that read several run a function over all matches in browse's isolated world,
 //! with the same Playwright selector engine and frame entering the page tools use.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use browse_core::{Arg, ToolContext};
 use serde_json::Value;
@@ -64,7 +66,7 @@ pub async fn bounding_box(ctx: &ToolContext, payload: &Value) -> Result<Value> {
     let tab = crate::host::tab_argument(ctx, payload)?;
     let tab_state = browse_page::state::tab(ctx, tab).await?;
     let page = tab_state.page(ctx).await?;
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     let options = browse_page::target::ResolveOptions { timeout, act: false };
     let found = browse_page::target::resolve(&page, &tab_state, &spec, options).await;
     let rect = match found {
