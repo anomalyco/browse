@@ -379,7 +379,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       else if (event.code === 4006) setStatus("untrusted")
       // A missing relay is normal until an agent's browse tools (or the browse CLI) start one.
       else setStatus(openedAt === undefined ? "offline" : "connecting")
-      handshake.settle(mine)
+      // Still unpaired, but a presence that never opened reached no relay: Connect reports that, not a relay that answered.
+      handshake.settle(mine, presenceOnly && openedAt === undefined ? "offline" : undefined)
       // One rate-limited scan may find a relay that moved to a fallback port (cli/src/relay/port.ts).
       const missed = presenceOnly ? () => undefined : () => schedule(quiet && openedAt === undefined, openedAt !== undefined)
       if (discovery.afterClose({ trusted: ctx.trusted.has(current), deliberate: isDeliberateClose(event.code, event.reason), code: event.code }, missed))

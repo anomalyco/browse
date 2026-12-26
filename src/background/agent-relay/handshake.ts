@@ -108,8 +108,9 @@ export function createRelayHandshake(
    * waits past, so the close of the connection it replaced doesn't answer for the new one.
    */
   const outcomes = new Set<{ after: number; resolve: (status: AgentRelayStatus) => void }>()
-  const settle = (attempt: number) => {
-    const currentStatus = ctx.status
+  /** `outcome`: what the attempt led to when it differs from the status it leaves (a presence that reached no relay). */
+  const settle = (attempt: number, outcome?: AgentRelayStatus) => {
+    const currentStatus = outcome ?? ctx.status
     for (const waiter of outcomes)
       if (attempt > waiter.after) {
         outcomes.delete(waiter)
