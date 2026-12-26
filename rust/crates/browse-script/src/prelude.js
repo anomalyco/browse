@@ -305,6 +305,16 @@ return { __browsePrelude: function (host, configJson, stateJson) {
 
   // ---------------------------------------------------------------- locators
 
+  // Playwright's "follow-label" retarget, as a function source evaluated in the page.
+  const followLabel = `(el) => {
+    if (!el.matches("input, textarea, select") && !el.isContentEditable)
+      el = el.closest("button, [role=button], [role=checkbox], [role=radio]") || el
+    if (!el.matches("a, input, textarea, button, select, [role=link], [role=button], [role=checkbox], [role=switch], [role=radio]") && !el.isContentEditable) {
+      const label = el.closest("label")
+      if (label && label.control) return label.control
+    }
+    return el
+  }`
   const pageOf = new WeakMap()
   class Locator {
     constructor(page, selector, ref) {
@@ -375,16 +385,18 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       return tool("eval", this._target({ expression, arg: box(arg), timeout: this._timeout(options) }))
     }
     _read(fn, options) { return this.evaluate(fn, undefined, options) }
+    // Like Playwright's follow-label retargeting: state reads on a label (or text inside one) go to its control.
+    _readControl(fn, options) { return this.evaluate(`(${fn})((${followLabel})(el))`, undefined, options) }
     textContent(options) { return this._read((el) => el.textContent, options) }
     innerText(options) { return this._read((el) => el.innerText, options) }
     innerHTML(options) { return this._read((el) => el.innerHTML, options) }
-    inputValue(options) { return this._read((el) => { if (!("value" in el)) throw new Error("Not an <input>, <textarea> or <select> element"); return el.value }, options) }
+    inputValue(options) { return this._readControl((el) => { if (!("value" in el)) throw new Error("Not an <input>, <textarea> or <select> element"); return el.value }, options) }
     getAttribute(name, options) { return this.evaluate((el, n) => el.getAttribute(n), name, options) }
-    isChecked(options) { return this._read((el) => el.checked !== undefined && el.type !== undefined ? !!el.checked : el.getAttribute("aria-checked") === "true", options) }
+    isChecked(options) { return this._readControl((el) => el.checked !== undefined && el.type !== undefined ? !!el.checked : el.getAttribute("aria-checked") === "true", options) }
     // :disabled, not el.disabled: it includes controls disabled by an enclosing <fieldset disabled> (except in its first legend).
-    isDisabled(options) { return this._read((el) => el.matches(":disabled") || el.getAttribute("aria-disabled") === "true", options) }
+    isDisabled(options) { return this._readControl((el) => el.matches(":disabled") || el.getAttribute("aria-disabled") === "true", options) }
     async isEnabled(options) { return !(await this.isDisabled(options)) }
-    isEditable(options) { return this._read((el) => !el.matches(":disabled") && !el.readOnly && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)), options) }
+    isEditable(options) { return this._readControl((el) => !el.matches(":disabled") && !el.readOnly && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)), options) }
     focus(options) { return this._read((el) => { el.focus() }, options) }
     blur(options) { return this._read((el) => { el.blur() }, options) }
     dispatchEvent(type, init, options) { return this.evaluate((el, [t, i]) => { el.dispatchEvent(new Event(t, { bubbles: true, cancelable: true, ...(i || {}) })) }, [type, init || {}], options) }
