@@ -57,6 +57,27 @@ async fn live_capture_tools() {
     let labels = text(&labelled)["labels"].as_array().unwrap().clone();
     assert!(labels.iter().any(|label| label["selector"] == "#go" && label["role"] == "button"), "{labels:?}");
     assert!(evaluate(&cdp, "document.querySelectorAll('div').length").await == json!(2), "labels left nothing in the page");
+    // Only elements seen at their rect are labelled: not rows scrolled out of a list (whose rects lie over the next
+    // button) nor buttons in a closed <details>.
+    evaluate(
+        &cdp,
+        r#"document.body.insertAdjacentHTML("beforeend", `<div id="clip" style="position:fixed;left:0;top:0;z-index:9;background:#fff">
+            <style>#clip button{display:block;height:40px;width:200px;margin:0}</style>
+            <div style="height:120px;overflow:auto">${[1, 2, 3, 4, 5, 6].map((n) => `<button id="row${n}">Row ${n}</button>`).join("")}</div>
+            <button id="pay" style="height:200px">Pay now</button>
+            <details><summary id="more">More</summary><button id="hidden">Hidden</button></details></div>`)"#,
+    )
+    .await;
+    let clipped = text(&call(&ctx, "screenshot", json!({ "labels": true })).await)["labels"].as_array().unwrap().clone();
+    let rect = |selector: &str| clipped.iter().find(|label| label["selector"] == selector).map(|label| label["rect"].clone());
+    for row in ["#row1", "#row2", "#row3", "#pay", "#more"] {
+        assert!(rect(row).is_some(), "{row} is labelled: {clipped:?}");
+    }
+    for unseen in ["#row4", "#row5", "#row6", "#hidden"] {
+        assert!(rect(unseen).is_none(), "{unseen} isn't labelled: {clipped:?}");
+    }
+    assert_eq!(rect("#pay"), Some(json!([0.0, 120.0, 200.0, 200.0])));
+    evaluate(&cdp, "document.getElementById('clip').remove()").await;
     evaluate(&cdp, "document.getElementById('spin').style.animationPlayState = 'paused'").await;
     let saved = text(&call(&ctx, "screenshot", json!({ "path": "shots/base.png" })).await);
     assert_eq!(saved["path"], json!(root.join("shots/base.png")));

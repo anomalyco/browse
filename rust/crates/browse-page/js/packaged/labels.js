@@ -10,13 +10,61 @@
     }
   }
   visit(document)
-  const candidates = results.filter((element) => {
-    const rect = element.getBoundingClientRect()
+  // The parent in the rendered (flat) tree: slotted elements render in their slot, shadow roots in their host.
+  const flatParent = (node) => node.assignedSlot ?? node.parentElement ?? (isShadowRoot(node.parentNode) ? node.parentNode.host : null)
+  const clips = (value) => value !== "visible"
+  const containsFixed = (style) => style.transform !== "none" || style.filter !== "none" || /paint|layout|strict|content/.test(style.contain)
+  const containsAbsolute = (style) => style.position !== "static" || containsFixed(style)
+  // The part of the element's box left after the viewport and every clipping (overflow) ancestor cut it, or null.
+  const visibleBox = (element, style) => {
+    const box = element.getBoundingClientRect()
+    let left = Math.max(box.left, 0), top = Math.max(box.top, 0)
+    let right = Math.min(box.right, window.innerWidth), bottom = Math.min(box.bottom, window.innerHeight)
+    // Overflow only clips descendants whose containing block is inside it: absolutely positioned boxes skip static
+    // ancestors, fixed ones escape every ancestor that doesn't contain them.
+    let mode = style.position
+    for (let node = flatParent(element); node && node !== document.body && node !== document.documentElement; node = flatParent(node)) {
+      const nodeStyle = window.getComputedStyle(node)
+      if (nodeStyle.display === "contents") continue
+      if (mode === "fixed" && !containsFixed(nodeStyle)) continue
+      if (mode === "absolute" && !containsAbsolute(nodeStyle)) continue
+      mode = nodeStyle.position
+      // overflow doesn't apply to inline boxes, which have no client size either.
+      if (nodeStyle.display === "inline") continue
+      const clipX = clips(nodeStyle.overflowX), clipY = clips(nodeStyle.overflowY)
+      if (!clipX && !clipY) continue
+      const rect = node.getBoundingClientRect()
+      const innerLeft = rect.left + node.clientLeft, innerTop = rect.top + node.clientTop
+      if (clipX) { left = Math.max(left, innerLeft); right = Math.min(right, innerLeft + node.clientWidth) }
+      if (clipY) { top = Math.max(top, innerTop); bottom = Math.min(bottom, innerTop + node.clientHeight) }
+    }
+    return right - left >= 4 && bottom - top >= 4 ? { left, top, width: right - left, height: bottom - top } : null
+  }
+  // Whether a click at (x, y) lands on the element: the topmost element there is it, inside it, or one of its labels.
+  const hits = (element, x, y) => {
+    let hit = document.elementFromPoint(x, y)
+    while (hit?.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y)
+      if (!inner || inner === hit) break
+      hit = inner
+    }
+    const own = element.labels ? Array.from(element.labels) : []
+    for (let node = hit; node; node = flatParent(node)) {
+      if (node === element || own.includes(node)) return true
+    }
+    return false
+  }
+  const candidates = []
+  for (const element of results) {
+    if (candidates.length >= maxLabels) break
     const style = window.getComputedStyle(element)
-    if (rect.width < 4 || rect.height < 4) return false
-    if (rect.right < 0 || rect.bottom < 0 || rect.left > window.innerWidth || rect.top > window.innerHeight) return false
-    return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"
-  }).slice(0, maxLabels)
+    if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") continue
+    // Not rendered: inside a closed <details>, display: none, content-visibility: hidden or a transparent ancestor.
+    if (element.checkVisibility && !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
+    const box = visibleBox(element, style)
+    if (!box || !hits(element, box.left + box.width / 2, box.top + box.height / 2)) continue
+    candidates.push({ element, box })
+  }
   const local = (element, scope) => {
     const id = element.getAttribute("id")
     if (id) return `#${CSS.escape(id)}`
@@ -89,8 +137,7 @@
     const context = normalize(container && container !== element ? accessibleText(container) : nearestHeading(element)).slice(0, 60)
     return !context || context.toLowerCase() === normalize(own).slice(0, 60).toLowerCase() ? undefined : context
   }
-  const labels = candidates.map((element, index) => {
-    const rect = element.getBoundingClientRect()
+  const labels = candidates.map(({ element, box: rect }, index) => {
     const text = textFor(element)
     const context = contextFor(element, text)
     return {
