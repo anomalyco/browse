@@ -87,6 +87,15 @@ pub fn probe_at(endpoint: &str) -> Probe {
     }
 }
 
+/// Why no relay can start, when another program holds a pinned port: `ensure` fails with this message, and an
+/// unpinned relay would take a fallback port instead.
+pub fn blocked(probe: &Probe) -> Option<&str> {
+    match probe {
+        Probe::Foreign(message) if browse_relay::port::pinned() => Some(message),
+        _ => None,
+    }
+}
+
 /// The running relay's /version, starting one when none is listening.
 pub fn ensure() -> anyhow::Result<Value> {
     let (endpoint, found) = probe_endpoint();

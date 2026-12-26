@@ -514,7 +514,11 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
                     .filter(Value::is_object)
                     .context("the relay's status tool didn't answer JSON")?
             }
-            _ => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint() } }),
+            // Another program on a pinned port: no relay can start there, so say why, as the tools do.
+            probe => match relay::blocked(&probe) {
+                Some(error) => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint(), "error": error } }),
+                None => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint() } }),
+            },
         };
         status["setup"] = json!({
             "installed": entry.is_some(),
@@ -608,7 +612,10 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
             }
         }
         None => {
-            println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint());
+            match relay::blocked(&relay::probe()) {
+                Some(error) => println!("Relay:     can't start at {}: {error}", relay_api::endpoint()),
+                None => println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint()),
+            }
             if let Some(preferred) = browse_relay::config::read_preferred_browser(&relay_api::paths()) {
                 println!("Preferred: {preferred} (offline)");
             }
