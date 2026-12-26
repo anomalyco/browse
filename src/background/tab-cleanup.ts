@@ -6,7 +6,7 @@ import { serialQueue } from "./serial"
 // Closes tabs agents opened once nobody has touched them for a while, so agent work doesn't leave a trail of
 // tabs behind. Only tabs an agent created are tracked (the relay's
 // tabs.create); tabs the user shared are never closed. A tab is "touched" when an agent sends it a
-// command or the user switches to it. A tab the user claims (pins, or drags out of the agent's group) is
+// command, the user switches to it or away from it, or a cleanup finds it in front of the user. A tab the user claims (pins, or drags out of the agent's group) is
 // forgotten; an ungroup the relay starts itself keeps it tracked. `cleanup()` runs every few minutes from an alarm
 // and on demand (relay `tabs.cleanup`).
 
@@ -288,14 +288,23 @@ async function lastTabReplacement(tab: chrome.tabs.Tab): Promise<LastTab> {
 
 /**
  * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an explicit
- * cleanup without a time still closes only tabs idle for the default 10 minutes). Skips a tab that is the active tab
- * of the focused window, is playing audio, or is guarded. `minutes: 0` closes every unguarded tracked tab.
+ * cleanup without a time still closes only tabs idle for the default 10 minutes). The active tab of the focused window
+ * counts as used now and stays; so does a tab playing audio or guarded. `minutes: 0` closes every unguarded tracked tab.
  */
 export async function cleanup(options: { minutes?: number } = {}) {
   await restore()
   const minutes = options.minutes ?? ((await idleMinutes()) || DEFAULT_IDLE_MINUTES)
   const now = Date.now()
   const focused = await chrome.windows.getLastFocused().catch(() => undefined)
+  // The tab in front of the user is in use, however long ago it was switched to: restart its clock so it doesn't
+  // close as soon as the user leaves it.
+  const front = focused?.focused && focused.id !== undefined
+    ? await chrome.tabs.query({ active: true, windowId: focused.id }).catch(() => [])
+    : []
+  for (const tab of front) {
+    const entry = tab.id === undefined ? undefined : tracked.get(tab.id)
+    if (entry) entry.touched = now
+  }
   const closed: Closed[] = []
   for (const [tabId, entry] of Array.from(tracked)) {
     const idle = now - entry.touched
@@ -542,7 +551,15 @@ chrome.runtime.onStartup.addListener(() => {
   void chrome.storage.session.set({ [STARTED_KEY]: true }).catch(() => undefined)
   void chrome.storage.local.remove([STORAGE_KEY, CREATING_KEY])
 })
-chrome.tabs.onActivated.addListener(({ tabId }) => touch(tabId))
+/** Each window's active tab as last seen, so switching away from a tab counts as its last use. */
+const activeByWindow = new Map<number, number>()
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  const left = activeByWindow.get(windowId)
+  activeByWindow.set(windowId, tabId)
+  if (left !== undefined && left !== tabId) touch(left)
+  touch(tabId)
+})
+chrome.windows.onRemoved.addListener((windowId) => activeByWindow.delete(windowId))
 chrome.tabs.onRemoved.addListener((tabId) => {
   closing.delete(tabId)
   relayUngrouping.delete(tabId)
