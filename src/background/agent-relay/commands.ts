@@ -200,8 +200,10 @@ export function createRelayCommands(
         ctx.forget(tabId)
         await DebuggerHub.detach(tabId)
         // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
-        // number of minutes) decides when it closes. Any other detach finishes with the tab.
+        // number of minutes) decides when it closes. A tab the user took back (the toolbar button) stays open as
+        // theirs, even one an agent opened. Any other detach finishes with the tab.
         if (params?.release === true) await TabCleanup.setReleased(tabId, true)
+        else if (params?.takenBack === true) await ops.ungroup(tabId, { released: true })
         else await ops.ungroup(tabId, { finished: true })
         return {}
       }

@@ -1381,6 +1381,18 @@ async fn lent_tabs_are_used_by_id_and_given_back() {
     assert!(text(&serde_json::to_value(&output).unwrap())["outcome"] == "continued", "the toolbar button continues a handoff first");
 }
 
+/// The toolbar button on a tab an agent opened takes it back: it stays open for the user instead of closing.
+#[tokio::test]
+async fn toolbar_takes_an_agent_tab_back_without_closing_it() {
+    let (h, seen, events) = connected("profile-take-back", 95).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": tab } })).unwrap();
+    eventually("the take back", || !relay.st().tabs.contains_key(&tab)).await;
+    assert!(seen.commands("debugger.detach").iter().any(|c| c["params"] == json!({ "tabId": tab, "takenBack": true })));
+    assert!(seen.commands("tabs.remove").iter().all(|c| c["params"]["tabId"] != tab), "the tab stays open");
+}
+
 /// Unified RelayTabPolicy refuses restricted schemes, javascript: URLs, and private IPs on extension tabs at the
 /// TabDriver boundary — identical to direct tabs — without reaching Chrome.
 #[tokio::test]
