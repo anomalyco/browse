@@ -181,7 +181,7 @@ pub(crate) fn hover_schema() -> Value {
     )
 }
 
-pub(crate) const DRAG: &str = "Drag from one element or point to another with the mouse (HTML5 drag and drop included). from/to are a ref or selector string, or { ref | selector | x, y }.";
+pub(crate) const DRAG: &str = "Drag from one element or point to another with the mouse (HTML5 drag and drop included). from/to are a ref or selector string, or { ref | selector | x, y }. Both elements must fit on screen together; when scrolling to one moves the other out of view, it fails and drags nothing.";
 
 pub(crate) fn drag_schema() -> Value {
     let end = json!({ "anyOf": [{ "type": "string" }, { "type": "object", "properties": { "ref": { "type": "string" }, "selector": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" } }, "additionalProperties": false }] });
