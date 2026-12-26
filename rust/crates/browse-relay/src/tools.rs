@@ -23,6 +23,12 @@ fn string(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+/// A `group` argument cleaned the way `tabs new` stores it, so a long or padded label still matches its tabs.
+/// A label that cleans to nothing becomes "", which matches no tab.
+fn group_arg(args: &Value) -> Option<String> {
+    string(args, "group").map(|g| crate::registry::clean_group(&g).unwrap_or_default())
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
 }
@@ -69,7 +75,7 @@ impl Tool for TabsTool {
         match action.as_str() {
             "list" => {
                 refresh_titles(&relay).await;
-                let group = string(&args, "group");
+                let group = group_arg(&args);
                 let tabs: Vec<_> = relay.tab_infos().into_iter().filter(|t| group.is_none() || t.options.group == group).collect();
                 let windows = relay.tab_windows(&tabs.iter().map(|t| t.tab).collect::<Vec<_>>()).await;
                 let tabs = tabs
@@ -278,7 +284,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
         }
         Some(other) => bail!("tabs must be an array of tab ids, not {other}"),
     }
-    let group = string(args, "group");
+    let group = group_arg(args);
     let idle = match args.get("idleMinutes") {
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_f64().filter(|m| m.is_finite() && *m >= 0.0).with_context(|| format!("idleMinutes must be a number of minutes, 0 or more; got {value}"))?),
@@ -585,4 +591,19 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(DemonstrateTool),
         Arc::new(SettingsTool),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_arg_matches_the_stored_label() {
+        let long = "Compare the refund policies of the three airlines for the March trip";
+        let stored = crate::registry::clean_group(long);
+        assert_eq!(group_arg(&json!({ "group": long })), stored);
+        assert_eq!(group_arg(&json!({ "group": "  orw-x \n" })).as_deref(), Some("orw-x"));
+        assert_eq!(group_arg(&json!({ "group": "\u{7}" })).as_deref(), Some(""));
+        assert_eq!(group_arg(&json!({})), None);
+    }
 }
