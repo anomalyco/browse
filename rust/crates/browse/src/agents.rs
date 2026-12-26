@@ -312,8 +312,20 @@ pub fn owned(server: &Value) -> bool {
     let program = &line[..line.len() - flags.len() - 1];
     !program.is_empty() && program.iter().any(|part| {
         let name = Path::new(part).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs", "opencode-browser"].contains(&name) || part.starts_with("@opencode/browse")
+        ["browse", "browse.exe", "browse.cmd", "opencode-browser.mjs", "opencode-browser"].contains(&name)
+            || legacy_entry(part)
+            || part.starts_with("@opencode/browse")
     })
+}
+
+/// Whether a path is a `cli.mjs` an older install pointed agents at: the npm package's `<browse>/dist/cli.mjs`
+/// (`@opencode/browse`, or the older unscoped `opencode-browser`), a checkout's `<browse>/cli/dist/cli.mjs`, or the
+/// native host's copy in browse's data folder (`<browse>/cli.mjs`). Any other `cli.mjs` is some other tool's.
+pub fn legacy_entry(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
+    let browse = |at: usize| parts.len() > at && ["browse", "opencode-browser"].contains(&parts[parts.len() - 1 - at]);
+    let at = |at: usize, name: &str| parts.len() > at && parts[parts.len() - 1 - at] == name;
+    at(0, "cli.mjs") && (browse(1) || (at(1, "dist") && (browse(2) || (at(2, "cli") && browse(3)))))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -931,6 +943,12 @@ mod tests {
     fn owned_entries() {
         assert!(owned(&json!({ "command": "/home/u/.local/bin/browse", "args": ["mcp"] })));
         assert!(owned(&json!({ "command": "node", "args": ["/x/@opencode/browse/dist/cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["C:\\npm\\node_modules\\@opencode\\browse\\dist\\cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["/home/u/src/browse/cli/dist/cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["/home/u/.local/share/opencode-browser/cli.mjs", "mcp"] })));
+        assert!(!owned(&json!({ "command": "node", "args": ["/opt/inventory/cli.mjs", "mcp"] })), "another tool's cli.mjs");
+        assert!(!owned(&json!({ "command": "node", "args": ["/opt/inventory/dist/cli.mjs", "mcp"] })));
+        assert!(!owned(&json!({ "command": "node", "args": ["/opt/inventory/cli/dist/cli.mjs", "mcp"] })));
         assert!(owned(&json!({ "command": "npx", "args": ["-y", "@opencode/browse@dev", "mcp"] })));
         assert!(owned(&json!({ "type": "local", "command": ["browse", "mcp"] })));
         assert!(owned(&json!({ "cmd": "browse", "args": ["mcp"] })));
