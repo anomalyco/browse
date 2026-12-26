@@ -5,6 +5,7 @@
 use anyhow::Result;
 use browse_core::{Arg, ToolContext};
 use serde_json::Value;
+use std::time::Duration;
 
 /// Turns the function's result into JSON: elements become "<tag#id.class>", cycles and functions are dropped.
 const SERIALIZE: &str = r##"(value) => {

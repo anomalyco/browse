@@ -766,6 +766,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_emulated_scale_factor_sets_the_ratio_the_layout_metrics_miss() {
+        // deviceScaleFactor 3 on a 1x screen: the layout metrics still say 1x, the captures come back at 3x.
+        use browse_core::{Emulation, ViewportOverride};
+        let cdp = fake();
+        layout(&cdp, 0.0, 0.0, 400.0, 700.0, 400.0, 3000.0);
+        surface(&cdp, 1200, 2100);
+        let driver = driver_of(&cdp);
+        let emulate = |factor: f64| {
+            Emulation::Viewport(Some(ViewportOverride { width: 400, height: 700, device_scale_factor: factor, mobile: true }))
+        };
+        driver.emulate(emulate(3.0)).await.unwrap();
+        let shot = capture(driver.as_ref(), &Region::Viewport, Format::Png, None, false, MAX_SAVED_SIDE).await.unwrap();
+        assert_eq!((shot.width, shot.height, shot.scale), (1200, 2100, 3.0));
+        let shot = capture(driver.as_ref(), &Region::Viewport, Format::Png, None, true, MAX_SAVED_SIDE).await.unwrap();
+        assert_eq!((shot.width, shot.height), (400, 700));
+
+        capture(driver.as_ref(), &Region::FullPage, Format::Png, None, true, MAX_SAVED_SIDE).await.unwrap();
+        let (params, clip) = last_clip(&cdp);
+        assert_eq!(clip, (0.0, 0.0, 400.0, 3000.0));
+        assert!((params["clip"]["scale"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9, "{params}");
+        // 9000 device pixels are over the inline limit.
+        capture(driver.as_ref(), &Region::FullPage, Format::Png, None, false, 8000.0).await.unwrap();
+        let (params, _) = last_clip(&cdp);
+        assert!((params["clip"]["scale"].as_f64().unwrap() - 8000.0 / 9000.0).abs() < 1e-9, "{params}");
+
+        // 0 and a reset go back to the screen's ratio.
+        driver.emulate(emulate(0.0)).await.unwrap();
+        capture(driver.as_ref(), &Region::FullPage, Format::Png, None, true, MAX_SAVED_SIDE).await.unwrap();
+        assert_eq!(last_clip(&cdp).0["clip"]["scale"], json!(1.0));
+        driver.emulate(emulate(3.0)).await.unwrap();
+        driver.emulate(Emulation::Viewport(None)).await.unwrap();
+        capture(driver.as_ref(), &Region::FullPage, Format::Png, None, true, MAX_SAVED_SIDE).await.unwrap();
+        assert_eq!(last_clip(&cdp).0["clip"]["scale"], json!(1.0));
+    }
+
+    #[tokio::test]
     async fn a_viewport_without_a_visible_area_is_a_user_error() {
         let cdp = fake();
         layout(&cdp, 0.0, 0.0, 0.4, 720.0, 1280.0, 720.0);
