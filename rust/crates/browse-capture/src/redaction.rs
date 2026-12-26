@@ -536,6 +536,39 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+/// Slugs such as "how-to-install-the-extension" or "top-10-frameworks-in-2026" are words, not tokens: every word is
+/// letters, or most words are plain lowercase (or capitalized) words and the rest are short numbers like "10", "2026",
+/// "256gb" or "iphone17". A long or mixed-case word with digits ("sk_live_4eC39HqLy...") keeps it a candidate token.
+fn is_slug(segment: &str) -> bool {
+    let words: Vec<&str> = segment.split(['-', '_']).collect();
+    if words.len() < 2 || words.iter().any(|word| word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return false;
+    }
+    if words.iter().all(|word| word.bytes().all(|b| b.is_ascii_alphabetic())) {
+        return true;
+    }
+    let plain = |word: &str| {
+        word.bytes().all(|b| b.is_ascii_alphabetic()) && word.bytes().skip(1).all(|b| b.is_ascii_lowercase())
+    };
+    words.iter().filter(|word| plain(word)).count() * 2 > words.len()
+        && words.iter().all(|word| plain(word) || is_number_word(word))
+}
+
+/// "10", "2026", "256gb", "4k" (1-6 digits, then up to 3 lowercase letters) or "v2", "iphone17" (1-6 lowercase
+/// letters, then 1-4 digits), at most 8 characters.
+fn is_number_word(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let count = |from: usize, test: fn(&u8) -> bool| bytes[from..].iter().take_while(|b| test(b)).count();
+    let digits = count(0, u8::is_ascii_digit);
+    if digits > 0 {
+        let letters = count(digits, u8::is_ascii_lowercase);
+        return digits <= 6 && letters <= 3 && digits + letters == bytes.len() && bytes.len() <= 8;
+    }
+    let letters = count(0, u8::is_ascii_lowercase);
+    let digits = count(letters, u8::is_ascii_digit);
+    (1..=6).contains(&letters) && (1..=4).contains(&digits) && letters + digits == bytes.len() && bytes.len() <= 8
+}
+
 /// Path segments that look like credentials: JWTs, long hex, and long high-entropy base64/base64url.
 pub fn looks_like_token_segment(segment: &str) -> bool {
     if segment.len() < 24 || is_uuid(segment) || segment.contains("${") {
@@ -561,10 +594,7 @@ pub fn looks_like_token_segment(segment: &str) -> bool {
     {
         return false;
     }
-    // Slugs such as "how-to-install-the-extension" are words, not tokens.
-    let slug = segment.split(['-', '_']).count() > 1
-        && segment.split(['-', '_']).all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic()));
-    if slug {
+    if is_slug(segment) {
         return false;
     }
     let distinct = segment.chars().collect::<HashSet<_>>().len();
@@ -704,6 +734,35 @@ mod tests {
             redactor.protect_body("?code=123456&a=1", Some("application/x-www-form-urlencoded")).unwrap(),
             "?code=[redacted]&a=1"
         );
+    }
+
+    #[test]
+    fn slugs_with_numbers_are_not_tokens() {
+        for slug in [
+            "top-10-javascript-frameworks-to-learn-in-2026",
+            "iphone-17-pro-max-256gb-desert-titanium",
+            "how-to-install-the-extension",
+        ] {
+            assert!(!looks_like_token_segment(slug), "{slug}");
+        }
+        let mut redactor = SecretRedactor::new();
+        assert_eq!(
+            redactor.protect_url("https://x.test/blog/top-10-javascript-frameworks-to-learn-in-2026"),
+            "https://x.test/blog/top-10-javascript-frameworks-to-learn-in-2026"
+        );
+        // Dash-separated random tokens are still tokens.
+        for token in [
+            "x7k2m9qp-4zr8w3nt-v6yb5hcd-j1lf0sg2",
+            "aB3dEfGh-iJ7kLmNo-pQ9rStUv-wX1yZ2",
+            "sk_live_4eC39HqLyjWDarjtT1zdp7dc",
+            "sk_test_51HxYzAbCdEfGhIjKlMnOpQr",
+            "rk_live_51Abc2Def3Ghi4Jkl5Mno6",
+            "api-key-Zx9Kq2Lm8Np4Rt7Vw1Yb3Cd5",
+            "session-token-a8f3k2m9x7q4w1z6p0r5",
+            "sk_live_a8f3k2m9x7q4w1z6p0r5t2y7",
+        ] {
+            assert!(looks_like_token_segment(token), "{token}");
+        }
     }
 
     #[test]

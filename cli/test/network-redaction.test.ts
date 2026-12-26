@@ -275,6 +275,19 @@ describe("SecretRedactor", () => {
     expect(looksLikeTokenSegment("how-to-install-the-extension")).toBe(false)
     expect(looksLikeTokenSegment("123e4567-e89b-12d3-a456-426614174000")).toBe(false)
     expect(looksLikeTokenSegment("0123456789abcdef0123456789abcdef")).toBe(true)
+    expect(looksLikeTokenSegment("top-10-javascript-frameworks-to-learn-in-2026")).toBe(false)
+    expect(looksLikeTokenSegment("iphone-17-pro-max-256gb-desert-titanium")).toBe(false)
+    for (const token of [
+      "x7k2m9qp-4zr8w3nt-v6yb5hcd-j1lf0sg2",
+      "sk_live_4eC39HqLyjWDarjtT1zdp7dc",
+      "sk_test_51HxYzAbCdEfGhIjKlMnOpQr",
+      "rk_live_51Abc2Def3Ghi4Jkl5Mno6",
+      "api-key-Zx9Kq2Lm8Np4Rt7Vw1Yb3Cd5",
+      "session-token-a8f3k2m9x7q4w1z6p0r5",
+      "sk_live_a8f3k2m9x7q4w1z6p0r5t2y7",
+    ]) {
+      expect(looksLikeTokenSegment(token)).toBe(true)
+    }
   })
 
   test("redacts typed passwords and one-time codes", () => {

@@ -284,14 +284,31 @@ function jsonField(key: string, inherited: JsonField, type: unknown, value: unkn
   return "secret"
 }
 
+/**
+ * Slugs such as "how-to-install-the-extension" or "top-10-frameworks-in-2026" are words, not tokens: every word is
+ * letters, or most words are plain lowercase (or capitalized) words and the rest are short numbers like "10", "2026",
+ * "256gb" or "iphone17". A long or mixed-case word with digits ("sk_live_4eC39HqLy...") keeps it a candidate token.
+ */
+function isSlug(segment: string): boolean {
+  const words = segment.split(/[-_]/)
+  if (words.length < 2 || !words.every((word) => /^[A-Za-z0-9]+$/.test(word))) return false
+  if (words.every((word) => /^[A-Za-z]+$/.test(word))) return true
+  const plain = (word: string) => /^[A-Za-z][a-z]*$/.test(word)
+  return words.filter(plain).length * 2 > words.length && words.every((word) => plain(word) || isNumberWord(word))
+}
+
+/** "10", "2026", "256gb", "4k" or "v2", "iphone17": a short number with a short lowercase prefix or suffix. */
+function isNumberWord(word: string): boolean {
+  return word.length <= 8 && (/^[0-9]{1,6}[a-z]{0,3}$/.test(word) || /^[a-z]{1,6}[0-9]{1,4}$/.test(word))
+}
+
 /** Path segments that look like credentials: JWTs, long hex, and long high-entropy base64/base64url. */
 export function looksLikeTokenSegment(segment: string): boolean {
   if (segment.length < 24 || uuidPattern.test(segment) || segment.includes("${")) return false
   if (/^eyJ[\w-]+\.[\w-]+\.[\w-]*$/.test(segment)) return true
   if (/^[0-9a-f]{32,}$/i.test(segment)) return true
   if (!/^[A-Za-z0-9_~+/-]+={0,2}$/.test(segment)) return false
-  // Slugs such as "how-to-install-the-extension" are words, not tokens.
-  if (/^[a-z]+(?:[-_][a-z]+)+$/i.test(segment)) return false
+  if (isSlug(segment)) return false
   const hasDigit = /\d/.test(segment)
   const hasLower = /[a-z]/.test(segment)
   const hasUpper = /[A-Z]/.test(segment)
