@@ -178,7 +178,9 @@ const captureSnapshotInBrowser = (
   const detailsFor = (element: Element): string | undefined => {
     const details: string[] = []
     if (element instanceof HTMLInputElement) {
-      if (element.type === "checkbox" || element.type === "radio") details.push(element.checked ? "checked" : "unchecked")
+      // A native checkbox's indeterminate state (the "some selected" dash) is mixed, whatever its checked value.
+      if (element.type === "checkbox" && element.indeterminate) details.push("checked=mixed")
+      else if (element.type === "checkbox" || element.type === "radio") details.push(element.checked ? "checked" : "unchecked")
     }
     const ariaChecked = element.getAttribute("aria-checked")
     if ((ariaChecked === "true" || ariaChecked === "false" || ariaChecked === "mixed") && !(element instanceof HTMLInputElement)) {
