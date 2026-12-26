@@ -50,7 +50,9 @@ hourly, like a binary install, and once no agent is using the browser runs
 restarts on the platform package's new binary. npm's registry can lag the service by a few minutes; a version it doesn't
 have is retried on the same backoff without landing in `lastError`. Real failures do land in `auto-update.json`
 (`lastError`) for the options page. npx runs only check the manifest, and checkout builds don't update; `browse install`
-moves any install to the self-updating binary in `~/.local/bin`.
+moves an npx run or other copy to the self-updating binary in `~/.local/bin`; a global package install stays with its
+package manager (when it can't write to its folder, the update error says to remove the package and run
+`npx @opencode/browse install`).
 
 Update settings: `browse update --mode on|notify|off`, overridden by `OPENCODE_BROWSER_AUTO_UPDATE`
 (`OPENCODE_BROWSER_UPDATE_CHECK=0` means off). `OPENCODE_BROWSER_RELEASE_SERVICE` and `OPENCODE_BROWSER_NPM_REGISTRY` point
