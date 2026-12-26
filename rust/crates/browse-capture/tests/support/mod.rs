@@ -210,6 +210,11 @@ pub const PAGE: &str = r#"<!doctype html><html><head><title>t</title><style>body
 window.go = () => fetch('/api?access_token=supersecretquery123&page=2', { method: 'POST', headers: { 'Authorization': 'Bearer abcdefghijklmnopqrstuvwxyz', 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'dax', password: 'hunter2hunter2' }) }).then(r => r.json())
 </script></body></html>"#;
 
+/// A short scroll box with rows scrolled out of it, above a block that shows where the hidden rows would paint.
+pub const SCROLLBOX: &str = r#"<!doctype html><style>body{margin:0} #list{height:200px;overflow:auto} .row{height:50px;background:#9e9} #row9{background:red} #below{height:600px;background:blue}</style>
+<div id="list"></div><div id="below"></div>
+<script>for (let i = 0; i < 20; i++) list.insertAdjacentHTML("beforeend", `<div class="row" id="row${i}">Row ${i}</div>`)</script>"#;
+
 pub async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -251,6 +256,8 @@ pub async fn serve() -> u16 {
                     ("text/html", "", format!("<!doctype html><body><iframe src=\"http://localhost:{port}/frame\"></iframe></body>"))
                 } else if path.starts_with("/frame") {
                     ("text/html", "", "<!doctype html><body><p>frame</p><script>console.log('from frame')</script></body>".into())
+                } else if path.starts_with("/scrollbox") {
+                    ("text/html", "", SCROLLBOX.into())
                 } else if path.starts_with("/tall") {
                     ("text/html", "", "<!doctype html><body style=\"margin:0\"><div style=\"height:12000px;background:linear-gradient(red,blue)\"></div></body>".into())
                 } else {
