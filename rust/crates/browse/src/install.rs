@@ -584,13 +584,7 @@ pub fn uninstall(args: &[String]) -> anyhow::Result<i32> {
         }
     }
     if let Install::Global(global) = &install {
-        let words = match global.manager {
-            Manager::Npm { .. } => "npm rm -g @opencode/browse",
-            Manager::Bun { .. } => "bun remove -g @opencode/browse",
-            Manager::Pnpm { .. } => "pnpm remove -g @opencode/browse",
-            Manager::Yarn { .. } => "yarn global remove @opencode/browse",
-            Manager::Volta { .. } => "volta uninstall @opencode/browse",
-        };
+        let words = global.manager.removal_words();
         println!("browse itself is still installed with {}: run `{words}` to remove it.", global.manager.name());
     } else if let Install::Pacman(pacman) = &install {
         println!("browse itself is still installed with pacman: run `sudo pacman -R {}` to remove it.", pacman.package);

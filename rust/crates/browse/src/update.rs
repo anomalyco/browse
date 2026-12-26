@@ -475,12 +475,7 @@ pub fn package_install(global: &Global, version: &str) -> anyhow::Result<Install
             };
             let mut message = format!("{words} failed: {gist}");
             if text.contains("EACCES") || text.contains("EPERM") {
-                message.push_str(&format!(
-                    " ({} can't write to {}: run `{}` yourself, or `browse install` to switch to the self-updating binary)",
-                    global.manager.name(),
-                    plain(global.manager.folder()).display(),
-                    global.manager.words(dist_tag(VERSION)),
-                ));
+                message.push_str(&format!(" ({})", unwritable_hint(&global.manager, VERSION)));
             }
             bail!(message);
         }
@@ -492,6 +487,20 @@ pub fn package_install(global: &Global, version: &str) -> anyhow::Result<Install
         bail!("{words} left {installed}, not the requested {version}");
     }
     Ok(Installed::Version(installed))
+}
+
+/// What to do when the package manager can't write to its global folder (installed with sudo, say): update it yourself,
+/// or remove the global package and install the self-updating binary. `browse install` alone keeps a global install.
+fn unwritable_hint(manager: &Manager, version: &str) -> String {
+    let tag = dist_tag(version);
+    format!(
+        "{} can't write to {}: run `{}` yourself, or switch to the self-updating binary: remove this install with `{}` (as the user that installed it), then run `{} install`",
+        manager.name(),
+        plain(manager.folder()).display(),
+        manager.words(tag),
+        manager.removal_words(),
+        manager.runner().run(tag),
+    )
 }
 
 /// The gist of npm's (or pnpm's) error output: its error code and the first line that explains it.
@@ -1089,6 +1098,18 @@ mod tests {
     fn parse(words: &[&str]) -> anyhow::Result<Options> {
         let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         super::parse(&args)
+    }
+
+    #[test]
+    fn unwritable_hint_names_a_switch_that_works() {
+        let npm = Manager::Npm { prefix: "/usr".into() };
+        let hint = super::unwritable_hint(&npm, "0.5.2");
+        assert!(!hint.contains("or `browse install`"), "{hint}");
+        assert!(hint.contains("run `npm install -g @opencode/browse@latest` yourself"), "{hint}");
+        assert!(hint.contains("`npm rm -g @opencode/browse`"), "{hint}");
+        assert!(hint.ends_with("then run `npx @opencode/browse install`"), "{hint}");
+        let bun = super::unwritable_hint(&Manager::Bun { root: "/opt/bun".into() }, "0.6.0-dev.3");
+        assert!(bun.contains("`bun remove -g @opencode/browse`") && bun.ends_with("`bunx @opencode/browse@dev install`"), "{bun}");
     }
 
     #[test]
