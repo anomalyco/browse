@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use base64::Engine;
 use browse_core::image::image_size;
 use browse_core::{
-    Content, DriverError, ImageFormat, Rect, Screenshot, ScreenshotArea, TabDriver, TabId, Tool, ToolContext, ToolOutput, ToolSpec,
+    Content, DriverError, ImageFormat, Rect, Screenshot, ScreenshotArea, TabDriver, Tool, ToolContext, ToolOutput, ToolSpec,
 };
+use browse_page::TabPage;
 use serde_json::{Value, json};
 
 use crate::page;
@@ -94,9 +95,10 @@ fn clamp_clip((x, y, width, height): (f64, f64, f64, f64), (vx, vy, vw, vh): (f6
     (left, top, width, height)
 }
 
-/// The tab and driver a capture uses; element regions are resolved here into viewport clips. An element
-/// outside the viewport that would fit is scrolled into view first, so capturing it doesn't resize the page.
-async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Result<(TabId, Arc<dyn TabDriver>, Region)> {
+/// The page a capture uses; element regions are resolved here into viewport clips. An element outside the viewport
+/// that would fit is scrolled into view first, so capturing it doesn't resize the page. Fails with the dialog's
+/// message while one pauses the page.
+async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Result<(Arc<TabPage>, Region)> {
     match region {
         Region::Element { reference, selector } => {
             let timeout = Duration::from_millis(arg_int(args, "timeoutMs", 0, 60_000)?.unwrap_or(5_000) as u64);
@@ -112,11 +114,11 @@ async fn resolve(ctx: &ToolContext, args: &Value, region: Region) -> anyhow::Res
                 rect = page.element_rect_in_page(&element).await?;
             }
             let (x, y, w, h) = rect;
-            Ok((page.tab(), page.driver().clone(), Region::Clip(x, y, w, h)))
+            Ok((page, Region::Clip(x, y, w, h)))
         }
         region => {
-            let tab = target_tab(args)?;
-            Ok((tab, ctx.browser.tab_driver(tab).await?, region))
+            let (page, _) = page::unpaused(ctx, target_tab(args)?).await?;
+            Ok((page, region))
         }
     }
 }
@@ -296,7 +298,8 @@ impl Tool for ScreenshotTool {
                     }
                     None => None,
                 };
-                let (_tab, driver, region) = resolve(&ctx, &args, region).await?;
+                let (tab_page, region) = resolve(&ctx, &args, region).await?;
+                let driver = tab_page.driver().clone();
                 let max_labels = if with_labels { Some(arg_int(&args, "maxLabels", 1, 300)?.unwrap_or(80) as u32) } else { None };
                 let max_side = if path.is_some() { MAX_SAVED_SIDE } else { MAX_INLINE_SIDE };
                 // The label query only reads the page, so it runs alongside the capture instead of before it.
@@ -305,8 +308,8 @@ impl Tool for ScreenshotTool {
                     let value = page::evaluate(driver.as_ref(), &labels::script(max)).await?;
                     Ok(Some(serde_json::from_value::<labels::Found>(value)?.labels))
                 };
-                let (found, mut shot) =
-                    tokio::try_join!(find_labels, capture(driver.as_ref(), &region, format, quality, css_scale, max_side))?;
+                let both = async { tokio::try_join!(find_labels, capture(driver.as_ref(), &region, format, quality, css_scale, max_side)) };
+                let (found, mut shot) = page::while_unpaused(&tab_page, both).await?;
                 if let Some(found_labels) = found.clone() {
                     let bytes = std::mem::take(&mut shot.bytes);
                     let scale = shot.scale;
@@ -441,8 +444,12 @@ impl Tool for ScreenshotDiffTool {
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("screenshot_diff baseline read failed: {e}"))??;
-                let (_, driver, region) = resolve(&ctx, &args, region).await?;
-                let shot = capture(driver.as_ref(), &region, Format::Png, None, css_scale, MAX_SAVED_SIDE).await?;
+                let (tab_page, region) = resolve(&ctx, &args, region).await?;
+                let shot = page::while_unpaused(
+                    &tab_page,
+                    capture(tab_page.driver().as_ref(), &region, Format::Png, None, css_scale, MAX_SAVED_SIDE),
+                )
+                .await?;
                 let roots = ctx.file_roots.clone();
                 tokio::task::spawn_blocking(move || -> anyhow::Result<ToolOutput> {
                     if let Some(path) = &current_path {
