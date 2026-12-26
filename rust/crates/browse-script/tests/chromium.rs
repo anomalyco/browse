@@ -276,6 +276,36 @@ return {{ clicks: await page.evaluate(() => window.clicks), held: await page.eva
     assert!(result["held"].as_f64().unwrap() < 1000.0, "no long press while the lab is off: {result}");
 }
 
+/// Controls disabled by an enclosing `<fieldset disabled>` read as disabled, like directly disabled ones; a control
+/// in the fieldset's first legend stays enabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fieldset_disabled_controls_read_as_disabled() {
+    let h = harness!();
+    let url = h.server.page(
+        "/fieldset",
+        r###"<!doctype html><fieldset disabled><legend><input id="legend"></legend><input id="inherited"></fieldset>
+<input disabled id="direct"><input id="enabled"><div id="aria" role="button" aria-disabled="true">Go</div>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+const result = {{}}
+for (const id of ["inherited", "direct", "legend", "enabled", "aria"]) {{
+  const el = page.locator("#" + id)
+  result[id] = [await el.isDisabled(), await el.isEnabled(), await el.isEditable()]
+}}
+return result
+"###
+        ))
+        .await;
+    assert_eq!(result["inherited"], json!([true, false, false]), "{result}");
+    assert_eq!(result["direct"], json!([true, false, false]), "{result}");
+    assert_eq!(result["legend"], json!([false, true, true]), "{result}");
+    assert_eq!(result["enabled"], json!([false, true, true]), "{result}");
+    assert_eq!(result["aria"], json!([true, false, false]), "{result}");
+}
+
 const COUNTER: &str = r###"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="315" height="100">
 <defs><image id="0" href="data:,"/><image id="2" href="data:,"/><image id="6" href="data:,"/></defs>
 <use x="270" xlink:href="#6"/><use x="0" xlink:href="#0"/><use x="45" xlink:href="#0"/><use x="90" xlink:href="#0"/><use x="135" xlink:href="#0"/><use x="180" xlink:href="#2"/><use x="225" xlink:href="#2"/>
