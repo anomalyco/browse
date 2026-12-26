@@ -163,6 +163,10 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     return toolValue(hostSync("tool", { name, args: clean(args) }))
   }
   const sleep = (ms) => hostAsync("sleep", { ms: Math.max(0, Number(ms) || 0) })
+  // As in Playwright, a timeout of 0 means no limit (the script's own timeoutMs still applies).
+  const deadlineAfter = (timeout) => (timeout === 0 ? Infinity : Date.now() + timeout)
+  // The time left before a deadline, as a tool timeout (0 again when there is no limit).
+  const remaining = (deadline, floor) => (deadline === Infinity ? 0 : Math.max(floor, deadline - Date.now()))
 
   // browse.<tool>() acts in `page`'s tab unless the call names one; browse.navigate() without a tab opens one for
   // `page` like page.goto().
@@ -591,7 +595,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     async waitForURL(url, options = {}) {
       const timeout = options.timeout ?? this._navigationTimeout ?? 30000
       if (typeof url === "function") {
-        const deadline = Date.now() + timeout
+        const deadline = deadlineAfter(timeout)
         for (;;) {
           let current
           try { current = new URL(this.url()) } catch { current = this.url() }
@@ -612,16 +616,16 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     async waitForNavigation(options = {}) {
       const before = this.url()
       const timeout = options.timeout ?? this._navigationTimeout ?? 30000
-      const deadline = Date.now() + timeout
+      const deadline = deadlineAfter(timeout)
       while (this.url() === before && Date.now() < deadline) await sleep(100)
-      if (options.url) await this.waitForURL(options.url, { timeout: Math.max(1, deadline - Date.now()) })
-      await this.waitForLoadState(options.waitUntil || "load", { timeout: Math.max(1000, deadline - Date.now()) })
+      if (options.url) await this.waitForURL(options.url, { timeout: remaining(deadline, 1) })
+      await this.waitForLoadState(options.waitUntil || "load", { timeout: remaining(deadline, 1000) })
       return null
     }
     async waitForFunction(fn, arg, options = {}) {
       const timeout = options.timeout ?? this._timeout ?? 30000
       const interval = typeof options.polling === "number" ? options.polling : 100
-      const deadline = Date.now() + timeout
+      const deadline = deadlineAfter(timeout)
       for (;;) {
         const value = await this.evaluate(fn, arg)
         if (value) return value
