@@ -169,6 +169,19 @@ try {
   }
 
   {
+    // Content skipped by content-visibility (a closed <details>, hidden="until-found") gets no ref, so snapshot never
+    // offers a control the click would wait on as hidden (#786); opening the <details> brings the ref back.
+    const html = `<details><summary>Cancel order</summary><p>This cannot be undone.</p><button>Cancel now</button></details>
+      <div hidden="until-found"><button>Found</button></div><div style="content-visibility:hidden"><button>Skipped</button></div>`
+    const { page, helpers, text } = await open(html)
+    assert.match(text, /summary "Cancel order" \[ref=e\d+/)
+    assert.doesNotMatch(text, /Cancel now|cannot be undone|Found|Skipped/)
+    await run(page, `document.querySelector("details").open = true`)
+    assert.match(await helpers.snapshot(), /button "Cancel now" \[ref=e\d+/)
+    results.contentVisibility = "PASS"
+  }
+
+  {
     // Each action gets its own grace period: an earlier miss on the same locator doesn't shorten the next one.
     const { page, helpers, refFor } = await open(`<div><button onclick="clicked.push('save')">Save</button></div>`)
     const ref = helpers.ref(refFor(/button "Save"/))

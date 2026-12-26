@@ -26,6 +26,10 @@ export const snapshotNamingInBrowser = () => {
     let result = true
     if (style.display === "none" || style.visibility === "hidden") {
       result = false
+    } else if (style.display !== "contents" && (element as Element & { checkVisibility?: () => boolean }).checkVisibility?.() === false) {
+      // Content skipped by an ancestor's content-visibility (closed <details>, hidden="until-found") keeps its box
+      // and computed style; checkVisibility() is the check the ref selector applies when acting.
+      result = false
     } else if (style.opacity === "0") {
       result = Boolean(visibleAssociatedLabel(element))
     } else if (style.display === "contents") {
