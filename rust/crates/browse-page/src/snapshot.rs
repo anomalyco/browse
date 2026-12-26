@@ -990,17 +990,15 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let baseline_previous = refs.baseline.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
         let compatible_previous = baseline_previous.clone().filter(|p| p.signature == signature);
         let mut next_ref = refs.next_ref.max(1);
-        // The latest snapshot first, then the baseline: a find snapshot shows only part of the page, and an element
-        // it left out keeps the ref the full snapshot gave it.
+        // The latest snapshot first, then the baseline, then the refs known since the last complete snapshot: a find,
+        // within or maxItems snapshot shows only part of the page, and an element it left out keeps the ref it had.
         let mut reusable: HashMap<String, VecDeque<String>> = HashMap::new();
         let mut seen_ids = std::collections::HashSet::new();
-        for previous in [&latest_previous, &baseline_previous].into_iter().flatten() {
-            for entry in &previous.entries {
-                if let (Some(id), Some(key)) = (&entry.ref_id, ref_identity(entry))
-                    && seen_ids.insert(id.clone())
-                {
-                    reusable.entry(key).or_default().push_back(id.clone());
-                }
+        let earlier = [&latest_previous, &baseline_previous].into_iter().flatten().flat_map(|p| &p.entries);
+        let earlier = earlier.filter_map(|entry| Some((entry.ref_id.clone()?, ref_identity(entry)?)));
+        for (id, key) in earlier.chain(refs.known_refs(page.tab(), document).iter().cloned()) {
+            if seen_ids.insert(id.clone()) {
+                reusable.entry(key).or_default().push_back(id);
             }
         }
         // Each line's ref as a full snapshot would give it, so find matches the line as it renders (ref=e5 included).
@@ -1067,6 +1065,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let use_diff = options.diff || (options.delta && compatible_previous.is_some());
         // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline. A page read
         // becomes the last outline shown instead, leaving the baseline (and aria refs) as they were.
+        // A complete snapshot is what the document's refs are now; a partial or cut-short one only adds to them.
+        let cut_short = capture.truncated || omitted > 0 || budget.skipped_items + budget.skipped_budget + budget.skipped_deadline > 0;
+        refs.remember_known(page.tab(), document, &rendered, !partial && !cut_short);
         let latest = Baseline { tab: page.tab(), document, signature, entries: rendered.clone() };
         refs.latest = Some(latest.clone());
         let compatible_previous = if page_read {
