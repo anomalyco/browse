@@ -654,7 +654,11 @@ impl Browser for RelayBrowser {
             bail!("Tab {tab} lost its browser driver");
         };
         let cdp = ext.cdp(&self.0, tab);
-        let raw: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp);
+        // A tab the user shared keeps its "Leave site?" prompts: they guard the user's own unsaved work.
+        let raw: Arc<dyn TabDriver> = match entry.owner {
+            Owner::Relay => browse_cdp::CdpTabDriver::for_agent_tab(cdp),
+            Owner::User => browse_cdp::CdpTabDriver::new(cdp),
+        };
         let policy = Arc::new(RelayTabPolicy { relay: self.0.clone(), tab });
         let driver: Arc<dyn TabDriver> = GuardedTabDriver::new(raw, policy);
         entry.driver = Some(driver.clone());
