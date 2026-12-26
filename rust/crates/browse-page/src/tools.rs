@@ -49,7 +49,7 @@ impl Tool for PageTool {
     async fn call(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         let args = if args.is_null() { json!({}) } else { args };
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
-        // timeout (each tool's own waits finish well inside this).
+        // timeout (each tool's own waits finish well inside this; `type` and `press` also get time for every key).
         let limit = overall_limit(self.name, &args);
         let (hint_ctx, tab, call_args) = (ctx.clone(), args.get("tab").cloned(), args.clone());
         match tokio::time::timeout(limit, async {
@@ -119,6 +119,7 @@ fn overall_limit(name: &str, args: &Value) -> Duration {
         let fields = args.get("fields").and_then(Value::as_array).map(Vec::len).unwrap_or(1).max(1) as u64;
         ms = ms.saturating_mul(fields);
     }
+    ms = ms.saturating_add(actions::keys_ms(name, args));
     Duration::from_millis(ms.min(600_000) + 10_000)
 }
 
@@ -2547,5 +2548,19 @@ mod tests {
             assert_eq!(ops.iter().any(|op| op.starts_with("key:")), want_keys, "{name}: keys: {ops:?}");
             assert_eq!(ops.iter().any(|op| op.starts_with("insert:")), want_insert, "{name}: insert: {ops:?}");
         }
+    }
+
+    #[test]
+    fn type_and_press_limits_grow_with_their_keys() {
+        let secs = |name: &str, args: Value| overall_limit(name, &args).as_secs();
+        assert_eq!(secs("type", json!({ "text": "short" })), 21);
+        // Human-like typing runs at about ten characters a second: 300 of them need more than the old flat 20 s.
+        assert_eq!(secs("type", json!({ "text": "a".repeat(300) })), 95);
+        assert_eq!(secs("type", json!({ "text": "a".repeat(300), "delay": 50 })), 110);
+        assert_eq!(secs("type", json!({ "text": "a".repeat(300), "insert": true })), 20, "inserted text is one step");
+        assert_eq!(secs("press", json!({ "key": ["Tab", "Tab", "Enter"], "count": 100 })), 95);
+        assert_eq!(secs("press", json!({ "key": "Enter" })), 20);
+        assert_eq!(secs("type", json!({ "text": "a".repeat(100_000) })), 610, "still capped");
+        assert_eq!(secs("click", json!({})), 20);
     }
 }

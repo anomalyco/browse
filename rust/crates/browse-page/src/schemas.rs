@@ -132,7 +132,7 @@ pub(crate) fn type_schema() -> Value {
             "delay": { "type": "number", "description": "Extra milliseconds between keys." },
             "submit": { "type": "boolean" },
             "shiftEnter": { "type": "boolean", "description": "Labs: type each newline in text as Shift+Enter instead of Enter, a line break in web chats and rich-text editors that send on Enter." },
-            "timeout": { "type": "integer" },
+            "timeout": { "type": "integer", "description": "Milliseconds to wait for the element (default 10000). Typing itself gets extra time for every character." },
         })))),
         &["text"],
     )
@@ -147,7 +147,7 @@ pub(crate) fn press_schema() -> Value {
         with_frame(target_props(props(json!({
             "key": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
             "count": { "type": "integer", "description": "Repeat the key(s), e.g. 3 x ArrowDown." },
-            "timeout": { "type": "integer" },
+            "timeout": { "type": "integer", "description": "Milliseconds to wait for the element (default 10000). Each key press gets extra time." },
         })))),
         &["key"],
     )

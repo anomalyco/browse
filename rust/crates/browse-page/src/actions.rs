@@ -526,6 +526,28 @@ pub(crate) async fn frame_arg(ctx: &browse_core::ToolContext, tool: &str, mut ar
     Ok(args)
 }
 
+/// Time `type` and `press` spend on their keys, on top of their timeout: human-like typing runs at about ten keys a
+/// second (a background tab no faster), and `delay` adds to every key. Without it a long text outlasted the limit
+/// meant for a browser that stopped answering and was left half typed.
+pub(crate) fn keys_ms(tool: &str, args: &Value) -> u64 {
+    const PER_KEY_MS: u64 = 250;
+    let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let keys = match tool {
+        "type" if flag("insert") => 0,
+        "type" => args.get("text").and_then(Value::as_str).map_or(0, |t| t.chars().count() as u64),
+        "press" => {
+            let keys = match args.get("key") {
+                Some(Value::Array(keys)) => keys.len() as u64,
+                _ => 1,
+            };
+            keys * args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100)
+        }
+        _ => return 0,
+    } + u64::from(tool == "type" && flag("submit"));
+    let delay = if tool == "type" { args.get("delay").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 2_000.0) as u64 } else { 0 };
+    keys.saturating_mul(PER_KEY_MS + delay)
+}
+
 /// press's keys. A lone untargeted Escape that evicts another extension's popup is spent on it (issue #649): the page
 /// doesn't get it, so its own dialog (with the form in it) stays open. Other presses, and an Escape with nothing to
 /// evict, reach the page as usual.
