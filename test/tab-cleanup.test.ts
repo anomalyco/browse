@@ -437,6 +437,20 @@ describe("a tab the worker was opening when it stopped", () => {
     expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
   })
 
+  test("is closed when it was opened to keep, or Chrome hasn't filled in its blank url yet; a tracked kept tab stays", async () => {
+    await TabCleanup.beginCreate("about:blank", true)
+    const kept = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    await TabCleanup.beginCreate("about:blank")
+    const empty = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    Object.assign(stub.state.tabs.get(empty)!, { url: "", pendingUrl: undefined })
+    await TabCleanup.beginCreate("about:blank", true)
+    const tracked = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id
+    TabCleanup.track(tracked, { keepOpen: true })
+    const closed = await TabCleanup.reconcileCreates(() => false)
+    expect(closed.map((tab) => tab.tabId).sort((a, b) => a - b)).toEqual([kept, empty])
+    expect(open(tracked)).toBe(true)
+  })
+
   test("a creation that finished leaves nothing to reconcile", async () => {
     const token = await TabCleanup.beginCreate("about:blank")
     const tab = (await stub.chrome.tabs.create({ windowId: window, url: "about:blank", active: false })).id

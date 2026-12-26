@@ -235,6 +235,34 @@ test("tabs.create answers within its budget when endCreate never settles", async
   }
 })
 
+test("tabs.create closes a tab that took longer than its budget to open and reports the timeout", async () => {
+  // The relay may have given up on a create this slow, so nobody would own the tab. Moving the monotonic clock
+  // stands in for a slow open, so this doesn't wait 12 real seconds.
+  const createWithStatus = stub.chrome.tabs.create
+  const realNow = performance.now.bind(performance)
+  let shift = 0
+  performance.now = () => realNow() + shift
+  let created: number | undefined
+  stub.chrome.tabs.create = async (options) => {
+    shift = 12_001
+    const tab = await createWithStatus(options)
+    created = tab.id
+    return tab
+  }
+  try {
+    const id = command("tabs.create", { url: "https://example.com/", active: false })
+    await until(() => replyFor(id) !== undefined)
+    expect(String(replyFor(id)!.error)).toContain("longer than")
+    await until(() => created !== undefined && !stub.state.tabs.has(created))
+    const { TabCleanup } = await import("../../src/background/tab-cleanup")
+    expect(await TabCleanup.isTracked(created!)).toBe(false)
+    expect(await TabCleanup.reconcileCreates(() => false)).toEqual([])
+  } finally {
+    stub.chrome.tabs.create = createWithStatus
+    performance.now = realNow
+  }
+})
+
 test("Page.navigate to about:blank with a fragment is sent as about:blank; other urls are untouched", async () => {
   const sent: { method: string; params: unknown }[] = []
   const debuggerApi = (stub.chrome as unknown as {
