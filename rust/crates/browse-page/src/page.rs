@@ -20,6 +20,9 @@ use tokio::sync::{broadcast, watch};
 
 use crate::scripts;
 
+/// How long browse waits for a dialog it answers itself to close before treating the page as paused.
+pub(crate) const AUTO_DIALOG_CLOSE: Duration = Duration::from_secs(2);
+
 const MAX_EVENTS: usize = 200;
 const MAX_REPLACED: usize = 32;
 
@@ -342,7 +345,12 @@ impl TabPage {
         )
     }
 
-    pub fn ensure_no_dialog(&self) -> Result<()> {
+    /// Fails while a dialog is open. One browse answers itself (an auto policy, a beforeunload) is given time to
+    /// close first: it is not the caller's to answer.
+    pub async fn ensure_no_dialog(&self) -> Result<()> {
+        if self.dialog().is_some() && self.blocking_dialog().is_none() {
+            self.wait_until(AUTO_DIALOG_CLOSE, Duration::from_millis(25), |page| page.dialog().is_none()).await;
+        }
         match self.dialog() {
             Some(dialog) => Err(Self::dialog_error(&dialog)),
             None => Ok(()),
@@ -354,14 +362,29 @@ impl TabPage {
         let _ = rx.wait_for(|open| *open).await;
     }
 
+    /// Resolves once a dialog opens that pauses the page for the caller. One browse answers itself (an auto policy,
+    /// a beforeunload) is not the caller's to answer and closes on its own: wait for that and keep going. A dialog
+    /// the caller must answer pauses the page; so does one that never closes.
+    pub async fn dialog_pauses(&self) {
+        loop {
+            self.dialog_opened().await;
+            if self.blocking_dialog().is_some() {
+                return;
+            }
+            if !self.wait_until(AUTO_DIALOG_CLOSE, Duration::from_millis(25), |page| page.dialog().is_none()).await {
+                return;
+            }
+        }
+    }
+
     pub async fn guard_dialog<T, F>(&self, fut: F) -> Result<T>
     where
         F: Future<Output = DriverResult<T>>,
     {
-        self.ensure_no_dialog()?;
+        self.ensure_no_dialog().await?;
         tokio::select! {
             result = fut => result.map_err(driver_error),
-            _ = self.dialog_opened() => Err(Self::dialog_error(&self.dialog().unwrap_or(Dialog {
+            _ = self.dialog_pauses() => Err(Self::dialog_error(&self.dialog().unwrap_or(Dialog {
                 kind: DialogKind::Alert,
                 message: String::new(),
                 default_prompt: String::new(),
@@ -1241,6 +1264,8 @@ mod tests {
         gone: bool,
         /// The driver can't see native dialogs, as the Firefox WebExtension can't.
         blind: bool,
+        /// The browser takes a while to answer, and reports the close only then.
+        slow: bool,
     }
 
     #[async_trait::async_trait]
@@ -1308,6 +1333,9 @@ mod tests {
             if self.gone {
                 return Err(DriverError::NoDialog);
             }
+            if self.slow {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             if self.late {
                 // As Chrome can: answered at once, then the next dialog opens before the first one's close arrives.
                 let events = self.events.clone();
@@ -1344,7 +1372,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_auto_answered_dialog_is_reported_as_auto_even_when_its_close_comes_first() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         page.set_dialog_policy(Some(DialogPolicy::Accept), None);
         let dialog = Dialog { kind: DialogKind::Confirm, message: "Proceed?".into(), default_prompt: String::new(), url: "about:blank".into() };
@@ -1398,6 +1426,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_that_opens_an_auto_answered_dialog_returns_its_result() {
+        for policy in [Some(DialogPolicy::Accept), Some(DialogPolicy::Dismiss), None] {
+            let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: true });
+            let page = TabPage::attach(1, tab.clone()).await.unwrap();
+            page.set_dialog_policy(policy, None);
+            // As a script calling confirm() does: the call goes on once the dialog is answered.
+            let call = async {
+                tab.events.send(PageEvent::DialogOpened(dialog("Sure?"))).unwrap();
+                while page.events_since(0).iter().all(|e| !matches!(e, TabEvent::Dialog(_))) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                while page.dialog().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(42)
+            };
+            let result = tokio::time::timeout(Duration::from_secs(5), page.guard_dialog(call)).await.expect("the call never ended");
+            match policy {
+                Some(_) => assert_eq!(result.unwrap(), 42),
+                None => assert!(result.unwrap_err().to_string().contains("dialog is open"), "a dialog the caller must answer still stops the call"),
+            }
+            if policy.is_some() {
+                page.ensure_no_dialog().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn answering_a_dialog_keeps_the_one_the_page_opened_next() {
         for late in [false, true] {
             answer_then_next(late).await;
@@ -1406,7 +1462,7 @@ mod tests {
 
     async fn answer_then_next(late: bool) {
         let confirm = Dialog { kind: DialogKind::Confirm, message: "second".into(), default_prompt: String::new(), url: "about:blank".into() };
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(Some(confirm)), late, gone: false, blind: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(Some(confirm)), late, gone: false, blind: false, slow: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         let alert = Dialog { kind: DialogKind::Alert, message: "first".into(), default_prompt: String::new(), url: "about:blank".into() };
         tab.events.send(PageEvent::DialogOpened(alert)).unwrap();
@@ -1432,20 +1488,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_dialog_the_browser_no_longer_shows_is_forgotten_when_answering_it() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true, blind: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true, blind: false, slow: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         tab.events.send(PageEvent::DialogOpened(dialog("lost"))).unwrap();
         assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some()).await);
         let error = page.handle_dialog(true, None).await.unwrap_err().to_string();
         assert!(error.contains("No dialog was left to answer"), "{error}");
         assert!(page.dialog().is_none());
-        page.ensure_no_dialog().unwrap();
+        page.ensure_no_dialog().await.unwrap();
         next_dialog_closes(&tab, &page).await;
     }
 
     #[tokio::test]
     async fn a_dialog_the_browser_no_longer_shows_is_forgotten_by_the_auto_policy() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true, blind: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true, blind: false, slow: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         page.set_dialog_policy(Some(DialogPolicy::Accept), None);
         tab.events.send(PageEvent::DialogOpened(dialog("lost"))).unwrap();
@@ -1458,7 +1514,7 @@ mod tests {
     #[tokio::test]
     async fn a_dialog_whose_frame_was_removed_counts_as_closed() {
         // The driver reports a close for a dialog whose iframe went away, then the page opens and closes another.
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         tab.events.send(PageEvent::DialogOpened(dialog("framed"))).unwrap();
         assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some()).await);
@@ -1470,7 +1526,7 @@ mod tests {
     #[tokio::test]
     async fn answering_on_a_driver_that_cannot_see_dialogs_says_so() {
         for (blind, expected) in [(false, "No dialog is open on this tab."), (true, "can't see or answer native alert, confirm or prompt dialogs")] {
-            let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind });
+            let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind, slow: false });
             let page = TabPage::attach(1, tab).await.unwrap();
             let error = page.handle_dialog(true, None).await.unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
@@ -1479,7 +1535,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_close_with_no_dialog_left_to_close_is_ignored() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         tab.events.send(PageEvent::DialogClosed { accepted: true }).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;

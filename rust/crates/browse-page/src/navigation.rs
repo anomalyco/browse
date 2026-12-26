@@ -503,7 +503,7 @@ pub async fn wait_for(
         waiting_for.push(format!("{} to be {}", spec.label(), conditions.state));
     }
     loop {
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         let mut ok = true;
         let main = page.main_frame();
         if ok

@@ -367,11 +367,11 @@ async fn probe_files(page: &Arc<TabPage>, probe: &crate::page::Element, sentinel
 }
 
 async fn set_probe_files(page: &Arc<TabPage>, probe: &crate::page::Element, paths: &[std::path::PathBuf]) -> Result<bool> {
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     let sent = tokio::select! {
         result = page.driver().set_files(&probe.handle, paths) => result,
-        _ = page.dialog_opened() => {
-            return Err(page.ensure_no_dialog().err().unwrap_or_else(|| anyhow!("The page opened a dialog while browse checked the file paths; answer it with the dialog tool and try again")));
+        _ = page.dialog_pauses() => {
+            return Err(page.ensure_no_dialog().await.err().unwrap_or_else(|| anyhow!("The page opened a dialog while browse checked the file paths; answer it with the dialog tool and try again")));
         }
     };
     match sent {
