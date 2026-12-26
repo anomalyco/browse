@@ -178,9 +178,11 @@ fn tab_id(value: &str) -> anyhow::Result<Value> {
 }
 
 /// A command-line value for an option with `schema`: JSON when that fits the schema, else the raw string when a
-/// string fits, else an error naming what the option takes.
+/// string fits, else an error naming what the option takes. A value that parses to a JSON string stays raw, so
+/// `'"exact phrase"'` keeps its quotes.
 fn coerce(key: &str, schema: &Value, raw: String) -> anyhow::Result<Value> {
     if let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && !parsed.is_string()
         && matches(schema, &parsed)
     {
         return Ok(parsed);
@@ -677,6 +679,7 @@ mod tests {
         assert!(coerce("timeout", &integer, "1.5".into()).is_err());
         let string = json!({ "type": "string" });
         assert_eq!(coerce("text", &string, "42".into()).unwrap(), json!("42"));
+        assert_eq!(coerce("text", &string, "\"exact phrase\"".into()).unwrap(), json!("\"exact phrase\""));
         let either = json!({ "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] });
         assert_eq!(coerce("key", &either, "[\"a\"]".into()).unwrap(), json!(["a"]));
         let choice = json!({ "type": "string", "enum": ["load", "settle"] });
