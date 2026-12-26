@@ -96,6 +96,22 @@ fn entry_json(entry: &DriverEntry) -> Value {
     })
 }
 
+/// A direct tab that stays open when the relay stops, for the next relay to take back: a WebDriver BiDi context id
+/// lasts as long as the browser runs, across sessions.
+pub(crate) fn outlives_relay(tab: &Tab) -> bool {
+    tab.direct().is_some_and(|d| keeps_tabs(&d.entry))
+}
+
+fn keeps_tabs(entry: &DriverEntry) -> bool {
+    entry.protocol == "webdriver-bidi"
+}
+
+/// A tab a previous relay registered, given back with its id and age.
+struct Restored {
+    id: i64,
+    created_at: String,
+}
+
 fn is_entry(tab: &Tab, entry: &Arc<DriverEntry>) -> bool {
     tab.direct().is_some_and(|d| Arc::ptr_eq(&d.entry, entry))
 }
@@ -200,8 +216,44 @@ impl Relay {
         let pump = tokio::spawn(pump(self.clone(), entry.clone(), events));
         *entry.pump.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pump.abort_handle());
         rlog!("driver.connected", browser = entry.id.clone(), protocol = entry.protocol.clone(), local = entry.local);
+        self.restore_direct_tabs(&entry).await;
         self.browsers_changed();
         Ok(entry)
+    }
+
+    /// Takes back the agent tabs a previous relay left open in this browser (`tabs.json`), with their ids and options.
+    /// A tab that was closed meanwhile (or a browser that restarted, whose contexts are new) is forgotten.
+    async fn restore_direct_tabs(self: &Arc<Self>, entry: &Arc<DriverEntry>) {
+        if !keeps_tabs(entry) {
+            return;
+        }
+        // An agent closed their group while the browser was away: those tabs close now.
+        let tombstoned: Vec<TargetId> = {
+            let mut st = self.st();
+            let targets: Vec<TargetId> = st.tombstones.iter().filter(|(_, key)| **key == entry.key).map(|(target, _)| TargetId::from(target.as_str())).collect();
+            st.tombstones.retain(|_, key| *key != entry.key);
+            targets
+        };
+        let closes = tombstoned.iter().map(|target| tokio::time::timeout(Duration::from_secs(5), entry.driver.close(target)));
+        futures_util::future::join_all(closes).await;
+        let held: Vec<crate::registry::PersistedTab> = self.st().restorable.values().filter(|r| r.browser_key == entry.key).cloned().collect();
+        let each = held.into_iter().map(|held| async move {
+            let target = TargetId::from(held.target_id.as_str());
+            let attached = tokio::time::timeout(Duration::from_secs(5), entry.driver.attach(&target)).await.ok().and_then(Result::ok);
+            let Some(raw) = attached else {
+                self.st().release_seeded_tab(held.tab);
+                return;
+            };
+            let owner = if held.lent { Owner::User } else { Owner::Relay };
+            let restored = Restored { id: held.tab, created_at: held.created_at.clone() };
+            let tab = self
+                .insert_direct_tab_restored(entry, &target, raw, owner, held.options.clone(), held.opener, held.chosen.clone(), false, Some(restored))
+                .await;
+            self.st().restorable.remove(&held.target_id);
+            rlog!("tab.restored", tabId = tab, browser = entry.id.clone());
+        });
+        futures_util::future::join_all(each).await;
+        self.schedule_persist();
     }
 
     /// Opens an agent tab in a directly driven browser: blank first (so the allowlist sees the first commit and every
@@ -499,13 +551,37 @@ impl Relay {
         chosen: Option<String>,
         fresh_popup: bool,
     ) -> i64 {
+        self.insert_direct_tab_restored(entry, target, raw, owner, options, opener, chosen, fresh_popup, None).await
+    }
+
+    /// `insert_direct_tab_with_owner`, keeping the id (and age) a previous relay gave the tab when `restored`.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_direct_tab_restored(
+        self: &Arc<Self>,
+        entry: &Arc<DriverEntry>,
+        target: &TargetId,
+        raw: Arc<dyn TabDriver>,
+        owner: Owner,
+        options: TabOptions,
+        opener: Option<i64>,
+        chosen: Option<String>,
+        fresh_popup: bool,
+        restored: Option<Restored>,
+    ) -> i64 {
         let events = raw.events();
         let frames = tokio::time::timeout(Duration::from_secs(5), raw.frames()).await.ok().and_then(Result::ok).unwrap_or_default();
         let main = frames.first().map(|f| f.id.to_string()).unwrap_or_else(|| target.to_string());
         let url = frames.first().map(|f| f.url.clone()).unwrap_or_default();
         let tab = {
             let mut st = self.st();
-            let tab = st.alloc_direct_tab_id(&entry.key);
+            let tab = match restored.as_ref().filter(|r| !st.tabs.contains_key(&r.id)) {
+                Some(restored) => {
+                    st.ids.claim_direct(&entry.key, restored.id);
+                    restored.id
+                }
+                None => st.alloc_direct_tab_id(&entry.key),
+            };
+            let created_at = restored.map(|r| r.created_at).filter(|at| !at.is_empty()).unwrap_or_else(browse_core::time::now_iso);
             let attachment_epoch = st.next_epoch();
             let policy = Arc::new(RelayTabPolicy { relay: self.clone(), tab });
             let guarded: Arc<dyn TabDriver> = GuardedTabDriver::new(raw.clone(), policy);
@@ -524,7 +600,7 @@ impl Relay {
                     state: Arc::default(),
                     busy_keys: HashSet::new(),
                     warnings: Vec::new(),
-                    created_at: browse_core::time::now_iso(),
+                    created_at,
                     crashed: false,
                     attachment_epoch,
                     nav_seq: 0,
@@ -674,8 +750,8 @@ impl Relay {
         }
     }
 
-    /// A driver's browser went away: its tabs go (they can't come back: a new session has new contexts), and so does
-    /// the driver.
+    /// A driver's browser went away: its tabs go, and so does the driver. (Relay shutdown holds WebDriver BiDi tabs in
+    /// the registry first, so the next relay takes them back.)
     pub(crate) fn driver_gone(self: &Arc<Self>, entry: &Arc<DriverEntry>, reason: &str) {
         entry.disconnect();
         let (tabs, removed) = {
@@ -827,15 +903,24 @@ impl Relay {
         }
     }
 
-    /// Relay shutdown: every driver's agent tabs close and its session ends, all at once and briefly, so the shutdown's
-    /// final registry write still happens well before the watchdog would end the process.
+    /// Relay shutdown: every driver's session ends, all at once and briefly, so the shutdown's final registry write still
+    /// happens well before the watchdog would end the process. WebDriver BiDi tabs stay open and are held in the
+    /// registry for the next relay (as extension tabs are); other drivers' agent tabs close.
     pub(crate) async fn shutdown_drivers(self: &Arc<Self>) {
         let drivers: Vec<Arc<DriverEntry>> = self.st().drivers.clone();
         let each = drivers.iter().map(|entry| async move {
             entry.disconnect();
-            let tabs: Vec<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
-            let closes = tabs.iter().map(|tab| self.close_or_release_why(*tab, "driver-disconnected"));
-            let _ = tokio::time::timeout(TEARDOWN_STEP, futures_util::future::join_all(closes)).await;
+            if keeps_tabs(entry) {
+                let mut st = self.st();
+                let held: Vec<_> = st.tabs.values().filter(|t| is_entry(t, entry) && !t.closing).map(|t| st.persisted_tab(t)).collect();
+                for tab in held {
+                    st.restorable.insert(tab.target_id.clone(), tab);
+                }
+            } else {
+                let tabs: Vec<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(|t| t.id).collect();
+                let closes = tabs.iter().map(|tab| self.close_or_release_why(*tab, "driver-disconnected"));
+                let _ = tokio::time::timeout(TEARDOWN_STEP, futures_util::future::join_all(closes)).await;
+            }
             let _ = tokio::time::timeout(TEARDOWN_STEP, entry.driver.shutdown()).await;
             self.driver_gone(entry, "driver-disconnected");
         });

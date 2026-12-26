@@ -928,3 +928,30 @@ async fn navigation_focus_reassertion_is_discarded_when_handoff_disables_focus()
     events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
     assert_eq!(handoff_task.await.unwrap().unwrap().outcome, "continued");
 }
+
+#[tokio::test]
+async fn a_group_closed_while_firefox_is_away_closes_when_it_reconnects() {
+    use self::drivers_tests::{FakeBrowser, register};
+
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-away-{}", browse_core::rand::random_hex(6))));
+    let (first, fake) = (harness_at(paths.clone()).await, FakeBrowser::new());
+    let relay = first.handle.relay.clone();
+    register(&relay, &fake).await;
+    let closing = first.handle.browser().open_tab(None, &grouped("done")).await.unwrap().tab;
+    let kept = first.handle.browser().open_tab(None, &grouped("still")).await.unwrap().tab;
+    let target = relay.st().tabs[&closing].target_id.clone();
+    first.handle.stop();
+    eventually("the relay to finish", || relay.finished.load(std::sync::atomic::Ordering::SeqCst)).await;
+    assert!(fake.closed().is_empty(), "agent tabs stay open for the next relay");
+
+    // The next relay starts before Firefox reconnects, and an agent closes the group meanwhile.
+    let second = harness_at(paths).await;
+    let relay = second.handle.relay.clone();
+    let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "group": "done" })).await).unwrap());
+    assert!(closed.to_string().contains(&closing.to_string()), "{closed}");
+    register(&relay, &fake).await;
+    assert_eq!(fake.closed(), vec![target], "the closed group's tab closes in Firefox");
+    let st = relay.st();
+    assert!(!st.tabs.contains_key(&closing) && st.tombstones.is_empty());
+    assert!(st.tabs.contains_key(&kept), "the other tab comes back");
+}
