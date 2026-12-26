@@ -771,6 +771,14 @@ async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Valu
     // Options that load late get a short wait; a select whose options are all there fails fast with them listed.
     let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(500));
     loop {
+        // selectOptions only checks the option, so a select disabled by its own attribute would still change.
+        if select_disabled(c, element).await {
+            if std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            bail!("The select is disabled");
+        }
         let result = c.page.call_element(element, "selectOptions", vec![v(options)], true).await?;
         match result.as_str() {
             Some("error:optionsnotfound") if std::time::Instant::now() < deadline => {}
@@ -796,6 +804,18 @@ async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Valu
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Whether the `<select>` (or the one a label points at) is disabled, by its own attribute or a disabled fieldset.
+/// False when it cannot be read, so selectOptions reports what is wrong.
+async fn select_disabled(c: &Ctx, element: &crate::page::Element) -> bool {
+    const DECLARATION: &str = r#"function (element) {
+        const label = element instanceof HTMLLabelElement ? element : element.closest && element.closest("label");
+        const select = element instanceof HTMLSelectElement ? element : label && label.control;
+        return select instanceof HTMLSelectElement && select.matches(":disabled");
+    }"#;
+    let args = [DriverArg::Ref(element.handle.clone())];
+    c.page.call_helpers_fn(&element.frame, DECLARATION, &args, true, false).await.ok().and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 /// Reads a `<select>`: whether it is a single select, its current index, and each option's value and state. None
