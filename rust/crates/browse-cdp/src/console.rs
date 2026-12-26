@@ -214,12 +214,16 @@ fn message_for(method: &str, params: &Value) -> Option<ConsoleEntry> {
         }
         "Runtime.exceptionThrown" => {
             let details = params.get("exceptionDetails")?;
-            let text = details
-                .pointer("/exception/description")
-                .and_then(Value::as_str)
-                .or_else(|| details.get("text").and_then(Value::as_str))
-                .unwrap_or("Uncaught error")
-                .to_string();
+            let prefix = details.get("text").and_then(Value::as_str).unwrap_or("Uncaught error");
+            let exception = details.get("exception");
+            // A thrown primitive such as a string has no description; its message is only in `value`.
+            let text = match exception.and_then(|e| e.get("description")).and_then(Value::as_str) {
+                Some(description) => description.to_string(),
+                None => match exception.map(describe).filter(|value| !value.is_empty()) {
+                    Some(value) => format!("{prefix} {value}"),
+                    None => prefix.to_string(),
+                },
+            };
             let url = url_of(details.get("url"));
             let line = details.get("lineNumber").and_then(Value::as_i64).map(|n| n + 1);
             Some(ConsoleEntry { kind: "pageerror".into(), text, source: None, target: None, url, line })
@@ -240,5 +244,35 @@ fn message_for(method: &str, params: &Value) -> Option<ConsoleEntry> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thrown(exception: Value, text: &str) -> String {
+        let params = json!({ "exceptionDetails": { "text": text, "exception": exception } });
+        message_for("Runtime.exceptionThrown", &params).unwrap().text
+    }
+
+    #[test]
+    fn thrown_string_keeps_its_message() {
+        assert_eq!(thrown(json!({ "type": "string", "value": "card declined" }), "Uncaught"), "Uncaught card declined");
+        assert_eq!(
+            thrown(json!({ "type": "string", "value": "quota exceeded" }), "Uncaught (in promise)"),
+            "Uncaught (in promise) quota exceeded"
+        );
+    }
+
+    #[test]
+    fn thrown_error_uses_its_description() {
+        let error = json!({ "type": "object", "subtype": "error", "description": "Error: real error" });
+        assert_eq!(thrown(error, "Uncaught"), "Error: real error");
+        assert_eq!(thrown(json!({ "type": "number", "value": 42, "description": "42" }), "Uncaught"), "42");
+        assert_eq!(thrown(json!({ "type": "object", "subtype": "null", "value": null }), "Uncaught"), "Uncaught null");
+        assert_eq!(thrown(json!({ "type": "undefined" }), "Uncaught"), "Uncaught undefined");
+        let params = json!({ "exceptionDetails": { "text": "Uncaught" } });
+        assert_eq!(message_for("Runtime.exceptionThrown", &params).unwrap().text, "Uncaught");
     }
 }
