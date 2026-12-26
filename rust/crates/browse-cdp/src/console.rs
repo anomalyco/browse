@@ -68,7 +68,8 @@ impl Tracker {
     }
 }
 
-/// `wait_for_debugger` keeps new child targets paused while a network capture needs to enable itself in them first.
+/// `wait_for_debugger` keeps new child targets paused while a network capture needs to enable itself in them first, or
+/// emulation overrides need to reach them before they run.
 pub(crate) async fn start(cdp: Arc<dyn Cdp>, wait_for_debugger: bool) -> DriverResult<Subscription<ConsoleEvent>> {
     let mut events = cdp.events();
     let mut tracker = Tracker::default();

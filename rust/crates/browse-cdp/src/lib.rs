@@ -11,6 +11,7 @@
 //! - On-screen screenshot regions cut out of a clip-less viewport capture, so the user's view never resizes
 
 mod console;
+mod emulation;
 mod eval;
 mod file_chooser;
 mod input;
@@ -92,6 +93,8 @@ pub(crate) struct DriverState {
     /// The loader and document of each frame a reattach dropped until auto-attach brings it back (cross-origin
     /// iframes): one that comes back with the same loader is the same document, so its snapshot refs still hold.
     pub(crate) reattached_documents: HashMap<FrameId, (String, DocumentId)>,
+    /// The emulation overrides child target sessions need too.
+    pub(crate) emulation: crate::emulation::ChildEmulation,
 }
 
 pub(crate) struct Shared {
@@ -107,6 +110,9 @@ pub(crate) struct Shared {
     /// Serializes catching up after a reattach.
     pub(crate) reattach_lock: tokio::sync::Mutex<()>,
     pub(crate) world_lock: tokio::sync::Mutex<()>,
+    /// Orders sending emulation overrides to child sessions, so a child that attaches while `emulate` runs never ends
+    /// up with the older value.
+    pub(crate) emulation_lock: tokio::sync::Mutex<()>,
     pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
     pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
 }
@@ -168,7 +174,7 @@ impl Shared {
                         .await
                         .map_err(map_cdp_error)?;
                     self.merge_frame_tree(&tree["frameTree"], None, true, None);
-                    let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+                    let wait_for_debugger = self.wait_for_debugger_on_start();
                     let _ = self
                         .cdp
                         .send(
@@ -213,7 +219,7 @@ impl Shared {
             .await
             .map_err(map_cdp_error)?;
         self.reconcile_frame_tree().await?;
-        let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+        let wait_for_debugger = self.wait_for_debugger_on_start();
         self.cdp
             .send(
                 "Target.setAutoAttach",
@@ -658,6 +664,8 @@ impl Shared {
                     st.buttons = 0;
                     st.file_chooser = None;
                     st.drag_data = None;
+                    // The new attachment starts without the tab's emulation overrides, so children don't get them either.
+                    st.emulation = Default::default();
                     let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
                     st.reattached_documents = st
                         .frames
@@ -671,6 +679,7 @@ impl Shared {
                     st.reattach_generation += 1;
                     ids
                 };
+                self.network_domain.lock().unwrap().emulating = false;
                 for id in removed {
                     self.emit(PageEvent::FrameDetached(id));
                 }
@@ -701,6 +710,44 @@ impl Shared {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Whether new child targets start paused: network capture and emulation overrides both need to reach them before
+    /// their first request or script.
+    pub(crate) fn wait_for_debugger_on_start(&self) -> bool {
+        let guard = self.network_domain.lock().unwrap();
+        guard.capture || guard.emulating
+    }
+
+    /// Brings every attached child session in line with an emulation change the tab just took, and makes children
+    /// that attach later start paused while any override is in force.
+    async fn emulate_children(&self, change: &Emulation) {
+        let _ordered = self.emulation_lock.lock().await;
+        let capture = self.network_domain.lock().unwrap().capture;
+        let (commands, sessions, active) = {
+            let mut st = self.state.lock().unwrap();
+            let commands = st.emulation.record(change, capture);
+            (commands, st.sessions.keys().cloned().collect::<Vec<_>>(), st.emulation.active())
+        };
+        let toggled = {
+            let mut guard = self.network_domain.lock().unwrap();
+            let toggled = guard.emulating != active;
+            guard.emulating = active;
+            toggled && !guard.capture
+        };
+        if toggled {
+            let params = json!({ "autoAttach": true, "waitForDebuggerOnStart": active, "flatten": true });
+            let _ = self.cdp.send("Target.setAutoAttach", params.clone(), None).await;
+            for session in &sessions {
+                let _ = self.cdp.send("Target.setAutoAttach", params.clone(), Some(session)).await;
+            }
+        }
+        for session in &sessions {
+            for (method, params) in &commands {
+                // A child can detach at any time; the rest still get the change.
+                let _ = self.cdp.send(method, params.clone(), Some(session)).await;
+            }
         }
     }
 
@@ -736,6 +783,14 @@ impl Shared {
         waiting: bool,
     ) {
         let s = Some(session.as_str());
+        // Before anything else, so a paused child runs nothing with the real values.
+        {
+            let _ordered = self.emulation_lock.lock().await;
+            let overrides = self.state.lock().unwrap().emulation.commands();
+            for (method, params) in overrides {
+                let _ = self.cdp.send(method, params, s).await;
+            }
+        }
         if self.cdp.send("Page.enable", json!({}), s).await.is_ok() {
             self.state.lock().unwrap().ready_sessions.insert(session.clone());
         }
@@ -777,7 +832,7 @@ impl Shared {
             .send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), s)
             .await;
         let tree = self.cdp.send("Page.getFrameTree", json!({}), s).await;
-        let wait_for_debugger = self.network_domain.lock().unwrap().capture;
+        let wait_for_debugger = self.wait_for_debugger_on_start();
         let _ = self
             .cdp
             .send(
@@ -830,6 +885,7 @@ impl CdpTabDriver {
             page_init: tokio::sync::OnceCell::new(),
             reattach_lock: tokio::sync::Mutex::new(()),
             world_lock: tokio::sync::Mutex::new(()),
+            emulation_lock: tokio::sync::Mutex::new(()),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
         });
@@ -1097,6 +1153,7 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {
+        let change_for_children = change.clone();
         match change {
             Emulation::Viewport(None) => {
                 self.shared
@@ -1225,6 +1282,7 @@ impl TabDriver for CdpTabDriver {
                 }
             }
         }
+        self.shared.emulate_children(&change_for_children).await;
         Ok(())
     }
 
@@ -1270,7 +1328,7 @@ impl TabDriver for CdpTabDriver {
 #[async_trait]
 impl CaptureDriver for CdpTabDriver {
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
-        let wait_for_debugger = self.shared.network_domain.lock().unwrap().capture;
+        let wait_for_debugger = self.shared.wait_for_debugger_on_start();
         console::start(self.shared.cdp.clone(), wait_for_debugger).await
     }
 
@@ -1617,5 +1675,113 @@ mod tests {
         let answer = NetQuiet { quiet: true, inflight: 0, since_last: quiet };
         let armed = CdpTabDriver::new(Arc::new(QuietCdp { events: broadcast::channel(16).0, answer: Some(answer) }));
         assert_eq!(armed.network_quiet(quiet, quiet, NetQuietDisarm::Never).await.unwrap(), answer);
+    }
+
+    /// Records each command with the session it went to.
+    struct SessionCdp {
+        events: broadcast::Sender<CdpEvent>,
+        sent: Mutex<Vec<(String, Option<String>, Value)>>,
+    }
+
+    #[async_trait]
+    impl Cdp for SessionCdp {
+        async fn send(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value, CdpError> {
+            self.sent.lock().unwrap().push((method.to_string(), session.map(str::to_string), params));
+            Ok(json!({}))
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    impl SessionCdp {
+        fn attach_iframe(&self, session: &str, waiting: bool) {
+            let _ = self.events.send(CdpEvent {
+                method: "Target.attachedToTarget".into(),
+                params: json!({
+                    "sessionId": session,
+                    "targetInfo": { "type": "iframe", "targetId": format!("frame-{session}") },
+                    "waitingForDebugger": waiting,
+                }),
+                session_id: None,
+            });
+        }
+
+        fn sent_to(&self, session: &str) -> Vec<String> {
+            let sent = self.sent.lock().unwrap();
+            sent.iter().filter(|(_, s, _)| s.as_deref() == Some(session)).map(|(m, _, _)| m.clone()).collect()
+        }
+
+        async fn until(&self, done: impl Fn(&Self) -> bool) {
+            for _ in 0..200 {
+                if done(self) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("timed out waiting for commands: {:?}", self.sent.lock().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn emulation_reaches_cross_site_iframes_attached_before_and_after() {
+        let cdp = Arc::new(SessionCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()) });
+        let driver = CdpTabDriver::new(cdp.clone());
+        cdp.attach_iframe("early", false);
+        cdp.until(|c| c.sent_to("early").iter().any(|m| m == "Target.setAutoAttach")).await;
+
+        driver.emulate(Emulation::UserAgent(Some("TestAgent/1.0".into()))).await.unwrap();
+        driver.emulate(Emulation::Offline(true)).await.unwrap();
+        let early = cdp.sent_to("early");
+        assert!(early.iter().any(|m| m == "Emulation.setUserAgentOverride"));
+        assert!(early.iter().any(|m| m == "Network.emulateNetworkConditions"));
+        // New children start paused while an override is in force.
+        assert!(cdp.sent.lock().unwrap().iter().any(|(m, s, p)| {
+            m == "Target.setAutoAttach" && s.is_none() && p["waitForDebuggerOnStart"] == json!(true)
+        }));
+
+        cdp.attach_iframe("late", true);
+        cdp.until(|c| c.sent_to("late").iter().any(|m| m == "Runtime.runIfWaitingForDebugger")).await;
+        let late = cdp.sent_to("late");
+        let position = |method: &str| late.iter().position(|m| m == method).unwrap();
+        assert!(position("Emulation.setUserAgentOverride") < position("Runtime.runIfWaitingForDebugger"));
+        assert!(position("Network.emulateNetworkConditions") < position("Runtime.runIfWaitingForDebugger"));
+
+        driver.emulate(Emulation::UserAgent(None)).await.unwrap();
+        driver.emulate(Emulation::Offline(false)).await.unwrap();
+        assert!(cdp.sent.lock().unwrap().iter().any(|(m, s, p)| {
+            m == "Target.setAutoAttach" && s.is_none() && p["waitForDebuggerOnStart"] == json!(false)
+        }));
+        assert!(cdp.sent_to("late").iter().any(|m| m == "Network.disable"));
+    }
+
+    fn last_root_auto_attach_waits(cdp: &SessionCdp) -> Option<bool> {
+        let sent = cdp.sent.lock().unwrap();
+        sent.iter()
+            .rev()
+            .find(|(m, s, _)| m == "Target.setAutoAttach" && s.is_none())
+            .and_then(|(_, _, p)| p["waitForDebuggerOnStart"].as_bool())
+    }
+
+    #[tokio::test]
+    async fn starting_console_capture_while_emulating_keeps_new_iframes_paused() {
+        let cdp = Arc::new(SessionCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()) });
+        let driver = CdpTabDriver::new(cdp.clone());
+        driver.emulate(Emulation::Touch(Some(5))).await.unwrap();
+        assert_eq!(last_root_auto_attach_waits(&cdp), Some(true));
+        let _console = driver.console().await.unwrap();
+        assert_eq!(last_root_auto_attach_waits(&cdp), Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_reattach_drops_the_overrides_children_would_get() {
+        let cdp = Arc::new(SessionCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()) });
+        let driver = CdpTabDriver::new(cdp.clone());
+        driver.emulate(Emulation::UserAgent(Some("TestAgent/1.0".into()))).await.unwrap();
+        cdp.events.send(CdpEvent { method: DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None }).unwrap();
+        cdp.until(|_| !driver.shared.wait_for_debugger_on_start()).await;
+        cdp.attach_iframe("after", false);
+        cdp.until(|c| c.sent_to("after").iter().any(|m| m == "Target.setAutoAttach")).await;
+        assert!(!cdp.sent_to("after").iter().any(|m| m == "Emulation.setUserAgentOverride"));
     }
 }
