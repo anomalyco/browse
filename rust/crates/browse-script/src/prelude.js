@@ -622,6 +622,9 @@ return { __browsePrelude: function (host, configJson, stateJson) {
         }
       } else if (url instanceof RegExp) {
         await tool("wait_for", this._args({ urlRegex: (url.flags.includes("i") ? "(?i)" : "") + url.source, timeout }))
+      } else if (!String(url).includes("*")) {
+        // Like Playwright, a string without wildcards must match the whole URL, not part of it.
+        await tool("wait_for", this._args({ urlRegex: "^" + String(url).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", timeout }))
       } else {
         await tool("wait_for", this._args({ url: String(url), timeout }))
       }

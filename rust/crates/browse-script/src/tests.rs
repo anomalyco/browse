@@ -405,6 +405,36 @@ async fn click_delay_goes_to_click_as_delay_not_hold() {
     assert!(text.contains("[[3100,null],[50.5,null],[250,null],[null,null]]"), "{text}");
 }
 
+/// Records the args of every `wait_for` call.
+struct WaitFor(Arc<std::sync::Mutex<Vec<Value>>>);
+
+#[async_trait]
+impl Tool for WaitFor {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "wait_for".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None }
+    }
+    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+        self.0.lock().unwrap().push(args);
+        Ok(ToolOutput::text("{}"))
+    }
+}
+
+#[tokio::test]
+async fn wait_for_url_matches_a_plain_string_whole_like_playwright() {
+    // wait_for matches a plain url as a substring; a script's page.waitForURL makes a string without wildcards match
+    // the whole URL, and leaves globs to wait_for.
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(WaitFor(calls.clone()))];
+    let execute = crate::tools(&tools).remove(0);
+    let code = r#"await page.waitForURL("https://app.example.com/a?b=(c)"); await page.waitForURL("**/next")"#;
+    let output = execute.call(context(), json!({ "code": code, "tab": 7 })).await.unwrap();
+    assert!(!output.is_error, "{:?}", output.content);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls[0]["urlRegex"], r"^https://app\.example\.com/a\?b=\(c\)$", "{calls:?}");
+    assert_eq!(calls[0].get("url"), None);
+    assert_eq!((calls[1]["url"].as_str(), calls[1].get("urlRegex")), (Some("**/next"), None), "{calls:?}");
+}
+
 /// `tabs` lists tab 7 (an allowlist and a group), tab 9 (read-only) and tab 11 (no options) until they are closed;
 /// `tabs` new and `navigate` record what they were asked for.
 #[derive(Default)]
