@@ -95,6 +95,9 @@ pub(crate) struct DriverState {
     pub(crate) reattached_documents: HashMap<FrameId, (String, DocumentId)>,
     /// The emulation overrides child target sessions need too.
     pub(crate) emulation: crate::emulation::ChildEmulation,
+    /// The device scale factor `emulate` set, if any: `Page.getLayoutMetrics` keeps reporting the screen's ratio under
+    /// emulation, while the page and its captures use this one. Chrome drops the override with the debugger.
+    pub(crate) emulated_scale_factor: Option<f64>,
 }
 
 pub(crate) struct Shared {
@@ -677,6 +680,7 @@ impl Shared {
                         Self::remove_frame_tree(&mut st, id);
                     }
                     st.reattach_generation += 1;
+                    st.emulated_scale_factor = None;
                     ids
                 };
                 self.network_domain.lock().unwrap().emulating = false;
@@ -1127,8 +1131,10 @@ impl TabDriver for CdpTabDriver {
         let content = metrics.get("cssContentSize").or_else(|| metrics.get("contentSize"));
         let device_width = number(metrics.get("visualViewport"), "clientWidth");
         let zoom = number(css, "zoom").unwrap_or(1.0);
-        let device_pixel_ratio = match (device_width, metrics.get("cssVisualViewport")) {
-            (Some(device), Some(_)) if width > 0.0 => (device / width / zoom.max(f64::EPSILON)).max(0.1),
+        let emulated = self.shared.state.lock().unwrap().emulated_scale_factor;
+        let device_pixel_ratio = match (emulated, device_width, metrics.get("cssVisualViewport")) {
+            (Some(factor), _, _) => factor,
+            (None, Some(device), Some(_)) if width > 0.0 => (device / width / zoom.max(f64::EPSILON)).max(0.1),
             _ => 1.0,
         };
         let layout = metrics.get("cssLayoutViewport");
@@ -1167,6 +1173,7 @@ impl TabDriver for CdpTabDriver {
                     .send("Emulation.clearDeviceMetricsOverride", json!({}), None)
                     .await
                     .map_err(map_cdp_error)?;
+                self.shared.state.lock().unwrap().emulated_scale_factor = None;
             }
             Emulation::Viewport(Some(v)) => {
                 self.shared
@@ -1183,6 +1190,8 @@ impl TabDriver for CdpTabDriver {
                     )
                     .await
                     .map_err(map_cdp_error)?;
+                // 0 keeps the screen's own ratio, which the layout metrics report.
+                self.shared.state.lock().unwrap().emulated_scale_factor = Some(v.device_scale_factor).filter(|f| *f > 0.0);
             }
             Emulation::Media(override_) => {
                 let features: Vec<Value> = override_
