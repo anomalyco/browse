@@ -166,6 +166,9 @@ browse firefox --app nightly      # pick a specific app (firefox, dev, nightly, 
 browse disconnect                 # disconnect a directly driven browser
 ```
 
+If Firefox still holds an earlier WebDriver BiDi session (say browse's relay stopped while it was connected),
+`browse firefox --relaunch` restarts your Firefox; browse restarts its own `--dedicated` or `--headless` Firefox by itself.
+
 You can also pass `--firefox` to `browse install` to connect a Firefox-family browser instead of the Chrome extension.
 With BiDi, Firefox shows a robot icon in the address bar and pages see `navigator.webdriver = true`.
 Chrome (extension) and Firefox (WebExtension or BiDi) can be connected at the same time; pass `browser` to `navigate` or `tabs new`
