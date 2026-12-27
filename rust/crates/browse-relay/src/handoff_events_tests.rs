@@ -239,7 +239,7 @@ async fn handoff_finished_event_waits_for_reattach_after_handoff() {
         .send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "waiting": true } }))
         .unwrap();
     eventually("tab records deferred reattach", || {
-        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.debugger_detached)
+        relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.attach.is_detached())
     })
     .await;
 
@@ -293,5 +293,5 @@ async fn handoff_finished_event_waits_for_reattach_after_handoff() {
     assert_eq!(list[0]["data"]["outcome"], "continued");
     assert!(seen.cdp("Target.setAutoAttach").len() > auto_attaches_before, "reattach finished setup_tab before emitting handoff.finished");
     assert_eq!(relay.st().tabs.get(&tab).map(|t| t.url.as_str()), Some("https://example.com/after-handoff"));
-    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
+    assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_detached()));
 }

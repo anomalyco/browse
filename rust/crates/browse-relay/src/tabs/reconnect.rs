@@ -393,6 +393,25 @@ impl Relay {
     }
 }
 
+pub(super) fn lost_reason(reason: &str) -> &'static str {
+    match reason {
+        "tab-closed" => "the tab was closed in the browser",
+        "target-closed" => "it was closed with the tabs tool",
+        "released" => "it was given back to the user",
+        "attach-failed" => "browse couldn't attach to it",
+        "closed-while-away" | "orphaned" => "it was closed while its browser was away",
+        "inventory-missing" => "its browser no longer has it",
+        "released-by-user" => "the user dismissed the browser's debugging bar",
+        "taken-back-by-user" => "the user took it back with the browse toolbar button",
+        "target-missing" => "Chrome no longer has it",
+        "debugger-detached" => "Chrome detached browse from it",
+        "idle" => "it was idle, so browse closed it",
+        "browser-disconnected" => "its browser disconnected",
+        "driver-disconnected" => "its browser was disconnected from browse",
+        _ => "browse lost it",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -49,6 +49,16 @@ export function createRelayDebugger(
   const recovering = new Map<number, Promise<Recovery>>()
   /** Why each tab's debugger last detached, so a detach the user asked for (canceled_by_user) isn't undone. */
   const detachReasons = new Map<number, string>()
+  /** Tabs known to be blocked or unattached so top-level Page.navigate goes straight to chrome.tabs.update. */
+  const blockedTabs = new Set<number>()
+  const navigateFallback = async (tabId: number, url: string): Promise<JsonObject> => {
+    deps.log.add("cdp.navigateFallback", { tabId })
+    await chrome.tabs.update(tabId, { url }).catch((err: unknown) => {
+      throw tagChromeTabError(err)
+    })
+    blockedTabs.delete(tabId)
+    return { frameId: String(tabId) }
+  }
   /** Attaches again to a tab whose debugger dropped, keeping why it failed. */
   const attachAgain = (tabId: number): Promise<Recovery> =>
     DebuggerHub.attach(tabId).then(
@@ -56,6 +66,7 @@ export function createRelayDebugger(
         // Focus emulation is the relay's to set (it knows which tab the user is looking at); forcing it on here would
         // leave a background tab reporting document.hidden and document.hasFocus() as if it were the active one.
         detachReasons.delete(tabId)
+        blockedTabs.delete(tabId)
         if (!deps.relayTabs.has(tabId)) {
           deps.relayTabs.add(tabId)
           deps.notify()
@@ -171,22 +182,22 @@ export function createRelayDebugger(
           },
         )
       })
+    const topNavigate = sessionId === undefined && cdpParams?.frameId === undefined && navigateUrl !== undefined
+    if (topNavigate && !isWaiting(tabId) && blockedTabs.has(tabId)) {
+      return navigateFallback(tabId, navigateUrl)
+    }
     try {
-      return await call()
+      const result = await call()
+      if (sessionId === undefined) blockedTabs.delete(tabId)
+      return result
     } catch (error) {
       const code = wireErrorOf(error)?.code
-      const topNavigate = sessionId === undefined && cdpParams?.frameId === undefined && navigateUrl !== undefined
       if (topNavigate && code === "detached") return navigateDetached(tabId, error)
-      if (code === "protected_ui" || code === "not_attached") {
+      if (code === "protected_ui" || code === "not_attached" || code === "unattachable") {
         // Navigating an existing tab away from a page blocked by a foreign frame still works via chrome.tabs.update
         // (after the relay already checked the tab's domain allowlist), without touching the page DOM.
-        if (!isWaiting(tabId) && topNavigate) {
-          deps.log.add("cdp.navigateFallback", { tabId })
-          await chrome.tabs.update(tabId, { url: navigateUrl }).catch((err: unknown) => {
-            throw tagChromeTabError(err)
-          })
-          return { frameId: String(tabId) }
-        }
+        if (!isWaiting(tabId) && topNavigate) return navigateFallback(tabId, navigateUrl)
+        if (sessionId === undefined) blockedTabs.add(tabId)
         throw error
       }
       // Recover transient top-session detaches without ever evicting foreign extension UI.
@@ -205,6 +216,7 @@ export function createRelayDebugger(
         // knows the command may already have executed and must not replay non-idempotent input.
         const refusal = wireErrorOf(recovery.error)?.code
         if (refusal === "protected_ui" || refusal === "unattachable") {
+          blockedTabs.add(tabId)
           throw taggedError(`${text(error)} (${text(recovery.error)})`, { code: refusal, interrupted: true })
         }
         throw error
@@ -223,6 +235,7 @@ export function createRelayDebugger(
   const recover = async (tabId: number, reason: string) => {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     if (!tab) {
+      blockedTabs.delete(tabId)
       deps.forget(tabId)
       deps.log.add("debugger.recovered", { tabId, ok: false })
       deps.send({ method: "debugger.detached", params: { tabId, reason } })
@@ -242,6 +255,7 @@ export function createRelayDebugger(
     }
     const refusal = wireErrorOf(recovery.error)?.code
     if (refusal === "protected_ui" || refusal === "unattachable") {
+      blockedTabs.add(tabId)
       const protectedUi = refusal === "protected_ui"
       deps.log.add("debugger.blocked", { tabId, reason, protectedUi })
       deps.send({
@@ -250,6 +264,7 @@ export function createRelayDebugger(
       })
       return
     }
+    blockedTabs.delete(tabId)
     deps.forget(tabId)
     deps.log.add("debugger.recovered", { tabId, ok: false })
     deps.send({ method: "debugger.detached", params: { tabId, reason } })

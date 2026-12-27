@@ -139,24 +139,29 @@ struct Shared {
     dialog_open: watch::Sender<bool>,
 }
 
+struct PumpGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct TabPage {
     shared: Arc<Shared>,
-    world_lock: tokio::sync::Mutex<()>,
+    /// Driver used for caller-driven calls (scoped on `with_eviction` views; `shared.driver` stays unscoped for the
+    /// background event pump and handle releases).
+    driver: Arc<dyn TabDriver>,
+    world_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes input on the tab and holds the pointer's human-input state.
-    pub input: tokio::sync::Mutex<crate::human::InputState>,
+    pub input: Arc<tokio::sync::Mutex<crate::human::InputState>>,
     /// Serializes uploads that click a file chooser, so they don't fight over interception.
     pub file_chooser: Arc<tokio::sync::Mutex<()>>,
     /// The main document a snapshot last settled on (settle.rs): later snapshots of it don't wait again.
-    pub(crate) settled: Mutex<Option<u64>>,
+    pub(crate) settled: Arc<Mutex<Option<u64>>>,
     /// The main document generation that already attempted the one-shot extended hidden-shell wake.
-    pub(crate) hidden_wake_attempted: Mutex<Option<u64>>,
-    pump: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for TabPage {
-    fn drop(&mut self) {
-        self.pump.abort();
-    }
+    pub(crate) hidden_wake_attempted: Arc<Mutex<Option<u64>>>,
+    pump: Arc<PumpGuard>,
 }
 
 /// Told when a call to a tab whose driver can't see native dialogs (the Firefox WebExtension) timed out.
@@ -213,6 +218,16 @@ pub(crate) fn is_reattached_interrupt(error: &anyhow::Error) -> bool {
 
 impl TabPage {
     pub async fn attach(tab: TabId, driver: Arc<dyn TabDriver>) -> Result<Arc<TabPage>> {
+        Self::attach_with_eviction(tab, driver, None).await
+    }
+
+    /// Attaches a plain (unscoped) `TabPage`, using `eviction` only for the initial `frames()` probe so callers can
+    /// safely cache the returned `TabPage` without retaining eviction authorization.
+    pub async fn attach_with_eviction(
+        tab: TabId,
+        driver: Arc<dyn TabDriver>,
+        eviction: Option<&browse_core::EvictionBudget>,
+    ) -> Result<Arc<TabPage>> {
         let events = driver.events();
         let (changed, _) = watch::channel(0u64);
         let (dialog_open, _) = watch::channel(false);
@@ -226,16 +241,39 @@ impl TabPage {
         let pump = tokio::spawn(pump(shared.clone(), events));
         let page = Arc::new(TabPage {
             shared: shared.clone(),
-            world_lock: tokio::sync::Mutex::new(()),
-            input: tokio::sync::Mutex::new(crate::human::InputState::default()),
+            driver: driver.clone(),
+            world_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input: Arc::new(tokio::sync::Mutex::new(crate::human::InputState::default())),
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
-            settled: Mutex::new(None),
-            hidden_wake_attempted: Mutex::new(None),
-            pump,
+            settled: Arc::new(Mutex::new(None)),
+            hidden_wake_attempted: Arc::new(Mutex::new(None)),
+            pump: Arc::new(PumpGuard(pump)),
         });
-        let frames = driver.frames().await.map_err(driver_error)?;
+        let probe = match eviction {
+            Some(budget) => browse_core::scoped_driver(&driver, budget.clone()),
+            None => driver,
+        };
+        let frames = probe.frames().await.map_err(driver_error)?;
         shared.sync_frames(&frames);
         Ok(page)
+    }
+
+    /// Returns a view of this `TabPage` whose caller-driven calls carry `budget`, sharing locks, state, and the event
+    /// pump with the base `TabPage` (dropping the view never aborts the pump).
+    pub fn with_eviction(self: &Arc<Self>, budget: browse_core::EvictionBudget) -> Arc<TabPage> {
+        let Some(driver) = self.shared.driver.with_eviction(budget) else {
+            return self.clone();
+        };
+        Arc::new(TabPage {
+            shared: self.shared.clone(),
+            driver,
+            world_lock: self.world_lock.clone(),
+            input: self.input.clone(),
+            file_chooser: self.file_chooser.clone(),
+            settled: self.settled.clone(),
+            hidden_wake_attempted: self.hidden_wake_attempted.clone(),
+            pump: self.pump.clone(),
+        })
     }
 
     pub fn tab(&self) -> TabId {
@@ -243,11 +281,11 @@ impl TabPage {
     }
 
     pub fn driver(&self) -> &Arc<dyn TabDriver> {
-        &self.shared.driver
+        &self.driver
     }
 
     pub fn alive(&self) -> bool {
-        !self.pump.is_finished() && !self.shared.state.lock().unwrap().closed
+        !self.pump.0.is_finished() && !self.shared.state.lock().unwrap().closed
     }
 
     /// Changes each time another extension's popup took the debugger and browse attached again.
@@ -262,7 +300,7 @@ impl TabPage {
     /// Reads the driver's frames again, for when a frame the page knew went stale (the debugger was attached again,
     /// or events were missed).
     pub async fn refresh_frames(&self) -> Result<()> {
-        let frames = self.shared.driver.frames().await.map_err(driver_error)?;
+        let frames = self.driver.frames().await.map_err(driver_error)?;
         self.shared.sync_frames(&frames);
         Ok(())
     }
@@ -424,7 +462,7 @@ impl TabPage {
             ),
             None => bail!("No dialog is open on this tab."),
         };
-        match self.shared.driver.answer_dialog(accept, prompt_text).await {
+        match self.driver.answer_dialog(accept, prompt_text).await {
             Ok(()) => {}
             Err(DriverError::NoDialog) => {
                 self.shared.vanished(seq);
@@ -509,7 +547,7 @@ impl TabPage {
         let attachment = self.shared.driver.attachment();
         let eval_res = tokio::time::timeout(
             Duration::from_secs(10),
-            self.guard_dialog(self.shared.driver.evaluate(
+            self.guard_dialog(self.driver.evaluate(
                 &realm,
                 scripts::helpers(),
                 CallOptions { returns: Returns::Ref, await_promise: false, user_activation: false },
@@ -578,7 +616,7 @@ impl TabPage {
         }
         let seq = self.frame_seq(frame);
         let result = self
-            .guard_dialog(self.shared.driver.call(
+            .guard_dialog(self.driver.call(
                 &Receiver::Ref(helpers.clone()),
                 &scripts::install_injected(seq),
                 &[],
@@ -623,7 +661,7 @@ impl TabPage {
                 self.helpers(frame).await?
             };
             let result = self
-                .guard_dialog(self.shared.driver.call(
+                .guard_dialog(self.driver.call(
                     &Receiver::Ref(helpers.clone()),
                     declaration,
                     args,
@@ -650,7 +688,7 @@ impl TabPage {
         args: &[DriverArg],
         opts: CallOptions,
     ) -> Result<std::result::Result<Evaluated, Box<JsError>>> {
-        self.guard_dialog(self.shared.driver.call(receiver, declaration, args, opts))
+        self.guard_dialog(self.driver.call(receiver, declaration, args, opts))
             .await
     }
 
@@ -680,7 +718,7 @@ impl TabPage {
             }
             let (encoded_args, declaration) = encode_call(method, &args);
             let result = self
-                .guard_dialog(self.shared.driver.call(
+                .guard_dialog(self.driver.call(
                     &Receiver::Ref(helpers.clone()),
                     &declaration,
                     &encoded_args,
@@ -738,7 +776,7 @@ impl TabPage {
         }
         let (encoded_args, declaration) = encode_call(method, &args);
         let result = self
-            .guard_dialog(self.shared.driver.call(
+            .guard_dialog(self.driver.call(
                 &Receiver::Ref(helpers.clone()),
                 &declaration,
                 &encoded_args,
@@ -787,7 +825,7 @@ impl TabPage {
 
     pub async fn content_frame(&self, element: &Element, timeout: Duration) -> Result<String> {
         let Some(frame_id) = self
-            .guard_dialog(self.shared.driver.content_frame(&element.handle))
+            .guard_dialog(self.driver.content_frame(&element.handle))
             .await?
         else {
             bail!("The element is not an iframe, or its frame is not attached yet.");
@@ -804,7 +842,7 @@ impl TabPage {
 
     pub async fn frame_owner(&self, frame: &str) -> Result<Element> {
         let handle = self
-            .guard_dialog(self.shared.driver.frame_element(&FrameId::from(frame)))
+            .guard_dialog(self.driver.frame_element(&FrameId::from(frame)))
             .await?;
         self.track_transient(handle.clone());
         Ok(Element {
@@ -874,7 +912,7 @@ impl TabPage {
 
     pub async fn adopt_main_world(&self, element: &Element) -> Result<RemoteRef> {
         let handle = self
-            .guard_dialog(self.shared.driver.adopt(&element.handle, World::Main))
+            .guard_dialog(self.driver.adopt(&element.handle, World::Main))
             .await?;
         self.track_transient(handle.clone());
         Ok(handle)
@@ -905,7 +943,7 @@ impl TabPage {
 
     pub async fn interrupt(&self, frame_id: Option<&str>) -> bool {
         let frame = frame_id.map(FrameId::from);
-        self.shared.driver.interrupt(frame.as_ref()).await.is_ok()
+        self.driver.interrupt(frame.as_ref()).await.is_ok()
     }
 
     pub fn media_emulation(&self) -> MediaEmulation {

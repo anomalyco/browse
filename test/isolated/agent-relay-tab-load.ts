@@ -612,8 +612,12 @@ test("a command the debugger detaches under reattaches transiently without evict
     expect(wireErrorOf(unattachableErr)).toEqual({ code: "unattachable", interrupted: true })
     refuseMessage = "Cannot access a chrome-extension:// URL of different extension"
 
-    // Page.navigate detaching because a foreign extension UI opened includes the chrome-extension refusal so the
-    // relay preserves the live tab with protected-UI guidance instead of closing it as a block page.
+    // Page.navigate starting on an unblocked tab and detaching because a foreign extension UI opened includes the
+    // chrome-extension refusal so the relay preserves the live tab with protected-UI guidance instead of closing it.
+    refuseMessage = undefined
+    expect(await debuggerOps.reattach(tabId)).toBe(true)
+    await DebuggerHub.detach(tabId)
+    refuseMessage = "Cannot access a chrome-extension:// URL of different extension"
     const navBlocked = await debuggerOps
       .sendCommand({ tabId, method: "Page.navigate", params: { url: "https://shop.example/checkout" } })
       .catch((err: Error) => err.message)
@@ -863,4 +867,76 @@ test("tabs.focus activates tab and focuses window only while waiting on a handof
   expect(replies[1]).toEqual({ id: 2, result: {} })
   expect((await stub.chrome.tabs.get(tabId)).active).toBe(true)
   expect(stub.state.activations.slice(activationsBefore)).toEqual([{ tabId }, { windowId: tab.windowId }])
+})
+
+test("top-level Page.navigate on an already-blocked tab goes straight to chrome.tabs.update (#670)", async () => {
+  const debuggerApi = (stub.chrome as unknown as {
+    debugger: {
+      attach: (debuggee: unknown, version: string) => Promise<void>
+      sendCommand: (debuggee: unknown, method: string, params?: unknown) => Promise<unknown>
+    }
+  }).debugger
+  const realAttach = debuggerApi.attach
+  const realSend = debuggerApi.sendCommand
+  const realUpdate = stub.chrome.tabs.update
+  let sendCalls = 0
+  const updates: Array<{ id: number; url?: string }> = []
+  debuggerApi.attach = async () => {
+    throw new Error("Cannot access a chrome-extension:// URL of different extension")
+  }
+  debuggerApi.sendCommand = async () => {
+    sendCalls++
+    throw new Error("Cannot access a chrome-extension:// URL of different extension")
+  }
+  stub.chrome.tabs.update = async (id, change) => {
+    updates.push({ id, url: change.url })
+    return realUpdate(id, change)
+  }
+  const { createRelayDebugger } = await import("../../src/background/agent-relay/debugger")
+  const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
+  const { DebuggerHub } = await import("../../src/background/debugger-hub")
+  const tab = await stub.chrome.tabs.create({ url: "https://blocked.example/login" })
+  const tabId = tab.id!
+  const pageStatuses = new Map<number, { state: "attached" | "running" | "waiting"; owner: "session" | "user"; message?: string; handoffId?: string }>()
+  const debuggerOps = createRelayDebugger({
+    log: createAgentRelayLog(),
+    relayTabs: new Set<number>([tabId]),
+    pageStatuses,
+    notify: () => {},
+    forget: () => {},
+    send: () => {},
+  })
+  try {
+    await debuggerOps.recover(tabId, "target_closed")
+
+    // While waiting on a handoff, never bypass to chrome.tabs.update.
+    pageStatuses.set(tabId, { state: "waiting", owner: "session", message: "Sign in", handoffId: "h1" })
+    await expect(
+      debuggerOps.sendCommand({ tabId, method: "Page.navigate", params: { url: "https://safe.example/1" } }),
+    ).rejects.toThrow("chrome-extension://")
+    expect(updates).toEqual([])
+    expect(sendCalls).toBe(1)
+
+    // Child-frame (frameId or sessionId) navigations never bypass to chrome.tabs.update.
+    pageStatuses.delete(tabId)
+    await expect(
+      debuggerOps.sendCommand({ tabId, method: "Page.navigate", params: { url: "https://safe.example/f", frameId: "child" } }),
+    ).rejects.toThrow("chrome-extension://")
+    await expect(
+      debuggerOps.sendCommand({ tabId, sessionId: "s1", method: "Page.navigate", params: { url: "https://safe.example/s" } }),
+    ).rejects.toThrow("chrome-extension://")
+    expect(updates).toEqual([])
+    expect(sendCalls).toBe(3)
+
+    // Top-level Page.navigate goes straight to chrome.tabs.update without calling chrome.debugger.sendCommand.
+    const res = await debuggerOps.sendCommand({ tabId, method: "Page.navigate", params: { url: "https://safe.example/ok" } })
+    expect(res).toEqual({ frameId: String(tabId) })
+    expect(sendCalls).toBe(3)
+    expect(updates).toEqual([{ id: tabId, url: "https://safe.example/ok" }])
+    expect(DebuggerHub.attachedTabs()).not.toContain(tabId)
+  } finally {
+    debuggerApi.attach = realAttach
+    debuggerApi.sendCommand = realSend
+    stub.chrome.tabs.update = realUpdate
+  }
 })
