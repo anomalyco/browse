@@ -18,7 +18,8 @@
     "keepOpen": "keep-open",
     "tabPages": "tab-pages",
     "netQuiet": "net-quiet",
-    "ffextHelpers": "ffext-helpers-v1"
+    "ffextHelpers": "ffext-helpers-v1",
+    "toolbarIntent": "toolbar-intent"
   },
   "closeCodes": [
     { "code": 4001, "name": "REPLACED", "terminal": true, "description": "replaced by a newer connection" },

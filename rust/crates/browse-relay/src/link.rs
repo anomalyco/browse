@@ -231,6 +231,19 @@ pub struct Link {
     pub inventory_pending: Mutex<HashSet<i64>>,
     /// Announced tabs whose setup failed transiently before `link_ready`, so reconciliation keeps their ownership.
     pub inventory_transient: Mutex<HashSet<i64>>,
+    /// Tabs the user took back via `toolbar.clicked` on this link, plus a monotonic per-tab generation so any
+    /// attachment started before a take-back is rejected even if the user later lends the tab again.
+    take_backs: Mutex<TakeBackState>,
+    /// Wakes re-lends waiting for an in-flight `debugger.detach` on this link to finish.
+    detach_done: Notify,
+}
+
+#[derive(Default)]
+struct TakeBackState {
+    revoked: HashSet<i64>,
+    pending_lend: HashMap<i64, usize>,
+    detaching: HashMap<i64, usize>,
+    generation: HashMap<i64, u64>,
 }
 
 pub struct LinkInfo {
@@ -279,7 +292,106 @@ impl Link {
             inventory: Mutex::new(Vec::new()),
             inventory_pending: Mutex::new(HashSet::new()),
             inventory_transient: Mutex::new(HashSet::new()),
+            take_backs: Mutex::new(TakeBackState::default()),
+            detach_done: Notify::new(),
         }
+    }
+
+    /// Current `(revoked, generation)` snapshot for `tab`.
+    pub fn take_back_state(&self, tab: i64) -> (bool, u64) {
+        let tb = self.take_backs.lock().unwrap();
+        (tb.revoked.contains(&tab), tb.generation.get(&tab).copied().unwrap_or(0))
+    }
+
+    /// Whether a `toolbar.clicked` user lend is currently in flight (not yet finished) for `tab`.
+    pub fn has_pending_lend(&self, tab: i64) -> bool {
+        self.take_backs.lock().unwrap().pending_lend.contains_key(&tab)
+    }
+
+    /// Marks `tab` taken back and advances its generation, invalidating every in-flight attachment for it.
+    pub fn mark_taken_back(&self, tab: i64) -> u64 {
+        let mut tb = self.take_backs.lock().unwrap();
+        tb.revoked.insert(tab);
+        tb.pending_lend.remove(&tab);
+        let entry = tb.generation.entry(tab).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Clears `tab`'s taken-back mark, records an in-flight user lend, and returns the current generation.
+    pub fn begin_lend(&self, tab: i64) -> u64 {
+        let mut tb = self.take_backs.lock().unwrap();
+        tb.revoked.remove(&tab);
+        let count = tb.pending_lend.entry(tab).or_insert(0);
+        *count = count.saturating_add(1);
+        tb.generation.get(&tab).copied().unwrap_or(0)
+    }
+
+    /// Clears one in-flight user lend started at `generation` once it finishes or is skipped.
+    pub fn finish_lend(&self, tab: i64, generation: u64) {
+        let mut tb = self.take_backs.lock().unwrap();
+        if tb.revoked.contains(&tab) || tb.generation.get(&tab).copied().unwrap_or(0) != generation {
+            return;
+        }
+        let remove = tb.pending_lend.get_mut(&tab).is_some_and(|count| {
+            *count = count.saturating_sub(1);
+            *count == 0
+        });
+        if remove {
+            tb.pending_lend.remove(&tab);
+        }
+    }
+
+    /// Atomically verifies `tab` is still revoked at `expected_gen` (when given) and records an in-flight
+    /// `debugger.detach` so a concurrent re-lend waits until the detach finishes instead of returning early.
+    pub fn begin_detach(&self, tab: i64, expected_gen: Option<u64>) -> bool {
+        let mut tb = self.take_backs.lock().unwrap();
+        if let Some(g) = expected_gen
+            && (!tb.revoked.contains(&tab) || tb.generation.get(&tab).copied().unwrap_or(0) != g)
+        {
+            return false;
+        }
+        let count = tb.detaching.entry(tab).or_insert(0);
+        *count = count.saturating_add(1);
+        true
+    }
+
+    /// Clears one in-flight `debugger.detach` for `tab` and wakes any waiting re-lend once none remain.
+    pub fn finish_detach(&self, tab: i64) {
+        let notify = {
+            let mut tb = self.take_backs.lock().unwrap();
+            let remove = tb.detaching.get_mut(&tab).is_some_and(|count| {
+                *count = count.saturating_sub(1);
+                *count == 0
+            });
+            if remove {
+                tb.detaching.remove(&tab);
+            }
+            remove
+        };
+        if notify {
+            self.detach_done.notify_waiters();
+        }
+    }
+
+    /// Waits until no `debugger.detach` is in flight for `tab` on this link.
+    pub async fn wait_detach(&self, tab: i64) {
+        loop {
+            let notified = self.detach_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.take_backs.lock().unwrap().detaching.contains_key(&tab) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Clears `tab`'s taken-back mark on a lend and returns the current generation so older attachments stay stale.
+    pub fn clear_taken_back(&self, tab: i64) -> u64 {
+        let mut tb = self.take_backs.lock().unwrap();
+        tb.revoked.remove(&tab);
+        tb.generation.get(&tab).copied().unwrap_or(0)
     }
 
     pub fn supports(&self, capability: &str) -> bool {

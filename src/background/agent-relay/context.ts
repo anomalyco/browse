@@ -41,10 +41,16 @@ export type RelayContext = {
   readonly relayTabs: Set<number>
   /** Reference-counted tabs with a `debugger.attach` command currently in flight (before `relayTabs.add`). */
   readonly attachingTabs: Map<number, number>
+  /** Tabs taken back while offline; blocks a stale reconnect `debugger.attach` until the user lends them again. */
+  readonly revokedTabs: Set<number>
+  /** Monotonic per-tab counter bumped on every take-back so in-flight attaches cannot publish after revocation. */
+  readonly revocationGen: Map<number, number>
   readonly pageStatuses: Map<number, PageStatus>
   readonly badges: Map<number, AgentBadge>
   /** Sockets whose relay proved it holds this browser's token; nothing else is obeyed. */
   readonly trusted: WeakSet<WebSocket>
+  /** Optional capabilities each authenticated relay advertised in `auth.challenge`. */
+  readonly relayCapabilities: WeakMap<WebSocket, ReadonlySet<string>>
   /** Pairing state read by relaySnapshot() and diagnostics(), updated by handshake.ts. */
   readonly pairing: RelayPairingState
   /** Settings and identity reported by the connected relay (`relay.settings`), cleared on close. */
@@ -79,9 +85,12 @@ export const initialRelayState = () => ({
   cdp: { count: 0, errors: 0 },
   relayTabs: new Set<number>(),
   attachingTabs: new Map<number, number>(),
+  revokedTabs: new Set<number>(),
+  revocationGen: new Map<number, number>(),
   pageStatuses: new Map<number, PageStatus>(),
   badges: new Map<number, AgentBadge>(),
   trusted: new WeakSet<WebSocket>(),
+  relayCapabilities: new WeakMap<WebSocket, ReadonlySet<string>>(),
   pairing: {
     source: "none" as PairingSource,
     skew: undefined as ProtocolSkew | undefined,

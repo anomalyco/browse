@@ -105,32 +105,38 @@ pub(crate) struct Attach {
     tab: i64,
     already_attached: bool,
     evict: Option<EvictionBudget>,
+    take_back_gen: Option<u64>,
     kind: AttachKind,
 }
 
 impl Attach {
     fn fresh(tab: i64, options: TabOptions, opener: Option<i64>, chosen: Option<ChosenId>) -> Self {
-        Self { tab, already_attached: false, evict: None, kind: AttachKind::Fresh { options, opener, chosen, fresh_popup: false } }
+        Self { tab, already_attached: false, evict: None, take_back_gen: None, kind: AttachKind::Fresh { options, opener, chosen, fresh_popup: false } }
     }
 
     fn popup(tab: i64, options: TabOptions, opener: i64) -> Self {
-        Self { tab, already_attached: false, evict: None, kind: AttachKind::Fresh { options, opener: Some(opener), chosen: None, fresh_popup: true } }
+        Self { tab, already_attached: false, evict: None, take_back_gen: None, kind: AttachKind::Fresh { options, opener: Some(opener), chosen: None, fresh_popup: true } }
     }
 
     fn user_lend(tab: i64) -> Self {
-        Self { tab, already_attached: false, evict: None, kind: AttachKind::UserLend }
+        Self { tab, already_attached: false, evict: None, take_back_gen: None, kind: AttachKind::UserLend }
     }
 
     fn inventory(tab: i64, reclaim_held: bool) -> Self {
-        Self { tab, already_attached: true, evict: None, kind: AttachKind::Inventory { reclaim_held } }
+        Self { tab, already_attached: true, evict: None, take_back_gen: None, kind: AttachKind::Inventory { reclaim_held } }
     }
 
     fn reattach(tab: i64, prior: PriorTab, already_attached: bool, fresh_popup: bool, expect_target: Option<String>) -> Self {
-        Self { tab, already_attached, evict: None, kind: AttachKind::Reattach { prior, fresh_popup, expect_target } }
+        Self { tab, already_attached, evict: None, take_back_gen: None, kind: AttachKind::Reattach { prior, fresh_popup, expect_target } }
     }
 
     fn reconnect(tab: i64, prior: PriorTab, target: String) -> Self {
-        Self { tab, already_attached: false, evict: None, kind: AttachKind::Reconnect { prior, target } }
+        Self { tab, already_attached: false, evict: None, take_back_gen: None, kind: AttachKind::Reconnect { prior, target } }
+    }
+
+    fn with_take_back_gen(mut self, generation: u64) -> Self {
+        self.take_back_gen = Some(generation);
+        self
     }
 
     pub(crate) fn with_evict(mut self, budget: EvictionBudget) -> Self {
@@ -260,7 +266,7 @@ impl Relay {
         let is_reattached = is_inventory || is_reattach;
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
         let limit = Some(if is_inventory { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
-        let (link, local) = {
+        let (link, local, take_back_gen) = {
             let st = self.st();
             let (link, local) = match expected {
                 Some(link) => {
@@ -277,7 +283,11 @@ impl Relay {
             {
                 return Err(reconnect::ReconnectCancelled(tab).into());
             }
-            (link, local)
+            let (taken_back, take_back_gen) = link.take_back_state(tab);
+            if taken_back || attach.take_back_gen.is_some_and(|g| g != take_back_gen) {
+                return Err(reconnect::ReconnectCancelled(tab).into());
+            }
+            (link, local, take_back_gen)
         };
         if is_reattach {
             self.announce_reattach(&link, tab);
@@ -312,6 +322,10 @@ impl Relay {
                 self.ext_best_effort_on(&link, tab, local, "debugger.detach", json!({}));
             }
             bail!("Tab {tab} shows another page now");
+        }
+        let (revoked, current_gen) = link.take_back_state(tab);
+        if revoked || current_gen != take_back_gen {
+            return Err(reconnect::PublishBlock::TakenBack { detach: revoked }.apply(self, &link, tab, local).into());
         }
         let (reconnect_check, chosen, prior) = match attach.kind {
             AttachKind::Inventory { reclaim_held } => match self.restored_owner(&link, &target_id, reclaim_held)? {
@@ -351,7 +365,7 @@ impl Relay {
             if !st.is_current_link(&link) {
                 return Err(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()).into());
             }
-            if let Some(block) = reconnect::check_reconnect_publish(&st, &link.key, tab, &target_id, reconnect_check, already_attached) {
+            if let Some(block) = reconnect::check_reconnect_publish(&st, &link, tab, &target_id, reconnect_check, already_attached, take_back_gen) {
                 drop(st);
                 return Err(block.apply(self, &link, tab, local).into());
             }
@@ -579,9 +593,7 @@ impl Relay {
     /// The user takes a tab back with the toolbar button: the debugger lets go and the tab stays open as theirs, even
     /// one an agent opened (`takenBack`; an older extension ignores it and closes an agent's tab).
     pub async fn take_back_tab(self: &Arc<Self>, tab: i64) -> anyhow::Result<()> {
-        self.ext_tab(tab, "debugger.detach", json!({ "takenBack": true })).await?;
-        self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, "taken-back-by-user");
-        Ok(())
+        self.take_back_tab_inner(None, tab, None).await
     }
 
     /// The relay is done with a tab: the debugger lets go, a lent tab is the user's again and an agent's tab closes.
@@ -936,28 +948,7 @@ impl Relay {
 
     /// The toolbar button: complete a handoff, stop an agent and take the tab back, or lend the tab.
     pub async fn toolbar_clicked(self: &Arc<Self>, tab: i64) {
-        let (registered, handoff, busy) = {
-            let st = self.st();
-            (st.tabs.contains_key(&tab), st.tabs.has_handoff(tab), st.tab_busy(tab))
-        };
-        if registered {
-            if handoff {
-                rlog!("handoff.completed", tabId = tab, from = "toolbar");
-                self.finish_handoff(tab, "continued");
-                return;
-            }
-            if busy {
-                rlog!("call.stopped", tabId = tab, from = "toolbar");
-                self.stop_calls(tab, &format!("The user took tab {tab} back (browse toolbar button) while this ran, so it was stopped. Don't use that tab again unless the user lends it back; ask the user how to continue."));
-            }
-            if let Err(error) = self.take_back_tab(tab).await {
-                rlog!("toolbar.toggle_failed", tabId = tab, error = error.to_string());
-            }
-            return;
-        }
-        if let Err(error) = self.setup_tab(Attach::user_lend(tab)).await {
-            rlog!("toolbar.attach_failed", tabId = tab, error = error.to_string());
-        }
+        self.toolbar_clicked_with(None, tab, reconnect::ToolbarIntent::Toggle).await;
     }
 
     /// A tab an agent's page opened (target=_blank, window.open) is an agent tab too, with the opener's options
@@ -1168,12 +1159,13 @@ impl Relay {
         }
     }
 
-    async fn refresh_tab_page_info(&self, tab: i64) {
-        if let Some((url, title)) = self.tab_pages(&[tab]).await.remove(&tab)
-            && let Some(entry) = self.st().tabs.get_mut(&tab)
-        {
-            entry.set_url(url);
-            entry.title = title;
+    async fn refresh_tab_page_info(&self, fence: reconnect::ReattachFence<'_>, tab: i64) {
+        if let Some((url, title)) = self.tab_pages(&[tab]).await.remove(&tab) {
+            let mut st = self.st();
+            if !fence.is_stale(&st, tab) && let Some(entry) = st.tabs.get_mut(&tab) {
+                entry.set_url(url);
+                entry.title = title;
+            }
         }
     }
 
@@ -1191,6 +1183,13 @@ impl Relay {
     }
 
     async fn setup_reattach(self: &Arc<Self>, expected: Option<&Arc<Link>>, attach: &mut Attach) -> anyhow::Result<()> {
+        let pinned = if expected.is_none() { self.st().browser_tab(attach.tab).map(|(l, _)| l) } else { None };
+        let expected = expected.or(pinned.as_ref());
+        if attach.take_back_gen.is_none() && let Some(link) = expected {
+            let (revoked, generation) = link.take_back_state(attach.tab);
+            if revoked { return Err(reconnect::ReconnectCancelled(attach.tab).into()); }
+            attach.take_back_gen = Some(generation);
+        }
         match self.setup_tab_inner(expected, attach.clone()).await {
             Ok(_) => Ok(()),
             Err(error) if !attach.already_attached && matches!(classify_reattach_failure(&error), DebuggerFailure::AlreadyAttached) => {
@@ -1212,10 +1211,9 @@ impl Relay {
         }
     }
 
-    fn mark_attach_blocked(&self, expected: Option<&Arc<Link>>, expected_token: Option<u64>, tab: i64, unattachable: bool, raw_ext: Option<&str>, mark_detached: bool) -> Option<(String, Option<String>)> {
+    fn mark_attach_blocked(&self, fence: reconnect::ReattachFence<'_>, expected_token: Option<u64>, tab: i64, unattachable: bool, raw_ext: Option<&str>, mark_detached: bool) -> Option<(String, Option<String>)> {
         let mut st = self.st();
-        if expected.is_some_and(|link| !st.is_current_link(link)) { return None; }
-        if expected_token.is_some() && st.tabs.has_handoff(tab) { return None; }
+        if fence.is_stale(&st, tab) || st.tabs.has_handoff(tab) { return None; }
         let entry = st.tabs.get_mut(&tab)?;
         if let Some(token) = expected_token
             && entry.extension().is_none_or(|ext| ext.attach.reattaching_token() != Some(token))
@@ -1253,13 +1251,16 @@ impl Relay {
             ext.reattach_lock.clone()
         };
         let _guard = lock.lock().await;
-        let mut attach = {
+        let (pinned_link, expected_epoch, mut attach) = {
             let st = self.st();
             if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
             if st.tabs.has_handoff(tab) { return ReattachOutcome::InHandoff; }
             let Some(entry) = st.tabs.get_open(tab) else { return ReattachOutcome::Gone };
             let Some(ext) = entry.extension() else { return ReattachOutcome::Ready(false) };
-            match mode {
+            let pinned_link = expected.cloned().or_else(|| st.browser_tab(tab).map(|(l, _)| l));
+            let take_back = pinned_link.as_ref().map(|l| l.take_back_state(tab));
+            if matches!(take_back, Some((true, _))) { return ReattachOutcome::Gone; }
+            let mut attach = match mode {
                 ReattachMode::Evict { seen_epoch, budget } => {
                     if entry.options.read_only {
                         return ReattachOutcome::Failed(RpcError::remote(format!("Tab {tab} cannot evict extension UI")));
@@ -1288,18 +1289,22 @@ impl Relay {
                     if ext.attach.reattaching_token() != Some(token) { return ReattachOutcome::Gone; }
                     Attach::again(entry, already_attached, check_target.then(|| entry.target_id().to_string()))
                 }
-            }
+            };
+            attach.take_back_gen = take_back.map(|(_, g)| g);
+            (pinned_link, entry.attachment_epoch, attach)
         };
         if matches!(mode, ReattachMode::Evict { .. }) {
             rlog!("debugger.evict_reattach", tabId = tab);
         }
-        let error = match self.setup_reattach(expected, &mut attach).await {
+        let error = match self.setup_reattach(pinned_link.as_ref(), &mut attach).await {
             Ok(()) => return ReattachOutcome::Ready(true),
+            Err(error) if error.is::<reconnect::ReconnectCancelled>() => return ReattachOutcome::Gone,
             Err(error) => error,
         };
+        let fence = reconnect::ReattachFence { link: pinned_link.as_ref(), take_back_gen: attach.take_back_gen, epoch: expected_epoch };
         {
             let st = self.st();
-            if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
+            if fence.is_stale(&st, tab) { return ReattachOutcome::Gone; }
             if st.tabs.has_handoff(tab) { return ReattachOutcome::InHandoff; }
             if let Some(token) = expected_token
                 && st.tabs.get(&tab).and_then(Tab::extension).is_none_or(|ext| ext.attach.reattaching_token() != Some(token))
@@ -1317,13 +1322,18 @@ impl Relay {
         };
         let still_attached = attach.already_attached || already_attached;
         if matches!(mode, ReattachMode::OnDemand) {
-            self.refresh_tab_page_info(tab).await;
-            let url = self.st().tabs.get(&tab).map(|e| e.url.clone()).unwrap_or_default();
+            self.refresh_tab_page_info(fence, tab).await;
+            let url = {
+                let st = self.st();
+                if fence.is_stale(&st, tab) { return ReattachOutcome::Gone; }
+                if st.tabs.has_handoff(tab) { return ReattachOutcome::InHandoff; }
+                st.tabs.get(&tab).map(|e| e.url.clone()).unwrap_or_default()
+            };
             if real_url(&url) && !self.check_committed_url(tab, &url) {
                 return ReattachOutcome::Failed(RpcError::remote(allowlist_blocked_message(tab, &url)));
             }
         }
-        let Some((url, ext_id)) = self.mark_attach_blocked(expected, expected_token, tab, unattachable, raw_ext.as_deref(), !still_attached) else {
+        let Some((url, ext_id)) = self.mark_attach_blocked(fence, expected_token, tab, unattachable, raw_ext.as_deref(), !still_attached) else {
             return ReattachOutcome::Gone;
         };
         ReattachOutcome::Blocked { unattachable, url, ext_id }

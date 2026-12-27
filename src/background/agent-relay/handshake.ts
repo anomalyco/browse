@@ -81,7 +81,11 @@ function loopbackToken(tokens: Record<string, unknown>): string | undefined {
 
 export function createRelayHandshake(
   ctx: RelayContext,
-  ops: { readonly onAuthenticated: (current: WebSocket) => void },
+  ops: {
+    readonly beforeAnnounce?: () => Promise<void>
+    readonly isPendingRelease?: (tabId: number) => boolean
+    readonly onAuthenticated: (current: WebSocket) => void
+  },
 ) {
   /** What each socket pairs with, for its close to say what was refused. */
   const credentials = new WeakMap<WebSocket, Credential>()
@@ -330,9 +334,11 @@ export function createRelayHandshake(
     )
     if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     if (step.kind === "refuse") return refuse(step.reason)
+    const challengeParams = message?.method === "auth.challenge" && isJsonObject(message.params) ? message.params : undefined
+    if (Array.isArray(challengeParams?.capabilities))
+      pending.capabilities = challengeParams.capabilities.filter((cap): cap is string => typeof cap === "string")
     if (step.kind === "send_code_proof") {
-      const params = isJsonObject(message?.params) ? message.params : undefined
-      if (isJsonObject(params?.protocol)) pending.protocol = params.protocol
+      if (isJsonObject(challengeParams?.protocol)) pending.protocol = challengeParams.protocol
       pending.session = step.session
       current.send(JSON.stringify({ method: "auth.code", params: { proof: step.proof } }))
       return
@@ -361,22 +367,30 @@ export function createRelayHandshake(
     // dialled exactly as given, so they must not overwrite the port the form and scans treat as proven.
     if (ctx.automatic && ctx.host === "127.0.0.1")
       await chrome.storage.local.set({ [PROVEN_PORT_KEY]: pending.port })
+    ctx.relayCapabilities.set(current, new Set(pending.capabilities ?? []))
     ctx.trusted.add(current)
     tokenRefused = undefined
     ctx.pairing.codeRejected = false
     ctx.log.add("pairing.ok", { source: using.kind })
+    // Wait for any queued offline take-backs restored from session storage so they are never re-announced.
+    if (ops.beforeAnnounce) {
+      await ops.beforeAnnounce()
+      if (ctx.socket !== current) return
+    }
     // Tabs an agent opened say so: a relay that can't match one to a session after a restart releases it rather
     // than closing it, and a released tab stays tracked so the user's idle-cleanup setting decides when it goes.
     // Only announce tabs whose debugger is actually attached: a tab temporarily detached during a waiting handoff
     // stays in relayTabs so Continue/toolbar still work, and announcing it as attached would fail Page.enable on
     // reconnect and close it.
+    const canAnnounce = (tabId: number) => !ctx.revokedTabs.has(tabId) && !ops.isPendingRelease?.(tabId)
     const liveAttached = new Set(DebuggerHub.attachedTabs())
-    const announced = Array.from(ctx.relayTabs).filter((tabId) => liveAttached.has(tabId))
+    const announced = Array.from(ctx.relayTabs).filter((tabId) => liveAttached.has(tabId) && canAnnounce(tabId))
     for (const tabId of announced) {
       // The cleanup tracking says who opened the tab: a tab it doesn't track (or couldn't tell us about) is not an
       // agent's, so the relay releases it rather than closing it.
       const agent = (await withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS)) === true
       if (ctx.socket !== current) return
+      if (!canAnnounce(tabId)) continue
       current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(agent ? { agent: true } : {}) } }))
     }
     current.send(JSON.stringify({ method: "ready" }))
