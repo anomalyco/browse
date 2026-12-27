@@ -1,7 +1,7 @@
 use browse_core::{BrowserDriver, DriverError, Modifiers, TargetId};
 use serde_json::json;
 
-use crate::tests::{recv_json, send_json, ws_pair};
+use crate::tests::{ClientWs, recv_json, send_json, ws_pair};
 use crate::{EXPECTED_HELPERS_VERSION, FfExtBrowserDriver, HelloInfo};
 
 #[tokio::test]
@@ -196,6 +196,226 @@ async fn rejected_html5_drags_emit_no_cleanup_pointer_rpcs() {
     let mut input = Input::new(&page, false).await;
     assert_eq!(input.drag(from, to, 1).await.unwrap(), DragOutcome::Dropped);
     drop(input);
+
+    let _peer = peer_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_release_routes_to_pressed_iframe_with_suppress_click() {
+    use browse_core::{MouseButton, PointerEvent};
+
+    let (transport, mut peer) = ws_pair().await;
+    let driver = FfExtBrowserDriver::from_transport(
+        transport,
+        HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
+    );
+
+    let peer_task = tokio::spawn(async move {
+        async fn expect_iframe_down(peer: &mut ClientWs, navigate_before_reply: bool) {
+            let hit0 = recv_json(peer).await;
+            assert_eq!(hit0["params"]["frameId"], 0);
+            assert_eq!(hit0["params"]["action"], "iframeHit");
+            send_json(peer, json!({
+                "id": hit0["id"],
+                "result": {
+                    "docToken": "t0",
+                    "result": { "isIframe": true, "frameId": 11, "left": 50.0, "top": 40.0, "transformed": false }
+                }
+            })).await;
+
+            let hit11 = recv_json(peer).await;
+            assert_eq!(hit11["params"]["frameId"], 11);
+            assert_eq!(hit11["params"]["action"], "iframeHit");
+            send_json(peer, json!({
+                "id": hit11["id"],
+                "result": { "docToken": "t11", "result": { "isIframe": false } }
+            })).await;
+
+            let down = recv_json(peer).await;
+            assert_eq!(down["params"]["frameId"], 11);
+            assert_eq!(down["params"]["action"], "pointer");
+            assert_eq!(down["params"]["payload"]["kind"], "down");
+            assert_eq!(down["params"]["payload"]["x"], json!(10.0));
+            assert_eq!(down["params"]["payload"]["y"], json!(20.0));
+            if navigate_before_reply {
+                send_json(peer, json!({
+                    "type": "event",
+                    "event": "nav.committed",
+                    "params": { "tabId": 100, "frameId": 11, "parentFrameId": 0, "url": "https://child2.test" }
+                })).await;
+            }
+            send_json(peer, json!({
+                "id": down["id"],
+                "result": { "docToken": "t11", "result": { "ok": true } }
+            })).await;
+        }
+
+        async fn expect_top_cancel_up(peer: &mut ClientWs) {
+            let hit0 = recv_json(peer).await;
+            assert_eq!(hit0["params"]["frameId"], 0);
+            assert_eq!(hit0["params"]["action"], "iframeHit");
+            send_json(peer, json!({
+                "id": hit0["id"],
+                "result": { "docToken": "t0", "result": { "isIframe": false } }
+            })).await;
+
+            let up = recv_json(peer).await;
+            assert_eq!(up["params"]["frameId"], 0);
+            assert_eq!(up["params"]["action"], "pointer");
+            assert_eq!(up["params"]["payload"]["kind"], "up");
+            assert_eq!(up["params"]["payload"]["suppressClick"], json!(true));
+            send_json(peer, json!({
+                "id": up["id"],
+                "result": { "docToken": "t0", "result": { "ok": true } }
+            })).await;
+        }
+
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": attach["id"],
+            "result": { "tabId": 100, "windowId": 1, "url": "https://top.test", "helpersVersion": EXPECTED_HELPERS_VERSION }
+        })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [
+                { "frameId": 0, "parentFrameId": -1, "url": "https://top.test", "name": "", "docToken": "t0" },
+                { "frameId": 11, "parentFrameId": 0, "url": "https://child.test", "name": "child", "docToken": "t11" }
+            ]
+        })).await;
+
+        // 1. Press in iframe 11, then cancelling Up fails transiently and retries straight to iframe 11
+        //    without re-hit-testing (-1, -1) to frame 0.
+        expect_iframe_down(&mut peer, false).await;
+
+        let up_fail = recv_json(&mut peer).await;
+        assert_eq!(up_fail["params"]["frameId"], 11);
+        assert_eq!(up_fail["params"]["action"], "pointer");
+        assert_eq!(up_fail["params"]["payload"]["kind"], "up");
+        assert_eq!(up_fail["params"]["payload"]["x"], json!(-1.0));
+        assert_eq!(up_fail["params"]["payload"]["y"], json!(-1.0));
+        assert_eq!(up_fail["params"]["payload"]["button"], "left");
+        assert_eq!(up_fail["params"]["payload"]["clickCount"], json!(0));
+        assert_eq!(up_fail["params"]["payload"]["suppressClick"], json!(true));
+        assert_eq!(up_fail["params"]["payload"]["expectedDocToken"], "t11");
+        send_json(&mut peer, json!({
+            "id": up_fail["id"],
+            "error": { "code": "refused", "message": "transient" }
+        })).await;
+
+        let up_retry = recv_json(&mut peer).await;
+        assert_eq!(up_retry["params"]["frameId"], 11);
+        assert_eq!(up_retry["params"]["action"], "pointer");
+        assert_eq!(up_retry["params"]["payload"]["kind"], "up");
+        assert_eq!(up_retry["params"]["payload"]["x"], json!(-1.0));
+        assert_eq!(up_retry["params"]["payload"]["y"], json!(-1.0));
+        assert_eq!(up_retry["params"]["payload"]["clickCount"], json!(0));
+        assert_eq!(up_retry["params"]["payload"]["suppressClick"], json!(true));
+        send_json(&mut peer, json!({
+            "id": up_retry["id"],
+            "result": { "docToken": "t11", "result": { "ok": true } }
+        })).await;
+
+        // 2. Once released, a later cancelling Up is no longer pinned to iframe 11.
+        expect_top_cancel_up(&mut peer).await;
+
+        // 3. A preflight Stale (detached iframe) clears the remembered frame for later cancelling releases.
+        expect_iframe_down(&mut peer, false).await;
+        let up_stale = recv_json(&mut peer).await;
+        assert_eq!(up_stale["params"]["frameId"], 11);
+        assert_eq!(up_stale["params"]["action"], "pointer");
+        assert_eq!(up_stale["params"]["payload"]["suppressClick"], json!(true));
+        send_json(&mut peer, json!({
+            "id": up_stale["id"],
+            "error": { "code": "stale", "message": "content script unavailable in frame: 11" }
+        })).await;
+        expect_top_cancel_up(&mut peer).await;
+
+        // 4. Replacing the iframe's document drops the old press so cancelling Up does not target the new document.
+        expect_iframe_down(&mut peer, true).await;
+        expect_top_cancel_up(&mut peer).await;
+
+        peer
+    });
+
+    let tab = driver.attach(&TargetId::from("100")).await.unwrap();
+    let down = PointerEvent::Down {
+        x: 60.0,
+        y: 60.0,
+        button: MouseButton::Left,
+        click_count: 1,
+        modifiers: Modifiers::NONE,
+    };
+    let cancel_up = PointerEvent::Up {
+        x: -1.0,
+        y: -1.0,
+        button: MouseButton::Left,
+        click_count: 0,
+        modifiers: Modifiers::NONE,
+    };
+
+    tab.pointer(down).await.unwrap();
+    assert!(matches!(tab.pointer(cancel_up).await, Err(DriverError::Refused(_))));
+    tab.pointer(cancel_up).await.unwrap();
+
+    tab.pointer(cancel_up).await.unwrap();
+
+    tab.pointer(down).await.unwrap();
+    assert!(matches!(tab.pointer(cancel_up).await, Err(DriverError::Stale)));
+    tab.pointer(cancel_up).await.unwrap();
+
+    assert!(matches!(tab.pointer(down).await, Err(DriverError::Interrupted { reattached: false, .. })));
+    tab.pointer(cancel_up).await.unwrap();
+
+    let _peer = peer_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn send_input_rpc_rejects_mismatched_expected_doc_before_sending() {
+    use browse_core::{Delivery, DocumentId, SideEffect};
+
+    let (transport, mut peer) = ws_pair().await;
+    let peer_task = tokio::spawn(async move {
+        let attach = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": attach["id"],
+            "result": { "tabId": 101, "windowId": 1, "url": "https://a.test", "helpersVersion": EXPECTED_HELPERS_VERSION }
+        })).await;
+        let frames = recv_json(&mut peer).await;
+        send_json(&mut peer, json!({
+            "id": frames["id"],
+            "result": [{ "frameId": 0, "parentFrameId": -1, "url": "https://a.test", "name": "", "docToken": "t0" }]
+        })).await;
+
+        // Only the RPC bound to the replacement document may reach the peer.
+        let rpc = recv_json(&mut peer).await;
+        assert_eq!(rpc["method"], "frame.rpc");
+        assert_eq!(rpc["params"]["action"], "pointer");
+        assert_eq!(rpc["params"]["payload"]["kind"], "up");
+        assert_eq!(rpc["params"]["payload"]["expectedDocToken"], "t1");
+        send_json(&mut peer, json!({
+            "id": rpc["id"],
+            "result": { "docToken": "t1", "result": { "ok": true } }
+        })).await;
+
+        peer
+    });
+
+    let tab = crate::FfExtTabDriver::attach(transport, 101).await.unwrap();
+    let top = tab.shared.top.clone();
+    let old_doc = tab.shared.current_doc(&top).unwrap();
+    let new_doc = DocumentId::next();
+    {
+        let mut st = tab.shared.state.lock().unwrap();
+        st.frames.get_mut(&top).unwrap().document = new_doc;
+        st.doc_tokens.insert(top, "t1".into());
+    }
+
+    let stale = tab.send_input_rpc(0, Some(old_doc), "pointer", json!({ "kind": "down" }), SideEffect::Click).await;
+    assert!(matches!(stale, Delivery::NotSent(DriverError::Stale)));
+
+    let ok = tab.send_input_rpc(0, Some(new_doc), "pointer", json!({ "kind": "up" }), SideEffect::Click).await;
+    assert!(matches!(ok, Delivery::Acked(_)));
 
     let _peer = peer_task.await.unwrap();
 }

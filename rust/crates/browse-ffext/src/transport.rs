@@ -543,6 +543,7 @@ mod tests {
             state: Mutex::new(crate::tab::TabState {
                 frames: HashMap::new(),
                 doc_tokens: HashMap::new(),
+                pressed_frames: Vec::new(),
                 frame_epoch: 0,
                 net: crate::quiet::NetActivity::default(),
                 closed: None,

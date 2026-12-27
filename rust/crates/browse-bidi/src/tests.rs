@@ -727,3 +727,119 @@ async fn a_history_step_to_another_document_is_left_to_its_events() {
     assert!(tab.traverse_history(-1).await.unwrap());
     assert_eq!(tab.frames().await.unwrap()[0].url, "http://a/#x");
 }
+
+#[tokio::test]
+async fn cancelling_release_drops_buffered_press_and_clamps_flushed_release() {
+    use browse_core::{Modifiers, MouseButton, PointerEvent};
+
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 800 }, { "type": "number", "value": 600 }] }
+        }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+
+    // A press still held back in the driver is dropped instead of sent as a click.
+    tab.pointer(PointerEvent::Down { x: 100.0, y: 120.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    tab.pointer(PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    assert!(fake.sent("input.performActions").is_empty());
+
+    // Once flushed, an off-viewport release is clamped into the viewport so Firefox never rejects it as out of bounds.
+    tab.pointer(PointerEvent::Down { x: 100.0, y: 120.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    tab.pointer(PointerEvent::Move { x: 140.0, y: 160.0, modifiers: Modifiers::NONE }).await.unwrap();
+    tab.pointer(PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    let performed = fake.sent("input.performActions");
+    let last_actions = &performed.last().unwrap()["actions"][0]["actions"];
+    assert_eq!(last_actions[0]["type"], "pointerMove");
+    assert_eq!((&last_actions[0]["x"], &last_actions[0]["y"]), (&json!(0.0), &json!(0.0)));
+    assert_eq!(last_actions[1], json!({ "type": "pointerUp", "button": 0 }));
+}
+
+#[tokio::test]
+async fn flushed_release_keeps_held_and_position_on_error_but_clears_on_stale() {
+    use browse_core::{Modifiers, MouseButton, PointerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 0 = succeed, 1 = transient failure, 2 = detached child frame (no such frame -> Stale).
+    let up_mode = Arc::new(AtomicUsize::new(0));
+    let mode = up_mode.clone();
+    let fake = Fake::new(move |method, params| match method {
+        "script.callFunction"
+            if params["target"]["context"] == "top"
+                && params["functionDeclaration"].as_str().unwrap_or("").contains("elementFromPoint") =>
+        {
+            let x = params["arguments"][0]["value"].as_f64().unwrap_or(0.0);
+            let value = if x >= 100.0 {
+                json!([
+                    { "type": "number", "value": 800 },
+                    { "type": "number", "value": 600 },
+                    { "type": "window", "value": { "context": "child" } },
+                    { "type": "number", "value": 100 },
+                    { "type": "number", "value": 50 }
+                ])
+            } else {
+                json!([{ "type": "number", "value": 800 }, { "type": "number", "value": 600 }])
+            };
+            Some(Ok(json!({ "type": "success", "result": { "type": "array", "value": value } })))
+        }
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 400 }, { "type": "number", "value": 300 }] }
+        }))),
+        "input.performActions" => {
+            let is_up = params["actions"][0]["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|step| step["type"] == "pointerUp"));
+            if is_up {
+                match mode.swap(0, Ordering::SeqCst) {
+                    1 => return Some(Err(command("unknown error", "transient failure"))),
+                    2 => return Some(Err(command("no such frame", "Browsing Context with id child not found"))),
+                    _ => {}
+                }
+            }
+            Some(Ok(json!({})))
+        }
+        _ => Some(Ok(json!({}))),
+    });
+    let tab = attach(&fake).await;
+    let down = PointerEvent::Down { x: 150.0, y: 120.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+    let drag_move = PointerEvent::Move { x: 180.0, y: 150.0, modifiers: Modifiers::NONE };
+    let cancel_up = PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE };
+
+    // A transient failure retains both the held iframe route and the prior cached pointer position.
+    tab.pointer(down).await.unwrap();
+    tab.pointer(drag_move).await.unwrap();
+    up_mode.store(1, Ordering::SeqCst);
+    let err = tab.pointer(cancel_up).await.unwrap_err();
+    assert!(!matches!(err, DriverError::Stale), "{err:?}");
+
+    tab.pointer(cancel_up).await.unwrap();
+    let performed = fake.sent("input.performActions");
+    let retry = performed.last().unwrap();
+    assert_eq!(retry["context"], "child");
+    let retry_actions = &retry["actions"][0]["actions"];
+    assert_eq!(retry_actions[0]["type"], "pointerMove");
+    assert_eq!((&retry_actions[0]["x"], &retry_actions[0]["y"]), (&json!(0.0), &json!(0.0)));
+    assert_eq!(retry_actions[1], json!({ "type": "pointerUp", "button": 0 }));
+
+    // A Stale failure (detached iframe) clears the held route so later input can target the top frame again.
+    tab.pointer(down).await.unwrap();
+    tab.pointer(drag_move).await.unwrap();
+    up_mode.store(2, Ordering::SeqCst);
+    let err = tab.pointer(cancel_up).await.unwrap_err();
+    assert!(matches!(err, DriverError::Stale), "{err:?}");
+
+    tab.pointer(PointerEvent::Move { x: 20.0, y: 30.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("input.performActions").last().unwrap()["context"], "top");
+}

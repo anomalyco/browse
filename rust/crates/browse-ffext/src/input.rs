@@ -8,11 +8,11 @@ use std::collections::HashSet;
 use base64::Engine;
 use browse_core::{
     Delivery, DocumentId, DragDelivery, DragOutcome, DriverError, DriverResult, FrameId, Image, ImageFormat, KeyEvent, Modifiers,
-    PointerEvent, PointerStep, Screenshot, ScreenshotArea, SideEffect, Viewport,
+    MouseButton, PointerEvent, PointerStep, Screenshot, ScreenshotArea, SideEffect, Viewport,
 };
 use serde_json::{Value, json};
 
-use crate::tab::FfExtTabDriver;
+use crate::tab::{FfExtTabDriver, PressedFrame};
 use crate::transport::RpcError;
 
 const MAX_FRAME_DEPTH: usize = 16;
@@ -21,10 +21,14 @@ impl FfExtTabDriver {
     async fn prepare_frame_rpc(
         &self,
         raw_fid: i64,
+        expected_doc: Option<DocumentId>,
         payload: &mut Value,
     ) -> DriverResult<(FrameId, DocumentId, String)> {
         let fid = self.shared.frame_id(raw_fid);
         let doc = self.shared.current_doc(&fid).ok_or(DriverError::Stale)?;
+        if expected_doc.is_some_and(|expected| expected != doc) {
+            return Err(DriverError::Stale);
+        }
         let expected_token = self.ensure_frame_doc_token(&fid, doc).await?;
         if let Some(map) = payload.as_object_mut() {
             map.insert("expectedDocToken".into(), json!(expected_token));
@@ -54,7 +58,7 @@ impl FfExtTabDriver {
         action: &str,
         mut payload: Value,
     ) -> DriverResult<Value> {
-        let (fid, doc, expected_token) = self.prepare_frame_rpc(raw_fid, &mut payload).await?;
+        let (fid, doc, expected_token) = self.prepare_frame_rpc(raw_fid, None, &mut payload).await?;
         let raw = self.dispatch_frame_rpc(raw_fid, action, payload).await.map_err(RpcError::into_driver_error)?;
         self.shared.verify_frame_reply(&fid, doc, Some(expected_token.as_str()), raw)
     }
@@ -62,14 +66,15 @@ impl FfExtTabDriver {
     /// Sends a side-effecting `frame.rpc`, separating preflight rejection (`NotSent`) from post-send
     /// document-identity failures or mid-flight stale replies (`Uncertain` with a non-retryable
     /// `DriverError::Interrupted`).
-    async fn send_input_rpc(
+    pub(crate) async fn send_input_rpc(
         &self,
         raw_fid: i64,
+        expected_doc: Option<DocumentId>,
         action: &str,
         mut payload: Value,
         effect: SideEffect,
     ) -> Delivery<Value, DriverError> {
-        let (fid, doc, expected_token) = match self.prepare_frame_rpc(raw_fid, &mut payload).await {
+        let (fid, doc, expected_token) = match self.prepare_frame_rpc(raw_fid, expected_doc, &mut payload).await {
             Ok(prepared) => prepared,
             Err(err) => return Delivery::NotSent(err),
         };
@@ -167,6 +172,47 @@ impl FfExtTabDriver {
         Ok((target_frame_id, x, y, top_screen_origin))
     }
 
+    fn pressed_frame(&self, button: MouseButton) -> Option<PressedFrame> {
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = st.pressed_frames.iter().position(|p| p.button == button)?;
+        let pressed = st.pressed_frames[pos];
+        let fid = self.shared.frame_id(pressed.frame_id);
+        if st.frames.get(&fid).map(|f| f.document) == Some(pressed.doc) {
+            Some(pressed)
+        } else {
+            st.pressed_frames.swap_remove(pos);
+            None
+        }
+    }
+
+    fn record_pressed_frame(&self, button: MouseButton, frame_id: i64) -> Option<PressedFrame> {
+        let fid = self.shared.frame_id(frame_id);
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let doc = st.frames.get(&fid).map(|f| f.document)?;
+        let pressed = PressedFrame { button, frame_id, doc };
+        st.pressed_frames.retain(|p| p.button != button);
+        st.pressed_frames.push(pressed);
+        Some(pressed)
+    }
+
+    fn clear_pressed_frame(&self, pressed: PressedFrame) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pressed_frames
+            .retain(|p| *p != pressed);
+    }
+
+    fn clear_pressed_button(&self, button: MouseButton) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pressed_frames
+            .retain(|p| p.button != button);
+    }
+
     pub(crate) async fn do_pointer(&self, event: PointerEvent) -> DriverResult<()> {
         self.shared.ensure_open()?;
         let (x, y) = match &event {
@@ -175,16 +221,54 @@ impl FfExtTabDriver {
             | PointerEvent::Up { x, y, .. }
             | PointerEvent::Wheel { x, y, .. } => (*x, *y),
         };
-        let (target_frame_id, local_x, local_y, top_screen_origin) = self.resolve_point_frame(x, y).await?;
+        let cancel_target = match event {
+            PointerEvent::Up { button, click_count: 0, .. } => self.pressed_frame(button),
+            _ => None,
+        };
+        let (target_frame_id, local_x, local_y, top_screen_origin) = match cancel_target {
+            // Route a cancelling release back to the pressed frame so its content script clears `buttonsMask`,
+            // instead of re-hit-testing (-1, -1) to the top frame. Keep coordinates outside the iframe viewport.
+            Some(pressed) => {
+                let (lx, ly) = if x < 0.0 || y < 0.0 { (x, y) } else { (-1.0, -1.0) };
+                (pressed.frame_id, lx, ly, None)
+            }
+            None => self.resolve_point_frame(x, y).await?,
+        };
         let screen = (target_frame_id != 0)
             .then_some(top_screen_origin)
             .flatten()
             .map(|(ox, oy)| ((ox + x).round(), (oy + y).round()));
         let payload = pointer_payload(&event, local_x, local_y, screen);
-        if matches!(event, PointerEvent::Down { .. } | PointerEvent::Up { .. }) {
-            self.send_input_rpc(target_frame_id, "pointer", payload, SideEffect::Click).await.into_result()?;
-        } else {
-            self.send_frame_rpc(target_frame_id, "pointer", payload).await?;
+        match event {
+            PointerEvent::Down { button, .. } => {
+                let recorded = self.record_pressed_frame(button, target_frame_id).ok_or(DriverError::Stale)?;
+                let delivery = self
+                    .send_input_rpc(target_frame_id, Some(recorded.doc), "pointer", payload, SideEffect::Click)
+                    .await;
+                if matches!(delivery, Delivery::NotSent(_)) {
+                    self.clear_pressed_frame(recorded);
+                }
+                delivery.into_result()?;
+            }
+            PointerEvent::Up { button, .. } => {
+                let expected_doc = cancel_target.map(|p| p.doc);
+                let result = self
+                    .send_input_rpc(target_frame_id, expected_doc, "pointer", payload, SideEffect::Click)
+                    .await
+                    .into_result();
+                // Keep the pressed frame across transient failures so retries still release it;
+                // clear on `Stale` so a detached iframe cannot pin later cancelling releases.
+                if matches!(result, Ok(_) | Err(DriverError::Stale)) {
+                    match cancel_target {
+                        Some(pressed) => self.clear_pressed_frame(pressed),
+                        None => self.clear_pressed_button(button),
+                    }
+                }
+                result?;
+            }
+            PointerEvent::Move { .. } | PointerEvent::Wheel { .. } => {
+                self.send_frame_rpc(target_frame_id, "pointer", payload).await?;
+            }
         }
         Ok(())
     }
@@ -195,6 +279,7 @@ impl FfExtTabDriver {
         let res = self
             .send_input_rpc(
                 target_frame_id,
+                None,
                 "key",
                 json!({
                     "down": event.down,
@@ -217,7 +302,7 @@ impl FfExtTabDriver {
         self.shared.ensure_open()?;
         let target_frame_id = self.active_input_frame().await?;
         let res = self
-            .send_input_rpc(target_frame_id, "insertText", json!({ "text": text }), SideEffect::Type)
+            .send_input_rpc(target_frame_id, None, "insertText", json!({ "text": text }), SideEffect::Type)
             .await
             .into_result()?;
         if res.get("ok").and_then(Value::as_bool) == Some(false) {
@@ -267,7 +352,7 @@ impl FfExtTabDriver {
         }
         // The content script runs `handleDrag` synchronously: HTML5 drags dispatch only DragEvents (never pressing a
         // mouse button), and non-draggable drags run down/move/up in one turn, so no button is left held to reconcile.
-        let res = match self.send_input_rpc(from_frame, "drag", payload, SideEffect::Drag).await {
+        let res = match self.send_input_rpc(from_frame, None, "drag", payload, SideEffect::Drag).await {
             Delivery::Acked(res) => res,
             Delivery::NotSent(err) => return DragDelivery::NotSent(err),
             Delivery::Uncertain { err, .. } => return DragDelivery::Uncertain { err, button_may_be_held: false },
@@ -381,14 +466,20 @@ fn pointer_payload(event: &PointerEvent, x: f64, y: f64, screen: Option<(f64, f6
             "clickCount": click_count,
             "modifiers": modifiers.bits(),
         }),
-        PointerEvent::Up { button, click_count, modifiers, .. } => json!({
-            "kind": "up",
-            "x": x,
-            "y": y,
-            "button": button.as_str(),
-            "clickCount": click_count,
-            "modifiers": modifiers.bits(),
-        }),
+        PointerEvent::Up { button, click_count, modifiers, .. } => {
+            let mut obj = json!({
+                "kind": "up",
+                "x": x,
+                "y": y,
+                "button": button.as_str(),
+                "clickCount": click_count,
+                "modifiers": modifiers.bits(),
+            });
+            if *click_count == 0 {
+                obj["suppressClick"] = json!(true);
+            }
+            obj
+        }
         PointerEvent::Wheel { delta_x, delta_y, modifiers, .. } => json!({
             "kind": "wheel",
             "x": x,
@@ -403,4 +494,29 @@ fn pointer_payload(event: &PointerEvent, x: f64, y: f64, screen: Option<(f64, f6
         obj.insert("screenY".into(), json!(sy));
     }
     payload
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_click_count_up_suppresses_click() {
+        let cancel = pointer_payload(
+            &PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE },
+            -1.0,
+            -1.0,
+            None,
+        );
+        assert_eq!(cancel["suppressClick"], json!(true));
+        assert_eq!(cancel["clickCount"], json!(0));
+
+        let normal = pointer_payload(
+            &PointerEvent::Up { x: 10.0, y: 20.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE },
+            10.0,
+            20.0,
+            None,
+        );
+        assert!(normal.get("suppressClick").is_none());
+    }
 }
