@@ -228,7 +228,7 @@ fn cancelling_a_tool_call_stops_the_handoff_without_a_stdio_reply() {
         "tools/call",
         json!({ "name": "handoff", "arguments": { "tab": tab, "message": "Sign in", "timeoutSeconds": 30 }, "_meta": modern_meta() }),
     );
-    wait_for("the blocking handoff", Duration::from_secs(10), || handle.relay.st().handoff_for_tab(tab).is_some());
+    wait_for("the blocking handoff", Duration::from_secs(10), || handle.relay.st().tabs.has_handoff(tab));
     mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } }));
     wait_for("the relay to stop the call", Duration::from_secs(10), || handle.idle(Duration::ZERO));
 

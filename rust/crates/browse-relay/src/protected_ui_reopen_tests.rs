@@ -358,7 +358,7 @@ async fn stale_liveness_probe_results_do_not_mutate_recovered_tab() {
 #[tokio::test]
 async fn stale_seen_epoch_after_target_swap_does_not_evict_replacement_tab() {
     use browse_core::wire_error::NextStep;
-    use crate::relay::{ExtensionTab, TabTransport};
+    use crate::relay::{TabInit, TabKey};
 
     let mock = SharedMock::default();
     let (h, _seen, _events) = connected_protected("profile-stale-seen-epoch", 998, mock.clone()).await;
@@ -370,10 +370,8 @@ async fn stale_seen_epoch_after_target_swap_does_not_evict_replacement_tab() {
     let new_epoch = {
         let mut st = relay.st();
         let next = st.next_epoch();
-        let entry = st.tabs.get_mut(&tab).unwrap();
-        entry.target_id = "T-replacement".into();
-        entry.attachment_epoch = next;
-        entry.transport = TabTransport::Extension(Box::new(ExtensionTab::new(tokio::sync::broadcast::channel(16).0, None)));
+        let link_key = st.tabs[&tab].link_key().to_string();
+        st.tabs.publish(TabKey { id: tab, link_key, target_id: "T-replacement".into(), chosen: None }, TabInit::test_extension("T-replacement", next));
         next
     };
     assert_ne!(new_epoch, stale_epoch);

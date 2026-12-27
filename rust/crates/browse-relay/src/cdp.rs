@@ -369,7 +369,7 @@ impl TabCdp {
         let group = me.options.group.clone();
         st.tabs
             .values()
-            .filter(|t| t.id == self.tab || t.opener == Some(self.tab) || me.opener == Some(t.id) || (group.is_some() && t.owner == crate::relay::Owner::Relay && t.options.group == group))
+            .filter(|t| t.id() == self.tab || t.opener == Some(self.tab) || me.opener == Some(t.id()) || (group.is_some() && t.owner == crate::relay::Owner::Relay && t.options.group == group))
             .map(|t| t.url.clone())
             .collect()
     }
@@ -382,7 +382,7 @@ impl Cdp for TabCdp {
         let options = {
             let st = self.relay.st();
             let Some(tab) = st.tabs.get(&self.tab) else { return Err(CdpError::TargetClosed) };
-            if tab.crashed {
+            if st.tabs.is_crashed(self.tab) {
                 return Err(CdpError::Protocol(format!("Target crashed: tab {}", self.tab)));
             }
             tab.options.clone()
@@ -403,13 +403,14 @@ impl Cdp for TabCdp {
         let budget = self.eviction.as_ref().filter(|b| b.allows(self.tab));
         let (protected, detached, evict_allowed, epoch) = {
             let st = self.relay.st();
-            let handoff = st.handoffs.contains_key(&self.tab);
+            let handoff = st.tabs.has_handoff(self.tab);
+            let closing = st.tabs.is_closing(self.tab);
             match st.tabs.get(&self.tab) {
                 Some(entry) => match entry.extension() {
                     Some(ext) => (
                         ext.attach.is_protected_ui(),
                         ext.attach.is_detached(),
-                        budget.is_some() && !handoff && !entry.closing && !entry.options.read_only,
+                        budget.is_some() && !handoff && !closing && !entry.options.read_only,
                         entry.attachment_epoch,
                     ),
                     None => (false, false, false, 0),
