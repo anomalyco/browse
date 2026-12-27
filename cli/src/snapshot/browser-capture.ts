@@ -479,7 +479,12 @@ const captureSnapshotInBrowser = (
     if (local === "a" && element.hasAttribute("href")) return true
     if (isEditingHost(element)) return true
     const role = element.getAttribute("role")
-    return role !== null && interactiveRoles.has(role)
+    if (role !== null && interactiveRoles.has(role)) return true
+    if (roleFor(element) === "heading") {
+      const tabIndex = element.getAttribute("tabindex")
+      if (tabIndex !== null && Number.parseInt(tabIndex, 10) >= 0) return true
+    }
+    return false
   }
   const isCandidateElement = (element: Element): boolean => {
     const local = element.localName
@@ -645,7 +650,7 @@ const captureSnapshotInBrowser = (
   }
   const priorityFor = (options: { readonly role: string; readonly interactive: boolean; readonly primaryLink: boolean; readonly structuralEssential: boolean; readonly inActiveOverlay: boolean }): number => {
     if (options.role === "alert" || options.role === "status" || options.role === "navigation" || options.structuralEssential || options.inActiveOverlay) return -1
-    if (options.role === "heading") return 0
+    if (options.role === "heading" && (!settings.interactive || options.primaryLink)) return 0
     if (options.role === "link" && options.primaryLink) return 0
     if (options.interactive && (options.role !== "link" || options.primaryLink)) return 1
     if (options.role === "link") return 3
@@ -829,7 +834,6 @@ const captureSnapshotInBrowser = (
       const rect = element.getBoundingClientRect()
       if (rect.width < 20 && rect.height < 20) continue
     }
-    if (isHeading && isRedundantHeadingForLink(element)) continue
     if (
       role === "combobox" &&
       !(element instanceof HTMLInputElement || element instanceof HTMLButtonElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) &&
@@ -841,9 +845,16 @@ const captureSnapshotInBrowser = (
       continue
     }
     const isInteractive = !isFrame && isInteractiveElement(element)
-    const isSafetyText = role === "alert" || role === "status"
+    if (isHeading && !isInteractive && isRedundantHeadingForLink(element)) continue
+    const isSafetyText = role === "alert" || role === "status" || role === "alertdialog"
     const isParagraph = element.localName === "p"
     const isStructural = isFrame || (!isInteractive && isStructuralElement(element))
+    // Interactive mode keeps only controls, alerts/status/alertdialogs, and frames (so controls inside iframes stay reachable).
+    if (settings.interactive) {
+      if (!isInteractive && !isSafetyText && !isFrame) continue
+    } else if (!isHeading && !isInteractive && !isSafetyText && !isStructural && !isParagraph) {
+      continue
+    }
     if (isStructural) {
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel")) {
         continue
@@ -861,11 +872,10 @@ const captureSnapshotInBrowser = (
         }
       }
     }
-    if (!isHeading && !isInteractive && !isSafetyText && !isStructural && (settings.interactive || !isParagraph)) continue
-    if (settings.interactive && isParagraph && !isSafetyText) continue
     if (
       settings.compact &&
       isParagraph &&
+      !isInteractive &&
       !isSafetyText &&
       element.parentElement !== null &&
       (element.parentElement.localName === "li" || element.parentElement.getAttribute("role") === "listitem") &&
@@ -917,7 +927,7 @@ const captureSnapshotInBrowser = (
     const checkName = identityName !== "" || interactiveRoles.has(role) || role === "listbox"
     const added = add({
       depth: baseDepth + parentKeys.length,
-      baseDepth,
+      baseDepth: settings.interactive ? 0 : baseDepth,
       ...(isStructural ? { key: structuralKey(element) } : {}),
       ...(parentKeys.length > 0 ? { parentKeys } : {}),
       role,

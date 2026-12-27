@@ -680,7 +680,14 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (isEditingHost(element))
       return !0;
     const role = element.getAttribute("role");
-    return role !== null && interactiveRoles.has(role);
+    if (role !== null && interactiveRoles.has(role))
+      return !0;
+    if (roleFor(element) === "heading") {
+      const tabIndex = element.getAttribute("tabindex");
+      if (tabIndex !== null && Number.parseInt(tabIndex, 10) >= 0)
+        return !0;
+    }
+    return !1;
   }, isCandidateElement = (element) => {
     const local = element.localName;
     if (frameTags.has(local))
@@ -827,7 +834,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
   }, priorityFor = (options) => {
     if (options.role === "alert" || options.role === "status" || options.role === "navigation" || options.structuralEssential || options.inActiveOverlay)
       return -1;
-    if (options.role === "heading")
+    if (options.role === "heading" && (!settings.interactive || options.primaryLink))
       return 0;
     if (options.role === "link" && options.primaryLink)
       return 0;
@@ -993,13 +1000,19 @@ return ((rootOrSettings, locatorSettings, naming) => {
       if (rect.width < 20 && rect.height < 20)
         continue;
     }
-    if (isHeading && isRedundantHeadingForLink(element))
-      continue;
     if (role === "combobox" && !(element instanceof HTMLInputElement || element instanceof HTMLButtonElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) && element.querySelector?.("input, textarea, select"))
       continue;
     if (role === "option" && element.querySelector?.("a[href], button"))
       continue;
-    const isInteractive = !isFrame && isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
+    const isInteractive = !isFrame && isInteractiveElement(element);
+    if (isHeading && !isInteractive && isRedundantHeadingForLink(element))
+      continue;
+    const isSafetyText = role === "alert" || role === "status" || role === "alertdialog", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
+    if (settings.interactive) {
+      if (!isInteractive && !isSafetyText && !isFrame)
+        continue;
+    } else if (!isHeading && !isInteractive && !isSafetyText && !isStructural && !isParagraph)
+      continue;
     if (isStructural) {
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel"))
         continue;
@@ -1013,11 +1026,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
           continue;
       }
     }
-    if (!isHeading && !isInteractive && !isSafetyText && !isStructural && (settings.interactive || !isParagraph))
-      continue;
-    if (settings.interactive && isParagraph && !isSafetyText)
-      continue;
-    if (settings.compact && isParagraph && !isSafetyText && element.parentElement !== null && (element.parentElement.localName === "li" || element.parentElement.getAttribute("role") === "listitem") && !isRedundantListItem(element.parentElement) && safeText(element).length >= safeText(element.parentElement).length * 0.8)
+    if (settings.compact && isParagraph && !isInteractive && !isSafetyText && element.parentElement !== null && (element.parentElement.localName === "li" || element.parentElement.getAttribute("role") === "listitem") && !isRedundantListItem(element.parentElement) && safeText(element).length >= safeText(element.parentElement).length * 0.8)
       continue;
     const displayName = isFrame ? frameName(element) : isStructural ? structuralName(element, role) : accessibleName(element);
     if (isInteractive && isDuplicateCardLink(element, displayName))
@@ -1043,7 +1052,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     })(), checkName = identityName !== "" || interactiveRoles.has(role) || role === "listbox";
     if (add({
       depth: baseDepth + parentKeys.length,
-      baseDepth,
+      baseDepth: settings.interactive ? 0 : baseDepth,
       ...isStructural ? { key: structuralKey(element) } : {},
       ...parentKeys.length > 0 ? { parentKeys } : {},
       role,
