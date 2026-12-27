@@ -1,6 +1,6 @@
 (recorderId) => {
   const world = globalThis;
-  if (world.__browseDemonstration?.id === recorderId) return;
+  if (world.__browseDemonstration?.id === recorderId) return false;
   world.__browseDemonstration?.cleanup();
   const steps = [];
   const send = (step) => { steps.push(step); world.__browseDemonstration?.wake?.(); };
@@ -79,4 +79,5 @@
     if (current?.id === recorderId) { delete world.__browseDemonstration; current.wake?.(); }
   };
   world.__browseDemonstration = { id: recorderId, steps, cleanup };
+  return true;
 }

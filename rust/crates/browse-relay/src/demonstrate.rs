@@ -64,10 +64,14 @@ impl Recorder {
         let realm = Realm { frame: frame.clone(), world: World::Isolated };
         let expr = packaged::DEMONSTRATE_INSTALL.call(&[json!(self.id)]);
         let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
-        if self.driver.evaluate(&realm, &expr, opts).await.is_err() {
+        let Ok(installed) = self.driver.evaluate(&realm, &expr, opts).await else {
+            return;
+        };
+        self.frames.lock().unwrap().insert(frame);
+        // A document that already has this recorder has a pump taking its steps; a second one would race it for them.
+        if matches!(installed, Ok(Evaluated::Json(Value::Bool(false)))) {
             return;
         }
-        self.frames.lock().unwrap().insert(frame);
         let recorder = self.clone();
         let pump = tokio::spawn(async move {
             let take_opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
@@ -124,13 +128,18 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
         let recorder = recorder.clone();
         tokio::spawn(async move {
             while let Ok(event) = events.recv().await {
-                let PageEvent::Committed { frame, url, .. } = event else {
-                    continue;
-                };
-                if main_frame.as_ref() == Some(&frame) {
-                    append_step(&mut recorder.steps.lock().unwrap(), json!({ "kind": "navigation", "url": url }));
+                match event {
+                    PageEvent::Committed { frame, url, .. } => {
+                        if main_frame.as_ref() == Some(&frame) {
+                            let step = json!({ "kind": "navigation", "url": url });
+                            append_step(&mut recorder.steps.lock().unwrap(), step);
+                        }
+                        recorder.install(frame).await;
+                    }
+                    // A cross-site iframe gets its own session after the page loads, and only reports itself attached.
+                    PageEvent::FrameAttached(frame) => recorder.install(frame.id).await,
+                    _ => {}
                 }
-                recorder.install(frame).await;
             }
         })
     };
