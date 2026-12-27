@@ -8,11 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio::sync::{Notify, oneshot};
 
+use browse_core::ws::{SendError, WsHandle};
 use browse_core::{NetQuiet, NetQuietDisarm};
 
 use crate::protocol::{self, BROWSER_RELOADING, BROWSER_UNRESPONSIVE, NOT_CONNECTED};
@@ -101,9 +99,21 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-struct Pending {
+pub(crate) struct Pending {
     reply: oneshot::Sender<Result<Value, RpcError>>,
     debugger_tab: Option<i64>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    map: HashMap<u64, Pending>,
+}
+
+fn fail_waiters(waiters: Vec<Pending>, reason: &str) {
+    for pending in waiters {
+        let _ = pending.reply.send(Err(RpcError::Closed(reason.to_string())));
+    }
 }
 
 pub struct Link {
@@ -118,20 +128,17 @@ pub struct Link {
     pub capabilities: HashSet<String>,
     pub local: bool,
     pub connected_at: u64,
-    out: mpsc::UnboundedSender<Message>,
+    ws: WsHandle,
     timeouts: Timeouts,
-    pending: Mutex<HashMap<u64, Pending>>,
+    pending: Mutex<PendingState>,
     next_id: AtomicU64,
     ready: AtomicBool,
     unresponsive: AtomicBool,
-    closed: AtomicBool,
     replies: AtomicU64,
     unanswered_since: Mutex<Option<Instant>>,
     pings: AtomicUsize,
     probing: AtomicBool,
     pub pong: Notify,
-    /// Notified when the relay closes the link (`close`).
-    pub closing: Notify,
     pub human_input: Mutex<Option<bool>>,
     /// The Labs features the user turned on in this browser's options page (like "pdf").
     pub labs: Mutex<HashSet<String>>,
@@ -158,7 +165,7 @@ pub struct LinkInfo {
 }
 
 impl Link {
-    pub fn new(info: LinkInfo, out: mpsc::UnboundedSender<Message>, timeouts: Timeouts) -> Self {
+    pub fn new(info: LinkInfo, ws: WsHandle, timeouts: Timeouts) -> Self {
         Self {
             key: info.key,
             id: info.id,
@@ -171,19 +178,17 @@ impl Link {
             capabilities: info.capabilities,
             local: info.local,
             connected_at: browse_core::time::now_ms(),
-            out,
+            ws,
             timeouts,
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(PendingState::default()),
             next_id: AtomicU64::new(1),
             ready: AtomicBool::new(false),
             unresponsive: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
             replies: AtomicU64::new(0),
             unanswered_since: Mutex::new(None),
             pings: AtomicUsize::new(0),
             probing: AtomicBool::new(false),
             pong: Notify::new(),
-            closing: Notify::new(),
             human_input: Mutex::new(None),
             labs: Mutex::new(HashSet::new()),
             idle_ttl: Mutex::new(None),
@@ -204,13 +209,17 @@ impl Link {
         self.supports(protocol::CAPABILITY_KEEP_OPEN) || self.version.as_deref().is_some_and(protocol::version_keeps_open)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.ws.is_closed() || self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).closed
+    }
+
     /// Paired, inventory reconciled, answering and speaking our protocol.
     pub fn connected(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.ready.load(Ordering::SeqCst) && !self.unresponsive() && self.protocol.compatible
+        !self.is_closed() && self.ready.load(Ordering::SeqCst) && !self.unresponsive() && self.protocol.compatible
     }
 
     pub fn accepts_commands(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.protocol.compatible
+        !self.is_closed() && self.protocol.compatible
     }
 
     pub fn unresponsive(&self) -> bool {
@@ -254,36 +263,72 @@ impl Link {
     }
 
     pub fn send_raw(&self, value: &Value) {
-        let _ = self.out.send(Message::Text(value.to_string().into()));
+        let _ = self.ws.try_send_text(value.to_string());
     }
 
-    /// The relay ends the link: it stops counting as connected now, and the socket's loop drops it without waiting
-    /// for the extension to answer the close (a frozen browser or a half-open connection never does).
-    pub fn close(&self, code: u16, reason: &str) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
+    fn mark_closed(&self) -> (bool, Vec<Pending>) {
+        let mut st = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first = !st.closed;
+        st.closed = true;
+        let waiting = st.map.drain().map(|(_, pending)| pending).collect();
+        (first, waiting)
+    }
+
+    /// Marks the link closed and queues the WebSocket close frame without logging or waking waiters so callers
+    /// can pair it atomically with removing the link under the relay state lock. Call [`Self::finish_close`] after
+    /// releasing that lock.
+    pub(crate) fn begin_close(&self, code: u16, reason: &str) -> (bool, Vec<Pending>) {
+        let state = self.mark_closed();
+        self.ws.close(Some(WsHandle::close_frame(code, reason)));
+        state
+    }
+
+    pub(crate) fn finish_close(&self, first: bool, waiting: Vec<Pending>, code: u16, reason: &str) {
+        if first {
             rlog!("extension.closing", browser = self.id.clone(), code = code, reason = reason);
         }
-        let _ = self.out.send(Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() })));
-        self.closing.notify_one();
+        fail_waiters(waiting, if reason.is_empty() { "Extension disconnected" } else { reason });
+    }
+
+    /// The relay ends the link: it stops counting as connected now, fails waiting commands immediately, and asks the
+    /// WebSocket actor to drop the socket without waiting for the extension to answer.
+    pub fn close(&self, code: u16, reason: &str) {
+        let (first, waiting) = self.begin_close(code, reason);
+        self.finish_close(first, waiting, code, reason);
+    }
+
+    fn close_with_final(&self, final_text: String, code: u16, reason: &str) {
+        let (first, waiting) = self.mark_closed();
+        if first {
+            rlog!("extension.closing", browser = self.id.clone(), code = code, reason = reason);
+        }
+        self.ws.close_after(final_text, None, Some(WsHandle::close_frame(code, reason)));
+        fail_waiters(waiting, if reason.is_empty() { "Extension disconnected" } else { reason });
     }
 
     /// The socket closed: every waiting command fails.
     pub fn disconnected(&self, reason: &str) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.reject_all(reason);
+        let (_, waiting) = self.mark_closed();
+        fail_waiters(waiting, reason);
     }
 
     pub fn reject_all(&self, reason: &str) {
-        for (_, pending) in self.pending.lock().unwrap().drain() {
-            let _ = pending.reply.send(Err(RpcError::Closed(reason.to_string())));
-        }
+        let waiting: Vec<Pending> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map
+            .drain()
+            .map(|(_, pending)| pending)
+            .collect();
+        fail_waiters(waiting, reason);
     }
 
     pub fn reject_tab(&self, tab: i64, reason: &str) {
-        let mut pending = self.pending.lock().unwrap();
-        let ids: Vec<u64> = pending.iter().filter(|(_, p)| p.debugger_tab == Some(tab)).map(|(id, _)| *id).collect();
+        let mut st = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ids: Vec<u64> = st.map.iter().filter(|(_, p)| p.debugger_tab == Some(tab)).map(|(id, _)| *id).collect();
         for id in ids {
-            if let Some(entry) = pending.remove(&id) {
+            if let Some(entry) = st.map.remove(&id) {
                 let _ = entry.reply.send(Err(RpcError::Closed(reason.to_string())));
             }
         }
@@ -299,7 +344,7 @@ impl Link {
         self.note_reply();
         *self.unanswered_since.lock().unwrap() = None;
         let Some(id) = message.get("id").and_then(Value::as_u64) else { return };
-        let Some(pending) = self.pending.lock().unwrap().remove(&id) else { return };
+        let Some(pending) = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).map.remove(&id) else { return };
         let outcome = match message.get("error").and_then(Value::as_str) {
             Some(error) => Err(RpcError::Remote(error.to_string())),
             None => Ok(message.get("result").cloned().unwrap_or_else(|| json!({}))),
@@ -323,14 +368,17 @@ impl Link {
         if !self.protocol.compatible {
             return Err(RpcError::NotConnected(protocol::advice(self.protocol.version, None)));
         }
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
-        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply, receive) = oneshot::channel();
         let debugger_tab = (method == "debugger.sendCommand").then(|| params.get("tabId").and_then(Value::as_i64)).flatten();
         let limit = timeout.unwrap_or_else(|| self.timeout_for(method, &params));
-        self.pending.lock().unwrap().insert(id, Pending { reply, debugger_tab });
+        {
+            let mut st = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.closed || self.ws.is_closed() {
+                return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
+            }
+            st.map.insert(id, Pending { reply, debugger_tab });
+        }
         let ping = method == "ping";
         if ping {
             self.pings.fetch_add(1, Ordering::SeqCst);
@@ -343,7 +391,7 @@ impl Link {
         }
         impl Drop for PendingGuard<'_> {
             fn drop(&mut self) {
-                self.link.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+                self.link.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).map.remove(&self.id);
                 if self.ping {
                     self.link.pings.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -355,8 +403,11 @@ impl Link {
         if !params.is_null() {
             message["params"] = params;
         }
-        if self.out.send(Message::Text(message.to_string().into())).is_err() {
-            return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
+        if let Err(err) = self.ws.try_send_text(message.to_string()) {
+            return Err(match err {
+                SendError::Closed => RpcError::NotConnected(NOT_CONNECTED.into()),
+                SendError::Full => RpcError::Closed("browse extension send queue is full".into()),
+            });
         }
         let outcome = tokio::time::timeout(limit, receive).await;
         drop(guard);
@@ -368,8 +419,11 @@ impl Link {
                     let since = *self.unanswered_since.lock().unwrap().get_or_insert_with(Instant::now);
                     if since.elapsed() >= self.timeouts.wedged_after {
                         self.unresponsive.store(true, Ordering::SeqCst);
-                        self.send_raw(&json!({ "id": 0, "method": "runtime.reload" }));
-                        self.close(4002, "Extension stopped answering commands; asked it to reload");
+                        self.close_with_final(
+                            json!({ "id": 0, "method": "runtime.reload" }).to_string(),
+                            4002,
+                            "Extension stopped answering commands; asked it to reload",
+                        );
                         return Err(RpcError::Timeout(BROWSER_RELOADING.into()));
                     }
                     if self.replies.load(Ordering::SeqCst) != replies {
@@ -404,7 +458,7 @@ impl Link {
 
     /// A WebSocket ping the browser answers itself: no pong means the connection is gone, so close it.
     fn probe_liveness(self: &Arc<Self>) {
-        if self.probing.swap(true, Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+        if self.probing.swap(true, Ordering::SeqCst) || self.is_closed() {
             return;
         }
         let link = self.clone();
@@ -412,7 +466,7 @@ impl Link {
             let notified = link.pong.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let _ = link.out.send(Message::Ping(Vec::new().into()));
+            let _ = link.ws.try_send_ping();
             let answered = tokio::time::timeout(link.timeouts.liveness, notified).await.is_ok();
             link.probing.store(false, Ordering::SeqCst);
             if !answered {
@@ -441,14 +495,30 @@ mod tests {
         }
     }
 
+    async fn ws_pair() -> (
+        WsHandle,
+        browse_core::ws::WsEvents,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (server, client) = tokio::io::duplex(8192);
+        let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (ws, events) = browse_core::ws::WsActor::spawn(server_ws, browse_core::ws::WRITE_TIMEOUT);
+        (ws, events, client_ws)
+    }
+
     /// A link to a fake extension announcing `capabilities` that answers every command with `answer`.
-    fn link(capabilities: &[&str], answer: Value) -> (Arc<Link>, Arc<Mutex<Vec<Value>>>) {
-        let (out, mut sent) = mpsc::unbounded_channel::<Message>();
-        let link = Arc::new(Link::new(info(capabilities), out, Timeouts::from_env()));
+    async fn link(capabilities: &[&str], answer: Value) -> (Arc<Link>, Arc<Mutex<Vec<Value>>>) {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (ws, events, mut peer) = ws_pair().await;
+        let link = Arc::new(Link::new(info(capabilities), ws, Timeouts::from_env()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (answering, recorded) = (link.clone(), seen.clone());
         tokio::spawn(async move {
-            while let Some(Message::Text(text)) = sent.recv().await {
+            let _events = events;
+            while let Some(Ok(Message::Text(text))) = peer.next().await {
                 let command: Value = serde_json::from_str(&text).unwrap();
                 recorded.lock().unwrap().push(command.clone());
                 answering.handle_response(&json!({ "id": command["id"], "result": answer.clone() }));
@@ -461,14 +531,14 @@ mod tests {
 
     #[tokio::test]
     async fn net_quiet_needs_the_capability() {
-        let (link, seen) = link(&[protocol::CAPABILITY_TAB_PAGES], json!({ "armed": true, "quiet": true }));
+        let (link, seen) = link(&[protocol::CAPABILITY_TAB_PAGES], json!({ "armed": true, "quiet": true })).await;
         assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(1), NetQuietDisarm::Never).await, Ok(None));
         assert!(seen.lock().unwrap().is_empty(), "an older extension is never asked");
     }
 
     #[tokio::test]
     async fn an_unarmed_tab_cant_tell() {
-        let (link, seen) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": false }));
+        let (link, seen) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": false })).await;
         assert_eq!(link.net_quiet(5, QUIET, Duration::from_secs(60), NetQuietDisarm::IfIdle).await, Ok(None));
         let sent = seen.lock().unwrap()[0].clone();
         assert_eq!(sent["method"], "net.quiet");
@@ -477,7 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_armed_tab_answers() {
-        let (link, seen) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": true, "quiet": false, "inflight": 2, "sinceLastMs": 40 }));
+        let (link, seen) = link(&[protocol::CAPABILITY_NET_QUIET], json!({ "armed": true, "quiet": false, "inflight": 2, "sinceLastMs": 40 })).await;
         let answer = link.net_quiet(5, QUIET, Duration::from_millis(400), NetQuietDisarm::Always).await.unwrap().unwrap();
         assert_eq!(answer, NetQuiet { quiet: false, inflight: 2, since_last: Duration::from_millis(40) });
         assert_eq!(seen.lock().unwrap()[0]["params"]["disarm"], json!("always"));
@@ -486,17 +556,17 @@ mod tests {
     /// An aborted call (its HTTP client went away) frees its pending slot and ping count at once.
     #[tokio::test]
     async fn an_aborted_call_frees_its_slot() {
-        let (out, _sent) = mpsc::unbounded_channel::<Message>();
-        let link = Arc::new(Link::new(info(&[]), out, Timeouts::from_env()));
+        let (ws, _events, _peer) = ws_pair().await;
+        let link = Arc::new(Link::new(info(&[]), ws, Timeouts::from_env()));
         let waiting = link.clone();
         let call = tokio::spawn(async move { waiting.call("ping", Value::Null, Some(Duration::from_secs(60))).await });
         while !link.ping_pending() {
             tokio::task::yield_now().await;
         }
-        assert_eq!(link.pending.lock().unwrap().len(), 1);
+        assert_eq!(link.pending.lock().unwrap().map.len(), 1);
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
-        assert!(link.pending.lock().unwrap().is_empty());
+        assert!(link.pending.lock().unwrap().map.is_empty());
         assert!(!link.ping_pending());
     }
 

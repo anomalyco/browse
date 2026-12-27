@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
+use browse_core::ws::{CloseReason as WsCloseReason, WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
 use crate::link::{Link, LinkInfo};
 use crate::pairing::{self, Transcript};
 use crate::protocol::{self, EVENT_METHODS, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION};
@@ -90,12 +90,12 @@ struct Handshake {
     origin: Option<String>,
     route: Route,
     challenge: Option<Challenge>,
-    out: mpsc::UnboundedSender<Message>,
+    out: Vec<Message>,
 }
 
 impl Handshake {
-    fn send(&self, value: Value) {
-        let _ = self.out.send(Message::Text(value.to_string().into()));
+    fn send(&mut self, value: Value) {
+        self.out.push(Message::Text(value.to_string().into()));
     }
 
     fn refused(&self) {
@@ -162,7 +162,7 @@ impl Handshake {
         Ok(Some((challenge.hello, challenge.key)))
     }
 
-    fn challenge_extension(&self, message: &Value) -> Result<Challenge, Closing> {
+    fn challenge_extension(&mut self, message: &Value) -> Result<Challenge, Closing> {
         let port = self.relay.port;
         if message["method"] != "hello" {
             return close(4002, "Extension hello required");
@@ -295,7 +295,7 @@ impl Handshake {
     /// `computer`: the name of the computer the browser runs on, and whether it is only its address. `brand`: what the
     /// relay makes of the browser the hello names (`local_brand`). `profile`: the name of its profile on this computer,
     /// when the user turned on the Labs feature (`local_profile`).
-    fn accept(&self, hello: &Value, key: String, computer: (String, bool), brand: Brand, profile: Option<String>) -> Arc<Link> {
+    fn accept(&self, hello: &Value, key: String, computer: (String, bool), brand: Brand, profile: Option<String>, ws: WsHandle) -> Arc<Link> {
         let relay = &self.relay;
         let params = &hello["params"];
         let local = crate::origins::is_local_peer(&self.peer);
@@ -329,18 +329,23 @@ impl Handshake {
                     capabilities,
                     local,
                 },
-                self.out.clone(),
+                ws,
                 relay.timeouts.clone(),
             ));
-            let replaced = st.links.iter().find(|l| l.key == key).cloned();
+            // Swap link, mark the old link closed, and detach its tabs under one lock so concurrent callers never see
+            // 0 or 2 links, old tabs paired with the new socket, or new RPCs queued on a superseded socket.
+            let replaced = st.links.iter().find(|l| l.key == key).cloned().map(|old| {
+                let closing = old.begin_close(4001, "Extension replaced");
+                let detached = crate::tabs::detach_link_locked(&mut st, &old).unwrap_or_default();
+                (old, closing, detached)
+            });
+            st.links.push(link.clone());
             (link, replaced)
         };
-        if let Some(replaced) = replaced {
-            // Its tabs go before its socket's loop wakes, so that loop can't race this into link_closed.
-            relay.link_closed(&replaced, "Extension replaced");
-            replaced.close(4001, "Extension replaced");
+        if let Some((replaced, (first, waiting), detached)) = replaced {
+            replaced.finish_close(first, waiting, 4001, "Extension replaced");
+            relay.finish_link_closed(&replaced, detached, "Extension replaced");
         }
-        relay.st().links.push(link.clone());
         rlog!(
             "extension.connected",
             browser = link.id.clone(),
@@ -354,132 +359,155 @@ impl Handshake {
     }
 }
 
+async fn send_pre_auth<S>(ws: &mut WebSocketStream<S>, msg: Message, write_timeout: Duration) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    matches!(tokio::time::timeout(write_timeout, ws.send(msg)).await, Ok(Ok(())))
+}
+
+fn format_close_reason(reason: WsCloseReason) -> String {
+    match reason {
+        WsCloseReason::Requested => "closed by the relay".into(),
+        WsCloseReason::PeerClosed(Some(code)) => format!("closed ({code})"),
+        WsCloseReason::PeerClosed(None) => "closed".into(),
+        WsCloseReason::ReadError => "read error".into(),
+        WsCloseReason::WriteError => "write error".into(),
+        WsCloseReason::WriteTimeout => "write timeout".into(),
+        WsCloseReason::InboundOverflow => "inbound queue overflow".into(),
+        WsCloseReason::TransportGone => "transport gone".into(),
+    }
+}
+
 /// Serves one extension WebSocket on `route` until it closes (or hands off to `FfExtTransport`).
 pub async fn run<S>(relay: Arc<Relay>, ws: WebSocketStream<S>, peer: SocketAddr, origin: Option<String>, route: Route)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sink, mut stream) = ws.split();
-    let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
-    let writer = tokio::spawn(async move {
-        while let Some(message) = outgoing.recv().await {
-            let closing = matches!(message, Message::Close(_));
-            let sent = tokio::time::timeout(Duration::from_secs(2), sink.send(message)).await;
-            if !matches!(sent, Ok(Ok(()))) || closing {
-                break;
-            }
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
-    });
+    run_with_write_timeout(relay, ws, peer, origin, route, WRITE_TIMEOUT).await;
+}
+
+pub(crate) async fn run_with_write_timeout<S>(
+    relay: Arc<Relay>,
+    mut ws: WebSocketStream<S>,
+    peer: SocketAddr,
+    origin: Option<String>,
+    route: Route,
+    write_timeout: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut lookup = Some(tokio::spawn(computer_name(peer)));
-    let mut handshake = Handshake { relay: relay.clone(), peer, origin, route, challenge: None, out: out.clone() };
-    let mut link: Option<Arc<Link>> = None;
+    let mut handshake = Handshake { relay: relay.clone(), peer, origin, route, challenge: None, out: Vec::new() };
     let deadline = tokio::time::sleep(PRE_AUTH_TIMEOUT);
     tokio::pin!(deadline);
-    let mut close_reason = String::from("closed");
     let stopped = relay.stopped.notified();
     tokio::pin!(stopped);
     stopped.as_mut().enable();
-    loop {
+    let (hello, key) = loop {
         let next = tokio::select! {
-            next = stream.next() => next,
-            _ = &mut deadline, if link.is_none() => {
+            next = ws.next() => next,
+            _ = &mut deadline => {
                 rlog!("extension.rejected", reason = "handshake timeout");
-                let _ = out.send(close_frame(1008, "Handshake timed out"));
-                break;
+                let _ = send_pre_auth(&mut ws, close_frame(1008, "Handshake timed out"), write_timeout).await;
+                return;
             }
             _ = &mut stopped => {
-                let _ = out.send(close_frame(1001, "Relay closed"));
-                break;
-            }
-            _ = async { link.as_ref().expect("checked").closing.notified().await }, if link.is_some() => {
-                close_reason = "closed by the relay".into();
-                break;
+                let _ = send_pre_auth(&mut ws, close_frame(1001, "Relay closed"), write_timeout).await;
+                return;
             }
         };
-        let Some(Ok(message)) = next else { break };
+        let Some(Ok(message)) = next else { return };
         match message {
             Message::Text(text) => {
-                if let Some(link) = &link {
-                    crate::extension::handle(&relay, link, &text);
-                    continue;
-                }
                 if text.len() > MAX_PRE_AUTH_BYTES {
                     rlog!("extension.rejected", reason = "message too large before pairing", bytes = text.len());
-                    let _ = out.send(close_frame(1009, "Message too large before pairing"));
-                    break;
+                    let _ = send_pre_auth(&mut ws, close_frame(1009, "Message too large before pairing"), write_timeout).await;
+                    return;
                 }
                 let Ok(message) = serde_json::from_str::<Value>(&text) else {
-                    let _ = out.send(close_frame(4002, "Extension hello required"));
-                    break;
+                    let _ = send_pre_auth(&mut ws, close_frame(4002, "Extension hello required"), write_timeout).await;
+                    return;
                 };
                 match handshake.step(message) {
-                    Ok(None) => {}
-                    Ok(Some((hello, key))) => {
-                        let computer = match lookup.take() {
-                            Some(lookup) => lookup.await.unwrap_or_else(|_| (peer.ip().to_string(), true)),
-                            None => (peer.ip().to_string(), true),
-                        };
-                        if route == Route::FirefoxWebExt {
-                            let params = &hello["params"];
-                            let named: String = str_field(params, "name").map(str::trim).unwrap_or("").chars().take(60).collect();
-                            let said = str_field(params, "browser").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("Firefox");
-                            let name = if named.is_empty() { format!("{said} on {}", computer.0) } else { named };
-                            let local = crate::origins::is_local_peer(&peer);
-                            drop(handshake);
-                            let transport = browse_ffext::FfExtTransport::from_split(out, stream, writer);
-                            if let Err(err) = crate::ffext::register(&relay, transport.clone(), &hello, key, name, local).await {
-                                rlog!("extension.rejected", reason = err.to_string());
-                                transport.close(1011, &err.to_string());
+                    Ok(None) => {
+                        for outgoing in std::mem::take(&mut handshake.out) {
+                            if !send_pre_auth(&mut ws, outgoing, write_timeout).await {
+                                return;
                             }
-                            return;
                         }
-                        let brand = local_brand(&relay, &peer, &hello).await;
-                        let profile = local_profile(&relay, &peer, &hello).await;
-                        let accepted = handshake.accept(&hello, key.clone(), computer, brand, profile);
-                        let paths = relay.paths.clone();
-                        let id = accepted.id.clone();
-                        let name = accepted.name.clone();
-                        link = Some(accepted);
-                        // File sync (FlushFileBuffers on Windows) runs off the async worker thread.
-                        let _ = tokio::task::spawn_blocking(move || pairing::touch_browser_pairing(&paths, &key, &id, &name)).await;
-                        relay.browsers_changed();
                     }
+                    Ok(Some(authed)) => break authed,
                     Err(Closing(code, reason)) => {
-                        let _ = out.send(close_frame(code, &reason));
-                        break;
+                        let _ = send_pre_auth(&mut ws, close_frame(code, &reason), write_timeout).await;
+                        return;
                     }
                 }
             }
             Message::Binary(bytes) => {
-                if link.is_none() {
-                    let reason = if bytes.len() > MAX_PRE_AUTH_BYTES { (1009, "Message too large before pairing") } else { (4002, "Extension hello required") };
-                    let _ = out.send(close_frame(reason.0, reason.1));
-                    break;
+                let reason = if bytes.len() > MAX_PRE_AUTH_BYTES { (1009, "Message too large before pairing") } else { (4002, "Extension hello required") };
+                let _ = send_pre_auth(&mut ws, close_frame(reason.0, reason.1), write_timeout).await;
+                return;
+            }
+            Message::Ping(_) => {
+                if !matches!(tokio::time::timeout(write_timeout, ws.flush()).await, Ok(Ok(()))) {
+                    return;
                 }
             }
-            Message::Pong(_) => {
-                if let Some(link) = &link {
-                    link.pong.notify_one();
-                }
-            }
-            Message::Close(frame) => {
-                close_reason = frame.map(|f| format!("{} {}", u16::from(f.code), f.reason)).unwrap_or_else(|| "closed".into());
-                break;
-            }
+            Message::Close(_) => return,
             _ => {}
         }
+    };
+    for outgoing in std::mem::take(&mut handshake.out) {
+        if !send_pre_auth(&mut ws, outgoing, write_timeout).await {
+            return;
+        }
     }
-    if let Some(link) = link {
-        relay.link_closed(&link, &close_reason);
+    let computer = match lookup.take() {
+        Some(lookup) => lookup.await.unwrap_or_else(|_| (peer.ip().to_string(), true)),
+        None => (peer.ip().to_string(), true),
+    };
+    if route == Route::FirefoxWebExt {
+        let params = &hello["params"];
+        let named: String = str_field(params, "name").map(str::trim).unwrap_or("").chars().take(60).collect();
+        let said = str_field(params, "browser").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("Firefox");
+        let name = if named.is_empty() { format!("{said} on {}", computer.0) } else { named };
+        let local = crate::origins::is_local_peer(&peer);
+        drop(handshake);
+        let transport = browse_ffext::FfExtTransport::from_ws(ws);
+        if let Err(err) = crate::ffext::register(&relay, transport.clone(), &hello, key, name, local).await {
+            rlog!("extension.rejected", reason = err.to_string());
+            transport.close(1011, &err.to_string());
+        }
+        return;
     }
-    let _ = out.send(close_frame(1000, ""));
+    let brand = local_brand(&relay, &peer, &hello).await;
+    let profile = local_profile(&relay, &peer, &hello).await;
+    let (handle, mut events) = WsActor::spawn(ws, write_timeout);
+    let link = handshake.accept(&hello, key.clone(), computer, brand, profile, handle);
     drop(handshake);
-    drop(out);
-    let mut writer = writer;
-    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
-        writer.abort();
-    }
+    let paths = relay.paths.clone();
+    let id = link.id.clone();
+    let name = link.name.clone();
+    // File sync (FlushFileBuffers on Windows) runs off the async worker thread.
+    let _ = tokio::task::spawn_blocking(move || pairing::touch_browser_pairing(&paths, &key, &id, &name)).await;
+    relay.browsers_changed();
+
+    let close_reason = loop {
+        tokio::select! {
+            next = events.recv() => match next {
+                Some(WsEvent::Text(text)) => crate::extension::handle(&relay, &link, &text),
+                Some(WsEvent::Pong) => link.pong.notify_one(),
+                Some(WsEvent::Closed(reason)) => break format_close_reason(reason),
+                None => break String::from("closed"),
+            },
+            _ = &mut stopped => {
+                link.close(1001, "Relay closed");
+                break String::from("closed by the relay");
+            }
+        }
+    };
+    relay.link_closed(&link, &close_reason);
 }
 
 /// How long the name of another computer may take to look up.
@@ -633,6 +661,380 @@ mod tests {
         assert_eq!(local_profile(&relay, &local, &hello(json!({ "profileId": "other" }))).await, None, "not found");
         assert_eq!(profile_label("Chrome", "Work"), "Chrome – Work");
         assert_eq!(relay.st().identify(&paths, "k", &profile_label("Chrome", "Work"), false).0, "chrome-work");
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn replacing_link_detaches_old_tabs_atomically_and_ignores_stale_close() {
+        use super::{Brand, Handshake, Route};
+        use crate::relay::{ExtensionTab, Handoff, Owner, Presented, Tab, TabTransport};
+        use browse_core::ws::{WRITE_TIMEOUT, WsActor, WsEvents, WsHandle};
+        use browse_core::{TabOptions, TabState};
+        use std::collections::HashSet;
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        use tokio::io::DuplexStream;
+        use tokio::sync::{broadcast, oneshot};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        async fn handle() -> (WsHandle, WsEvents, DuplexStream) {
+            let (server, client) = tokio::io::duplex(256);
+            let (ws, events) = WsActor::spawn(WebSocketStream::from_raw_socket(server, Role::Server, None).await, WRITE_TIMEOUT);
+            (ws, events, client)
+        }
+
+        fn make_tab(id: i64, key: &str, target: &str) -> Tab {
+            let (events, _) = broadcast::channel(4);
+            Tab {
+                id,
+                link_key: key.into(),
+                target_id: target.into(),
+                url: "about:blank".into(),
+                title: String::new(),
+                owner: Owner::Relay,
+                chosen: None,
+                options: TabOptions::default(),
+                opener: None,
+                state: Arc::new(TabState::default()),
+                busy_keys: HashSet::new(),
+                warnings: Vec::new(),
+                created_at: String::new(),
+                crashed: false,
+                attachment_epoch: 1,
+                nav_seq: 0,
+                main_frame: Some(target.into()),
+                last_used: Instant::now(),
+                last_used_at: String::new(),
+                fresh_popup: false,
+                closing: false,
+                driver: None,
+                transport: TabTransport::Extension(Box::new(ExtensionTab::new(events, None))),
+            }
+        }
+
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-replace-{}", browse_core::rand::random_hex(6))));
+        let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
+            paths: paths.clone(),
+            configured_port: 0,
+            port: 0,
+            host: "127.0.0.1".into(),
+            version: "0".into(),
+            build_id: String::new(),
+            auto_update: None,
+            firefox: None,
+            installed: None,
+            profile_names: None,
+        })
+        .unwrap();
+        let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let hello = json!({ "method": "hello", "params": { "browser": "Chrome", "profileId": "key-1" } });
+        let hs = Handshake { relay: relay.clone(), peer: local, origin: None, route: Route::Chromium, challenge: None, out: Vec::new() };
+
+        let (ws1, _ev1, _c1) = handle().await;
+        let link1 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws1);
+        let (done_tx, mut done_rx) = oneshot::channel();
+        {
+            let mut st = relay.st();
+            st.tabs.insert(10, make_tab(10, "key-1", "T10"));
+            st.presented.insert(10, Presented::default());
+            st.handoffs.insert(10, Handoff {
+                id: "h1".into(),
+                tab: 10,
+                target_id: "T10".into(),
+                message: String::new(),
+                started_at: String::new(),
+                pid: None,
+                done: Some(done_tx),
+                terminal: Arc::new(OnceLock::new()),
+            });
+        }
+
+        let (ws2, _ev2, _c2) = handle().await;
+        let link2 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws2);
+        {
+            let st = relay.st();
+            assert_eq!(st.links.len(), 1);
+            assert!(Arc::ptr_eq(&st.links[0], &link2));
+            assert!(!st.tabs.contains_key(&10));
+            assert!(!st.presented.contains_key(&10));
+            assert!(!st.handoffs.contains_key(&10));
+            assert!(st.reconnect_owners.contains_key("T10"));
+        }
+        assert_eq!(done_rx.try_recv(), Ok("closed"));
+
+        relay.st().tabs.insert(10, make_tab(10, "key-1", "T10-v2"));
+        let (ws3, _ev3, _c3) = handle().await;
+        let link3 = Arc::new(crate::link::Link::new(
+            crate::link::LinkInfo {
+                key: "key-1".into(),
+                id: link2.id.clone(),
+                name: link2.name.clone(),
+                generation: link2.generation + 1,
+                version: None,
+                build: None,
+                origin: None,
+                protocol: crate::protocol::compatibility(Some(&json!(crate::protocol::EXTENSION_PROTOCOL_VERSION))),
+                capabilities: HashSet::new(),
+                local: true,
+            },
+            ws3,
+            relay.timeouts.clone(),
+        ));
+        let detached2 = {
+            let mut st = relay.st();
+            let detached = crate::tabs::detach_link_locked(&mut st, &link2).expect("link2 active");
+            st.links.push(link3.clone());
+            assert!(!st.tabs.contains_key(&10), "old tab must be gone before lock is released");
+            detached
+        };
+        relay.st().tabs.insert(10, make_tab(10, "key-1", "T10-v3"));
+        relay.finish_link_closed(&link2, detached2, "Extension replaced");
+        relay.link_closed(&link2, "late");
+        relay.link_closed(&link1, "late");
+        {
+            let st = relay.st();
+            assert_eq!(st.links.len(), 1);
+            assert!(Arc::ptr_eq(&st.links[0], &link3));
+            assert_eq!(st.tabs.get(&10).map(|t| t.target_id.as_str()), Some("T10-v3"));
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn stale_inventory_link_ready_and_ext_best_effort_do_not_cross_replacement() {
+        use super::{Brand, Handshake, Route};
+        use crate::relay::{ExtensionTab, KnownOwner, Owner, Tab, TabTransport};
+        use browse_core::ws::{WRITE_TIMEOUT, WsActor, WsEvents, WsHandle};
+        use browse_core::{TabOptions, TabState};
+        use futures_util::StreamExt as _;
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+        use tokio::io::DuplexStream;
+        use tokio::sync::{broadcast, oneshot};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        async fn pair() -> (WsHandle, WsEvents, WebSocketStream<DuplexStream>) {
+            let (server, client) = tokio::io::duplex(4096);
+            let server_ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let client_ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let (ws, events) = WsActor::spawn(server_ws, WRITE_TIMEOUT);
+            (ws, events, client_ws)
+        }
+
+        fn make_tab(id: i64, key: &str, target: &str) -> Tab {
+            let (events, _) = broadcast::channel(4);
+            Tab {
+                id,
+                link_key: key.into(),
+                target_id: target.into(),
+                url: "about:blank".into(),
+                title: String::new(),
+                owner: Owner::Relay,
+                chosen: None,
+                options: TabOptions::default(),
+                opener: None,
+                state: Arc::new(TabState::default()),
+                busy_keys: HashSet::new(),
+                warnings: Vec::new(),
+                created_at: String::new(),
+                crashed: false,
+                attachment_epoch: 1,
+                nav_seq: 0,
+                main_frame: Some(target.into()),
+                last_used: Instant::now(),
+                last_used_at: String::new(),
+                fresh_popup: false,
+                closing: false,
+                driver: None,
+                transport: TabTransport::Extension(Box::new(ExtensionTab::new(events, None))),
+            }
+        }
+
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-stale-{}", browse_core::rand::random_hex(6))));
+        let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
+            paths: paths.clone(),
+            configured_port: 0,
+            port: 0,
+            host: "127.0.0.1".into(),
+            version: "0".into(),
+            build_id: String::new(),
+            auto_update: None,
+            firefox: None,
+            installed: None,
+            profile_names: None,
+        })
+        .unwrap();
+        let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let hello = json!({
+            "method": "hello",
+            "params": {
+                "browser": "Chrome",
+                "profileId": "key-1",
+                "protocolVersion": crate::protocol::EXTENSION_PROTOCOL_VERSION,
+            }
+        });
+        let hs = Handshake { relay: relay.clone(), peer: local, origin: None, route: Route::Chromium, challenge: None, out: Vec::new() };
+
+        // 1. Hold link1's link_ready behind an inventory handle, queue ext_best_effort and queue_inventory, then replace with link2.
+        let (ws1, _ev1, _peer1) = pair().await;
+        let link1 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws1);
+        let tab = relay.st().relay_tab_id("key-1", 10);
+        relay.st().tabs.insert(tab, make_tab(tab, "key-1", "T10"));
+        relay.st().tombstones.insert("T-keep".into(), "key-1".into());
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        link1.announced.lock().unwrap().insert(tab);
+        link1.inventory.lock().unwrap().push(tokio::spawn(async move { let _ = gate_rx.await; }));
+        let ready1 = tokio::spawn({
+            let relay = relay.clone();
+            let link1 = link1.clone();
+            async move { relay.link_ready(link1).await }
+        });
+        tokio::task::yield_now().await;
+
+        let (ws2, _ev2, mut peer2) = pair().await;
+        // Spawn ext_best_effort and debugger.detached while link1 is active, then replace before the spawned tasks run.
+        relay.ext_best_effort(tab, "tabs.remove", json!({}));
+        crate::extension::handle(
+            &relay,
+            &link1,
+            &json!({ "method": "debugger.detached", "params": { "tabId": 10, "reason": "canceled_by_user" } }).to_string(),
+        );
+        let link2 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws2);
+        // Restore tab 10 under link2 and keep a restorable/reconnect entry that stale link1 must not wipe.
+        {
+            let mut st = relay.st();
+            st.tabs.insert(tab, make_tab(tab, "key-1", "T10-v2"));
+            let seeded = crate::registry::PersistedTab {
+                tab: 20,
+                local_tab: Some(20),
+                target_id: "T20".into(),
+                browser_key: "key-1".into(),
+                opener: None,
+                options: TabOptions::default(),
+                created_at: String::new(),
+                chosen: None,
+                lent: false,
+            };
+            st.load_restorable(vec![seeded]);
+            st.reconnect_owners.insert("T-pending".into(), KnownOwner {
+                tab: 30,
+                owner: Owner::Relay,
+                browser: "key-1".into(),
+                options: TabOptions::default(),
+                opener: None,
+                state: Arc::new(TabState::default()),
+                created_at: String::new(),
+                chosen: None,
+            });
+        }
+        // Release link1's link_ready and also run a stale queue_inventory on a ready link1 targeting seeded tab 20.
+        let _ = gate_tx.send(());
+        ready1.await.unwrap();
+        assert!(!link1.is_ready(), "superseded link must not be marked ready");
+        link1.mark_ready();
+        relay.queue_inventory(&link1, 20, true);
+        let handles: Vec<_> = std::mem::take(&mut *link1.inventory.lock().unwrap());
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        // Stale tabs.removed and debugger_detached from link1 must also be ignored.
+        crate::extension::handle(&relay, &link1, &json!({ "method": "tabs.removed", "params": { "tabId": 10 } }).to_string());
+        relay.debugger_detached(&link1, tab, &json!({ "reason": "replaced_with_devtools" })).await;
+        relay.debugger_detached(&link1, tab, &json!({ "reason": "target_closed", "blocked": true, "protectedUi": true })).await;
+        relay.debugger_detached(&link1, tab, &json!({ "reason": "target_closed", "reattached": true })).await;
+        // Let any spawned ext_best_effort and debugger.detached tasks run against the now-superseded link1.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let st = relay.st();
+            assert!(st.is_current_link(&link2));
+            assert_eq!(st.tabs.get(&tab).map(|t| t.target_id.as_str()), Some("T10-v2"), "stale link1 must not remove link2's restored tab");
+            let ext = st.tabs.get(&tab).and_then(Tab::extension).expect("extension tab");
+            assert!(!ext.debugger_detached && !ext.protected_ui && !ext.reattaching, "stale debugger_detached must not mutate link2's restored tab");
+            assert!(st.tombstones.contains_key("T-keep"), "stale link_ready must not clear link2's tombstones");
+            assert!(st.reconnect_owners.contains_key("T-pending"), "stale link_ready must not clear link2's reconnect_owners");
+            assert!(st.restorable.contains_key("T20") && st.local_tab_for(&link2, 20).is_some(), "stale queue_inventory must not release seeded tab 20");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), peer2.next()).await.is_err(),
+            "peer2 must not receive RPCs from stale link1"
+        );
+
+        // 2. link2 completes link_ready with a lost tab, then link3 replaces link2 before the spawned reattach runs.
+        assert_eq!(relay.st().relay_tab_id("key-1", 30), 30);
+        let (ws3, _ev3, mut peer3) = pair().await;
+        relay.link_ready(link2.clone()).await;
+        let link3 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws3);
+        relay.st().tabs.insert(tab, make_tab(tab, "key-1", "T10-v3"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let st = relay.st();
+            assert!(st.is_current_link(&link3));
+            assert_eq!(st.tabs.get(&tab).map(|t| t.target_id.as_str()), Some("T10-v3"));
+            assert_eq!(
+                st.reconnect_owners.get("T-pending").map(|k| (k.tab, k.owner)),
+                Some((30, Owner::Relay)),
+                "rapid replacement must retain tab 30's reconnect ownership for link3",
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), peer3.next()).await.is_err(),
+            "peer3 must not receive RPCs from stale link2 lost-tab reattach"
+        );
+
+        // 3. link3 recovers tab 30 with its preserved ownership, and drops a record that fails definitively.
+        assert_eq!(relay.st().relay_tab_id("key-1", 31), 31);
+        relay.st().reconnect_owners.insert("T-gone".into(), KnownOwner {
+            tab: 31,
+            owner: Owner::Relay,
+            browser: "key-1".into(),
+            options: TabOptions::default(),
+            opener: None,
+            state: Arc::new(TabState::default()),
+            created_at: String::new(),
+            chosen: None,
+        });
+        link3.announced.lock().unwrap().insert(tab);
+        relay.link_ready(link3.clone()).await;
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let done = {
+                let st = relay.st();
+                st.tabs.contains_key(&30) && !st.reconnect_owners.contains_key("T-gone")
+            };
+            if done {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < recover_deadline, "link3 should settle lost tabs 30 and 31");
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer3.next()).await else { continue };
+            let frame = next.expect("peer3 open").expect("ws frame");
+            let tokio_tungstenite::tungstenite::Message::Text(text) = frame else { continue };
+            let msg: serde_json::Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            let Some(id) = msg.get("id").and_then(serde_json::Value::as_u64) else { continue };
+            if msg.pointer("/params/tabId").and_then(serde_json::Value::as_i64) == Some(31) {
+                link3.handle_response(&json!({ "id": id, "error": "Cannot attach to this target" }));
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let is_target_info = msg.get("method").and_then(serde_json::Value::as_str) == Some("debugger.sendCommand")
+                && msg.pointer("/params/method").and_then(serde_json::Value::as_str) == Some("Target.getTargetInfo");
+            let result = if is_target_info {
+                json!({ "targetInfo": { "targetId": "T-pending", "type": "page", "url": "about:blank", "title": "" } })
+            } else {
+                json!({})
+            };
+            link3.handle_response(&json!({ "id": id, "result": result }));
+            tokio::task::yield_now().await;
+        }
+        {
+            let st = relay.st();
+            let recovered = st.tabs.get(&30).expect("tab 30 recovered by link3");
+            assert_eq!(recovered.target_id, "T-pending");
+            assert_eq!(recovered.owner, Owner::Relay);
+            assert!(!st.reconnect_owners.contains_key("T-pending"), "published reattach must clear reconnect_owners");
+            assert!(!st.reconnect_owners.contains_key("T-gone"), "definitive failure on current link must clear reconnect_owners");
+        }
         let _ = std::fs::remove_dir_all(&paths.data);
     }
 }

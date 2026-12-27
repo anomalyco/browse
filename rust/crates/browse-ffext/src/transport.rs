@@ -4,23 +4,18 @@
 //! requests, responses, and separates control/lifecycle events from high-volume network capture events.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use browse_core::ws::{SendError, WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
 use browse_core::{CloseReason, DriverError, JsError};
-use futures_util::stream::SplitStream;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, oneshot};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_CHANNEL_CAP: usize = 512;
 const CAPTURE_CHANNEL_CAP: usize = 1024;
 
@@ -129,7 +124,7 @@ fn is_capture_event(event: &str) -> bool {
 pub(crate) type ControlObserver = Arc<dyn Fn(&ExtEvent) + Send + Sync>;
 
 pub struct FfExtTransport {
-    outgoing: Mutex<Option<mpsc::UnboundedSender<Message>>>,
+    ws: WsHandle,
     pending: Mutex<PendingState>,
     control_observers: Mutex<HashMap<u64, ControlObserver>>,
     control_events: broadcast::Sender<ExtEvent>,
@@ -139,46 +134,15 @@ pub struct FfExtTransport {
     next_observer: AtomicU64,
     control_seq: AtomicU64,
     capture_seq: AtomicU64,
-    closed: AtomicBool,
     reader: Mutex<Option<tokio::task::AbortHandle>>,
-    writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl FfExtTransport {
-    /// Starts the RPC reader/writer pumps over an already-upgraded, already-authenticated WebSocket.
-    pub fn from_stream<S>(ws: WebSocketStream<S>) -> Arc<Self>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let (mut sink, stream) = ws.split();
-        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
-        let writer = tokio::spawn(async move {
-            while let Some(message) = outgoing_rx.recv().await {
-                let closing = matches!(message, Message::Close(_));
-                let sent = tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await;
-                if !matches!(sent, Ok(Ok(()))) || closing {
-                    break;
-                }
-            }
-            let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await;
-        });
-        Self::from_split(outgoing_tx, stream, writer)
-    }
-
-    /// Takes ownership of an already-split WebSocket (outgoing channel, incoming stream, and writer task)
-    /// once the relay's pairing handshake has succeeded.
-    pub fn from_split<S>(
-        outgoing: mpsc::UnboundedSender<Message>,
-        mut stream: SplitStream<WebSocketStream<S>>,
-        writer: tokio::task::JoinHandle<()>,
-    ) -> Arc<Self>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
+    fn new_inner(ws: WsHandle) -> Arc<Self> {
         let (control_tx, _) = broadcast::channel(CONTROL_CHANNEL_CAP);
         let (capture_tx, _) = broadcast::channel(CAPTURE_CHANNEL_CAP);
-        let transport = Arc::new(Self {
-            outgoing: Mutex::new(Some(outgoing)),
+        Arc::new(Self {
+            ws,
             pending: Mutex::new(PendingState { closed: false, map: HashMap::new() }),
             control_observers: Mutex::new(HashMap::new()),
             control_events: control_tx,
@@ -188,18 +152,25 @@ impl FfExtTransport {
             next_observer: AtomicU64::new(1),
             control_seq: AtomicU64::new(0),
             capture_seq: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
             reader: Mutex::new(None),
-            writer: Mutex::new(Some(writer)),
-        });
+        })
+    }
+
+    /// Starts the RPC pump over an already-upgraded, already-authenticated unsplit WebSocket.
+    pub fn from_ws<S>(ws: WebSocketStream<S>) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (handle, mut events) = WsActor::spawn(ws, WRITE_TIMEOUT);
+        let transport = Self::new_inner(handle);
 
         let read_transport = transport.clone();
         let reader = tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
-                let text = match msg {
-                    Ok(Message::Text(text)) => text,
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(_) => continue,
+            while let Some(event) = events.recv().await {
+                let text = match event {
+                    WsEvent::Text(text) => text,
+                    WsEvent::Closed(_) => break,
+                    WsEvent::Pong => continue,
                 };
                 let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
                 if let Some(id) = value.get("id").and_then(Value::as_u64) {
@@ -291,12 +262,7 @@ impl FfExtTransport {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    fn enqueue(&self, message: Message) -> bool {
-        let guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().is_some_and(|tx| tx.send(message).is_ok())
+        self.ws.is_closed() || self.pending.lock().unwrap_or_else(|p| p.into_inner()).closed
     }
 
     /// Sends a JSON message directly over the authenticated socket without expecting an RPC response.
@@ -304,7 +270,7 @@ impl FfExtTransport {
         if self.is_closed() {
             return;
         }
-        let _ = self.enqueue(Message::Text(value.to_string().into()));
+        let _ = self.ws.try_send_text(value.to_string());
     }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -316,15 +282,18 @@ impl FfExtTransport {
         let (tx, rx) = oneshot::channel();
         {
             let mut st = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            if st.closed {
+            if st.closed || self.ws.is_closed() {
                 return Err(disconnected_error());
             }
             st.map.insert(id, tx);
         }
         let mut guard = PendingGuard { transport: self, id, armed: true };
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        if !self.enqueue(Message::Text(payload.into())) {
-            return Err(disconnected_error());
+        if let Err(err) = self.ws.try_send_text(payload) {
+            return Err(match err {
+                SendError::Closed => disconnected_error(),
+                SendError::Full => overloaded_error(),
+            });
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => {
@@ -345,25 +314,45 @@ impl FfExtTransport {
         }
     }
 
-    pub fn fire_and_forget(&self, method: &str, params: Value) {
+    fn try_fire_and_forget(&self, method: &str, params: &Value) -> Result<(), SendError> {
         if self.is_closed() {
-            return;
+            return Err(SendError::Closed);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        let _ = self.enqueue(Message::Text(payload.into()));
+        self.ws.try_send_text(payload)
+    }
+
+    pub fn fire_and_forget(&self, method: &str, params: Value) {
+        let _ = self.try_fire_and_forget(method, &params);
+    }
+
+    /// Enqueues a critical cleanup RPC from synchronous `Drop`; retries boundedly on saturation and closes the
+    /// transport with 1011 if it still cannot be queued (or immediately when no Tokio runtime is active).
+    pub(crate) fn fire_and_forget_or_close(self: &Arc<Self>, method: &'static str, params: Value) {
+        if !matches!(self.try_fire_and_forget(method, &params), Err(SendError::Full)) {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let transport = self.clone();
+            rt.spawn(async move {
+                for attempt in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                    if !matches!(transport.try_fire_and_forget(method, &params), Err(SendError::Full)) {
+                        return;
+                    }
+                }
+                transport.close(1011, "failed to enqueue cleanup RPC on saturated transport");
+            });
+        } else {
+            self.close(1011, "failed to enqueue cleanup RPC on saturated transport");
+        }
     }
 
     /// Sends a WebSocket Close frame with the given code and reason, fails pending RPCs, and stops reading.
-    /// Drops the outgoing channel right after queueing Close so the writer task flushes it and terminates cleanly.
+    /// Queues Close before aborting the reader so the actor flushes a specific 4001/4006/4007 frame before exiting.
     pub fn close(&self, code: u16, reason: &str) {
-        if let Some(tx) = self.outgoing.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let frame = Message::Close(Some(CloseFrame {
-                code: CloseCode::from(code),
-                reason: reason.to_string().into(),
-            }));
-            let _ = tx.send(frame);
-        }
+        self.ws.close(Some(WsHandle::close_frame(code, reason)));
         self.mark_closed();
         if let Some(reader) = self.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {
             reader.abort();
@@ -377,7 +366,6 @@ impl FfExtTransport {
                 return;
             }
             st.closed = true;
-            self.closed.store(true, Ordering::Release);
             std::mem::take(&mut st.map)
         };
         let cseq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -396,23 +384,15 @@ impl FfExtTransport {
         self.close(1000, "");
     }
 
-    /// Closes the transport and waits briefly for the writer task to flush the Close frame.
+    /// Closes the transport and waits briefly for the actor to finish flushing the Close frame.
     pub async fn shutdown_and_wait(&self) {
         self.close(1000, "");
-        let writer = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(mut handle) = writer
-            && tokio::time::timeout(WRITE_TIMEOUT, &mut handle).await.is_err()
-        {
-            handle.abort();
-        }
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, self.ws.closed()).await;
     }
 }
 
 impl Drop for FfExtTransport {
     fn drop(&mut self) {
-        // Drop outgoing first so the writer drains any already-queued Close frame and exits under WRITE_TIMEOUT
-        // without aborting a Close 4001/4006/4007 mid-flush.
-        let _ = self.outgoing.lock().unwrap_or_else(|p| p.into_inner()).take();
         self.mark_closed();
         if let Some(reader) = self.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {
             reader.abort();
@@ -427,5 +407,116 @@ fn disconnected_error() -> RpcError {
         name: None,
         stack: None,
         is_syntax: false,
+    }
+}
+
+fn overloaded_error() -> RpcError {
+    RpcError {
+        code: "overloaded".into(),
+        message: "Firefox extension outbound queue is full".into(),
+        name: None,
+        stack: None,
+        is_syntax: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browse_core::{BrowserDriver, BrowserEvent};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use crate::FfExtBrowserDriver;
+
+    #[tokio::test]
+    async fn late_closed_subscriber_resolves_immediately() {
+        let (server, client) = tokio::io::duplex(4096);
+        let server_ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let transport = FfExtTransport::from_ws(server_ws);
+        let live_driver = FfExtBrowserDriver::from_transport(
+            transport.clone(),
+            HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
+        );
+        let mut live_events = live_driver.events();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), transport.ws.closed()).await.unwrap();
+        assert!(transport.is_closed());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), live_events.recv()).await.unwrap(),
+            Ok(BrowserEvent::Disconnected)
+        ));
+        let mut after_exit = live_driver.events();
+        assert!(matches!(after_exit.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
+
+        let late_driver = FfExtBrowserDriver::from_transport(
+            transport,
+            HelloInfo { browser: "Firefox".into(), version: "145.0".into() },
+        );
+        let mut late_events = late_driver.events();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(100), late_events.recv()).await.unwrap(),
+            Ok(BrowserEvent::Disconnected) | Err(broadcast::error::RecvError::Closed)
+        ));
+        let mut late_after_exit = late_driver.events();
+        assert!(matches!(late_after_exit.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn saturated_queue_reports_overloaded_and_closes_on_failed_cleanup() {
+        use browse_core::ws::OUTBOUND_CAPACITY;
+
+        let (ws, mock) = WsHandle::mock();
+        for _ in 0..OUTBOUND_CAPACITY {
+            ws.try_send_text(String::from("{}")).unwrap();
+        }
+        let transport = FfExtTransport::new_inner(ws);
+        let err = transport.send("tabs.list", json!({})).await.unwrap_err();
+        assert_eq!(err.code, "overloaded");
+        assert!(!matches!(err.into_driver_error(), DriverError::Closed(_)));
+        assert!(!transport.is_closed());
+        assert_eq!(mock.close_requested(), None);
+
+        let (events, _) = broadcast::channel(8);
+        let (net_wake, _) = tokio::sync::watch::channel(0u64);
+        let mut cap = crate::tab::NetCaptureState::default();
+        cap.leases.insert(
+            "cap-1".into(),
+            crate::tab::CaptureLeaseEntry { bodies: false, status: crate::tab::CaptureLeaseStatus::Active },
+        );
+        let shared = Arc::new(crate::tab::SharedTab {
+            tab_id: 7,
+            lease_id: "attach-1".into(),
+            top: browse_core::FrameId::from(String::from("7:0")),
+            transport: transport.clone(),
+            state: Mutex::new(crate::tab::TabState {
+                frames: HashMap::new(),
+                doc_tokens: HashMap::new(),
+                frame_epoch: 0,
+                net: crate::quiet::NetActivity::default(),
+                closed: None,
+                pending_nav: None,
+            }),
+            events,
+            net_wake,
+            net_capture: tokio::sync::Mutex::new(cap),
+        });
+        crate::capture::reconcile_disable_lease(shared.clone(), "cap-1".into()).await;
+        assert!(transport.is_closed());
+        assert_eq!(mock.close_requested(), Some(Some(1011)));
+        assert!(shared.net_capture.lock().await.leases.is_empty());
+
+        let (ws2, mock2) = WsHandle::mock();
+        for _ in 0..OUTBOUND_CAPACITY {
+            ws2.try_send_text(String::from("{}")).unwrap();
+        }
+        let transport2 = FfExtTransport::new_inner(ws2);
+        let t2 = transport2.clone();
+        std::thread::spawn(move || {
+            t2.fire_and_forget_or_close("tabs.captureNetwork", json!({ "enabled": false }));
+        })
+        .join()
+        .unwrap();
+        assert!(transport2.is_closed());
+        assert_eq!(mock2.close_requested(), Some(Some(1011)));
     }
 }
