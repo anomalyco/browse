@@ -64,6 +64,36 @@ async fn a_lent_tab_survives_a_relay_restart() {
     assert_eq!(entry.chosen, None);
 }
 
+/// A take-back the extension queued while the relay was away arrives right after the tab's announce, before it is set
+/// up again: it must take the tab back, not lend it a second time.
+#[tokio::test]
+async fn a_queued_take_back_is_not_lent_again_on_reconnect() {
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-take-back-{}", browse_core::rand::random_hex(6))));
+    let first = harness_at(paths.clone()).await;
+    let socket = pair_with_token(first.handle.port(), &paths, "profile-take-back").await;
+    let (_seen, events) = fake_extension(socket, 710);
+    events.send(json!({ "method": "ready" })).unwrap();
+    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 710 } })).unwrap();
+    let relay = first.handle.relay.clone();
+    eventually("the lent tab", || relay.st().tabs.contains_key(&710)).await;
+    relay.persist_now();
+    first.handle.stop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::mem::forget(first);
+
+    let second = harness_at(paths.clone()).await;
+    let socket = pair_with_token(second.handle.port(), &paths, "profile-take-back").await;
+    let (seen, events) = fake_extension(socket, 710);
+    events.send(json!({ "method": "debugger.attached", "params": { "tabId": 710 } })).unwrap();
+    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 710, "lending": false } })).unwrap();
+    events.send(json!({ "method": "ready" })).unwrap();
+    let relay = second.handle.relay.clone();
+    eventually("the tab taken back", || !seen.commands("debugger.detach").is_empty() && !relay.st().tabs.contains_key(&710)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!relay.st().tabs.contains_key(&710), "the taken-back tab stays taken back");
+    assert!(second.handle.browser().tabs().await.unwrap().iter().all(|t| t.tab != 710));
+}
+
 #[tokio::test]
 async fn a_chosen_tab_closes_when_idle_like_any_other() {
     use self::drivers_tests::{FakeBrowser, register};

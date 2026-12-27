@@ -814,8 +814,18 @@ impl Relay {
         }
     }
 
-    /// The toolbar button: complete a handoff, stop an agent and take the tab back, or lend the tab.
-    pub async fn toolbar_clicked(self: &Arc<Self>, tab: i64) {
+    /// The toolbar button: complete a handoff, stop an agent and take the tab back, or lend the tab. `take_back` is a
+    /// click the extension queued as a take-back: it never lends, and a tab its reconnect is still announcing goes
+    /// once it is set up.
+    pub async fn toolbar_clicked(self: &Arc<Self>, tab: i64, take_back: bool) {
+        let link = self.st().browser_tab(tab).map(|(link, _)| link);
+        if take_back && let Some(link) = link {
+            let pending = link.inventory_pending.lock().unwrap();
+            if pending.contains(&tab) {
+                link.taken_back.lock().unwrap().insert(tab);
+                return;
+            }
+        }
         let (registered, handoff, busy) = {
             let st = self.st();
             (st.tabs.contains_key(&tab), st.handoff_for_tab(tab).is_some(), st.tab_busy(tab))
@@ -833,6 +843,12 @@ impl Relay {
             if let Err(error) = self.take_back_tab(tab).await {
                 rlog!("toolbar.toggle_failed", tabId = tab, error = error.to_string());
             }
+            return;
+        }
+        if take_back {
+            // The relay doesn't hold it (its announce failed): let the debugger go rather than lend it again.
+            self.ext_best_effort(tab, "debugger.detach", json!({}));
+            self.remove_tab(tab, Release { update_extension: true, ..Release::default() }, "taken-back-by-user");
             return;
         }
         if let Err(error) = self.setup_tab(Attach::user_lend(tab)).await {
@@ -948,7 +964,14 @@ impl Relay {
                     Err(_) => tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await,
                 }
             }
-            link.inventory_pending.lock().unwrap().remove(&tab);
+            let taken_back = {
+                let mut pending = link.inventory_pending.lock().unwrap();
+                pending.remove(&tab);
+                link.taken_back.lock().unwrap().remove(&tab)
+            };
+            if taken_back {
+                relay.toolbar_clicked(tab, true).await;
+            }
             relay.browsers_changed();
         });
         link.inventory.lock().unwrap().push(handle);

@@ -142,6 +142,8 @@ pub struct Link {
     pub inventory: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Announced tabs still being set up.
     pub inventory_pending: Mutex<HashSet<i64>>,
+    /// Announced tabs the user took back (a queued toolbar click) before they were set up: let go once they are.
+    pub taken_back: Mutex<HashSet<i64>>,
 }
 
 pub struct LinkInfo {
@@ -191,6 +193,7 @@ impl Link {
             announced_agent: Mutex::new(HashSet::new()),
             inventory: Mutex::new(Vec::new()),
             inventory_pending: Mutex::new(HashSet::new()),
+            taken_back: Mutex::new(HashSet::new()),
         }
     }
 
