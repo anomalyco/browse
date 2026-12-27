@@ -369,6 +369,75 @@ mod tests {
     }
 
     #[test]
+    fn short_code_field_does_not_corrupt_other_exchanges() {
+        let mut first = entry(
+            "http://127.0.0.1:8000/api",
+            vec![],
+            Some(r#"{"code":0,"msg":"ok","country_code":"US"}"#),
+            Some(r#"{"code":0,"msg":"ok"}"#),
+        );
+        first.response.as_mut().unwrap().headers.push(Header {
+            name: "Date".into(),
+            value: "Sun, 27 Dec 2026 10:00:00 GMT".into(),
+        });
+        let second = entry(
+            "http://127.0.0.1:8000/orders?page=10&limit=100",
+            vec![],
+            None,
+            Some(r#"{"price":"100.50","qty":0,"due":"2026-10-01","currency":"USD","status":"SUSPENDED"}"#),
+        );
+        let (redacted, omissions) = finish(&[first, second]);
+        assert_eq!(omissions, 0);
+        assert_eq!(redacted[0].request.url, "http://127.0.0.1:8000/api");
+        assert_eq!(
+            redacted[0].response.as_ref().unwrap().body.as_ref().unwrap().text.as_deref(),
+            Some(r#"{"code":"[redacted]","msg":"ok"}"#)
+        );
+        assert_eq!(
+            header(&redacted[0].response.as_ref().unwrap().headers, "date"),
+            Some("Sun, 27 Dec 2026 10:00:00 GMT")
+        );
+        assert_eq!(redacted[1].request.url, "http://127.0.0.1:8000/orders?page=10&limit=100");
+        assert_eq!(
+            redacted[1].response.as_ref().unwrap().body.as_ref().unwrap().text.as_deref(),
+            Some(r#"{"price":"100.50","qty":0,"due":"2026-10-01","currency":"USD","status":"SUSPENDED"}"#)
+        );
+    }
+
+    #[test]
+    fn short_cookies_and_numbers_keep_json_primitive_types() {
+        let entries = vec![
+            entry(
+                "https://api.test/items?api_key=1234567890",
+                vec![
+                    Header {
+                        name: "Cookie".into(),
+                        value: "consent=true; visits=1; disabled=false; empty=null; session=123456789012; numsid=1234567890123456; sid=abcdefghijklmnop".into(),
+                    },
+                    Header {
+                        name: "X-Api-Key".into(),
+                        value: "9876543210".into(),
+                    },
+                ],
+                Some(r#"{"max_tokens":4096,"otp":"492817"}"#),
+                Some(r#"{"ok":true,"disabled":false,"count":1,"ids":[1,2],"nil":null,"text":"true","limit":4096,"echo_num":492817,"echo_key":1234567890,"echo_hdr_key":9876543210,"echo_session":123456789012,"echo_numsid":1234567890123456,"echo_sid":"abcdefghijklmnop"}"#),
+            ),
+        ];
+        let (redacted, omissions) = finish(&entries);
+        assert_eq!(omissions, 0);
+        let value = serde_json::to_value(&redacted[0]).unwrap();
+        assert_eq!(
+            value["request"]["headers"][0]["value"],
+            "consent=[redacted]; visits=[redacted]; disabled=[redacted]; empty=[redacted]; session=[redacted]; numsid=[redacted]; sid=[redacted]"
+        );
+        assert_eq!(value["request"]["headers"][1]["value"], "[redacted]");
+        assert_eq!(
+            value["response"]["body"]["text"],
+            r#"{"ok":true,"disabled":false,"count":1,"ids":[1,2],"nil":null,"text":"true","limit":4096,"echo_num":"[redacted]","echo_key":"[redacted]","echo_hdr_key":"[redacted]","echo_session":"[redacted]","echo_numsid":"[redacted]","echo_sid":"[redacted]"}"#
+        );
+    }
+
+    #[test]
     fn unparseable_structured_bodies_are_omitted() {
         let entries = vec![entry("https://api.test/x", vec![], Some("{not json"), None)];
         let (redacted, omissions) = finish(&entries);

@@ -15,6 +15,9 @@ pub const REDACTED: &str = "[redacted]";
 const SENTINEL: &str = "__browse_redacted__";
 /// Known values shorter than this are not replaced inside unrelated text; short strings collide with ordinary text.
 pub const MINIMUM_KNOWN_SUBSTRING_LENGTH: usize = 8;
+/// Generic `code` values shorter than this are still masked in place, but are not replaced as substrings across the
+/// rest of a capture (so short status/error codes like `0`, `ok`, `US`, or `200` cannot corrupt unrelated output).
+const MINIMUM_CODE_SUBSTRING_LENGTH: usize = 4;
 
 // Terms that rarely occur inside ordinary words match anywhere in a name. auth, otp, session and secret are checked
 // against each word of the name by `is_secret_word` instead, so `authors`, `spotPrice`, `sessions` and `secretary` stay
@@ -22,8 +25,16 @@ pub const MINIMUM_KNOWN_SUBSTRING_LENGTH: usize = 8;
 static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i-u)cookie|credential|csrf|xsrf|token|password|passwd|pwd|passcode|(?:^|[-_.])code(?:$|[-_.])|(?:api|access|refresh)[-_.]?key|signature|(?:^|[-_.])sig(?:$|[-_.])").unwrap()
 });
-static ONE_TIME_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u)pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|(?:^|[-_.])(?:mfa_?|2fa_?|verification_?|auth_?)?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])").unwrap()
+// Passwords, PINs, and explicitly named OTP/MFA/verification/auth-code fields are scrubbed globally at any length.
+static EXPLICIT_ONE_TIME_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)pass(?:word|wd|code|phrase)|(?:^|[-_.])pwd(?:$|[-_.])|(?:^|[-_.])(?:mfa|2fa|verification|auth(?:orization)?|one[-_.]?time)[-_.]?code(?:$|[-_.])|(?:^|[-_.])pin(?:$|[-_.])").unwrap()
+});
+// Other `code` fields (such as `code`, `email_code`, and `challenge_code`) remain one-time codes from
+// `MINIMUM_CODE_SUBSTRING_LENGTH`; only clearly non-credential metadata codes skip global replacement below the
+// ordinary floor (they stay masked in place via `SECRET_NAME`).
+static CODE_FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)(?:^|[-_.])code(?:$|[-_.])").unwrap());
+static NON_CREDENTIAL_CODE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)^(?:(?:http[-_.]?)?status|http|err(?:or)?|country|postal|zip|currency|lang(?:uage)?|locale|region|state|area|dial|calling|iso|exit|return|reason|color|airport|time[-_.]?zone|tz)[-_.]code$").unwrap()
 });
 static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i-u:boundary=)(?:"([^"]+)"|([^; \t\r\n]+))"#).unwrap());
 static FILENAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u);[ \t]*filename\*?=").unwrap());
@@ -62,8 +73,12 @@ pub fn is_secret_name(name: &str) -> bool {
     SECRET_NAME.is_match(name) || name_words(name).iter().any(|word| is_secret_word(word))
 }
 
+fn is_explicit_one_time_field(name: &str) -> bool {
+    EXPLICIT_ONE_TIME_FIELD.is_match(name) || name_words(name).iter().any(|word| is_otp_word(word))
+}
+
 fn is_one_time_field(name: &str) -> bool {
-    ONE_TIME_FIELD.is_match(name) || name_words(name).iter().any(|word| is_otp_word(word))
+    is_explicit_one_time_field(name) || (CODE_FIELD.is_match(name) && !NON_CREDENTIAL_CODE_FIELD.is_match(name))
 }
 
 /// Lowercase words of a name, split at separators and camelCase humps (`authToken` → auth, token; `APIKey` → api, key).
@@ -124,7 +139,8 @@ pub struct SecretRedactor {
     // Values from secret-named URL query and fragment fields: credentials by name, so body strings replace them at the
     // same floor URLs and headers use.
     named_fields: HashSet<String>,
-    // Passwords and one-time codes are replaced at any length, unlike short reusable captures.
+    // Passwords and explicit OTPs (at any length), generic `code` values (from `MINIMUM_CODE_SUBSTRING_LENGTH`), and
+    // explicit redaction-only values are replaced below the ordinary substring floor.
     always: HashSet<String>,
 }
 
@@ -257,14 +273,19 @@ impl SecretRedactor {
         output
     }
 
-    /// Redacts scalars that equal a known value (numbers and booleans included).
+    /// Redacts a JSON number that equals a known value at the ordinary floor (or any always-redacted value). Booleans
+    /// and nulls are never credentials; exact-match numbers use `MINIMUM_KNOWN_SUBSTRING_LENGTH` rather than the higher
+    /// body-substring floor so 8–15 digit cookies and header keys are still scrubbed.
     pub fn redact_scalar(&self, value: &Value) -> Value {
-        let text = match value {
-            Value::Number(number) => number.to_string(),
-            Value::Bool(flag) => flag.to_string(),
-            _ => return value.clone(),
+        let Value::Number(number) = value else {
+            return value.clone();
         };
-        if self.known.contains(&text) || self.always.contains(&text) { Value::String(REDACTED.into()) } else { value.clone() }
+        let text = number.to_string();
+        if self.always.contains(&text) || (text.len() >= MINIMUM_KNOWN_SUBSTRING_LENGTH && self.known.contains(&text)) {
+            Value::String(REDACTED.into())
+        } else {
+            value.clone()
+        }
     }
 
     /// Remember `value` for redaction everywhere.
@@ -280,7 +301,9 @@ impl SecretRedactor {
             return String::new();
         }
         self.known.insert(value.to_string());
-        if is_one_time_field(field) {
+        if is_explicit_one_time_field(field)
+            || (is_one_time_field(field) && value.chars().count() >= MINIMUM_CODE_SUBSTRING_LENGTH)
+        {
             self.always.insert(value.to_string());
         }
         SENTINEL.to_string()
@@ -434,7 +457,17 @@ impl SecretRedactor {
             other if field == JsonField::Open => other,
             Value::String(text) if field == JsonField::CodeVoice => Value::String(text),
             Value::String(text) => Value::String(self.scrub(&text, field_name)),
-            other => Value::String(self.scrub(&other.to_string(), field_name)),
+            // Booleans and tiny numbers (such as `{"code": 0}`) are masked in place without being harvested as
+            // credentials that could match unrelated values elsewhere.
+            Value::Bool(_) => Value::String(SENTINEL.to_string()),
+            Value::Number(number) => {
+                let text = number.to_string();
+                if is_explicit_one_time_field(field_name) || text.len() >= MINIMUM_CODE_SUBSTRING_LENGTH {
+                    Value::String(self.scrub(&text, field_name))
+                } else {
+                    Value::String(SENTINEL.to_string())
+                }
+            }
         }
     }
 
@@ -561,10 +594,9 @@ pub fn looks_like_token_segment(segment: &str) -> bool {
     {
         return false;
     }
-    // Slugs such as "how-to-install-the-extension" are words, not tokens.
-    let slug = segment.split(['-', '_']).count() > 1
-        && segment.split(['-', '_']).all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic()));
-    if slug {
+    // Slugs such as "how-to-install-the-extension" or "top-10-javascript-frameworks-to-learn-in-2026" are words, not
+    // tokens.
+    if is_slug(segment) {
         return false;
     }
     let distinct = segment.chars().collect::<HashSet<_>>().len();
@@ -572,6 +604,127 @@ pub fn looks_like_token_segment(segment: &str) -> bool {
     let lower = segment.bytes().any(|b| b.is_ascii_lowercase());
     let upper = segment.bytes().any(|b| b.is_ascii_uppercase());
     distinct >= 12 && digit && (lower || upper) && ((lower && upper) || segment.len() >= 32)
+}
+
+const TOKEN_PREFIXES: &[&str] = &[
+    "sk", "pk", "rk", "ak", "ghp", "gho", "ghu", "ghs", "ghr", "glpat", "xoxb", "xoxp", "xoxa", "xoxr", "xoxs", "xapp",
+    "pat", "whsec", "tok", "pypi", "akia", "ya29", "eyj", "hvs", "sbp", "dapi", "dop", "doo",
+];
+
+// Top 300 lowercase English letter bigrams (covering >97% of dictionary-word bigrams), indexed by first byte - b'a'.
+const COMMON_BIGRAMS: [&[u8]; 26] = [
+    /* a */ b"bcdefghiklmnprstuvwxyz", /* b */ b"abeilorsu", /* c */ b"acehiklortuy", /* d */ b"adeilnoruy",
+    /* e */ b"abcdefghilmnoprstuvwxy", /* f */ b"aefilortu", /* g */ b"aeghilnoruy", /* h */ b"aeilnortuy",
+    /* i */ b"abcdefgklmnoprstuvz", /* j */ b"au", /* k */ b"aeil", /* l */ b"acdeilmnoptuvy",
+    /* m */ b"abeimnopuy", /* n */ b"abcdefghiklmnoprstuvy", /* o */ b"abcdefgiklmnoprstuvwx", /* p */ b"aehiloprstuy",
+    /* q */ b"u", /* r */ b"abcdefghiklmnoprstuvy", /* s */ b"acehiklmnopstuwy", /* t */ b"acehilorstuy",
+    /* u */ b"abcdegilmnprst", /* v */ b"aeio", /* w */ b"aehio", /* x */ b"ait",
+    /* y */ b"acdeglmnoprst", /* z */ b"aeo",
+];
+
+/// Lowercase word slugs with optional short numbers or simple unit/model words (`10`, `2026`, `256gb`, `oauth2`),
+/// while rejecting random, hex, mixed-case, prefixed, and fixed-width grouped tokens.
+fn is_slug(segment: &str) -> bool {
+    let has_dash = segment.contains('-');
+    let has_underscore = segment.contains('_');
+    if has_dash == has_underscore {
+        return false;
+    }
+    let separator = if has_dash { '-' } else { '_' };
+    let parts: Vec<&str> = segment.split(separator).collect();
+    // Fixed-width groups (such as `abcd-efgh-ijkl-mnop-qrst-uvwx-1234`) look like keys or recovery codes, not prose.
+    if parts.len() < 3 || parts.iter().all(|part| part.len() == parts[0].len()) {
+        return false;
+    }
+    if TOKEN_PREFIXES.contains(&parts[0])
+        || matches!((parts[0], parts[1]), ("api" | "secret" | "access", "key") | ("github", "pat") | ("npm" | "auth", "token"))
+    {
+        return false;
+    }
+    let mut alpha_words = 0usize;
+    let mut alpha_word_len: Option<usize> = None;
+    let mut same_alpha_len = true;
+    let mut digits = 0usize;
+    let mut letters = 0usize;
+    let mut total_bigrams = 0usize;
+    let mut total_good = 0usize;
+    let mut has_non_hex = false;
+    for part in &parts {
+        if part.is_empty() {
+            return false;
+        }
+        let mut part_digits = 0usize;
+        let mut part_letters = 0usize;
+        let mut part_vowels = 0usize;
+        let mut consonant_run = 0usize;
+        let mut max_consonant_run = 0usize;
+        for b in part.bytes() {
+            if b.is_ascii_digit() {
+                part_digits += 1;
+                consonant_run = 0;
+            } else if b.is_ascii_lowercase() {
+                part_letters += 1;
+                has_non_hex |= b > b'f';
+                if matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y') {
+                    part_vowels += 1;
+                    consonant_run = 0;
+                } else {
+                    consonant_run += 1;
+                    max_consonant_run = max_consonant_run.max(consonant_run);
+                }
+            } else {
+                return false;
+            }
+        }
+        digits += part_digits;
+        letters += part_letters;
+        if part_digits == 0 {
+            if part.len() > 20 || (part.len() >= 6 && (part_vowels == 0 || max_consonant_run > 4)) {
+                return false;
+            }
+            if part.len() >= 2 {
+                let bigrams = part.len() - 1;
+                let good = part
+                    .as_bytes()
+                    .windows(2)
+                    .filter(|pair| COMMON_BIGRAMS[(pair[0] - b'a') as usize].contains(&pair[1]))
+                    .count();
+                if part.len() >= 6 && bigrams - good > 1 {
+                    return false;
+                }
+                total_bigrams += bigrams;
+                total_good += good;
+                if part_vowels > 0 {
+                    alpha_words += 1;
+                    match alpha_word_len {
+                        None => alpha_word_len = Some(part.len()),
+                        Some(len) if len != part.len() => same_alpha_len = false,
+                        Some(_) => {}
+                    }
+                }
+            }
+        } else if part_letters == 0 {
+            if part.len() > 4 {
+                return false;
+            }
+        } else {
+            // Allow a single letter/digit boundary (`256gb`, `oauth2`, `m4`), not interleaved chunks (`a8f3`).
+            let transitions =
+                part.as_bytes().windows(2).filter(|pair| pair[0].is_ascii_digit() != pair[1].is_ascii_digit()).count();
+            if part.len() > 8 || transitions != 1 {
+                return false;
+            }
+        }
+    }
+    if same_alpha_len && alpha_words >= 2 && alpha_word_len.is_some_and(|len| len >= 5) {
+        return false;
+    }
+    has_non_hex
+        && alpha_words >= 2
+        && alpha_words * 2 >= parts.len()
+        && digits * 2 <= letters
+        && total_bigrams > 0
+        && total_good * 20 >= total_bigrams * 17
 }
 
 fn hex(b: u8) -> Option<u8> {
@@ -790,5 +943,102 @@ mod tests {
                 .unwrap(),
             "username=alice&password=[redacted]&note=hello+world"
         );
+    }
+
+    #[test]
+    fn short_codes_and_non_credential_code_fields_do_not_scrub_unrelated_text() {
+        let mut redactor = SecretRedactor::new();
+        let body = r#"{"code":0,"country_code":"US","status_code":200,"error_code":"E1001","postal_code":"90210","has_password":true}"#;
+        assert_eq!(
+            redactor.protect_body(body, Some("application/json")).unwrap(),
+            r#"{"code":"[redacted]","country_code":"[redacted]","status_code":"[redacted]","error_code":"[redacted]","postal_code":"[redacted]","has_password":"[redacted]"}"#
+        );
+        for short in [r#"{"code":"0"}"#, r#"{"code":"ok"}"#, r#"{"code":"US"}"#, r#"{"code":"200"}"#] {
+            assert_eq!(redactor.protect_body(short, Some("application/json")).unwrap(), r#"{"code":"[redacted]"}"#);
+        }
+        let sample = "http://127.0.0.1:8000/orders?page=10&limit=100 USD SUSPENDED 200 ok E1001 90210 true 2026-10-01";
+        assert_eq!(redactor.redact_known_substrings(sample, MINIMUM_KNOWN_SUBSTRING_LENGTH), sample);
+        assert_eq!(redactor.redact_known_body_substrings(sample, 16), sample);
+        // Numeric 0 and boolean true were never harvested, so even exact-match redact_text leaves them alone.
+        let mut numeric = SecretRedactor::new();
+        numeric.protect_body(r#"{"code":0,"has_password":true}"#, Some("application/json"));
+        assert_eq!(numeric.redact_text("0"), "0");
+        assert_eq!(numeric.redact_text("true"), "true");
+
+        // Real OTPs (including `email_code`, `challenge_code`, and short explicit OTPs), short passwords, and OAuth
+        // authorization codes are still redacted in place and elsewhere.
+        let mut secrets = SecretRedactor::new();
+        secrets.protect_body(
+            r#"{"code":"492817","email_code":"319402","challenge_code":"804519","mfa_code":"7319","verification_code":"845210","password":"p@ss","auth_code":"4/0AX4XfWi6abcDEF789","authorizationCode":"269048"}"#,
+            Some("application/json"),
+        );
+        secrets.protect_body(r#"{"code":654321,"password":"q9!","otp":"73","totp":84,"mfa_code":"51"}"#, Some("application/json"));
+        assert_eq!(
+            secrets.redact_known_substrings(
+                "492817 319402 804519 7319 845210 p@ss 654321 4/0AX4XfWi6abcDEF789 269048 q9! 73 84 51",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+            ),
+            "[redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted]"
+        );
+        assert_eq!(
+            secrets.redact_known_body_substrings("echo 492817 319402 804519 269048 q9! 73 84 51 and 4/0AX4XfWi6abcDEF789", 16),
+            "echo [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] and [redacted]"
+        );
+        assert_eq!(secrets.redact_scalar(&serde_json::json!(84)), Value::String(REDACTED.into()));
+    }
+
+    #[test]
+    fn url_slugs_with_digits_stay_readable_while_tokens_stay_masked() {
+        for slug in [
+            "how-to-install-the-extension-now",
+            "top-ten-javascript-frameworks-to-learn-this-year",
+            "top-10-javascript-frameworks-to-learn-in-2026",
+            "iphone-16-pro-max-256gb",
+            "iphone-16-pro-max-256gb-natural-titanium",
+            "iphone-17-pro-max-256gb-desert-titanium",
+            "2026-12-27-release-notes-for-version-2",
+            "getting-started-with-oauth2-and-http3-in-rust",
+            "macbook-pro-14-inch-m4-max-36gb-1tb-space-black",
+            "best-4k-oled-gaming-monitors-under-500-dollars",
+            "my_blog_post_about_rust_2024_edition_notes",
+            // Standard UUIDs remain intentionally unmasked by `is_uuid`.
+            "123e4567-e89b-12d3-a456-426614174000",
+        ] {
+            assert!(!looks_like_token_segment(slug), "slug masked as token: {slug}");
+        }
+        for token in [
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+            "0123456789abcdef0123456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdef-9876",
+            "deadbeef-cafe-babe-1234-567890abcdef-01",
+            "dGhpc2lzYXNlY3JldHRva2VuMTIzNDU2",
+            "AbCdEf-GhIjKl-123456-MnOpQr-7890",
+            "a8f3-9k2m-x7q1-b4n6-c2p8-d5r9-e1t7",
+            "ab12-cd34-ef56-gh78-ij90-kl12-mn34",
+            "abcd-1234-efgh-5678-ijkl-9012-mnop",
+            "abcd-efgh-ijkl-mnop-qrst-uvwx-1234",
+            concat!("sk_", "live_51h7x9k2m4n6p8q0r2s4t6v8w0"),
+            concat!("sk_", "test_abcdefghijklmnop1234567890"),
+            concat!("sk-", "proj-abc123def456ghi789jkl012mno"),
+            concat!("sk-", "proj-qexurvazpkyf-wojibntgdlhm-4829"),
+            concat!("sk-", "proj-alpha-bravo-charlie-4829"),
+            "proj-qexurvazpkyf-wojibntgdlhm-4829",
+            "my-article-qexurvazpkyf-wojib-4829",
+            "baxer-mipol-vunet-qazok-dorin-4829",
+            concat!("gh", "p_abcdefghijklmnopqrstuvwxyz123456"),
+            concat!("xox", "b-123456789012-1234567890123-abcdefghijklmnopqrstuvwx"),
+            concat!("pat-", "na1-12345678-90ab-cdef-1234-567890abcdef"),
+            "api-key-123456789012345678901234",
+            "user-session-a1b2c3d4e5f6g7h8i9j0",
+        ] {
+            assert!(looks_like_token_segment(token), "token leaked: {token}");
+        }
+        let mut redactor = SecretRedactor::new();
+        let slug = "top-10-javascript-frameworks-to-learn-in-2026";
+        assert_eq!(redactor.protect_url(&format!("https://x.test/blog/{slug}")), format!("https://x.test/blog/{slug}"));
+        assert_eq!(redactor.redact_known_body_substrings(slug, 16), slug);
+        let synthetic = concat!("sk-", "proj-qexurvazpkyf-wojibntgdlhm-4829");
+        assert_eq!(redactor.protect_url(&format!("https://x.test/v1/{synthetic}")), "https://x.test/v1/[redacted]");
+        assert_eq!(redactor.redact_known_body_substrings(&format!("echo {synthetic}"), 16), "echo [redacted]");
     }
 }
