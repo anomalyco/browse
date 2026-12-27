@@ -1154,6 +1154,10 @@ impl TabDriver for CdpTabDriver {
         self.call_function(on, function, args, opts).await
     }
 
+    async fn call_with_timeout(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions, timeout: Option<Duration>) -> Eval {
+        self.call_function_with_timeout(on, function, args, opts, timeout).await
+    }
+
     async fn release(&self, refs: Vec<RemoteRef>) {
         self.release_refs(refs).await;
     }
@@ -1425,19 +1429,7 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()> {
-        let session = frame.and_then(|id| self.shared.session_for(id));
-        let root = self.shared.cdp.send("Runtime.terminateExecution", json!({}), None);
-        let child = async {
-            match session.as_deref() {
-                Some(s) => self.shared.cdp.send("Runtime.terminateExecution", json!({}), Some(s)).await,
-                None => Ok(Value::Null),
-            }
-        };
-        let _ = tokio::time::timeout(Duration::from_millis(1_000), async {
-            let _ = tokio::join!(root, child);
-        })
-        .await;
-        Ok(())
+        self.interrupt_execution(frame).await
     }
 
     async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>> {

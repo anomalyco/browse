@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use browse_core::{Arg as DriverArg, CallOptions, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
+use browse_core::{Arg as DriverArg, CallOptions, DriverError, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
 use serde_json::Value;
 
 use crate::page::{Element, StaleContext, TabPage, is_stale};
@@ -260,14 +260,38 @@ pub async fn prepare(
     Ok(Prepared { expression, known, block, body })
 }
 
+/// Per-dispatch arguments and optional deadline for [`execute`].
+pub struct Run<'a> {
+    pub arg: Option<&'a Value>,
+    pub callable: bool,
+    pub deadline: Option<tokio::time::Instant>,
+    /// When set (during post-deadline grace polling), [`execute`] only finishes awaiting an already-dispatched
+    /// driver call and never dispatches a retry or hint probe.
+    pub drain_only: &'a AtomicBool,
+}
+
+#[derive(Debug)]
+struct DeadlineElapsed;
+
+impl std::fmt::Display for DeadlineElapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("eval deadline elapsed")
+    }
+}
+
+impl std::error::Error for DeadlineElapsed {}
+
+pub fn is_deadline_elapsed(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<DeadlineElapsed>())
+}
+
 /// Dispatches prepared user code to `target`, guarding every driver dispatch with `can_dispatch(page)` so user code
 /// never runs in a replacement document. Sets `dispatched` right before invoking the driver.
 pub async fn execute<F>(
     page: &Arc<TabPage>,
     target: &Target,
     prepared: Prepared,
-    arg: Option<&Value>,
-    callable: bool,
+    run: Run<'_>,
     mut can_dispatch: F,
     dispatched: &AtomicBool,
 ) -> Result<Outcome>
@@ -277,20 +301,43 @@ where
     let Prepared { expression, known, mut block, mut body } = prepared;
     let element = matches!(target, Target::Element { .. });
     let receiver = target.receiver();
-    let args = target.args(arg);
+    let args = target.args(run.arg);
+    let remaining_budget = || -> std::result::Result<Option<Duration>, DeadlineElapsed> {
+        if run.drain_only.load(Ordering::SeqCst) {
+            return Err(DeadlineElapsed);
+        }
+        match run.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() { Err(DeadlineElapsed) } else { Ok(Some(left)) }
+            }
+            None => Ok(None),
+        }
+    };
     loop {
         if !can_dispatch(page) {
             return Err(anyhow::Error::new(StaleContext));
         }
+        let call_timeout = remaining_budget()?;
         dispatched.store(true, Ordering::SeqCst);
-        let outcome = page
-            .call_driver(
+        let outcome = match page
+            .call_driver_with_timeout(
                 &receiver,
-                &declaration(&body, callable, &expression),
+                &declaration(&body, run.callable, &expression),
                 &args,
                 call_options(),
+                call_timeout,
             )
-            .await?;
+            .await
+        {
+            Err(error)
+                if error.chain().any(|e| matches!(e.downcast_ref::<DriverError>(), Some(DriverError::Timeout(_))))
+                    && remaining_budget().is_err() =>
+            {
+                return Err(anyhow::Error::new(DeadlineElapsed));
+            }
+            other => other?,
+        };
         let value = match outcome {
             Err(details) => {
                 if known.is_none() && details.is_compile_syntax_error && !block {
@@ -304,7 +351,11 @@ where
                         exception_text(&details, &expression)
                     );
                 }
-                let hint = main_world_hint(page, target, &details, &expression).await;
+                let hint = if remaining_budget().is_ok() {
+                    main_world_hint(page, target, &details, &expression).await
+                } else {
+                    None
+                };
                 bail!("{}{}", exception_text(&details, &expression), hint.unwrap_or_default());
             }
             Ok(Evaluated::Json(value)) => value,
@@ -425,6 +476,10 @@ pub fn exception_text(details: &JsError, expression: &str) -> String {
     message
 }
 
+/// Extra time after the caller's deadline for a driver-enforced execution timeout (such as CDP's
+/// `Runtime.evaluate` `timeout`) to return [`DriverError::Terminated`] before falling back to [`stop`].
+pub const TERMINATE_GRACE: Duration = Duration::from_millis(750);
+
 #[derive(Debug, PartialEq)]
 pub enum Stop {
     Idle,
@@ -432,8 +487,69 @@ pub enum Stop {
     Stuck,
 }
 
+pub fn is_terminated(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| matches!(e.downcast_ref::<DriverError>(), Some(DriverError::Terminated)))
+}
+
+pub fn timeout_error(stopped: Stop, timeout: Duration) -> anyhow::Error {
+    match stopped {
+        Stop::Stopped => anyhow!("eval timed out after {} ms; the script was still running, so browse stopped it", timeout.as_millis()),
+        Stop::Idle => anyhow!("eval timed out after {} ms waiting for its result (the code may still finish in the page)", timeout.as_millis()),
+        Stop::Stuck => anyhow!("eval timed out after {} ms and browse could not stop the script: the tab is not responding. Close or reload the tab", timeout.as_millis()),
+    }
+}
+
 async fn answers(page: &Arc<TabPage>, frame_id: &str, within: Duration) -> bool {
     matches!(tokio::time::timeout(within, page.probe_responsive(frame_id)).await, Ok(true))
+}
+
+/// Resolves an `eval` whose outer deadline just elapsed while `inflight` is still pending. Keeps polling `inflight`
+/// alongside a responsiveness probe so a busy loop terminated by V8 a few milliseconds after the outer deadline
+/// reports [`Stop::Stopped`] (without needing `Runtime.terminateExecution`), while an idle tab waiting on an
+/// unsettled promise reports [`Stop::Idle`] right away.
+pub async fn stop_inflight<F>(
+    page: &Arc<TabPage>,
+    frame_id: &str,
+    inflight: &mut F,
+    dispatched: &AtomicBool,
+    drain_only: &AtomicBool,
+) -> Stop
+where
+    F: std::future::Future<Output = Result<Outcome>> + Unpin,
+{
+    drain_only.store(true, Ordering::SeqCst);
+    if !dispatched.load(Ordering::SeqCst) {
+        return stop(page, frame_id).await;
+    }
+    let grace = tokio::time::sleep(TERMINATE_GRACE);
+    tokio::pin!(grace);
+    let probe = page.probe_responsive(frame_id);
+    tokio::pin!(probe);
+    let mut probe_idle = false;
+    tokio::select! {
+        biased;
+        res = &mut *inflight => {
+            return if matches!(res, Err(ref error) if is_terminated(error)) {
+                Stop::Stopped
+            } else {
+                Stop::Idle
+            };
+        }
+        ok = &mut probe => {
+            probe_idle = ok;
+        }
+        _ = &mut grace => {}
+    }
+    if probe_idle {
+        // A termination reply queued just ahead of the probe can wake a tick later on a separate task.
+        if let Ok(Err(error)) = tokio::time::timeout(Duration::from_millis(50), inflight).await
+            && is_terminated(&error)
+        {
+            return Stop::Stopped;
+        }
+        return Stop::Idle;
+    }
+    stop(page, frame_id).await
 }
 
 pub async fn stop(page: &Arc<TabPage>, frame_id: &str) -> Stop {
@@ -519,5 +635,162 @@ mod tests {
         assert_eq!(missing_globals(&error("TypeError", "can't access property \"render\", window.turnstile is undefined"), "window.turnstile.render()"), ["turnstile"]);
         assert!(missing_globals(&error("SyntaxError", "turnstile is not defined"), "x").is_empty());
         assert!(missing_globals(&error("ReferenceError", "Cannot access 'a' before initialization"), "a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn eval_stops_runaway_loop_without_terminate_execution_and_keeps_idle_promise_distinct() {
+        use std::sync::atomic::AtomicUsize;
+
+        use async_trait::async_trait;
+        use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
+        use browse_core::{Content, ToolContext, ToolOutput, testing::SingleTabBrowser};
+        use serde_json::json;
+        use tokio::sync::{broadcast, watch};
+
+        struct ClearBusy<'a>(&'a watch::Sender<bool>);
+        impl Drop for ClearBusy<'_> {
+            fn drop(&mut self) {
+                self.0.send_replace(false);
+            }
+        }
+
+        struct ExtensionCdp {
+            events: broadcast::Sender<CdpEvent>,
+            busy: watch::Sender<bool>,
+            terminate_calls: AtomicUsize,
+            syntax_evals: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Cdp for ExtensionCdp {
+            async fn send(&self, method: &str, params: Value, _: Option<&str>) -> std::result::Result<Value, CdpError> {
+                match method {
+                    "Page.getFrameTree" => Ok(json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.com/", "loaderId": "l1" } } })),
+                    "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 7 })),
+                    "DOM.describeNode" => Ok(json!({ "node": { "backendNodeId": 99 } })),
+                    "DOM.resolveNode" => Ok(json!({ "object": { "objectId": "-12345.9.1" } })),
+                    "Runtime.terminateExecution" => {
+                        self.terminate_calls.fetch_add(1, Ordering::SeqCst);
+                        Err(CdpError::Protocol(
+                            r#"{"code":-32000,"message":"Runtime.terminateExecution is not allowed for untrusted clients"}"#.into(),
+                        ))
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let arg = params["arguments"][0]["value"].as_str().unwrap_or("");
+                        if arg.contains("const x = 1") {
+                            return Ok(json!({ "result": { "type": "undefined" } }));
+                        }
+                        Ok(json!({ "result": { "type": "boolean", "value": !arg.contains("while (true)") } }))
+                    }
+                    "Runtime.evaluate" => {
+                        if params["returnByValue"] == false {
+                            return Ok(json!({ "result": { "type": "object", "objectId": "helpers" } }));
+                        }
+                        let expr = params["expression"].as_str().unwrap_or("");
+                        if expr == "document" {
+                            return Ok(json!({ "result": { "type": "object", "objectId": "iso-doc" } }));
+                        }
+                        if expr == "navigator.platform" {
+                            return Ok(json!({ "result": { "type": "string", "value": "Linux" } }));
+                        }
+                        if expr == "0" {
+                            let mut rx = self.busy.subscribe();
+                            let _ = rx.wait_for(|b| !*b).await;
+                            return Ok(json!({ "result": { "type": "number", "value": 0 } }));
+                        }
+                        if expr.contains("while (true)") {
+                            params["contextId"].as_i64().expect("Runtime.evaluate must pin contextId");
+                            let ms = params["timeout"].as_u64().expect("Runtime.evaluate must carry timeout");
+                            self.busy.send_replace(true);
+                            let _clear = ClearBusy(&self.busy);
+                            // Finish slightly after the outer Rust deadline to exercise the termination grace window.
+                            tokio::time::sleep(Duration::from_millis(ms + 40)).await;
+                            return Err(CdpError::Protocol(
+                                r#"{"code":-32000,"message":"Execution was terminated"}"#.into(),
+                            ));
+                        }
+                        if expr.contains("const x = 1") {
+                            self.syntax_evals.fetch_add(1, Ordering::SeqCst);
+                            let ms = params["timeout"].as_u64().expect("Runtime.evaluate must carry timeout");
+                            self.busy.send_replace(true);
+                            let _clear = ClearBusy(&self.busy);
+                            // Return a compile SyntaxError during the grace window; execute must not retry it.
+                            tokio::time::sleep(Duration::from_millis(ms + 40)).await;
+                            return Ok(json!({
+                                "result": { "type": "object", "subtype": "error", "className": "SyntaxError" },
+                                "exceptionDetails": {
+                                    "exceptionId": 1,
+                                    "text": "Uncaught",
+                                    "lineNumber": 0,
+                                    "columnNumber": 0,
+                                    "exception": {
+                                        "type": "object",
+                                        "subtype": "error",
+                                        "className": "SyntaxError",
+                                        "description": "SyntaxError: Unexpected token 'const'"
+                                    }
+                                }
+                            }));
+                        }
+                        if expr.contains("new Promise(() => {})") {
+                            return std::future::pending().await;
+                        }
+                        if expr.contains("1 + 1") {
+                            return Ok(json!({ "result": { "type": "object", "value": { "value": 2 } } }));
+                        }
+                        Ok(json!({ "result": { "type": "undefined" } }))
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+            fn events(&self) -> broadcast::Receiver<CdpEvent> {
+                self.events.subscribe()
+            }
+        }
+
+        fn text_of(output: &ToolOutput) -> String {
+            output.content.iter().filter_map(|c| match c { Content::Text { text } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n")
+        }
+
+        let (busy, _rx) = watch::channel(false);
+        let cdp = Arc::new(ExtensionCdp {
+            events: broadcast::channel(16).0,
+            busy,
+            terminate_calls: AtomicUsize::new(0),
+            syntax_evals: AtomicUsize::new(0),
+        });
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: Vec::new() };
+        let eval_tool = crate::tools().into_iter().find(|t| t.spec().name == "eval").unwrap();
+
+        for world in ["isolated", "main"] {
+            let out = eval_tool
+                .call(ctx.clone(), json!({ "tab": 1, "expression": "while (true) {}", "timeout": 120, "world": world }))
+                .await
+                .unwrap();
+            assert!(out.is_error, "{world}");
+            assert_eq!(text_of(&out), "eval timed out after 120 ms; the script was still running, so browse stopped it", "{world}");
+
+            let ok = eval_tool.call(ctx.clone(), json!({ "tab": 1, "expression": "1 + 1" })).await.unwrap();
+            assert!(!ok.is_error, "{}", text_of(&ok));
+            assert_eq!(text_of(&ok), "2");
+        }
+        assert_eq!(cdp.terminate_calls.load(Ordering::SeqCst), 0);
+
+        let started = std::time::Instant::now();
+        let pending = eval_tool
+            .call(ctx.clone(), json!({ "tab": 1, "expression": "new Promise(() => {})", "timeout": 120 }))
+            .await
+            .unwrap();
+        assert!(pending.is_error);
+        assert_eq!(text_of(&pending), "eval timed out after 120 ms waiting for its result (the code may still finish in the page)");
+        assert!(started.elapsed() < TERMINATE_GRACE, "idle promise should not wait the full grace window: {:?}", started.elapsed());
+
+        let syntax = eval_tool
+            .call(ctx, json!({ "tab": 1, "expression": "const x = 1; x", "timeout": 120 }))
+            .await
+            .unwrap();
+        assert!(syntax.is_error);
+        assert_eq!(text_of(&syntax), "eval timed out after 120 ms waiting for its result (the code may still finish in the page)");
+        assert_eq!(cdp.syntax_evals.load(Ordering::SeqCst), 1, "grace polling must not dispatch a syntax-fallback retry");
     }
 }

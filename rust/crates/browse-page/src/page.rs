@@ -692,6 +692,34 @@ impl TabPage {
             .await
     }
 
+    pub(crate) async fn call_driver_with_timeout(
+        &self,
+        receiver: &Receiver,
+        declaration: &str,
+        args: &[DriverArg],
+        opts: CallOptions,
+        timeout: Option<Duration>,
+    ) -> Result<std::result::Result<Evaluated, Box<JsError>>> {
+        let entered = tokio::time::Instant::now();
+        self.guard_dialog(async {
+            // `guard_dialog` awaits auto-dialog closure before polling this future; recompute the
+            // remaining budget so grace polling cannot dispatch user code after expiry or with a
+            // stale timeout.
+            let remaining = match timeout {
+                Some(budget) => {
+                    let left = budget.saturating_sub(entered.elapsed());
+                    if left.is_zero() {
+                        return Err(DriverError::Timeout(budget));
+                    }
+                    Some(left)
+                }
+                None => None,
+            };
+            self.driver.call_with_timeout(receiver, declaration, args, opts, remaining).await
+        })
+        .await
+    }
+
     pub async fn call(
         &self,
         frame: &str,
@@ -1365,6 +1393,9 @@ mod tests {
         async fn call(&self, _: &Receiver, _: &str, _: &[DriverArg], _: CallOptions) -> browse_core::Eval {
             Err(DriverError::Unsupported("call"))
         }
+        async fn call_with_timeout(&self, _: &Receiver, _: &str, _: &[DriverArg], _: CallOptions, timeout: Option<Duration>) -> browse_core::Eval {
+            Ok(Ok(Evaluated::Json(json!(timeout.map(|d| d.as_millis() as u64)))))
+        }
         async fn release(&self, _: Vec<RemoteRef>) {}
         async fn adopt(&self, _: &RemoteRef, _: World) -> browse_core::DriverResult<RemoteRef> {
             Err(DriverError::Unsupported("adopt"))
@@ -1680,6 +1711,29 @@ mod tests {
         assert_eq!(page.main_url(), target);
         assert_eq!(page.pending_navigation(), None);
         assert!(page.events_since(seq).iter().any(|e| matches!(e, TabEvent::Navigated { url, same_document: false } if url == target)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_driver_with_timeout_recomputes_budget_after_auto_dialog() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: true });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        page.set_dialog_policy(Some(DialogPolicy::Accept), None);
+        let receiver = Receiver::Global(Realm { frame: FrameId::from("top"), world: World::Isolated });
+        let opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
+
+        // Auto-dialog closure takes 50 ms: a 20 ms budget expires before calling the driver.
+        tab.events.send(PageEvent::DialogOpened(dialog("slow-1"))).unwrap();
+        assert!(page.wait_until(Duration::from_secs(1), Duration::from_millis(5), |p| p.dialog().is_some()).await);
+        let err = page.call_driver_with_timeout(&receiver, "() => 1", &[], opts, Some(Duration::from_millis(20))).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<DriverError>(), Some(DriverError::Timeout(d)) if *d == Duration::from_millis(20)), "{err:?}");
+
+        // A 200 ms budget is shrunk by the 50 ms spent waiting for the auto-dialog to close.
+        tab.events.send(PageEvent::DialogOpened(dialog("slow-2"))).unwrap();
+        assert!(page.wait_until(Duration::from_secs(1), Duration::from_millis(5), |p| p.dialog().is_some()).await);
+        let res = page.call_driver_with_timeout(&receiver, "() => 1", &[], opts, Some(Duration::from_millis(200))).await.unwrap().unwrap();
+        let Evaluated::Json(value) = res else { panic!("expected json, got {res:?}") };
+        let remaining_ms = value.as_u64().expect("expected remaining timeout ms");
+        assert!((1..=150).contains(&remaining_ms), "expected remaining budget, got {remaining_ms} ms");
     }
 
     #[test]
