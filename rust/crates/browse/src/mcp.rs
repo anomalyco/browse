@@ -63,6 +63,113 @@ struct Pending {
     cancelled: bool,
 }
 
+/// Poll quickly right after `tools/list` or a `tools/call` so delayed extension connections and async `settings`
+/// emit `notifications/tools/list_changed` without waiting for another call; relax once idle.
+const TOOL_WATCH_FAST: Duration = Duration::from_millis(200);
+const TOOL_WATCH_IDLE: Duration = Duration::from_secs(1);
+const TOOL_WATCH_FAST_WINDOW: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolListToken {
+    epoch: u64,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observe {
+    Changed,
+    Unchanged,
+    Superseded,
+    Inactive,
+}
+
+/// The effective tool list an `initialize`-era client last received (or was notified about), so
+/// `notifications/tools/list_changed` fires once per actual change and never before `initialize` and `tools/list`.
+#[derive(Default)]
+struct ToolListState {
+    /// Bumped on every handshake reset so workers from an earlier handshake never notify or recheck.
+    epoch: u64,
+    /// Bumped on every reset, `tools/list`, or emitted notification so superseded observations are rechecked.
+    generation: u64,
+    /// `None` before `initialize`, before the first `tools/list`, or on a 2026-07-28 connection.
+    known: Option<Value>,
+    /// The `clientInfo.name` of the active `initialize`-era `tools/list`.
+    client: String,
+    /// Poll at `TOOL_WATCH_FAST` until this instant.
+    fast_until: Option<Instant>,
+    /// Whether the single background watcher thread is running.
+    watching: bool,
+    /// Set when stdin closes so the watcher exits promptly.
+    stopped: bool,
+}
+
+impl ToolListState {
+    fn reset(&mut self) {
+        self.epoch += 1;
+        self.generation += 1;
+        self.known = None;
+        self.client.clear();
+        self.fast_until = None;
+    }
+
+    fn record(&mut self, snapshot: Value, client: &str) {
+        self.generation += 1;
+        self.known = Some(snapshot);
+        self.client.clear();
+        self.client.push_str(client);
+        self.fast_until = Some(Instant::now() + TOOL_WATCH_FAST_WINDOW);
+    }
+
+    fn active_token(&self) -> Option<ToolListToken> {
+        (!self.stopped && self.known.is_some()).then_some(ToolListToken { epoch: self.epoch, generation: self.generation })
+    }
+
+    fn observe(&mut self, seen: ToolListToken, current: Value) -> Observe {
+        if self.stopped || self.epoch != seen.epoch {
+            return Observe::Inactive;
+        }
+        let Some(known) = &mut self.known else { return Observe::Inactive };
+        if self.generation != seen.generation {
+            return Observe::Superseded;
+        }
+        if *known == current {
+            return Observe::Unchanged;
+        }
+        *known = current;
+        self.generation += 1;
+        Observe::Changed
+    }
+}
+
+#[derive(Default)]
+struct ToolListWatch {
+    /// Lock order when paired with stdout: always acquire `out` before `state`.
+    state: Mutex<ToolListState>,
+    wake: Condvar,
+}
+
+impl ToolListWatch {
+    fn reset(&self) {
+        self.state.lock().unwrap().reset();
+        self.wake.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stopped = true;
+        state.reset();
+        self.wake.notify_all();
+    }
+
+    fn bump_fast(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.stopped && state.known.is_some() {
+            state.fast_until = Some(Instant::now() + TOOL_WATCH_FAST_WINDOW);
+            self.wake.notify_all();
+        }
+    }
+}
+
 /// The surface `browse mcp --tools <plain|execute|all>` (or `--tools=<...>`) asks for, lowercased. Other arguments are
 /// left alone, as they always were.
 fn requested_tools(args: &[String]) -> anyhow::Result<Option<String>> {
@@ -91,8 +198,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let running = Arc::new(Running::default());
     let noted = Arc::new(AtomicBool::new(false));
+    let tool_list = Arc::new(ToolListWatch::default());
     let mut client = String::new();
     let mut modern = false;
+    let mut initialized = false;
     let mut skills = false;
     let mut events = false;
     // The skill file this connection was given, so the entry and every read of it agree for as long as the client
@@ -130,7 +239,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 client = name.to_string();
             }
             if meta.get(META_VERSION).and_then(Value::as_str) == Some(MODERN) || method == "server/discover" {
+                if !modern {
+                    tool_list.reset();
+                }
                 modern = true;
+                initialized = false;
             }
             if let Some(capabilities) = meta.get(META_CAPABILITIES) {
                 skills = declares_skills(capabilities);
@@ -142,15 +255,17 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 // The handshake is the older era's: whatever probe came before, this connection's results keep the
                 // initialize shape from here on.
                 modern = false;
+                initialized = true;
                 events = false;
                 skill = None;
+                tool_list.reset();
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
                 let version = PROTOCOLS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOLS[0]);
                 client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or_default().to_string();
                 skills = params.get("capabilities").is_some_and(declares_skills);
                 let mut result = json!({
                     "protocolVersion": version,
-                    "capabilities": capabilities(json!({"listChanged": false}), skills, false),
+                    "capabilities": capabilities(json!({"listChanged": true}), skills, false),
                     "serverInfo": {"name": "browse", "version": VERSION},
                 });
                 if !skills {
@@ -162,6 +277,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             // as the tools, instructions and capabilities a pooled connection gets.
             "server/discover" => {
                 modern = true;
+                initialized = false;
+                tool_list.reset();
                 let mut result = json!({
                     "resultType": "complete",
                     "supportedVersions": [MODERN, PROTOCOLS[0], PROTOCOLS[1], PROTOCOLS[2], PROTOCOLS[3]],
@@ -177,15 +294,26 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
             "ping" => reply(&out, id, if modern { json!({ "resultType": "complete" }) } else { json!({}) }),
             "tools/list" => {
-                let mut tools = relay::specs(Some(&client), tools);
-                if !(modern && events) {
-                    strip_async_handoff(&mut tools);
+                let fetch = || {
+                    let mut specs = relay::specs(Some(&client), tools);
+                    if !(modern && events) {
+                        strip_async_handoff(&mut specs);
+                    }
+                    serde_json::to_value(&specs).unwrap_or_else(|_| json!([]))
+                };
+                if initialized && !modern {
+                    reply_tool_list(&tool_list, &out, id, &client, fetch);
+                    ensure_tool_watcher(&tool_list, &out, tools);
+                } else {
+                    let value = fetch();
+                    reply(&out, id, if modern { listed(json!({ "tools": value })) } else { json!({ "tools": value }) });
                 }
-                reply(&out, id, if modern { listed(json!({ "tools": tools })) } else { json!({ "tools": tools }) });
             }
             "tools/call" => {
                 let (out, running, noted, client) = (out.clone(), running.clone(), noted.clone(), client.clone());
+                let (tool_list, requested) = (tool_list.clone(), requested.clone());
                 let events_enabled = modern && events;
+                let watch_epoch = (initialized && !modern).then(|| tool_list.state.lock().unwrap().epoch);
                 *running.count.lock().unwrap() += 1;
                 let key = format!("{:016x}{:016x}", crate::session::random_u64(), crate::session::random_u64());
                 // Like event streams, replace a reused id. The relay key distinguishes the two workers.
@@ -206,8 +334,15 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                         running.idle.notify_all();
                         return;
                     }
-                    let mut result = call(&params, &client, &key, events_enabled);
+                    let (mut result, reached_relay) = call(&params, &client, &key, events_enabled);
                     drop(ticket);
+                    if let Some(epoch) = watch_epoch
+                        && reached_relay
+                        && !is_cancelled(&running, &id_key, &key)
+                    {
+                        tool_list.bump_fast();
+                        notify_if_tools_changed(&tool_list, &out, Some(epoch), &client, requested.as_deref());
+                    }
                     reply_call(&running, &id_key, &key, &out, || {
                         // Once per process: a notify-only install tells the agent about an update to pass on.
                         if let Some((summary, command)) = update::pending_notice()
@@ -263,6 +398,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     }
     // stdin closed: cancel active event streams immediately so browse mcp exits promptly instead of waiting on long-polls,
     // and give quick tool calls a moment. The relay stops the calls of a client process that is gone.
+    tool_list.stop();
     cancel_all_streams(&running);
     let count = running.count.lock().unwrap();
     let _ = running.idle.wait_timeout_while(count, Duration::from_secs(2), |n| *n > 0);
@@ -689,14 +825,123 @@ fn reply_call(running: &Running, id: &str, key: &str, out: &Mutex<impl Write>, b
     }
 }
 
-fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> ToolOutput {
+/// Publishes an `initialize`-era `tools/list` response and records its snapshot under `out` so a
+/// `notifications/tools/list_changed` can never precede the response it supersedes. If a worker published a newer
+/// list while `fetch` was in flight, re-fetches instead of overwriting `known` with a stale snapshot.
+fn reply_tool_list<W: Write>(watch: &ToolListWatch, out: &Mutex<W>, id: Value, client: &str, mut fetch: impl FnMut() -> Value) {
+    loop {
+        let start = watch.state.lock().unwrap().generation;
+        let value = fetch();
+        let mut text = json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": value } }).to_string();
+        text.push('\n');
+        let mut guard = out.lock().unwrap();
+        {
+            let mut state = watch.state.lock().unwrap();
+            if state.generation != start {
+                continue;
+            }
+            state.record(value, client);
+        }
+        let _ = guard.write_all(text.as_bytes()).and_then(|_| guard.flush());
+        break;
+    }
+    watch.wake.notify_all();
+}
+
+/// Checks whether the effective tool list changed since the last recorded/notified snapshot, serializing state
+/// updates and stdout writes under `out` and rechecking if a concurrent `tools/list` or notification superseded it.
+fn check_tools_changed<W: Write>(
+    watch: &ToolListWatch,
+    out: &Mutex<W>,
+    expected_epoch: Option<u64>,
+    mut fetch: impl FnMut() -> Option<Value>,
+) {
+    let mut epoch = expected_epoch;
+    loop {
+        let Some(token) = watch.state.lock().unwrap().active_token() else { return };
+        if epoch.is_some_and(|e| e != token.epoch) {
+            return;
+        }
+        epoch = Some(token.epoch);
+        let Some(current) = fetch() else { return };
+        let mut guard = out.lock().unwrap();
+        let outcome = watch.state.lock().unwrap().observe(token, current);
+        match outcome {
+            Observe::Changed => {
+                let msg = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n";
+                let _ = guard.write_all(msg).and_then(|_| guard.flush());
+                return;
+            }
+            Observe::Unchanged | Observe::Inactive => return,
+            Observe::Superseded => continue,
+        }
+    }
+}
+
+fn notify_if_tools_changed(
+    watch: &ToolListWatch,
+    out: &Mutex<std::io::Stdout>,
+    expected_epoch: Option<u64>,
+    client: &str,
+    requested: Option<&str>,
+) {
+    check_tools_changed(watch, out, expected_epoch, || {
+        let mut specs = relay::tools_if_running(Some(client), requested)?;
+        // Only initialize-era connections watch here, and they never enable MCP Events.
+        strip_async_handoff(&mut specs);
+        serde_json::to_value(&specs).ok()
+    });
+}
+
+fn ensure_tool_watcher(watch: &Arc<ToolListWatch>, out: &Arc<Mutex<std::io::Stdout>>, requested: Option<&str>) {
+    {
+        let mut state = watch.state.lock().unwrap();
+        if state.watching || state.stopped {
+            return;
+        }
+        state.watching = true;
+    }
+    let (watch, out, requested) = (watch.clone(), out.clone(), requested.map(str::to_owned));
+    std::thread::spawn(move || {
+        loop {
+            let (epoch, client) = {
+                let state = watch.state.lock().unwrap();
+                let state = watch.wake.wait_while(state, |s| !s.stopped && s.known.is_none()).unwrap();
+                if state.stopped {
+                    let mut state = state;
+                    state.watching = false;
+                    return;
+                }
+                let delay = if state.fast_until.is_some_and(|until| Instant::now() < until) {
+                    TOOL_WATCH_FAST
+                } else {
+                    TOOL_WATCH_IDLE
+                };
+                let (mut state, _) = watch.wake.wait_timeout(state, delay).unwrap();
+                if state.stopped {
+                    state.watching = false;
+                    return;
+                }
+                if state.known.is_none() {
+                    continue;
+                }
+                (state.epoch, state.client.clone())
+            };
+            notify_if_tools_changed(&watch, &out, Some(epoch), &client, requested.as_deref());
+        }
+    });
+}
+
+fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> (ToolOutput, bool) {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
     let arguments = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !events_enabled && name == "handoff" && arguments.get("wait") == Some(&Value::Bool(false)) {
-        return ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support");
+        return (ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support"), false);
     }
-    relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key))
-        .unwrap_or_else(|error| ToolOutput::error(format!("{name} failed: {error:#}")))
+    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key)) {
+        Ok(output) => (output, true),
+        Err(error) => (ToolOutput::error(format!("{name} failed: {error:#}")), false),
+    }
 }
 
 fn reply(out: &Mutex<std::io::Stdout>, id: Value, result: Value) {
@@ -868,5 +1113,220 @@ mod tests {
         assert!(!write_stream(&Mutex::new(FailWriter { fail_write: true, fail_flush: false }), &cancelled, &json!({})));
         assert!(!write_stream(&Mutex::new(FailWriter { fail_write: false, fail_flush: true }), &cancelled, &json!({})));
         assert!(write_stream(&Mutex::new(FailWriter { fail_write: false, fail_flush: false }), &cancelled, &json!({})));
+    }
+
+    fn json_lines(bytes: Vec<u8>) -> Vec<Value> {
+        String::from_utf8(bytes).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    #[test]
+    fn tool_list_state_notifies_once_per_change_and_marks_superseded_checks() {
+        let mut state = ToolListState::default();
+        let v1 = json!([{ "name": "click", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" } } } }]);
+        let v1_reordered = json!([{ "inputSchema": { "properties": { "ref": { "type": "string" } }, "type": "object" }, "name": "click" }]);
+        let v2 = json!([{ "name": "click", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "hold": { "type": "integer" } } } }]);
+        let v3 = json!([{ "name": "click" }, { "name": "pdf" }]);
+
+        assert_eq!(state.active_token(), None);
+        assert_eq!(state.observe(ToolListToken { epoch: 0, generation: 0 }, v1.clone()), Observe::Inactive);
+
+        state.record(v1.clone(), "demo");
+        let t1 = state.active_token().unwrap();
+        assert_eq!(state.observe(t1, v1_reordered), Observe::Unchanged, "object key order alone is not a change");
+        assert_eq!(state.observe(t1, v2.clone()), Observe::Changed, "first change notifies");
+        let t2 = state.active_token().unwrap();
+        assert_ne!(t1, t2);
+        assert_eq!(state.observe(t1, v2.clone()), Observe::Superseded, "concurrent check is marked superseded");
+        assert_eq!(state.observe(t2, v2.clone()), Observe::Unchanged, "unchanged follow-up call is suppressed");
+
+        state.record(v3.clone(), "demo");
+        let t3 = state.active_token().unwrap();
+        assert_eq!(state.observe(t2, v1), Observe::Superseded, "stale check from before tools/list is rechecked");
+        assert_eq!(state.observe(t3, v3), Observe::Unchanged, "stale check did not overwrite the newer list");
+
+        state.reset();
+        assert_eq!(state.active_token(), None);
+        assert_eq!(state.observe(t3, v2.clone()), Observe::Inactive, "reset suppresses checks from the prior handshake");
+        state.record(v2.clone(), "other");
+        assert_eq!(state.observe(t3, v2), Observe::Inactive, "old epoch stays inactive after a new tools/list");
+    }
+
+    #[test]
+    fn superseded_worker_rechecks_after_stale_tools_list_publishes() {
+        let watch = ToolListWatch::default();
+        let out = Mutex::new(Vec::new());
+        let v1 = json!([{ "name": "click" }]);
+        let v2 = json!([{ "name": "click" }, { "name": "pdf" }]);
+        watch.state.lock().unwrap().record(v1.clone(), "demo");
+
+        let (worker_fetched, on_worker_fetched) = std::sync::mpsc::channel();
+        let (release_worker, wait_release) = std::sync::mpsc::channel();
+        let (list_fetched, on_list_fetched) = std::sync::mpsc::channel();
+        let (release_list, wait_list_release) = std::sync::mpsc::channel();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let (watch, out, fetches, v1, v2) = (&watch, &out, &fetches, &v1, &v2);
+            // tools/list fetches the old snapshot v1 first, then pauses while the worker fetches v2.
+            let list = scope.spawn(move || {
+                reply_tool_list(watch, out, json!(1), "demo", || {
+                    list_fetched.send(()).unwrap();
+                    wait_list_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    v1.clone()
+                });
+            });
+            on_list_fetched.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let worker = scope.spawn(move || {
+                check_tools_changed(watch, out, Some(0), || {
+                    if fetches.fetch_add(1, Ordering::SeqCst) == 0 {
+                        worker_fetched.send(()).unwrap();
+                        wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    Some(v2.clone())
+                });
+            });
+            on_worker_fetched.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Let tools/list record and write v1 first; the worker's first observation is now superseded.
+            release_list.send(()).unwrap();
+            list.join().unwrap();
+            release_worker.send(()).unwrap();
+            worker.join().unwrap();
+        });
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "worker must recheck instead of dropping v2");
+        let lines = json_lines(out.into_inner().unwrap());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": v1 } }));
+        assert_eq!(lines[1], json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
+    }
+
+    #[test]
+    fn stale_tools_list_refetches_when_worker_publishes_first() {
+        let watch = ToolListWatch::default();
+        let out = Mutex::new(Vec::new());
+        let v1 = json!([{ "name": "click" }]);
+        let v2 = json!([{ "name": "click" }, { "name": "pdf" }]);
+        watch.state.lock().unwrap().record(v1.clone(), "demo");
+
+        let (list_fetched, on_list_fetched) = std::sync::mpsc::channel();
+        let (release_list, wait_list_release) = std::sync::mpsc::channel();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let (watch, out, attempts, v1, v2) = (&watch, &out, &attempts, &v1, &v2);
+            let list = scope.spawn(move || {
+                reply_tool_list(watch, out, json!(2), "demo", || {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        list_fetched.send(()).unwrap();
+                        wait_list_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                        v1.clone()
+                    } else {
+                        v2.clone()
+                    }
+                });
+            });
+            on_list_fetched.recv_timeout(Duration::from_secs(5)).unwrap();
+            check_tools_changed(watch, out, Some(0), || Some(v2.clone()));
+            release_list.send(()).unwrap();
+            list.join().unwrap();
+        });
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(watch.state.lock().unwrap().known, Some(v2.clone()));
+        let lines = json_lines(out.into_inner().unwrap());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
+        assert_eq!(lines[1], json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": v2 } }));
+    }
+
+    #[test]
+    fn list_changed_cannot_precede_in_flight_tools_list_response() {
+        struct PauseFirstWrite {
+            buf: Vec<u8>,
+            paused: bool,
+            entered: std::sync::mpsc::Sender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl Write for PauseFirstWrite {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if !self.paused {
+                    self.paused = true;
+                    self.entered.send(()).unwrap();
+                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let watch = ToolListWatch::default();
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (resume, wait_resume) = std::sync::mpsc::channel();
+        let (worker_fetched, on_worker_fetched) = std::sync::mpsc::channel();
+        let out = Mutex::new(PauseFirstWrite { buf: Vec::new(), paused: false, entered, resume: wait_resume });
+        let v1 = json!([{ "name": "click" }]);
+        let v2 = json!([{ "name": "click" }, { "name": "pdf" }]);
+
+        std::thread::scope(|scope| {
+            let list = scope.spawn(|| {
+                reply_tool_list(&watch, &out, json!(3), "demo", || v1.clone());
+            });
+            // Wait until reply_tool_list has recorded v1 and started writing its response.
+            on_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let worker = scope.spawn(|| {
+                check_tools_changed(&watch, &out, Some(0), || {
+                    worker_fetched.send(()).unwrap();
+                    Some(v2.clone())
+                });
+            });
+            // Worker observed the newly recorded generation and fetched v2 while the response write is paused.
+            on_worker_fetched.recv_timeout(Duration::from_secs(5)).unwrap();
+            resume.send(()).unwrap();
+            list.join().unwrap();
+            worker.join().unwrap();
+        });
+
+        let lines = json_lines(out.into_inner().unwrap().buf);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], json!({ "jsonrpc": "2.0", "id": 3, "result": { "tools": v1 } }));
+        assert_eq!(lines[1], json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
+    }
+
+    #[test]
+    fn reset_stops_in_flight_worker_from_prior_handshake() {
+        let watch = ToolListWatch::default();
+        let out = Mutex::new(Vec::new());
+        let v1 = json!([{ "name": "click" }]);
+        let v2 = json!([{ "name": "click" }, { "name": "pdf" }]);
+        watch.state.lock().unwrap().record(v1.clone(), "old");
+
+        let (fetched, on_fetched) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let (watch, out, fetches, v2) = (&watch, &out, &fetches, &v2);
+            let worker = scope.spawn(move || {
+                check_tools_changed(watch, out, Some(0), || {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    fetched.send(()).unwrap();
+                    wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(v2.clone())
+                });
+            });
+            on_fetched.recv_timeout(Duration::from_secs(5)).unwrap();
+            watch.reset();
+            watch.state.lock().unwrap().record(v1.clone(), "new");
+            release.send(()).unwrap();
+            worker.join().unwrap();
+        });
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "prior-epoch worker must not recheck");
+        assert!(out.into_inner().unwrap().is_empty(), "prior-epoch worker must not notify");
     }
 }

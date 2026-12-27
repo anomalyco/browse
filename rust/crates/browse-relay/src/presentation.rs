@@ -939,9 +939,9 @@ impl Relay {
         }
     }
 
-    /// Whether a connected browser has the Labs feature `lab` on.
+    /// Whether a connected browser, or the relay's OPENCODE_BROWSER_LABS, has the Labs feature `lab` on.
     pub fn lab_on_anywhere(&self, lab: &str) -> bool {
-        self.st().links.iter().any(|link| link.connected() && link.lab_enabled(lab))
+        crate::settings::labs_override().contains(&lab) || self.st().links.iter().any(|link| link.connected() && link.lab_enabled(lab))
     }
 
     pub fn human_input_for_link(&self, link: &Link) -> bool {
