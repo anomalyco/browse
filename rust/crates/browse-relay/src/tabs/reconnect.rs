@@ -10,13 +10,17 @@ use tokio::sync::oneshot;
 
 use crate::link::{CloseCause, Link, RpcError};
 use crate::protocol::CAPABILITY_TAB_RELEASE;
-use crate::relay::{DIRECT_TAB_BASE, KnownOwner, Owner, Relay, State, Tab};
+use crate::relay::{DIRECT_TAB_BASE, Handoff, KnownOwner, Owner, Relay, State, Tab};
 use crate::rlog;
 
 use super::{Attach, PriorTab, Release, remove_tab_locked};
 
 /// How long a reconnecting browser's announced tabs may take before it counts as connected anyway.
 const INVENTORY_GRACE: Duration = Duration::from_millis(1500);
+/// How long a waiting handoff stays alive on an `Away` tab before closing so a vanished browser or unrecovered
+/// transient reconnect failure cannot strand the waiter for the full handoff timeout. Covers one 30 s MV3 reconnect
+/// alarm (`extensionReconnectAlarmPeriodMs`) plus margin.
+pub(crate) const AWAY_HANDOFF_TTL: Duration = Duration::from_secs(35);
 
 pub(crate) type DetachedTab = (Tab, Option<oneshot::Sender<&'static str>>);
 
@@ -373,21 +377,40 @@ impl Relay {
                 let tab = known.tab;
                 // This is the tab as it was, not a new one: a keepOpen warning already reached the agent.
                 let attach = Attach::reconnect(tab, PriorTab::from_known(known), target.clone()).with_take_back_gen(take_back_gen);
-                match relay.setup_tab_on(&link, attach).await {
-                    // setup_tab_on removes target from reconnect_owners under its publish lock.
-                    Ok(_) => rlog!("extension.reconnect.reattached", tabId = tab),
-                    Err(error) => {
-                        let dropped = !is_transient_reconnect_error(&error) && {
-                            let mut st = relay.st();
-                            st.is_current_link(&link)
-                                && link.accepts_commands()
-                                && st.tabs.reconnect_owner(&link.key, &target).is_some_and(|k| k.tab == tab)
-                                && st.tabs.remove_reconnect(&link.key, &target).is_some()
-                        };
-                        if dropped {
-                            relay.schedule_persist();
+                for attempt in 0..3u64 {
+                    match relay.setup_tab_on(&link, attach.clone()).await {
+                        // setup_tab_on removes target from reconnect_owners under its publish lock.
+                        Ok(_) => {
+                            rlog!("extension.reconnect.reattached", tabId = tab);
+                            break;
                         }
-                        rlog!("extension.reconnect.lost", tabId = tab, target = target, error = error.to_string());
+                        Err(error) => {
+                            let transient = is_transient_reconnect_error(&error);
+                            let retry = transient && attempt < 2 && {
+                                let st = relay.st();
+                                st.is_current_link(&link)
+                                    && link.accepts_commands()
+                                    && link.take_back_state(tab) == (false, take_back_gen)
+                                    && st.tabs.reconnect_owner(&link.key, &target).is_some_and(|k| k.tab == tab)
+                                    && st.tabs.has_handoff(tab)
+                            };
+                            if retry {
+                                tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
+                                continue;
+                            }
+                            let dropped = !transient && {
+                                let mut st = relay.st();
+                                st.is_current_link(&link)
+                                    && link.accepts_commands()
+                                    && st.tabs.reconnect_owner(&link.key, &target).is_some_and(|k| k.tab == tab)
+                                    && st.tabs.remove_reconnect(&link.key, &target).is_some()
+                            };
+                            if dropped {
+                                relay.schedule_persist();
+                            }
+                            rlog!("extension.reconnect.lost", tabId = tab, target = target, error = error.to_string());
+                            break;
+                        }
                     }
                 }
             });
@@ -512,13 +535,13 @@ impl Relay {
             }
             return;
         }
+        if handoff && intent == ToolbarIntent::Toggle {
+            rlog!("handoff.completed", tabId = tab, from = "toolbar");
+            self.finish_handoff(tab, "continued");
+            return;
+        }
         if registered {
             if matches!(intent, ToolbarIntent::Lend { .. }) {
-                return;
-            }
-            if handoff && intent == ToolbarIntent::Toggle {
-                rlog!("handoff.completed", tabId = tab, from = "toolbar");
-                self.finish_handoff(tab, "continued");
                 return;
             }
             if busy {
@@ -694,13 +717,75 @@ impl Relay {
 
     pub(crate) fn finish_link_closed(self: &Arc<Self>, link: &Arc<Link>, detached: Vec<DetachedTab>, reason: &str) {
         let had_tabs = !detached.is_empty();
+        let mut away_tabs = Vec::new();
         for (removed, handoff_done) in detached {
-            if let Some(done) = handoff_done { let _ = done.send("closed"); }
-            rlog!("target.detached", tabId = removed.id(), reason = "extension-disconnected", owner = removed.owner.name());
+            let tab = removed.id();
+            if let Some(done) = handoff_done {
+                let _ = done.send("closed");
+            } else {
+                away_tabs.push(tab);
+            }
+            rlog!("target.detached", tabId = tab, reason = "extension-disconnected", owner = removed.owner.name());
+        }
+        if !away_tabs.is_empty() {
+            self.schedule_away_handoff_expiry(&away_tabs, AWAY_HANDOFF_TTL);
         }
         if had_tabs { self.schedule_persist(); }
         rlog!("extension.close", browser = link.id.clone(), reason = reason);
         self.browsers_changed();
+    }
+
+    pub(crate) fn schedule_away_handoff_expiry(self: &Arc<Self>, tabs: &[i64], ttl: Duration) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let tokens: Vec<(i64, u64)> = {
+            let st = self.st();
+            tabs.iter().filter_map(|&tab| st.tabs.away_handoff_token(tab).map(|token| (tab, token))).collect()
+        };
+        if tokens.is_empty() {
+            return;
+        }
+        let relay = self.clone();
+        handle.spawn(async move {
+            let stopped = relay.stopped.notified();
+            tokio::pin!(stopped);
+            stopped.as_mut().enable();
+            if relay.is_stopping() {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(ttl) => {}
+                _ = &mut stopped => return,
+            }
+            let expired: Vec<(i64, Handoff)> = {
+                let mut st = relay.st();
+                tokens.iter().filter_map(|&(tab, token)| st.tabs.take_away_handoff(tab, token).map(|h| (tab, h))).collect()
+            };
+            for (tab, mut handoff) in expired {
+                rlog!("handoff.away_expired", tabId = tab, handoffId = handoff.id.clone());
+                if let Some(done) = handoff.done.take() {
+                    let _ = done.send("closed");
+                }
+            }
+        });
+    }
+
+    pub(super) fn finish_remove_away(
+        self: &Arc<Self>,
+        tab: i64,
+        known: KnownOwner,
+        target: Option<(Arc<Link>, i64)>,
+        options: Release,
+        reason: &str,
+    ) {
+        if options.update_extension && let Some((link, local)) = target {
+            self.ext_best_effort_on(&link, tab, local, "pageStatus.clear", json!({}));
+            if !(options.released_by_user && known.owner == Owner::Relay) {
+                self.ext_best_effort_on(&link, tab, local, "tabs.ungroup", json!({}));
+            }
+            self.ext_best_effort_on(&link, tab, local, "action.setAttached", json!({ "attached": false }));
+        }
+        rlog!("target.detached", tabId = tab, reason = reason, owner = known.owner.name());
+        self.schedule_persist();
     }
 }
 

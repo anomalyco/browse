@@ -295,3 +295,251 @@ async fn handoff_finished_event_waits_for_reattach_after_handoff() {
     assert_eq!(relay.st().tabs.get(&tab).map(|t| t.url.as_str()), Some("https://example.com/after-handoff"));
     assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.attach.is_detached()));
 }
+
+#[tokio::test]
+async fn handoff_survives_extension_reconnect_and_re_presents_card() {
+    let profile = "profile-handoff-reconnect";
+    let (h, _seen1, _events1) = connected(profile, 620).await;
+    let relay = h.handle.relay.clone();
+    let port = h.handle.port();
+    let tab = h.handle.browser().open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    let started = relay.start_handoff(tab, "Sign in, then click Continue", Duration::from_secs(30), None).await.unwrap();
+    let handoff_id = started.id.clone();
+    let waiter = tokio::spawn(started.wait());
+
+    // Simulate WS drop / service worker stop / browser rename: tab moves to Away while the handoff keeps waiting.
+    let link1 = relay.st().links[0].clone();
+    relay.link_closed(&link1, "worker stopped");
+    eventually("tab moved to Away", || relay.st().tabs.is_away(tab) && !relay.st().tabs.contains_key(&tab)).await;
+    assert!(relay.st().tabs.has_handoff(tab), "handoff must stay registered while Away");
+    assert!(!waiter.is_finished(), "handoff must not return closed on disconnect");
+
+    // Reconnect the same profile and re-announce the attached tab.
+    let socket2 = pair_with_token(port, &h.paths, profile).await;
+    let (seen2, events2) = fake_extension(socket2, 625);
+    events2.send(json!({ "method": "debugger.attached", "params": { "tabId": tab, "agent": true } })).unwrap();
+    events2.send(json!({ "method": "ready" })).unwrap();
+    eventually("tab active again", || relay.st().tabs.contains_key(&tab) && relay.st().connected()).await;
+
+    // The Continue card and WAIT badge are re-presented on the new link with the same handoffId.
+    eventually("waiting card re-presented", || {
+        seen2.commands("pageStatus.set").iter().any(|c| {
+            c["params"]["tabId"] == tab
+                && c["params"]["status"]["state"] == "waiting"
+                && c["params"]["status"]["handoffId"] == handoff_id
+                && c["params"]["status"]["message"] == "Sign in, then click Continue"
+        })
+    })
+    .await;
+    eventually("WAIT badge re-presented", || {
+        seen2.commands("action.setBadge").iter().any(|c| c["params"]["tabId"] == tab && c["params"]["text"] == "WAIT")
+    })
+    .await;
+
+    // A stale completion from the superseded link is ignored.
+    crate::extension::handle(
+        &relay,
+        &link1,
+        &json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } }).to_string(),
+    );
+    assert!(relay.st().tabs.has_handoff(tab), "stale link must not complete handoff");
+
+    // Clicking Continue on the new link resolves the original waiting handoff.
+    events2
+        .send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } }))
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.outcome, "continued");
+    assert!(!relay.st().tabs.has_handoff(tab));
+    assert!(relay.st().handoff_events.iter().any(|e| e.handoff_id == handoff_id && e.outcome == "continued"));
+}
+
+#[tokio::test]
+async fn handoff_survives_unannounced_reconnect_and_closes_when_tab_is_gone() {
+    // 1. Extension reload where the debugger detached: tab is not in inventory, link_ready reattaches it.
+    let profile = "profile-handoff-reload";
+    let (h, _seen1, _events1) = connected(profile, 630).await;
+    let relay = h.handle.relay.clone();
+    let port = h.handle.port();
+    let tab = h.handle.browser().open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    let started = relay.start_handoff(tab, "Approve 2FA", Duration::from_secs(30), None).await.unwrap();
+    let handoff_id = started.id.clone();
+    let waiter = tokio::spawn(started.wait());
+
+    let link1 = relay.st().links[0].clone();
+    relay.link_closed(&link1, "extension reloading");
+    let socket2 = pair_with_token(port, &h.paths, profile).await;
+    let (seen2, events2) = fake_extension(socket2, 635);
+    events2.send(json!({ "method": "ready" })).unwrap();
+
+    eventually("reattached tab re-presents card", || {
+        relay.st().tabs.contains_key(&tab)
+            && seen2.commands("pageStatus.set").iter().any(|c| {
+                c["params"]["tabId"] == tab
+                    && c["params"]["status"]["state"] == "waiting"
+                    && c["params"]["status"]["handoffId"] == handoff_id
+            })
+    })
+    .await;
+    events2
+        .send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } }))
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.outcome, "continued");
+
+    // 2. Tab truly closed while disconnected: reconnect fails definitively and handoff returns "closed".
+    let gone_started = relay.start_handoff(tab, "Finish login", Duration::from_secs(30), None).await.unwrap();
+    let gone_waiter = tokio::spawn(gone_started.wait());
+    let link2 = relay.st().links[0].clone();
+    relay.link_closed(&link2, "disconnected");
+
+    let urls3 = TargetUrls::default();
+    urls3.lock().unwrap().refuse = Some(format!("No tab with given id {tab}."));
+    let socket3 = pair_with_token(port, &h.paths, profile).await;
+    let (_seen3, events3) = fake_extension_with_urls(socket3, 640, urls3);
+    events3.send(json!({ "method": "ready" })).unwrap();
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), gone_waiter).await.unwrap().unwrap().unwrap();
+    assert_eq!(closed.outcome, "closed");
+    assert!(!relay.st().tabs.has_handoff(tab));
+}
+
+#[tokio::test]
+async fn handoff_cancelled_or_timed_out_while_away_does_not_re_present_card() {
+    let profile = "profile-handoff-away-end";
+    let (h, _seen1, _events1) = connected(profile, 650).await;
+    let relay = h.handle.relay.clone();
+    let port = h.handle.port();
+    let browser = h.handle.browser();
+    let tab_cancel = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+    let tab_timeout = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    let cancel_started = relay.start_handoff(tab_cancel, "Cancel me", Duration::from_secs(30), None).await.unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let cancel_task = tokio::spawn(async move {
+        let _ = entered_tx.send(());
+        cancel_started.wait().await
+    });
+    entered_rx.await.unwrap();
+    let timed = relay.start_handoff(tab_timeout, "Expire me", Duration::from_millis(120), None).await.unwrap();
+
+    let link1 = relay.st().links[0].clone();
+    relay.link_closed(&link1, "disconnected");
+    eventually("both tabs Away", || relay.st().tabs.is_away(tab_cancel) && relay.st().tabs.is_away(tab_timeout)).await;
+
+    cancel_task.abort();
+    let _ = cancel_task.await;
+    eventually("cancelled handoff cleared while Away", || !relay.st().tabs.has_handoff(tab_cancel)).await;
+    eventually("timed-out handoff cleared while Away", || {
+        !relay.st().tabs.has_handoff(tab_timeout)
+            && relay.st().handoff_events.iter().any(|e| e.handoff_id == timed.id && e.outcome == "timeout")
+    })
+    .await;
+
+    let socket2 = pair_with_token(port, &h.paths, profile).await;
+    let (seen2, events2) = fake_extension(socket2, 655);
+    events2.send(json!({ "method": "debugger.attached", "params": { "tabId": tab_cancel, "agent": true } })).unwrap();
+    events2.send(json!({ "method": "debugger.attached", "params": { "tabId": tab_timeout, "agent": true } })).unwrap();
+    events2.send(json!({ "method": "ready" })).unwrap();
+    eventually("both tabs get non-waiting status", || {
+        let statuses = seen2.commands("pageStatus.set");
+        [tab_cancel, tab_timeout]
+            .into_iter()
+            .all(|t| statuses.iter().any(|c| c["params"]["tabId"] == t && c["params"]["status"]["state"] == "attached"))
+    })
+    .await;
+    assert!(
+        !seen2.commands("pageStatus.set").iter().any(|c| c["params"]["status"]["state"] == "waiting"),
+        "ended handoffs must not re-present a waiting card on reconnect: {:?}",
+        seen2.commands("pageStatus.set")
+    );
+}
+
+#[tokio::test]
+async fn handoff_reports_relay_stop_instead_of_closed() {
+    let (h, _seen, _events) = connected("profile-handoff-stop", 660).await;
+    let relay = h.handle.relay.clone();
+    let tab = h.handle.browser().open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    let started = relay.start_handoff(tab, "Sign in", Duration::from_secs(30), None).await.unwrap();
+    let handoff_id = started.id.clone();
+    let waiter = tokio::spawn(started.wait());
+
+    h.handle.stop();
+    let err = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("relay stop must return an error, not outcome closed");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("relay stopped"), "expected relay-stopped error, got: {msg}");
+    assert!(!msg.contains("closed"), "must not report tab as closed on relay stop: {msg}");
+    let recorded: Vec<_> = relay.st().handoff_events.iter().cloned().collect();
+    assert!(
+        recorded.iter().any(|e| e.handoff_id == handoff_id && e.outcome == "cancelled"),
+        "expected cancelled event on relay stop, got: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn handoff_while_away_handles_toolbar_click_user_cancel_tab_remove_and_expiry() {
+    let profile = "profile-handoff-away-events";
+    let (h, _seen1, _events1) = connected(profile, 670).await;
+    let relay = h.handle.relay.clone();
+    let port = h.handle.port();
+    let browser = h.handle.browser();
+    let tab_click = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+    let tab_cancel = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+    let tab_remove = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+    let tab_expire = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    let click_waiter = tokio::spawn(relay.start_handoff(tab_click, "Click toolbar", Duration::from_secs(30), None).await.unwrap().wait());
+    let cancel_waiter = tokio::spawn(relay.start_handoff(tab_cancel, "Dismiss bar", Duration::from_secs(30), None).await.unwrap().wait());
+    let remove_waiter = tokio::spawn(relay.start_handoff(tab_remove, "Close tab", Duration::from_secs(30), None).await.unwrap().wait());
+    let expire_waiter = tokio::spawn(relay.start_handoff(tab_expire, "Expire away", Duration::from_secs(30), None).await.unwrap().wait());
+
+    let link1 = relay.st().links[0].clone();
+    relay.link_closed(&link1, "disconnected");
+    eventually("all tabs Away", || {
+        let st = relay.st();
+        [tab_click, tab_cancel, tab_remove, tab_expire].into_iter().all(|t| st.tabs.is_away(t) && st.tabs.has_handoff(t))
+    })
+    .await;
+
+    // Separate Away expiry closes the waiting handoff while keeping retained ownership.
+    relay.schedule_away_handoff_expiry(&[tab_expire], Duration::from_millis(60));
+    let expired = tokio::time::timeout(Duration::from_secs(3), expire_waiter).await.unwrap().unwrap().unwrap();
+    assert_eq!(expired.outcome, "closed");
+    assert!(!relay.st().tabs.has_handoff(tab_expire));
+    assert!(relay.st().tabs.has_reconnect_owner(tab_expire));
+
+    let socket2 = pair_with_token(port, &h.paths, profile).await;
+    let (seen2, events2) = fake_extension(socket2, 680);
+    // Flush queued events while the tabs are still Away (before ready/publication).
+    events2.send(json!({ "method": "toolbar.clicked", "params": { "tabId": tab_click } })).unwrap();
+    events2.send(json!({ "method": "debugger.detached", "params": { "tabId": tab_cancel, "reason": "canceled_by_user" } })).unwrap();
+    events2.send(json!({ "method": "tabs.removed", "params": { "tabId": tab_remove } })).unwrap();
+
+    let clicked = tokio::time::timeout(Duration::from_secs(3), click_waiter).await.unwrap().unwrap().unwrap();
+    assert_eq!(clicked.outcome, "continued");
+    let cancelled = tokio::time::timeout(Duration::from_secs(3), cancel_waiter).await.unwrap().unwrap().unwrap();
+    assert_eq!(cancelled.outcome, "closed");
+    let removed = tokio::time::timeout(Duration::from_secs(3), remove_waiter).await.unwrap().unwrap().unwrap();
+    assert_eq!(removed.outcome, "closed");
+    assert!(!relay.st().tabs.has_reconnect_owner(tab_cancel));
+    assert!(!relay.st().tabs.has_reconnect_owner(tab_remove));
+    assert!(
+        !seen2.commands("debugger.attach").iter().any(|c| c["params"]["tabId"] == tab_click),
+        "toolbar click on an Away handoff must complete it rather than attempting UserLend"
+    );
+
+    // Ready still reattaches tab_click with its original relay owner and no waiting handoff.
+    events2.send(json!({ "method": "ready" })).unwrap();
+    eventually("tab_click reattached as relay-owned", || {
+        relay.st().tabs.get(&tab_click).is_some_and(|t| t.owner == crate::relay::Owner::Relay)
+    })
+    .await;
+    assert!(!relay.st().tabs.has_handoff(tab_click));
+}

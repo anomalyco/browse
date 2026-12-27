@@ -420,6 +420,42 @@ describe("retop", () => {
     document.dispatchEvent({ type: "toggle", target: new HTMLElement("DIV"), newState: "open" })
     expect(element.hidden).toBe(0)
   })
+
+  test("an invalidated extension context clears its orphaned card on a static page with no DOM events", async () => {
+    const runtime = stub.chrome.runtime as { id?: string }
+    const originalId = runtime.id
+    try {
+      waitFor()
+      placeCard()
+      const element = host()!
+      runtime.id = undefined
+      for (let i = 0; i < 40 && host(); i++) await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(host()).toBeUndefined()
+      expect(edge()).toBeUndefined()
+      expect(element.hidden).toBe(0)
+      expect(MutationObserver.last?.connected ?? false).toBe(false)
+    } finally {
+      runtime.id = originalId
+    }
+  })
+
+  test("an invalidated extension context clears immediately on a top-layer event instead of fighting a reloaded copy", () => {
+    const runtime = stub.chrome.runtime as { id?: string }
+    const originalId = runtime.id
+    try {
+      waitFor()
+      placeCard()
+      const element = host()!
+      runtime.id = undefined
+      document.dispatchEvent({ type: "toggle", target: popoverAt({ left: 900, top: 700, right: 1000, bottom: 760 }), newState: "open" })
+      expect(host()).toBeUndefined()
+      expect(edge()).toBeUndefined()
+      expect(element.hidden).toBe(0)
+      expect(MutationObserver.last?.connected ?? false).toBe(false)
+    } finally {
+      runtime.id = originalId
+    }
+  })
 })
 
 /** This window's prototypes copied into another realm: the same behaviour, but none of this window's classes. */

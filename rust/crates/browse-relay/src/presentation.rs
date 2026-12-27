@@ -206,6 +206,7 @@ impl Relay {
                 presented.epoch = epoch;
                 presented.group = None;
                 presented.status = None;
+                presented.badge = None;
             }
             if let Some(worker) = next_worker {
                 presented.busy = true;
@@ -217,9 +218,13 @@ impl Relay {
         let relay = self.clone();
         tokio::spawn(async move {
             loop {
-                let (epoch, status, badge, group) = {
+                let (epoch, link, local, attachment_epoch, status, badge, group) = {
                     let mut st = relay.st();
                     let wanted = desired(&st, tab);
+                    let dest = st.tabs.get(&tab).filter(|t| t.extension().is_some()).and_then(|t| {
+                        let (link, local) = st.browser_tab(tab)?;
+                        Some((link, local, t.attachment_epoch))
+                    });
                     let Some(presented) = st.tabs.presented_mut(tab) else { return };
                     if presented.worker != worker {
                         return;
@@ -229,7 +234,7 @@ impl Relay {
                         return;
                     }
                     presented.dirty = false;
-                    let Some((status, badge, group)) = wanted else {
+                    let (Some((status, badge, group)), Some((link, local, attachment_epoch))) = (wanted, dest) else {
                         presented.busy = false;
                         return;
                     };
@@ -237,12 +242,18 @@ impl Relay {
                     let status = (presented.status.as_ref() != Some(&status)).then(|| status.clone());
                     let badge = (presented.badge.as_ref() != Some(&badge)).then(|| badge.clone());
                     let group = (presented.group.as_ref() != Some(&group)).then(|| group.clone());
-                    (epoch, status, badge, group)
+                    (epoch, link, local, attachment_epoch, status, badge, group)
                 };
-                let is_current = || relay.st().tabs.presented(tab).is_some_and(|p| p.epoch == epoch);
+                let is_current = || {
+                    let st = relay.st();
+                    st.tabs.presented(tab).is_some_and(|p| p.worker == worker && p.epoch == epoch)
+                        && crate::observe::same_extension_attachment(&st, &link, tab, local, attachment_epoch)
+                };
                 let record = |apply: fn(&mut crate::relay::Presented, Value), value: Value| {
                     let mut st = relay.st();
-                    if let Some(presented) = st.tabs.presented_mut(tab)
+                    if crate::observe::same_extension_attachment(&st, &link, tab, local, attachment_epoch)
+                        && let Some(presented) = st.tabs.presented_mut(tab)
+                        && presented.worker == worker
                         && presented.epoch == epoch
                     {
                         apply(presented, value);
@@ -250,13 +261,13 @@ impl Relay {
                 };
                 if let Some(badge) = badge
                     && is_current()
-                    && relay.ext_tab(tab, "action.setBadge", badge.clone()).await.is_ok()
+                    && relay.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "action.setBadge", badge.clone()).await.is_ok()
                 {
                     record(|p, v| p.badge = Some(v), badge);
                 }
                 if let Some(status) = status
                     && is_current()
-                    && relay.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await.is_ok()
+                    && relay.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "pageStatus.set", json!({ "status": status })).await.is_ok()
                 {
                     record(|p, v| p.status = Some(v), status);
                 }
@@ -264,7 +275,7 @@ impl Relay {
                     && is_current()
                 {
                     let method = if group["method"] == "tabs.group" { "tabs.group" } else { "tabs.ungroup" };
-                    if relay.ext_tab(tab, method, group["params"].clone()).await.is_ok() {
+                    if relay.ext_tab_on_fenced(&link, tab, local, attachment_epoch, method, group["params"].clone()).await.is_ok() {
                         record(|p, v| p.group = Some(v), group);
                     }
                 }
@@ -586,7 +597,11 @@ impl Relay {
         client_pid: Option<u32>,
     ) -> anyhow::Result<StartedHandoff> {
         enum HandoffUi {
-            Extension(Value, Option<Arc<tokio::sync::Mutex<()>>>),
+            Extension {
+                dest: Option<(Arc<Link>, i64, u64)>,
+                status: Value,
+                release_focus: Option<Arc<tokio::sync::Mutex<()>>>,
+            },
             Direct(Arc<dyn browse_core::TabDriver>),
         }
         let message = message.trim();
@@ -598,6 +613,7 @@ impl Relay {
             let mut st = self.st();
             let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} isn't attached") };
             let target_id = entry.target_id().to_string();
+            let attachment_epoch = entry.attachment_epoch;
             let direct = entry.direct().map(|d| d.raw_driver.clone());
             let cursor = format_handoff_cursor(&self.instance_id, st.handoff_event_seq);
             let previous = st
@@ -635,10 +651,14 @@ impl Relay {
                         presented.badge = Some(badge.clone());
                     }
                     let release_focus = Self::clear_focus(&mut st, tab, true);
-                    if let Some((link, local)) = st.browser_tab(tab) {
-                        self.ext_best_effort_on(&link, tab, local, "action.setBadge", badge);
+                    let dest = st.browser_tab(tab).map(|(link, local)| (link, local, attachment_epoch));
+                    if let Some((link, local, attachment_epoch)) = dest.clone() {
+                        let relay = self.clone();
+                        tokio::spawn(async move {
+                            let _ = relay.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "action.setBadge", badge).await;
+                        });
                     }
-                    HandoffUi::Extension(status, release_focus)
+                    HandoffUi::Extension { dest, status, release_focus }
                 }
             };
             (ui, cursor, replaced_orphan)
@@ -657,13 +677,19 @@ impl Relay {
         }
         let (finished_tx, finished_rx) = oneshot::channel();
         let direct = match ui {
-            HandoffUi::Extension(status, release_focus) => {
+            HandoffUi::Extension { dest, status, release_focus } => {
                 // Release any focus emulation already held by a prior call or keepVisible tab so the user controls real focus.
                 if let Some(lock) = release_focus {
                     self.spawn_focus_sync(tab, lock, false);
                 }
                 rlog!("handoff.started", tabId = tab);
-                if let Err(error) = self.ext_tab(tab, "pageStatus.set", json!({ "status": status })).await {
+                let sent = match dest {
+                    Some((link, local, attachment_epoch)) => {
+                        self.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "pageStatus.set", json!({ "status": status })).await
+                    }
+                    None => Err(crate::link::RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into())),
+                };
+                if let Err(error) = sent {
                     drop(start_guard);
                     bail!("Couldn't show the handoff in tab {tab}: {error}");
                 }
@@ -679,18 +705,36 @@ impl Relay {
         let task_id = id.clone();
         let message = message.to_string();
         tokio::spawn(async move {
+            let stopped = relay.stopped.notified();
+            tokio::pin!(stopped);
+            stopped.as_mut().enable();
+            let wait_stop = async {
+                if !relay.is_stopping() {
+                    stopped.await;
+                }
+            };
+            let stop_err = || {
+                anyhow::anyhow!(
+                    "The browse relay stopped while waiting for the handoff in tab {tab}; the tab may still be open. Check tabs and call handoff again if needed."
+                )
+            };
             let shown = match direct {
-                None => Ok(match tokio::time::timeout(timeout, outcome_rx).await {
-                    Ok(Ok(outcome)) => outcome,
-                    Ok(Err(_)) => "cancelled",
-                    Err(_) => "timeout",
-                }),
+                None => tokio::select! {
+                    biased;
+                    outcome = outcome_rx => Ok(outcome.unwrap_or("cancelled")),
+                    _ = wait_stop => Err(stop_err()),
+                    _ = tokio::time::sleep(timeout) => Ok("timeout"),
+                },
                 Some(raw) => {
                     let _card = CardGuard { driver: raw.clone(), id: task_id.clone() };
                     let deadline = browse_core::time::now_ms() + timeout.as_millis() as u64;
                     tokio::select! {
+                        biased;
                         outcome = outcome_rx => Ok(outcome.unwrap_or("cancelled")),
-                        clicked = crate::handoff_card::run(raw.clone(), &task_id, &message, deadline) => clicked,
+                        _ = wait_stop => Err(stop_err()),
+                        clicked = crate::handoff_card::run(raw.clone(), &task_id, &message, deadline) => {
+                            clicked.map_err(|error| anyhow::anyhow!("Couldn't show the handoff in tab {tab}: {error}"))
+                        }
                         _ = tokio::time::sleep(timeout) => Ok("timeout"),
                     }
                 }
@@ -705,14 +749,16 @@ impl Relay {
                 Some(error) => rlog!("handoff.finished", tabId = tab, outcome = outcome, error = error.to_string()),
                 None => rlog!("handoff.finished", tabId = tab, outcome = outcome),
             }
-            relay.refresh_presentation(tab, false);
-            relay.reattach_after_handoff(tab).await;
+            if !relay.is_stopping() {
+                relay.refresh_presentation(tab, false);
+                relay.reattach_after_handoff(tab).await;
+            }
             if won {
                 relay.record_handoff_event(task_id, tab, outcome);
             }
             let result = match show_err {
-                Some(error) => Err(anyhow::anyhow!("Couldn't show the handoff in tab {tab}: {error}")),
-                None => Ok(HandoffResult { outcome: outcome.to_string(), note: None }),
+                Some(error) if won => Err(error),
+                _ => Ok(HandoffResult { outcome: outcome.to_string(), note: None }),
             };
             let _ = finished_tx.send(result);
         });
@@ -844,6 +890,30 @@ impl Relay {
         if self.finish_handoff_matching(tab, Some(id), "continued") {
             rlog!("handoff.completed", tabId = tab, from = "page");
         }
+    }
+
+    /// Completes a waiting handoff on an `Away` tab from a toolbar click under one state lock so expiry or
+    /// cancellation cannot turn the click into a `UserLend` attach. Returns `true` when the click was handled
+    /// (completed or ignored because `link` is no longer current).
+    pub(crate) fn complete_away_toolbar_handoff(self: &Arc<Self>, link: &Arc<Link>, tab: i64) -> bool {
+        let orphaned = {
+            let mut st = self.st();
+            if !st.is_current_link(link) {
+                return true;
+            }
+            if !st.tabs.is_away(tab) || link.take_back_state(tab).0 {
+                return false;
+            }
+            let Some(mut handoff) = st.tabs.take_handoff(tab) else { return false };
+            let no_listener = handoff.done.take().is_none_or(|d| d.send("continued").is_err());
+            no_listener.then_some((handoff.id, handoff.terminal))
+        };
+        rlog!("handoff.completed", tabId = tab, from = "toolbar");
+        self.refresh_presentation(tab, false);
+        if let Some((handoff_id, terminal)) = orphaned {
+            self.finish_orphaned_handoff(tab, handoff_id, terminal, "continued");
+        }
+        true
     }
 
     pub fn auto_update_status(&self) -> Value {
