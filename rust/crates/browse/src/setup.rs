@@ -66,7 +66,7 @@ fn mcp_servers(file: &Path) -> anyhow::Result<(String, serde_json::Map<String, V
 
 /// A browse server an install wrote: `[<browse executable>, "mcp"]` (or an older `[node, <entry>, "mcp"]`), maybe
 /// with `mcp`'s flags after it (`--tools plain`).
-fn owned(server: &Value, entry: &Path) -> bool {
+pub(crate) fn owned(server: &Value, entry: &Path) -> bool {
     let Some(command) = server.get("command").and_then(Value::as_array) else { return false };
     let line: Vec<String> = command.iter().map(|part| part.as_str().unwrap_or_default().to_owned()).collect();
     let Some(flags) = crate::agents::mcp_flags(&line) else { return false };
@@ -484,8 +484,13 @@ fn configured_agents() -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
+/// The browse server in an OpenCode config, if it has one. Missing files return `Ok(None)`.
+pub fn opencode_server(file: &Path) -> anyhow::Result<Option<Value>> {
+    Ok(mcp_servers(file)?.1.remove(MCP_NAME))
+}
+
 fn installed_server() -> Option<Value> {
-    mcp_servers(&opencode_config()).ok()?.1.remove(MCP_NAME)
+    opencode_server(&opencode_config()).ok().flatten()
 }
 
 pub fn status(args: &[String]) -> anyhow::Result<i32> {
