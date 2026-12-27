@@ -262,9 +262,11 @@ extension from your browser to finish.
 - **Agents open their own tabs** in the background of the window you last used, grouped together and collapsed unless
   you're looking at one (you can turn that off). By default, agents can't switch you to their tabs or bring a window to
   the front. A relay started with `OPENCODE_BROWSER_ALLOW_FOREGROUND=1` lets `page.bringToFront()` in `execute` raise
-  the tab and its window. Tabs nobody touches for 10 minutes close by themselves, or whatever idle close is set to
-  below (never while something runs on them). Closing agent tabs never quits the browser or leaves it without a window:
-  browse leaves a new tab (or window) behind when it would close the last one.
+  the tab and its window. Pages in agent tabs can't ask "Leave site?" (their unload handlers still run), since on
+  macOS that prompt raises the window; tabs you share keep the prompt. Tabs nobody touches for 10 minutes close by
+  themselves, or whatever idle close is set to below (never while something runs on them). Closing agent tabs never
+  quits the browser or leaves it without a window: browse leaves a new tab (or window) behind when it would close the
+  last one.
 - **Relay restarts keep agent tabs.** The relay saves the tabs agents opened and their options, and takes them back
   when it starts again (after an update, say).
 - **Browser restarts keep agent tabs grouped.** Tabs the browser restores into an agent group stay there (and with
