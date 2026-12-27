@@ -155,6 +155,22 @@ return {{
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_for_navigation_sees_same_url_loads_and_times_out() {
+    let h = harness!();
+    let url = h.server.page("/same", r#"<!doctype html><title>Same</title><button onclick="location.reload()">Reload</button>"#);
+    h.script(&format!("await page.goto({url:?})")).await;
+
+    // Nothing navigates: a timeout, not a quiet success.
+    let caught = h.value(r###"try { await page.waitForNavigation({ timeout: 500 }); return "resolved" } catch (e) { return e.name }"###).await;
+    assert_eq!(caught, "TimeoutError");
+
+    // A new document at the same URL ends the wait long before the timeout.
+    let ms = h.value(r###"const start = Date.now(); await Promise.all([page.waitForNavigation({ timeout: 10000 }), page.click("button")]); return Date.now() - start"###).await;
+    assert!(ms.as_f64().is_some_and(|ms| ms < 8000.0), "{ms}");
+    assert_eq!(h.value("page.url()").await, url);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn helpers_tabs_files_and_images() {
     let h = harness!();
     let url = h.server.page("/form", FORM);
