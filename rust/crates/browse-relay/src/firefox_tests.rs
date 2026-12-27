@@ -290,7 +290,8 @@ fn prefs_are_added_once_and_removed_cleanly() {
     let text = std::fs::read_to_string(profile.join("prefs.js")).unwrap();
     assert!(text.starts_with(original));
     assert_eq!(text.matches("remote.prefs.recommended").count(), 1);
-    assert!(text.contains(PREFS_MARKER));
+    assert_eq!(text.matches(DIALOG_LIMIT_OFF).count(), 1, "a dialog right after another is reported: {text}");
+    assert_eq!(text.matches(PREFS_MARKER).count(), 1);
     assert!(ensure_resume_once(&profile).unwrap());
     assert!(!ensure_resume_once(&profile).unwrap(), "idempotent");
     assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap().matches("resume_session_once").count(), 1);
@@ -298,7 +299,7 @@ fn prefs_are_added_once_and_removed_cleanly() {
     assert!(remove_browse_prefs(&profile).unwrap());
     assert!(!remove_browse_prefs(&profile).unwrap());
     let after = std::fs::read_to_string(profile.join("prefs.js")).unwrap();
-    assert!(!after.contains("remote.prefs.recommended") && !after.contains(PREFS_MARKER), "{after}");
+    assert!(!after.contains("remote.prefs.recommended") && !after.contains(PREFS_MARKER) && !after.contains("successive_dialog"), "{after}");
     assert!(after.contains("user_pref(\"a.b\", \"c\");") && after.contains("resume_session_once"));
 
     // Firefox rewrites prefs.js without comments: the pref alone still comes out.
@@ -306,8 +307,13 @@ fn prefs_are_added_once_and_removed_cleanly() {
     assert!(remove_browse_prefs(&profile).unwrap());
     assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap(), "user_pref(\"x\", 1);\n");
 
-    // A profile that turns the pref off already is left as it is.
-    std::fs::write(profile.join("prefs.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
+    // A profile browse connected before the dialog pref gets just that line, under the marker it has.
+    std::fs::write(profile.join("prefs.js"), format!("{PREFS_MARKER}\nuser_pref(\"remote.prefs.recommended\", false);\n")).unwrap();
+    assert!(ensure_real_profile_prefs(&profile).unwrap());
+    assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap(), format!("{PREFS_MARKER}\nuser_pref(\"remote.prefs.recommended\", false);\n{DIALOG_LIMIT_OFF}\n"));
+
+    // A profile that sets both already is left as it is.
+    std::fs::write(profile.join("prefs.js"), format!("user_pref(\"remote.prefs.recommended\", false);\n{DIALOG_LIMIT_OFF}\n")).unwrap();
     assert!(!ensure_real_profile_prefs(&profile).unwrap());
 
     // One that turns Firefox's recommended prefs on gets browse's line after its own (the last line wins), once.
@@ -315,7 +321,7 @@ fn prefs_are_added_once_and_removed_cleanly() {
     assert!(ensure_real_profile_prefs(&profile).unwrap());
     let text = std::fs::read_to_string(profile.join("prefs.js")).unwrap();
     assert!(text.starts_with("user_pref(\"remote.prefs.recommended\", true);\nuser_pref(\"x\", 1);\n"), "{text}");
-    assert!(text.ends_with("user_pref(\"remote.prefs.recommended\", false);\n"), "{text}");
+    assert!(text.ends_with(&format!("user_pref(\"remote.prefs.recommended\", false);\n{DIALOG_LIMIT_OFF}\n")), "{text}");
     assert_eq!(text.matches("remote.prefs.recommended").count(), 2);
     assert!(!ensure_real_profile_prefs(&profile).unwrap(), "idempotent once browse's line is last");
     assert_eq!(std::fs::read_to_string(profile.join("prefs.js")).unwrap().matches("remote.prefs.recommended").count(), 2);
@@ -325,7 +331,7 @@ fn prefs_are_added_once_and_removed_cleanly() {
     assert!(!ensure_resume_once(&restores).unwrap(), "a profile that restores every time needs nothing");
     let empty = mkdir(&s.0.join("empty"));
     assert!(ensure_real_profile_prefs(&empty).unwrap(), "no prefs.js yet");
-    assert!(std::fs::read_to_string(empty.join("prefs.js")).unwrap().ends_with("user_pref(\"remote.prefs.recommended\", false);\n"));
+    assert!(std::fs::read_to_string(empty.join("prefs.js")).unwrap().ends_with(&format!("user_pref(\"remote.prefs.recommended\", false);\n{DIALOG_LIMIT_OFF}\n")));
 }
 
 #[test]
