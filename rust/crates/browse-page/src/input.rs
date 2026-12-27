@@ -1150,24 +1150,21 @@ impl<'a> Input<'a> {
     }
 
     pub async fn wheel(&mut self, at: Point, dx: f64, dy: f64) -> Result<()> {
+        self.wheel_timed(at, dx, dy).await.map(|_| ())
+    }
+
+    /// Sends a wheel gesture, waits for every frame's ack, and reports whether any ack was slow (throttled tab).
+    pub(crate) async fn wheel_timed(&mut self, at: Point, dx: f64, dy: f64) -> Result<bool> {
         let at = self.move_to(at, 1).await?;
         let modifiers = self.modifiers;
         if self.human {
-            for frame in human::glide(dx, dy) {
-                let event = PointerEvent::Wheel {
-                    x: at.x,
-                    y: at.y,
-                    delta_x: (frame.x * 100.0).round() / 100.0,
-                    delta_y: (frame.y * 100.0).round() / 100.0,
-                    modifiers,
-                };
-                self.pace(human::random(15.5, 18.0), move |d| async move { d.pointer(event).await })
-                    .await?;
-            }
-            Ok(())
+            let wait = if self.bounded { BOUNDED_REPLY } else { crate::scrolling::WHEEL_DRAIN_WAIT };
+            crate::scrolling::send_glide(self.page, &self.driver, at, (dx, dy), modifiers, wait).await
         } else {
+            let started = tokio::time::Instant::now();
             let event = PointerEvent::Wheel { x: at.x, y: at.y, delta_x: dx, delta_y: dy, modifiers };
-            self.dispatch(move |d| async move { d.pointer(event).await }).await
+            self.dispatch(move |d| async move { d.pointer(event).await }).await?;
+            Ok(started.elapsed() >= crate::scrolling::WHEEL_SLOW_ACK)
         }
     }
 
@@ -1563,6 +1560,9 @@ mod tests {
         frame_offset: Mutex<(f64, f64)>,
         hit_results: Mutex<std::collections::VecDeque<&'static str>>,
         hit_calls: Mutex<Vec<String>>,
+        wheel_delay: Mutex<std::time::Duration>,
+        wheel_sent: std::sync::atomic::AtomicUsize,
+        wheel_acked: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1681,7 +1681,14 @@ mod tests {
                 }
                 browse_core::PointerEvent::Down { .. } => { self.order.lock().unwrap().push("down"); self.flush.notify_waiters(); }
                 browse_core::PointerEvent::Up { .. } => self.order.lock().unwrap().push("up"),
-                _ => {}
+                browse_core::PointerEvent::Wheel { .. } => {
+                    self.wheel_sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let delay = *self.wheel_delay.lock().unwrap();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    self.wheel_acked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             Ok(())
         }
@@ -1720,10 +1727,35 @@ mod tests {
             frame_offset: Mutex::new((50.0, 100.0)),
             hit_results: Mutex::new(std::collections::VecDeque::new()),
             hit_calls: Mutex::new(Vec::new()),
+            wheel_delay: Mutex::new(std::time::Duration::ZERO),
+            wheel_sent: std::sync::atomic::AtomicUsize::new(0),
+            wheel_acked: std::sync::atomic::AtomicUsize::new(0),
         });
         (TabPage::attach(1, tab.clone()).await.unwrap(), tab)
     }
     async fn recording_page() -> (Arc<TabPage>, Arc<RecordingTab>) { recording_page_with(false, MoveBehavior::Immediate).await }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_wheel_waits_for_every_frame_ack_and_reports_slow() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let slow = input.wheel_timed(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        let sent = tab.wheel_sent.load(std::sync::atomic::Ordering::SeqCst);
+        let acked = tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(sent >= 4, "expected multi-frame glide, got {sent}");
+        assert_eq!(acked, sent, "wheel returned with unacked frames");
+        assert!(slow, "150 ms wheel acks should be reported as slow");
+
+        tab.wheel_sent.store(0, std::sync::atomic::Ordering::SeqCst);
+        tab.wheel_acked.store(0, std::sync::atomic::Ordering::SeqCst);
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::ZERO;
+        let fast = input.wheel_timed(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        let sent = tab.wheel_sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst), sent);
+        assert!(!fast, "immediate wheel acks should not be reported as slow");
+    }
 
     #[tokio::test]
     async fn shift_is_held_across_a_run_of_shifted_keys() {
