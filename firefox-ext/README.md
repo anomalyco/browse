@@ -35,7 +35,7 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
 | Tabs, windows, navigation, snapshots | Supported | Supported |
 | Arbitrary `eval` | Page `world: "main"` only (`world: "isolated"` returns `Unsupported` to protect extension storage) | Both `isolated` and `main` |
 | Background-tab screenshots | Targeted `browser.tabs.captureTab` only (`Unsupported` if unavailable; no `captureVisibleTab` fallback) | Supported |
-| Input (`click`, `fill`, `type`, `scroll`) | JS-dispatched (`isTrusted === false`; errors for Tab traversal, scaled iframes, cross-frame drags, cancelled edits) | Browser-trusted input |
+| Input (`click`, `fill`, `type`, `scroll`) | JS-dispatched (`isTrusted === false`; Space, arrow keys, Home/End and PageUp/PageDown get their default action by hand; errors for Tab traversal and keys it can't act on, scaled iframes, cross-frame drags, cancelled edits) | Browser-trusted input |
 | Network capture & `network_quiet` | Dynamic per-tab observe-only `browser.webRequest`; metadata-only by default (`bodies: false` never reads bodies), byte-capped request bodies when `bodies: true` | Full BiDi network |
 | File upload (`upload`) | `<input type=file>` targets only: browse copies the file bytes into the input. Buttons that open a native file chooser are unsupported | `<input type=file>` targets, including local paths without copying. Buttons that open a native file chooser are unsupported (use Chromium) |
 | Emulation (`emulate`: viewport, color scheme, etc.) | Unsupported | Supported, except touch, the `media` type and some media features Firefox refuses (such as `reducedMotion`) |

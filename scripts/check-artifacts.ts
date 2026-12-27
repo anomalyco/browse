@@ -195,6 +195,7 @@ export const FIREFOX_SOURCE_FILES = [
   "firefox-ext/src/background.ts",
   "firefox-ext/src/browser.ts",
   "firefox-ext/src/content/input.ts",
+  "firefox-ext/src/content/keys.ts",
   "firefox-ext/src/content/main.ts",
   "firefox-ext/src/globals.d.ts",
   "firefox-ext/src/network.ts",
