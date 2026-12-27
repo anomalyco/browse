@@ -127,7 +127,10 @@ async fn cancelled_hold_click_does_not_click_on_next_action() {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            panic!("mousedown never arrived");
+            let state = h.ok("eval", json!({ "expression": "window.state", "world": "main" })).await;
+            let sent = h.tab.methods();
+            let tail = &sent[sent.len().saturating_sub(30)..];
+            panic!("mousedown never arrived; state={state} sent_total={} sent_tail={tail:?}", sent.len());
         };
         tokio::select! {
             _ = wait_down => {}

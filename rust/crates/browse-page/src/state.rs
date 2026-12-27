@@ -181,9 +181,10 @@ impl PageTab {
                 Ok::<_, anyhow::Error>(page)
             })
             .await?;
+        let scoped = page.scoped();
         Ok(match eviction {
-            Some(budget) => page.with_eviction(budget.clone()),
-            None => page.clone(),
+            Some(budget) => scoped.with_eviction(budget.clone()),
+            None => scoped,
         })
     }
 }
@@ -209,7 +210,11 @@ mod tests {
             Ok(match method {
                 "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } }),
                 "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
-                "Runtime.evaluate" => json!({ "result": { "type": "string", "value": "MacIntel" } }),
+                "Runtime.evaluate" => match self.sent.lock().unwrap().last().and_then(|(_, p)| p["expression"].as_str().map(str::to_string)).as_deref() {
+                    Some("navigator.platform") => json!({ "result": { "type": "string", "value": "MacIntel" } }),
+                    Some(id) => json!({ "result": { "type": "object", "objectId": id } }),
+                    None => json!({}),
+                },
                 _ => json!({}),
             })
         }
@@ -233,6 +238,48 @@ mod tests {
             .map(|(method, params)| format!("{method} {}", params["expression"].as_str().unwrap_or("")))
             .collect();
         assert_eq!(scripts, ["Runtime.evaluate navigator.platform"]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_page_views_keep_transient_handles_separate_and_reap_dropped_ones() {
+        let cdp = Arc::new(BlankTab { sent: Mutex::new(Vec::new()), events: broadcast::channel(16).0 });
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: Vec::new() };
+        let tab = PageTab { tab: 1, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) };
+        let first = tab.page(&ctx).await.unwrap();
+        let second = tab.page(&ctx).await.unwrap();
+        let realm = Realm { frame: FrameId::from(first.main_frame()), world: World::Isolated };
+        let opts = CallOptions { returns: Returns::Ref, await_promise: false, user_activation: false };
+        let make = |id: &'static str| {
+            let page = first.clone();
+            let realm = realm.clone();
+            async move {
+                match page.driver().evaluate(&realm, id, opts).await.unwrap().unwrap() {
+                    Evaluated::Object(handle) | Evaluated::Node(handle) => handle,
+                    other => panic!("expected remote handle, got {other:?}"),
+                }
+            }
+        };
+        let released = || -> Vec<String> {
+            cdp.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _)| method == "Runtime.releaseObject")
+                .filter_map(|(_, params)| params["objectId"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        first.track_transient(make("obj-1").await);
+        second.track_transient(make("obj-2").await);
+
+        // Finishing `second` must not release `first`'s live handle.
+        second.release().await;
+        assert_eq!(released(), ["obj-2"]);
+
+        // Dropping `first` without calling `release()` (e.g. cancellation) defers its handle to the next release.
+        drop(first);
+        second.release().await;
+        assert_eq!(released(), ["obj-2", "obj-1"]);
     }
 
     /// Refs a partial snapshot left out stay known, each once with its latest identity; a complete snapshot or

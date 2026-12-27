@@ -155,6 +155,26 @@ impl Drop for PumpGuard {
     }
 }
 
+/// Transient remote-object handles owned by one per-call `TabPage` view, so one tool call's `release()` cannot free
+/// handles a concurrent call on the same tab is still using. Handles still held when the view drops (cancellation,
+/// early error, or a dialog/pending navigation deferring `release()`) move to `Shared` for the next `release()`.
+struct TransientScope {
+    shared: Arc<Shared>,
+    handles: Mutex<Vec<RemoteRef>>,
+}
+
+impl Drop for TransientScope {
+    fn drop(&mut self) {
+        let handles = std::mem::take(self.handles.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if !handles.is_empty()
+            && let Ok(mut state) = self.shared.state.lock()
+            && !state.closed
+        {
+            state.transient.extend(handles);
+        }
+    }
+}
+
 pub struct TabPage {
     shared: Arc<Shared>,
     /// Driver used for caller-driven calls (scoped on `with_eviction` views; `shared.driver` stays unscoped for the
@@ -169,6 +189,7 @@ pub struct TabPage {
     pub(crate) settled: Arc<Mutex<Option<u64>>>,
     /// The main document generation that already attempted the one-shot extended hidden-shell wake.
     pub(crate) hidden_wake_attempted: Arc<Mutex<Option<u64>>>,
+    transient: Arc<TransientScope>,
     pump: Arc<PumpGuard>,
 }
 
@@ -255,6 +276,7 @@ impl TabPage {
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
             settled: Arc::new(Mutex::new(None)),
             hidden_wake_attempted: Arc::new(Mutex::new(None)),
+            transient: Arc::new(TransientScope { shared: shared.clone(), handles: Mutex::new(Vec::new()) }),
             pump: Arc::new(PumpGuard(pump)),
         });
         let probe = match eviction {
@@ -266,8 +288,24 @@ impl TabPage {
         Ok(page)
     }
 
-    /// Returns a view of this `TabPage` whose caller-driven calls carry `budget`, sharing locks, state, and the event
-    /// pump with the base `TabPage` (dropping the view never aborts the pump).
+    /// Returns a per-call view of this `TabPage` with its own transient-handle scope, sharing locks, state, driver,
+    /// and the event pump with `self` (dropping the view never aborts the pump).
+    pub(crate) fn scoped(self: &Arc<Self>) -> Arc<TabPage> {
+        Arc::new(TabPage {
+            shared: self.shared.clone(),
+            driver: self.driver.clone(),
+            world_lock: self.world_lock.clone(),
+            input: self.input.clone(),
+            file_chooser: self.file_chooser.clone(),
+            settled: self.settled.clone(),
+            hidden_wake_attempted: self.hidden_wake_attempted.clone(),
+            transient: Arc::new(TransientScope { shared: self.shared.clone(), handles: Mutex::new(Vec::new()) }),
+            pump: self.pump.clone(),
+        })
+    }
+
+    /// Returns a view of this `TabPage` whose caller-driven calls carry `budget`, sharing locks, state, the caller's
+    /// transient-handle scope, and the event pump with `self` (dropping the view never aborts the pump).
     pub fn with_eviction(self: &Arc<Self>, budget: browse_core::EvictionBudget) -> Arc<TabPage> {
         let Some(driver) = self.shared.driver.with_eviction(budget) else {
             return self.clone();
@@ -280,6 +318,7 @@ impl TabPage {
             file_chooser: self.file_chooser.clone(),
             settled: self.settled.clone(),
             hidden_wake_attempted: self.hidden_wake_attempted.clone(),
+            transient: self.transient.clone(),
             pump: self.pump.clone(),
         })
     }
@@ -535,7 +574,7 @@ impl TabPage {
     }
 
     pub fn track_transient(&self, handle: RemoteRef) {
-        self.shared.state.lock().unwrap().transient.push(handle);
+        self.transient.handles.lock().unwrap().push(handle);
     }
 
     // Isolated worlds and helpers.
@@ -974,7 +1013,8 @@ impl TabPage {
         if self.dialog().is_some() || self.pending_navigation().is_some() {
             return;
         }
-        let handles = std::mem::take(&mut self.shared.state.lock().unwrap().transient);
+        let mut handles = std::mem::take(&mut *self.transient.handles.lock().unwrap());
+        handles.extend(std::mem::take(&mut self.shared.state.lock().unwrap().transient));
         if !handles.is_empty() {
             self.shared.driver.release(handles).await;
         }
