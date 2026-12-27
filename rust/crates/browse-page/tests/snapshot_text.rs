@@ -120,3 +120,31 @@ async fn snapshot_notes_text_in_an_iframe_with_no_lines() {
     assert_eq!(snapshot.matches("visible text block").count(), 1, "{snapshot}");
     assert!(snapshot.contains("heading \"Details\""), "{snapshot}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_depth_skips_layout_tables_and_says_what_it_cuts() {
+    let Some(h) = Harness::start(false).await else {
+        eprintln!("no Chromium found; skipping");
+        return;
+    };
+    // Layout tables get no line, so five of them don't push a control past the default depth.
+    let open = "<table><tr><td>".repeat(5);
+    let close = "</td></tr></table>".repeat(5);
+    let tables = h.server.page("/depth-tables", &format!("<!doctype html><h1>Invoice</h1>{open}<button>Approve invoice</button>{close}"));
+    h.ok("navigate", json!({ "url": tables })).await;
+    let snapshot = h.ok("snapshot", json!({})).await;
+    assert_eq!(snapshot, "- heading \"Invoice\" [level=1]\n  - button \"Approve invoice\" [ref=e1]", "{snapshot}");
+
+    // Real nesting past depth is cut, and the snapshot says so instead of calling the cut links plain text.
+    let open = "<ul><li>".repeat(7);
+    let close = "</li></ul>".repeat(7);
+    let lists = h.server.page("/depth-lists", &format!("<!doctype html><h1>Docs</h1>{open}<a href=\"/deep\">Deep link</a>{close}"));
+    h.ok("navigate", json!({ "url": lists })).await;
+    let snapshot = h.ok("snapshot", json!({ "depth": 4 })).await;
+    assert!(snapshot.contains("nested deeper than depth 4 and not shown"), "{snapshot}");
+    assert!(!snapshot.contains("visible text"), "{snapshot}");
+    assert!(!snapshot.contains("Deep link"), "{snapshot}");
+    let deep = h.ok("snapshot", json!({ "depth": 16 })).await;
+    assert!(deep.contains("link \"Deep link\""), "{deep}");
+    assert!(!deep.contains("nested deeper"), "{deep}");
+}

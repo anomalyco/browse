@@ -706,7 +706,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const cached = parentChainCache.get(node);
     if (cached !== void 0)
       return cached;
-    const tail = structuralChainFrom(parentElementOrHost(node)), result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail;
+    const tail = structuralChainFrom(parentElementOrHost(node)), result = isStructuralElement(node) && !isLayoutTablePart(node, roleFor(node)) ? [structuralKey(node), ...tail] : tail;
     parentChainCache.set(node, result);
     return result;
   }, structuralParentKeys = (element) => structuralChainFrom(parentElementOrHost(element)), primaryLinks = new WeakMap, isPrimaryLink = (element) => {
@@ -763,6 +763,13 @@ return ((rootOrSettings, locatorSettings, naming) => {
     }
     layoutTableCache.set(table, result);
     return result;
+  }, isLayoutTablePart = (element, role) => {
+    if (role === "table")
+      return isLayoutTable(element);
+    if (role !== "row")
+      return !1;
+    const parentTable = element.closest?.("table, [role='table']") ?? null, holdsTable = Boolean(element.querySelector?.("table, [role='table']"));
+    return parentTable ? isLayoutTable(parentTable) || hasNestedTable(parentTable) && holdsTable : holdsTable;
   }, isRedundantHeadingForLink = (element) => {
     if (!settings.compact || element === root)
       return !1;
@@ -835,10 +842,12 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return 3;
     return 2;
   }, entries = [];
-  let truncated = !1;
+  let truncated = !1, tooDeep = 0;
   const add = (entry) => {
-    if (entry.depth > settings.depth)
+    if (entry.depth > settings.depth) {
+      tooDeep++;
       return !1;
+    }
     if (entries.length >= settings.maxCandidates) {
       truncated = !0;
       return !1;
@@ -1003,13 +1012,8 @@ return ((rootOrSettings, locatorSettings, naming) => {
         continue;
       if (role === "listitem" && isRedundantListItem(element))
         continue;
-      if (role === "table" && isLayoutTable(element))
+      if (isLayoutTablePart(element, role))
         continue;
-      if (role === "row") {
-        const parentTable = element.closest?.("table, [role='table']") ?? null;
-        if (parentTable ? isLayoutTable(parentTable) || hasNestedTable(parentTable) && Boolean(element.querySelector?.("table, [role='table']")) : Boolean(element.querySelector?.("table, [role='table']")))
-          continue;
-      }
     }
     if (!isHeading && !isInteractive && !isSafetyText && !isStructural && (settings.interactive || !isParagraph))
       continue;
@@ -1038,9 +1042,9 @@ return ((rootOrSettings, locatorSettings, naming) => {
       if (styleOf(element).opacity !== "0")
         return;
       return document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) === element ? void 0 : label;
-    })();
-    if (add({
-      depth: baseDepth + parentKeys.length,
+    })(), depth = baseDepth + parentKeys.length;
+    if ((add({
+      depth,
       baseDepth,
       ...isStructural ? { key: structuralKey(element) } : {},
       ...parentKeys.length > 0 ? { parentKeys } : {},
@@ -1059,7 +1063,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
         inActiveOverlay,
         structuralEssential: isStructural && role !== "iframe" && role !== "row" && role !== "listitem" && role !== "code" && (role !== "group" || Boolean(displayName)) && (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10)))
       })
-    }) && displayName && !settings.discardNotes) {
+    }) || depth > settings.depth) && displayName && !settings.discardNotes) {
       shownNames.add(displayName);
       if (!isFrame && (!isStructural || role === "listitem" || role === "row"))
         coveringElements.add(element);
@@ -1138,7 +1142,12 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (count === 0)
       return;
     return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`;
-  })(), notes = [...rootNote ? [rootNote] : [], ...scopeNote ? [scopeNote] : [], ...textNote ? [textNote] : []];
+  })(), depthNote = tooDeep > 0 && !(settings.discardNotes && selected.length > 0) ? `${tooDeep} ${tooDeep === 1 ? "element is" : "elements are"} nested deeper than depth ${settings.depth} and not shown (${settings.depth < 16 ? "raise depth, up to 16, or narrow" : "narrow it"} with within)` : void 0, notes = [
+    ...rootNote ? [rootNote] : [],
+    ...scopeNote ? [scopeNote] : [],
+    ...depthNote ? [depthNote] : [],
+    ...textNote ? [textNote] : []
+  ];
   return {
     entries: selected,
     truncated: truncated || selected.length < entries.length,

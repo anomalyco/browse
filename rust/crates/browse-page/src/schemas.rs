@@ -67,7 +67,7 @@ pub(crate) fn snapshot_schema() -> Value {
             "context": { "type": "integer", "description": "Context lines around find matches (0-10, default 2)." },
             "diff": { "type": "boolean", "description": "Only +added / -removed lines versus the previous snapshot (same tab and options required)." },
             "delta": { "type": "boolean", "description": "Like diff when a compatible previous snapshot exists, else a full snapshot." },
-            "depth": { "type": "integer", "description": "Heading/nesting depth (1-16, default 10)." },
+            "depth": { "type": "integer", "description": "Heading/nesting depth (1-16, default 10). Layout tables don't count; a note says how many deeper elements were left out." },
             "maxItems": { "type": "integer", "description": "Most lines (1-200, default 80); important items are kept first." },
             "frames": { "type": "boolean", "description": "Include iframe content (default true)." },
             "mode": { "type": "string", "enum": ["compact", "aria"], "description": "compact (default) or aria (Playwright's ARIA snapshot in AI mode, with editable values redacted)." },
