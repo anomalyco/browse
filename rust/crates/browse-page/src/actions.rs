@@ -22,6 +22,8 @@ const HIT_RETRIES: usize = 3;
 /// How long covered checks keep waiting for a moving element to settle. Bounded so an element that never stops
 /// moving (a carousel behind a cookie banner) still fails in a few seconds, not after the whole action timeout.
 const MOVE_WAIT: Duration = Duration::from_secs(3);
+/// Upper bound on waiting for the browser's compositor to route pointer input into a scrolled child frame.
+const HIT_SYNC_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 pub struct PointerOptions {
@@ -142,8 +144,18 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
 async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions, wait_for_point: bool) -> std::result::Result<Option<Point>, Prepare> {
     let element = &resolved.element;
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
-    scroll_into_view(page, input, element).await?;
+    let track_scroll = options.hit_test && !options.force && element.frame != page.main_frame();
+    // Record a child frame's origin before scrolling so `ScrollOutcome::Called` can tell whether an ancestor moved,
+    // without reusing a pre-scroll `clickPoint` or probing unscrolled hidden frames.
+    let (before_origin, mut scroll) = if track_scroll {
+        let origin = page.offset_to_page_with_origin(element, Point { x: 0.0, y: 0.0 }).await?.origin;
+        (Some(origin), scroll_child_into_view(page, element).await?)
+    } else {
+        scroll_into_view(page, input, element).await?;
+        (None, ScrollOutcome::Skipped)
+    };
     let mut hit_attempts = 0;
+    let mut rescrolled = false;
     let mut last_box: Option<[f64; 4]> = None;
     let move_deadline = Instant::now() + MOVE_WAIT;
     loop {
@@ -153,39 +165,67 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                 return Ok(None);
             }
             tokio::time::sleep(RETRY).await;
-            scroll_into_view(page, input, element).await?;
+            if track_scroll {
+                scroll = scroll.max(scroll_child_into_view(page, element).await?);
+            } else {
+                scroll_into_view(page, input, element).await?;
+            }
             continue;
         }
         let center = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
         if !point["inViewport"].as_bool().unwrap_or(true) {
-            let _ = page.scroll_element_into_view(element).await;
+            if track_scroll {
+                if !rescrolled {
+                    rescrolled = true;
+                    let again = scroll_child_into_view(page, element).await.unwrap_or(ScrollOutcome::Moved);
+                    scroll = scroll.max(again);
+                    if again != ScrollOutcome::Skipped {
+                        continue;
+                    }
+                }
+            } else {
+                let _ = page.scroll_element_into_view(element).await;
+            }
         }
         let scattered = input.human() && options.position.is_none();
         let candidate = match (scattered, point["width"].as_f64(), point["height"].as_f64()) {
             (true, Some(width), Some(height)) if width > 0.0 && height > 0.0 => input.aim_in_box(center, width, height),
             _ => center,
         };
-        let (mut page_point, chain) = page.offset_to_page(element, candidate).await?;
+        let mut mapped = page.offset_to_page_with_origin(element, candidate).await?;
         if !options.hit_test || options.force {
             if scattered {
-                input.mark_aimed(page_point);
+                input.mark_aimed(mapped.point);
             }
-            return Ok(Some(page_point));
+            return Ok(Some(mapped.point));
         }
-        let mut hit = hit_test(page, element, candidate, &chain).await?;
+        let mut local_point = candidate;
+        let mut hit = hit_test(page, element, candidate, &mapped.chain).await?;
         if hit.is_some() && candidate != center {
-            let (center_page, center_chain) = page.offset_to_page(element, center).await?;
-            if hit_test(page, element, center, &center_chain).await?.is_none() {
-                page_point = center_page;
+            let center_mapped = page.offset_to_page_with_origin(element, center).await?;
+            if hit_test(page, element, center, &center_mapped.chain).await?.is_none() {
+                mapped = center_mapped;
+                local_point = center;
                 hit = None;
             }
         }
         match hit {
             None => {
                 if scattered {
-                    input.mark_aimed(page_point);
+                    input.mark_aimed(mapped.point);
                 }
-                return Ok(Some(page_point));
+                let frame_moved = match scroll {
+                    ScrollOutcome::Skipped => false,
+                    ScrollOutcome::Called => before_origin.is_none_or(|b| (b.x - mapped.origin.x).hypot(b.y - mapped.origin.y) >= 0.5),
+                    ScrollOutcome::Moved => true,
+                };
+                if frame_moved {
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .clamp(Duration::from_millis(250), HIT_SYNC_WAIT);
+                    input.expect_frame(element.clone(), name, mapped.point, local_point, wait);
+                }
+                return Ok(Some(mapped.point));
             }
             Some(cover) => {
                 // prepare's "stable" check can pass while the element is still animating: it samples two frames
@@ -198,12 +238,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                     hit_attempts += 1;
                 }
                 if hit_attempts >= HIT_RETRIES || Instant::now() >= deadline {
-                    let animating = if moving { " (it is still moving: it is animating)" } else { "" };
-                    return Err(Prepare::Failed(target::miss(format!(
-                        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}){animating}. Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
-                        page_point.x,
-                        page_point.y
-                    ))));
+                    return Err(Prepare::Failed(covered_error(&name, &cover, mapped.point, moving)));
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
@@ -211,12 +246,39 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ScrollOutcome {
+    /// Already fully in view; `scrollIntoView` was not called.
+    Skipped,
+    /// `scrollIntoView` ran without shifting the element inside its own frame (an ancestor may have scrolled).
+    Called,
+    /// The element shifted inside its own frame (or an older helper did not report an outcome).
+    Moved,
+}
+
+async fn scroll_child_into_view(page: &Arc<TabPage>, element: &Element) -> Result<ScrollOutcome> {
+    let result = page.call_element(element, "scrollIntoView", vec![], false).await?;
+    Ok(match &result {
+        Value::Bool(false) => ScrollOutcome::Skipped,
+        Value::String(s) if s == "called" => ScrollOutcome::Called,
+        _ => ScrollOutcome::Moved,
+    })
+}
+
+pub(crate) fn covered_error(name: &str, cover: &str, at: Point, moving: bool) -> anyhow::Error {
+    let animating = if moving { " (it is still moving: it is animating)" } else { "" };
+    target::miss(format!(
+        "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}){animating}. Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
+        at.x, at.y
+    ))
+}
+
 /// Whether the element's box (center x, y, width, height) changed since the previous covered check.
 fn moved(last: Option<[f64; 4]>, now: [f64; 4]) -> bool {
     last.is_some_and(|last| last.iter().zip(now).any(|(a, b)| (a - b).abs() >= 0.5))
 }
 
-async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
+pub(crate) async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
     let result = page.call_element(element, "hitTest", vec![v(local.x), v(local.y)], true).await?;
     match result.as_str() {
         Some("done") => {}
@@ -227,8 +289,10 @@ async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &
     // An overlay in a parent document can cover the whole iframe.
     for (owner, point) in chain {
         let result = page.call_element(owner, "hitTest", vec![v(point.x), v(point.y)], true).await?;
-        if let Some(cover) = result.as_str().filter(|r| *r != "done" && *r != "notconnected") {
-            return Ok(Some(cover.to_string()));
+        match result.as_str() {
+            Some("done") | None => {}
+            Some("notconnected") => bail!("The element's document changed while checking it"),
+            Some(cover) => return Ok(Some(cover.to_string())),
         }
     }
     Ok(None)

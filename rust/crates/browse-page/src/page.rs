@@ -79,6 +79,14 @@ pub struct Element {
     pub handle: RemoteRef,
 }
 
+/// A frame-local point mapped into main-frame viewport CSS coordinates, alongside its frame's `(0, 0)` origin and the
+/// enclosing iframe elements walked in the same pass.
+pub(crate) struct PageOffset {
+    pub point: crate::human::Point,
+    pub origin: crate::human::Point,
+    pub chain: Vec<(Element, crate::human::Point)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogPolicy {
     Manual,
@@ -881,8 +889,16 @@ impl TabPage {
 
     /// Walks iframe owners between `element.frame` and the main frame, shifting `local` into main-frame viewport CSS
     /// coordinates and returning each enclosing iframe element alongside its shifted coordinate.
-    pub(crate) async fn offset_to_page(&self, element: &Element, mut point: crate::human::Point) -> Result<(crate::human::Point, Vec<(Element, crate::human::Point)>)> {
+    pub(crate) async fn offset_to_page(&self, element: &Element, point: crate::human::Point) -> Result<(crate::human::Point, Vec<(Element, crate::human::Point)>)> {
+        let mapped = self.offset_to_page_with_origin(element, point).await?;
+        Ok((mapped.point, mapped.chain))
+    }
+
+    /// Like [`Self::offset_to_page`], also returning `element.frame`'s `(0, 0)` origin in main-frame viewport CSS
+    /// coordinates from the same ancestor walk.
+    pub(crate) async fn offset_to_page_with_origin(&self, element: &Element, mut point: crate::human::Point) -> Result<PageOffset> {
         let main = self.main_frame();
+        let mut origin = crate::human::Point { x: 0.0, y: 0.0 };
         let mut chain = Vec::new();
         let mut frame = element.frame.clone();
         while frame != main {
@@ -891,15 +907,19 @@ impl TabPage {
             // A transformed iframe (a checkout overlay scaling in) draws its content scaled.
             let scale_x = offset["scaleX"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
             let scale_y = offset["scaleY"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
-            point.x = offset["x"].as_f64().unwrap_or(0.0) + point.x * scale_x;
-            point.y = offset["y"].as_f64().unwrap_or(0.0) + point.y * scale_y;
+            let ox = offset["x"].as_f64().unwrap_or(0.0);
+            let oy = offset["y"].as_f64().unwrap_or(0.0);
+            point.x = ox + point.x * scale_x;
+            point.y = oy + point.y * scale_y;
+            origin.x = ox + origin.x * scale_x;
+            origin.y = oy + origin.y * scale_y;
             frame = owner.frame.clone();
             chain.push((owner, point));
             if chain.len() > 16 {
                 bail!("iframes nested too deeply");
             }
         }
-        Ok((point, chain))
+        Ok(PageOffset { point, origin, chain })
     }
 
     /// Scrolls `element` into view using browse's isolated-world helper.

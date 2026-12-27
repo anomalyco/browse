@@ -1208,6 +1208,10 @@ impl TabDriver for CdpTabDriver {
 
     fn flushes_move_on_down(&self) -> bool { true }
 
+    async fn sync_hit_test(&self, frame: &FrameId, at: (f64, f64), local: (f64, f64), modifiers: Modifiers, timeout: Duration) -> DriverResult<bool> {
+        self.sync_oopif_hit_test(frame, at, local, modifiers, timeout).await
+    }
+
     fn attachment(&self) -> u64 {
         self.shared.attachment()
     }

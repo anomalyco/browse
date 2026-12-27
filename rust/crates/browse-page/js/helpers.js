@@ -731,13 +731,18 @@
       return "ok"
     },
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
+    // Returns false when skipped, "moved" when the element shifted inside this frame, or "called" when
+    // scrollIntoView ran without moving it locally (an ancestor frame may still have scrolled).
     async scrollIntoView(element) {
       if (document.visibilityState === "visible") {
-        if ((await viewportRatio(element)) === 1) return
+        if ((await viewportRatio(element)) === 1) return false
       } else if (isFullyVisibleInViewport(element)) {
-        return
+        return false
       }
+      const before = rectOf(element)
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
+      const after = rectOf(element)
+      return Math.hypot(before.x - after.x, before.y - after.y) >= 0.5 ? "moved" : "called"
     },
     // The least scrolling that brings the element into view, so what is on screen with it mostly stays (drag brings its
     // source back this way after scrolling to the target).

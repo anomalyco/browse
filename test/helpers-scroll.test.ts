@@ -193,7 +193,7 @@ function loadHelpers(
   ) as {
     inj: Record<string, unknown>
     nextFrame: (timeout: number) => Promise<boolean | "hidden">
-    scrollIntoView: (el: FakeEl) => Promise<void>
+    scrollIntoView: (el: FakeEl) => Promise<false | "called" | "moved">
     clickPoint: (el: FakeEl, position?: { x: number; y: number }) => { x: number; y: number; width?: number; height?: number; inViewport: boolean } | null
     checkStates: (el: FakeEl & { isConnected: boolean }, states: string[]) => Promise<string>
     capture: (settings: Record<string, unknown>) => { epoch: number; needsSettle?: boolean }
@@ -250,13 +250,21 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
   test("hidden background tab skips instant center-scroll when element is already visible in viewport", async () => {
     const { helpers, body, getIoCalled } = loadHelpers("hidden")
     const inView = makeElement(makeRect(100, 200, 180, 40), { parent: body })
-    await helpers.scrollIntoView(inView)
+    expect(await helpers.scrollIntoView(inView)).toBe(false)
     expect(inView.scrolled).toBe(0)
     expect(getIoCalled()).toBe(0)
 
     const offscreen = makeElement(makeRect(100, 1200, 180, 40), { parent: body })
-    await helpers.scrollIntoView(offscreen)
+    expect(await helpers.scrollIntoView(offscreen)).toBe("called")
     expect(offscreen.scrolled).toBe(1)
+
+    const shifting = makeElement(makeRect(100, 1200, 180, 40), { parent: body })
+    shifting.scrollIntoView = () => {
+      shifting.scrolled++
+      shifting.rect = makeRect(100, 380, 180, 40)
+    }
+    expect(await helpers.scrollIntoView(shifting)).toBe("moved")
+    expect(shifting.scrolled).toBe(1)
   })
 
   test("hidden background tab still scrolls an element clipped inside an overflow scroll container", async () => {

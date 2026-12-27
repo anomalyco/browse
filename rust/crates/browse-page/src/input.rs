@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use browse_core::{
-    Delivery, DragDelivery, DragOutcome, DriverError, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, SideEffect,
-    TabDriver,
+    Delivery, DragDelivery, DragOutcome, DriverError, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep,
+    SideEffect, TabDriver,
 };
 use tokio::sync::MutexGuard;
 
 use crate::human::{self, InputState, Point};
-use crate::page::TabPage;
+use crate::page::{Element, TabPage};
 
 /// Input stopped because a JavaScript dialog opened; the action's result reports the dialog.
 #[derive(Debug)]
@@ -322,6 +322,17 @@ pub struct Input<'a> {
     released: bool,
     /// Monotonic count of side-effecting dispatches (accepted or cut off mid-flight) on this `Input`.
     dispatches: u64,
+    /// Child-frame target that `actions::reach` just scrolled and hit-tested, awaiting compositor routing verification
+    /// and post-probe hit-test revalidation before the next pointer action targeting `point`.
+    target_frame: Option<ExpectedFrame>,
+}
+
+struct ExpectedFrame {
+    element: Element,
+    name: String,
+    point: Point,
+    local: Point,
+    timeout: std::time::Duration,
 }
 
 /// Scoped input step tracking phase-local dispatches without clearing cumulative `Input` delivery state.
@@ -435,7 +446,7 @@ impl<'a> Input<'a> {
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
         let driver = page.driver().clone();
-        let mut input = Input { page, driver, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, dispatches: 0 };
+        let mut input = Input { page, driver, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, dispatches: 0, target_frame: None };
         let _ = input.release_abandoned().await;
         input
     }
@@ -727,6 +738,76 @@ impl<'a> Input<'a> {
         self.state.mark_aimed(point);
     }
 
+    /// Records the child-frame `element` that `actions::reach` scrolled and hit-tested at `point` (`local` in
+    /// frame-local client CSS pixels), so the next pointer action targeting `point` verifies compositor routing and
+    /// revalidates the element and ancestor iframe hit tests before pressing.
+    pub(crate) fn expect_frame(&mut self, element: Element, name: String, point: Point, local: Point, timeout: std::time::Duration) {
+        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout });
+    }
+
+    /// Verifies compositor hit-test routing when the immediately preceding `reach` scrolled a child frame at
+    /// `requested`, then revalidates the target element and its enclosing iframes after probing. Returns `true` when
+    /// the driver moved the pointer to `landed` and confirmed arrival.
+    async fn sync_target_frame(&mut self, requested: Point, landed: Point) -> Result<bool> {
+        let Some(target) = self.target_frame.take() else {
+            return Ok(false);
+        };
+        if (target.point.x - requested.x).hypot(target.point.y - requested.y) >= 0.5 {
+            return Ok(false);
+        }
+        self.release_abandoned().await?;
+        if self.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        let driver = self.driver.clone();
+        let frame_id = FrameId::from(target.element.frame.as_str());
+        let expected_local = Point {
+            x: target.local.x + (landed.x - requested.x),
+            y: target.local.y + (landed.y - requested.y),
+        };
+        let modifiers = self.modifiers;
+        let synced = tokio::select! {
+            biased;
+            _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
+            result = driver.sync_hit_test(&frame_id, (landed.x, landed.y), (expected_local.x, expected_local.y), modifiers, target.timeout) => result,
+        };
+        match synced {
+            Ok(moved) => {
+                if moved {
+                    self.state.pointer = Some(landed);
+                    tokio::task::yield_now().await;
+                    if self.page.blocking_dialog().is_some() {
+                        return Err(Interrupted.into());
+                    }
+                    // Probing can span a compositor flush and dispatches `mouseMoved`, so re-check that the iframe
+                    // has not shifted and that neither a local nor an ancestor overlay now covers the target.
+                    let (rechecked, chain) = self.page.offset_to_page(&target.element, expected_local).await?;
+                    let aligned = (rechecked.x - landed.x).abs() <= 2.0 && (rechecked.y - landed.y).abs() <= 2.0;
+                    if !aligned {
+                        return Err(crate::target::miss(format!(
+                            "Can't reach {}: its iframe moved while waiting for pointer routing at ({:.0}, {:.0}), so nothing was clicked. Retry, or pass force: true to send the input anyway.",
+                            target.name, landed.x, landed.y
+                        )));
+                    }
+                    if let Some(cover) = crate::actions::hit_test(self.page, &target.element, expected_local, &chain).await? {
+                        return Err(crate::actions::covered_error(&target.name, &cover, landed, false));
+                    }
+                    if self.page.blocking_dialog().is_some() {
+                        return Err(Interrupted.into());
+                    }
+                }
+                Ok(moved)
+            }
+            Err(DriverError::Timeout(waited)) => Err(crate::target::miss(format!(
+                "The browser did not finish routing pointer input to the iframe at ({:.0}, {:.0}) within {} ms (the tab may be hidden or busy scrolling), so nothing was clicked. Retry, bring the tab to the front, or pass force: true to send the input anyway.",
+                landed.x,
+                landed.y,
+                waited.as_millis()
+            ))),
+            Err(error) => Err(crate::page::driver_error(error)),
+        }
+    }
+
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
         self.release_abandoned().await?;
         let target = if self.human {
@@ -745,6 +826,7 @@ impl<'a> Input<'a> {
             }
             self.state.arrived();
         } else if steps > 1 {
+            let sync_armed = self.target_frame.as_ref().is_some_and(|t| (t.point.x - to.x).hypot(t.point.y - to.y) < 0.5);
             let from = self.state.pointer.unwrap_or(target);
             for i in 1..steps {
                 let t = i as f64 / steps as f64;
@@ -753,12 +835,16 @@ impl<'a> Input<'a> {
                     y: from.y + (target.y - from.y) * t,
                     modifiers,
                 };
-                self.dispatch(move |d| async move { d.pointer(event).await }).await?;
+                Self::dispatch_on(self.page, self.driver.clone(), self.bounded || sync_armed, move |d| async move { d.pointer(event).await }).await?;
             }
         }
-        let event = PointerEvent::Move { x: target.x, y: target.y, modifiers };
-        self.dispatch(move |d| async move { d.pointer(event).await }).await?;
-        self.state.pointer = Some(target);
+        // When `sync_target_frame` is armed for an OOPIF, let it issue the bounded final move instead of awaiting an
+        // unbounded `Move` ack first (hidden tabs can stall it until a compositor frame runs).
+        if !self.sync_target_frame(to, target).await? {
+            let event = PointerEvent::Move { x: target.x, y: target.y, modifiers };
+            self.dispatch(move |d| async move { d.pointer(event).await }).await?;
+            self.state.pointer = Some(target);
+        }
         Ok(target)
     }
 
@@ -985,7 +1071,11 @@ impl<'a> Input<'a> {
     pub async fn click(&mut self, at: Point, button: &str, count: i64) -> Result<()> {
         if !self.human && self.page.driver().flushes_move_on_down() {
             let new_tab = Self::is_new_tab_click(button, self.modifiers);
-            self.move_and_down(at, button, 1).await?;
+            if self.sync_target_frame(at, at).await? {
+                self.down(button, 1).await?;
+            } else {
+                self.move_and_down(at, button, 1).await?;
+            }
             self.bounded |= new_tab;
             self.up(button, 1).await?;
             for n in 2..=count.max(1) {
@@ -1002,7 +1092,11 @@ impl<'a> Input<'a> {
     /// Presses `button` at `at`, keeps it down for `ms` milliseconds, then releases it: a long press (click's `hold`).
     pub async fn hold(&mut self, at: Point, button: &str, ms: u64) -> Result<()> {
         if !self.human && self.page.driver().flushes_move_on_down() {
-            self.move_and_down(at, button, 1).await?;
+            if self.sync_target_frame(at, at).await? {
+                self.down(button, 1).await?;
+            } else {
+                self.move_and_down(at, button, 1).await?;
+            }
         } else {
             self.move_to(at, 1).await?;
             self.down(button, 1).await?;
@@ -1223,6 +1317,7 @@ impl<'a> Input<'a> {
     /// Performs a drag from `from` to `to`, delegating HTML5 drag interception to the driver.
     pub async fn drag(&mut self, from: Point, to: Point, steps: usize) -> Result<DragOutcome> {
         self.release_abandoned().await?;
+        let _ = self.sync_target_frame(from, from).await?;
         let path: Vec<PointerStep> = if self.human {
             let bounds = self.viewport().await;
             human::trajectory(from, to)
@@ -1300,6 +1395,7 @@ impl<'a> Input<'a> {
     }
 
     pub async fn reset(&mut self) {
+        self.target_frame = None;
         for name in ["Shift", "Control", "Alt", "Meta"] {
             if self.modifiers.contains(modifier_flag(name)) {
                 let def = key_definition(name).unwrap();
@@ -1457,6 +1553,11 @@ mod tests {
         flushes_on_down: bool,
         move_behavior: MoveBehavior,
         drag_result: Mutex<Option<DragDelivery>>,
+        sync_result: Mutex<Option<browse_core::DriverResult<bool>>>,
+        sync_calls: Mutex<Vec<((f64, f64), Modifiers)>>,
+        frame_offset: Mutex<(f64, f64)>,
+        hit_results: Mutex<std::collections::VecDeque<&'static str>>,
+        hit_calls: Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -1478,13 +1579,22 @@ mod tests {
             self.events.subscribe()
         }
         async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
-            Ok(vec![browse_core::Frame {
-                id: browse_core::FrameId::from("top"),
-                parent: None,
-                url: "about:blank".into(),
-                name: String::new(),
-                document: browse_core::DocumentId(1),
-            }])
+            Ok(vec![
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("top"),
+                    parent: None,
+                    url: "about:blank".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(1),
+                },
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("sub"),
+                    parent: Some(browse_core::FrameId::from("top")),
+                    url: "about:blank".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(2),
+                },
+            ])
         }
         async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
             Err(DriverError::Unsupported("navigate"))
@@ -1495,17 +1605,50 @@ mod tests {
         async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
             Ok(false)
         }
-        async fn evaluate(&self, _: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+        async fn evaluate(&self, realm: &browse_core::Realm, _: &str, opts: browse_core::CallOptions) -> browse_core::Eval {
+            if opts.returns == browse_core::Returns::Ref {
+                let doc = if realm.frame.as_str() == "sub" { browse_core::DocumentId(2) } else { browse_core::DocumentId(1) };
+                return Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                    realm.frame.clone(),
+                    browse_core::World::Isolated,
+                    doc,
+                    "helpers",
+                ))));
+            }
             Err(DriverError::Unsupported("evaluate"))
         }
-        async fn call(&self, _: &browse_core::Receiver, _: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+        async fn call(&self, receiver: &browse_core::Receiver, decl: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+            if decl.contains("return this.frameOffset(...args)") {
+                let (x, y) = *self.frame_offset.lock().unwrap();
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "x": x, "y": y, "scaleX": 1.0, "scaleY": 1.0 }))));
+            }
+            if decl.contains("return this.hitTest(...args)") {
+                let frame = match receiver {
+                    browse_core::Receiver::Ref(r) => r.frame.as_str().to_string(),
+                    browse_core::Receiver::Global(r) => r.frame.as_str().to_string(),
+                };
+                self.hit_calls.lock().unwrap().push(frame);
+                let res = self.hit_results.lock().unwrap().pop_front().unwrap_or("done");
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!(res))));
+            }
+            if crate::scripts::parse_install_injected_frame_seq(decl).is_some() {
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::Value::Bool(true))));
+            }
             Err(DriverError::Unsupported("call"))
         }
         async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
         async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
             Err(DriverError::Unsupported("adopt"))
         }
-        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+        async fn frame_element(&self, frame: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            if frame.as_str() == "sub" {
+                return Ok(browse_core::RemoteRef::new(
+                    FrameId::from("top"),
+                    browse_core::World::Isolated,
+                    browse_core::DocumentId(1),
+                    "iframe-sub",
+                ));
+            }
             Err(DriverError::Unsupported("frame_element"))
         }
         async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
@@ -1515,6 +1658,10 @@ mod tests {
             Err(DriverError::Unsupported("set_files"))
         }
         fn flushes_move_on_down(&self) -> bool { self.flushes_on_down }
+        async fn sync_hit_test(&self, _: &FrameId, _: (f64, f64), local: (f64, f64), modifiers: Modifiers, _: std::time::Duration) -> browse_core::DriverResult<bool> {
+            self.sync_calls.lock().unwrap().push((local, modifiers));
+            self.sync_result.lock().unwrap().take().unwrap_or(Ok(false))
+        }
         async fn pointer(&self, event: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
             match event {
                 browse_core::PointerEvent::Move { .. } => {
@@ -1564,6 +1711,10 @@ mod tests {
             events: broadcast::channel(16).0, keys: Mutex::new(Vec::new()), key_times: Mutex::new(Vec::new()),
             inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()), flush: tokio::sync::Notify::new(),
             flushes_on_down, move_behavior, drag_result: Mutex::new(None),
+            sync_result: Mutex::new(None), sync_calls: Mutex::new(Vec::new()),
+            frame_offset: Mutex::new((50.0, 100.0)),
+            hit_results: Mutex::new(std::collections::VecDeque::new()),
+            hit_calls: Mutex::new(Vec::new()),
         });
         (TabPage::attach(1, tab.clone()).await.unwrap(), tab)
     }
@@ -2223,5 +2374,66 @@ mod tests {
             assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start, input.state.pointer), (0, 0, None, Some(from)));
         }
         assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "move-ack", "up"]);
+    }
+
+    fn sub_element() -> Element {
+        Element {
+            frame: "sub".into(),
+            handle: browse_core::RemoteRef::new(FrameId::from("sub"), browse_core::World::Isolated, browse_core::DocumentId(2), "el"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_timeout_and_stale_never_press_and_hover_skips_unbounded_move() {
+        let (at, local) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 });
+        let wait = std::time::Duration::from_millis(250);
+
+        for (failure, check_msg) in [(DriverError::Timeout(wait), true), (DriverError::Stale, false)] {
+            let (page, tab) = recording_page_with(true, MoveBehavior::Immediate).await;
+            *tab.sync_result.lock().unwrap() = Some(Err(failure));
+            let mut input = Input::new(&page, false).await;
+            input.modifiers = Modifiers::SHIFT;
+            input.expect_frame(sub_element(), "Buy".into(), at, local, wait);
+            let err = input.click(at, "left", 1).await.unwrap_err();
+            if check_msg {
+                assert!(err.to_string().contains("nothing was clicked"), "{err}");
+            }
+            assert!(!input.pressed());
+            assert!(!tab.order.lock().unwrap().contains(&"down"));
+            assert_eq!(*tab.sync_calls.lock().unwrap(), vec![((100.0, 200.0), Modifiers::SHIFT)]);
+        }
+
+        let (page, tab) = recording_page_with(true, MoveBehavior::FlushOnDown).await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(true));
+        let mut input = Input::new(&page, false).await;
+        input.expect_frame(sub_element(), "Buy".into(), at, local, wait);
+        tokio::time::timeout(std::time::Duration::from_millis(200), input.move_to(at, 1)).await.unwrap().unwrap();
+        assert!(tab.order.lock().unwrap().is_empty(), "armed OOPIF hover must not await an unbounded initial move");
+        assert_eq!(*tab.hit_calls.lock().unwrap(), vec!["sub", "top"]);
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_revalidates_element_and_ancestor_before_pressing() {
+        let (at, local) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 });
+        let wait = std::time::Duration::from_millis(250);
+
+        for (hits, offset, needle) in [
+            (vec!["<div>local overlay</div>"], (50.0, 100.0), "local overlay"),
+            (vec!["done", "<div>parent modal</div>"], (50.0, 100.0), "parent modal"),
+            (vec!["notconnected"], (50.0, 100.0), "document changed"),
+            (vec!["done", "notconnected"], (50.0, 100.0), "document changed"),
+            (vec!["done", "done"], (50.0, 140.0), "iframe moved"),
+        ] {
+            let (page, tab) = recording_page_with(true, MoveBehavior::Immediate).await;
+            *tab.sync_result.lock().unwrap() = Some(Ok(true));
+            *tab.frame_offset.lock().unwrap() = offset;
+            *tab.hit_results.lock().unwrap() = hits.into();
+            let mut input = Input::new(&page, false).await;
+            input.expect_frame(sub_element(), "Buy".into(), at, local, wait);
+            let err = input.click(at, "left", 1).await.unwrap_err();
+            assert!(err.to_string().contains(needle), "expected {needle:?} in {err}");
+            assert!(!input.pressed());
+            assert!(!tab.order.lock().unwrap().contains(&"down"));
+        }
     }
 }
