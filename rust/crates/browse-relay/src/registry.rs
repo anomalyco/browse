@@ -15,6 +15,9 @@ pub struct RunningCall {
     /// The caller's key for the call (CALL_HEADER), which POST /tools/cancel names.
     pub key: Option<String>,
     pub tabs: HashSet<i64>,
+    /// Whether this call blocks later calls naming the same tab by chosen id. `handoff` and `demonstrate` wait on the
+    /// user rather than the page, so they still check on entry without holding up calls after them.
+    pub holds_chosen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -554,7 +554,7 @@ async fn an_allowlist_block_ends_the_navigate_call_that_caused_it() {
     let running = |id: u64, tool: &str| {
         let task = tokio::spawn(async { std::future::pending::<()>().await });
         relay.inflight.lock().unwrap().insert(id, crate::relay::InFlight { tool: tool.into(), tab: Some(tab), since: std::time::Instant::now() });
-        relay.call_started(id, task.abort_handle(), None, None);
+        relay.call_started(id, task.abort_handle(), None, None, true);
         relay.st().calls.running.get_mut(&id).unwrap().tabs.insert(tab);
         task
     };
@@ -604,7 +604,7 @@ async fn a_quiet_connected_client_does_not_keep_the_relay_from_going_idle() {
     let (h, _seen, _events) = connected("profile-quiet-client", 240).await;
     let relay = h.handle.relay.clone();
     let task = tokio::spawn(async { std::future::pending::<()>().await });
-    relay.call_started(1, task.abort_handle(), Some(std::process::id()), None);
+    relay.call_started(1, task.abort_handle(), Some(std::process::id()), None, true);
     relay.st().last_activity = std::time::Instant::now() - Duration::from_secs(60);
     assert!(!relay.idle(Duration::ZERO), "a running call still holds the relay");
     relay.call_finished(1);
@@ -1866,34 +1866,34 @@ async fn a_numeric_tab_id_sent_as_a_string_is_the_tab() {
     }
 }
 
-/// Stands in for the page crate's `dialog`, which the relay's own tools don't include.
-struct DialogStub;
+/// Stands in for page-crate tools (`dialog`, `eval`, `snapshot`) that the relay's own tools don't include.
+struct StubTool { name: &'static str, reply: &'static str, hold: Option<Arc<Notify>> }
 #[async_trait::async_trait]
-impl browse_core::Tool for DialogStub {
-    fn spec(&self) -> browse_core::ToolSpec { browse_core::ToolSpec { name: "dialog".into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None } }
-    async fn call(&self, _: ToolContext, _: Value) -> anyhow::Result<browse_core::ToolOutput> { Ok(browse_core::ToolOutput::error("answered")) }
+impl browse_core::Tool for StubTool {
+    fn spec(&self) -> browse_core::ToolSpec { browse_core::ToolSpec { name: self.name.into(), description: String::new(), input_schema: json!({ "type": "object" }), output_schema: None } }
+    async fn call(&self, _: ToolContext, _: Value) -> anyhow::Result<browse_core::ToolOutput> {
+        if let Some(hold) = &self.hold { hold.notified().await; }
+        Ok(browse_core::ToolOutput::text(self.reply))
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_call_on_a_chosen_tab_says_it_is_busy() {
     let (h, _seen, _events) = connected("profile-chosen-busy", 410).await;
-    let relay = h.handle.relay.clone();
+    let (relay, release) = (h.handle.relay.clone(), Arc::new(Notify::new()));
+    relay.tools.write().unwrap().push(Arc::new(StubTool { name: "eval", reply: "done", hold: Some(release.clone()) }));
+    relay.tools.write().unwrap().push(Arc::new(StubTool { name: "dialog", reply: "answered", hold: None }));
     let tab = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap())["tab"].as_i64().unwrap();
-    let waiting = {
-        let relay = relay.clone();
-        tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "wait", "tab": "work-mail", "timeoutSeconds": 30 })).await })
-    };
-    eventually("the handoff", || relay.st().tabs.has_handoff(tab)).await;
+    let running = { let relay = relay.clone(); tokio::spawn(async move { tool(&relay, "eval", json!({ "tab": "work-mail" })).await }) };
+    eventually("the call to hold the tab", || relay.st().tab_chosen_busy(tab)).await;
     let second = tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await;
-    assert!(second.is_error, "{}", tool_text(&second));
-    assert!(tool_text(&second).contains("work-mail is busy"), "{}", tool_text(&second));
+    assert!(second.is_error && tool_text(&second).contains("work-mail is busy"), "{}", tool_text(&second));
     assert!(relay.st().tabs.contains_key(&tab), "the busy call changed nothing");
     // `dialog` is never refused: the dialog it answers can be what keeps the running call from finishing.
-    relay.tools.write().unwrap().push(Arc::new(DialogStub));
     let dialog = tool(&relay, "dialog", json!({ "action": "accept", "tab": "work-mail" })).await;
     assert_eq!(tool_text(&dialog), "answered");
-    relay.finish_handoff(tab, "continued");
-    tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
     let after = tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await;
     assert!(!after.is_error, "{}", tool_text(&after));
