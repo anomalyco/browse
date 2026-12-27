@@ -375,6 +375,7 @@ impl crate::CdpTabDriver {
     pub(crate) async fn dispatch_pointer(&self, event: PointerEvent) -> DriverResult<()> {
         let mut commit_down: Option<(i64, u64)> = None;
         let mut commit_up: Option<i64> = None;
+        let mut cancel_drag_modifiers: Option<Modifiers> = None;
         let params = match event {
             PointerEvent::Move { x, y, modifiers } => {
                 let buttons = self.shared.state.lock().unwrap().buttons;
@@ -403,6 +404,9 @@ impl crate::CdpTabDriver {
                 let bit = button_bit(button);
                 let buttons = self.shared.state.lock().unwrap().buttons & !bit;
                 commit_up = Some(bit);
+                if button == MouseButton::Left && click_count == 0 && (x < 0.0 || y < 0.0) {
+                    cancel_drag_modifiers = Some(modifiers);
+                }
                 json!({
                     "type": "mouseReleased",
                     "x": x,
@@ -424,6 +428,31 @@ impl crate::CdpTabDriver {
                 "modifiers": modifiers.bits() as i64,
             }),
         };
+        if let Some(modifiers) = cancel_drag_modifiers {
+            // Only cancel a drag that `Input.dragIntercepted` captured: sending `Input.cancelDragging` or `dragCancel`
+            // while an unintercepted native drag is starting crashes Chromium on Linux (SIGSEGV), and
+            // `Input.cancelDragging` does not end an intercepted drag. Best-effort so `mouseReleased` always runs.
+            let data = self.shared.state.lock().unwrap().drag_data.clone();
+            if let Some(data) = data {
+                let cancelled = self
+                    .cdp
+                    .send(
+                        "Input.dispatchDragEvent",
+                        json!({
+                            "type": "dragCancel",
+                            "x": 0.0,
+                            "y": 0.0,
+                            "data": data,
+                            "modifiers": modifiers.bits() as i64,
+                        }),
+                        None,
+                    )
+                    .await;
+                if cancelled.is_ok() {
+                    self.shared.state.lock().unwrap().drag_data = None;
+                }
+            }
+        }
         self.send_mouse(params).await?;
         if let Some((bit, button_gen)) = commit_down {
             let mut st = self.shared.state.lock().unwrap();
@@ -434,6 +463,9 @@ impl crate::CdpTabDriver {
         if let Some(bit) = commit_up {
             let mut st = self.shared.state.lock().unwrap();
             st.buttons &= !bit;
+            if bit == button_bit(MouseButton::Left) {
+                st.drag_data = None;
+            }
             st.button_generation = st.button_generation.wrapping_add(1);
         }
         Ok(())
@@ -639,7 +671,7 @@ impl crate::CdpTabDriver {
 
         let outcome: DriverResult<DragOutcome> = async {
             nudge_res?;
-            let data = self.shared.state.lock().unwrap().drag_data.take();
+            let data = self.shared.state.lock().unwrap().drag_data.clone();
             for step in steps {
                 if slow {
                     break;
@@ -672,6 +704,7 @@ impl crate::CdpTabDriver {
                         .await
                         .map_err(map_cdp_error)?;
                 }
+                self.shared.state.lock().unwrap().drag_data = None;
                 Ok(DragOutcome::Dropped)
             } else {
                 Ok(DragOutcome::NotDraggable)
@@ -679,12 +712,14 @@ impl crate::CdpTabDriver {
         }
         .await;
 
+        // Release outside the viewport when the drag failed so it neither clicks the start element nor drops mid-path.
+        let (release_at, click_count) = if outcome.is_ok() { (last, 1) } else { ((-1.0, -1.0), 0) };
         let up_res = self
             .pointer(PointerEvent::Up {
-                x: last.0,
-                y: last.1,
+                x: release_at.0,
+                y: release_at.1,
                 button: MouseButton::Left,
-                click_count: 1,
+                click_count,
                 modifiers,
             })
             .await;
@@ -757,8 +792,10 @@ mod tests {
         events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
         sent: std::sync::Mutex<Vec<Value>>,
         intercept_drags: std::sync::Mutex<Vec<bool>>,
+        release_order: std::sync::Mutex<Vec<&'static str>>,
         down_mode: DownMode,
         fail_next_up: std::sync::atomic::AtomicBool,
+        fail_cancel_drag: std::sync::atomic::AtomicBool,
         fail_move_after_down: std::sync::atomic::AtomicBool,
         down_sent: tokio::sync::Notify,
         release_down: tokio::sync::Notify,
@@ -772,8 +809,10 @@ mod tests {
                 events: tokio::sync::broadcast::channel(16).0,
                 sent: std::sync::Mutex::new(Vec::new()),
                 intercept_drags: std::sync::Mutex::new(Vec::new()),
+                release_order: std::sync::Mutex::new(Vec::new()),
                 down_mode,
                 fail_next_up: false.into(),
+                fail_cancel_drag: false.into(),
                 fail_move_after_down: false.into(),
                 down_sent: tokio::sync::Notify::new(),
                 release_down: tokio::sync::Notify::new(),
@@ -788,7 +827,19 @@ mod tests {
             if method == "Input.setInterceptDrags" {
                 self.intercept_drags.lock().unwrap().push(params["enabled"].as_bool().unwrap_or(false));
             }
+            if method == "Input.cancelDragging" {
+                self.release_order.lock().unwrap().push("cancelDragging");
+            }
+            if method == "Input.dispatchDragEvent" && params["type"] == "dragCancel" {
+                self.release_order.lock().unwrap().push("dragCancel");
+                if self.fail_cancel_drag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(crate::CdpError::Protocol("dragCancel rejected".into()));
+                }
+            }
             if method == "Input.dispatchMouseEvent" {
+                if params["type"] == "mouseReleased" {
+                    self.release_order.lock().unwrap().push("mouseReleased");
+                }
                 self.sent.lock().unwrap().push(params.clone());
                 if params["type"] == "mouseMoved" && params["buttons"].as_i64().unwrap_or(0) == 0
                     && let Some(interrupted) = self.fail_first_move.lock().unwrap().take()
@@ -913,7 +964,34 @@ mod tests {
         let err = driver.drag((10.0, 20.0), (50.0, 60.0), &[], Modifiers::NONE).await.into_result().unwrap_err();
         assert!(format!("{err:?}").contains("drag move failed"));
         assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+        // No drag was intercepted, so neither Input.cancelDragging nor dragCancel is sent.
+        assert_eq!(*cdp.release_order.lock().unwrap(), vec!["mouseReleased"]);
         assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
+        {
+            let sent = cdp.sent.lock().unwrap();
+            let released = sent.iter().rev().find(|e| e["type"] == "mouseReleased").expect("missing mouseReleased");
+            assert_eq!(
+                (&released["x"], &released["y"], &released["clickCount"], &released["buttons"]),
+                (&json!(-1.0), &json!(-1.0), &json!(0), &json!(0)),
+            );
+        }
+        assert_move_unpressed(&cdp, &driver).await;
+
+        // An intercepted drag sends dragCancel before mouseReleased; a blocked release keeps drag_data for retry,
+        // and a rejected dragCancel still dispatches mouseReleased and clears both the button bit and drag_data.
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        driver.pointer(down).await.unwrap();
+        driver.shared.state.lock().unwrap().drag_data = Some(json!({ "items": [], "dragOperationsMask": 1 }));
+        let cancel_up = PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE };
+        cdp.fail_cancel_drag.store(true, std::sync::atomic::Ordering::SeqCst);
+        cdp.fail_next_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(driver.pointer(cancel_up).await.is_err());
+        assert!(driver.shared.state.lock().unwrap().drag_data.is_some());
+        cdp.fail_cancel_drag.store(true, std::sync::atomic::Ordering::SeqCst);
+        driver.pointer(cancel_up).await.unwrap();
+        assert_eq!(*cdp.release_order.lock().unwrap(), vec!["dragCancel", "mouseReleased", "dragCancel", "mouseReleased"]);
+        assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
+        assert!(driver.shared.state.lock().unwrap().drag_data.is_none());
         assert_move_unpressed(&cdp, &driver).await;
     }
 

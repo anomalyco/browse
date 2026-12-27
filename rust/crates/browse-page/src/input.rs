@@ -437,6 +437,9 @@ const BOUNDED_REPLY: std::time::Duration = std::time::Duration::from_millis(800)
 /// Hidden Chromium tabs pause BeginMainFrame so `mouseMoved` stalls 5 s until `mousePressed` flushes it;
 /// active tabs ack in ~1–3 ms so `mouseenter` dialogs still pause before `down`.
 const MOVE_ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(15);
+/// Just outside the viewport, so releasing a cancelled press or failed drag neither clicks the pressed element nor
+/// drops onto anything inside the page.
+const CANCEL_RELEASE: Point = Point { x: -1.0, y: -1.0 };
 
 impl<'a> Input<'a> {
     pub async fn new(page: &'a Arc<TabPage>, human: bool) -> Input<'a> {
@@ -494,10 +497,9 @@ impl<'a> Input<'a> {
                 self.state.drag_start = None;
                 return if self.page.blocking_dialog().is_some() { Err(Interrupted.into()) } else { Ok(()) };
             }
-            let at = self.state.pointer.unwrap_or(Point { x: 0.0, y: 0.0 });
             let event = PointerEvent::Up {
-                x: at.x, y: at.y, button: MouseButton::from_name(name).unwrap_or(MouseButton::Left),
-                click_count: 1, modifiers: self.modifiers,
+                x: CANCEL_RELEASE.x, y: CANCEL_RELEASE.y, button: MouseButton::from_name(name).unwrap_or(MouseButton::Left),
+                click_count: 0, modifiers: self.modifiers,
             };
             let outcome = tokio::select! {
                 biased;
@@ -514,6 +516,8 @@ impl<'a> Input<'a> {
                 Ok(()) => {
                     self.state.abandoned_buttons &= !bit;
                     self.state.buttons &= !bit;
+                    // Clear rather than storing (-1, -1), so later curves and scrolls pick an in-viewport point.
+                    self.state.pointer = None;
                 }
                 Err(error) => {
                     if first_err.is_none() {
@@ -528,31 +532,37 @@ impl<'a> Input<'a> {
         }
     }
 
-    /// Releases the left button a failed drag left down back where the drag started: first a move there with the
-    /// button still held, then the release. Pages that drop wherever the pointer last moved need the move, not just
-    /// a release somewhere else. Ok(false) when no failed drag is waiting, so the caller releases as usual.
+    /// Releases the left button a failed or cancelled drag left down just outside the viewport: first a move there
+    /// with the button still held, then a release with `click_count: 0`. Pages that drop wherever the pointer last
+    /// moved need the move, and leaving the viewport avoids both dropping on the page and clicking where the drag
+    /// started. Ok(false) when no failed drag is waiting, so the caller releases as usual.
     ///
     /// Hidden tabs can stall a move for seconds until a press or release flushes it, so a slow move is not a failure:
     /// the release goes out after it (CDP keeps input in order). Only a move that errors (a popup or dialog took the
     /// page) keeps the button down, so it isn't released over the target.
     async fn release_failed_drag(&mut self) -> Result<bool> {
         let bit = Self::button_bit("left");
-        let Some(start) = self.state.drag_start else { return Ok(false) };
+        if self.state.drag_start.is_none() {
+            return Ok(false);
+        }
         if (self.state.buttons | self.state.abandoned_buttons) & bit == 0 {
             self.state.drag_start = None;
             return Ok(false);
         }
         let modifiers = self.modifiers;
         let driver = self.driver.clone();
-        let mut move_fut = driver.pointer(PointerEvent::Move { x: start.x, y: start.y, modifiers });
+        let mut move_fut = driver.pointer(PointerEvent::Move { x: CANCEL_RELEASE.x, y: CANCEL_RELEASE.y, modifiers });
         let mut move_done = tokio::select! {
             biased;
             _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
             result = &mut move_fut => { result.map_err(crate::page::driver_error)?; true }
             _ = tokio::time::sleep(MOVE_ACK_WAIT) => false,
         };
-        self.state.pointer = Some(start);
-        let mut up_fut = driver.pointer(PointerEvent::Up { x: start.x, y: start.y, button: MouseButton::Left, click_count: 1, modifiers });
+        // Clear rather than storing (-1, -1), so later curves and scrolls pick an in-viewport point.
+        self.state.pointer = None;
+        let mut up_fut = driver.pointer(PointerEvent::Up {
+            x: CANCEL_RELEASE.x, y: CANCEL_RELEASE.y, button: MouseButton::Left, click_count: 0, modifiers,
+        });
         let deadline = tokio::time::sleep(BOUNDED_REPLY);
         tokio::pin!(deadline);
         let released = loop {
@@ -562,7 +572,7 @@ impl<'a> Input<'a> {
                 // Polled only to drive it; the release's answer is what counts, and it comes after the move's.
                 _ = &mut move_fut, if !move_done => move_done = true,
                 result = &mut up_fut => break result.map_err(crate::page::driver_error),
-                _ = &mut deadline => break Err(anyhow!("timed out releasing the left mouse button where the failed drag started")),
+                _ = &mut deadline => break Err(anyhow!("timed out releasing the left mouse button after a failed drag")),
             }
         };
         released?;
@@ -1350,6 +1360,7 @@ impl<'a> Input<'a> {
         let modifiers = self.modifiers;
         let armed = std::sync::atomic::AtomicBool::new(false);
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
+        cancel_guard.state.drag_start = Some(from);
         let mut raw_drag_fut = driver.drag((from.x, from.y), (to.x, to.y), &path, modifiers);
         let drag_fut = std::pin::pin!(std::future::poll_fn(|cx| {
             // Arm before polling drag so cancellation mid-flight forces a reconciling Up.
@@ -1364,26 +1375,30 @@ impl<'a> Input<'a> {
         let (result, dispatched) = match outcome {
             Ok(DragDelivery::Acked(drag_outcome)) => {
                 armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.drag_start = None;
                 cancel_guard.state.pointer = Some(to);
                 (Ok(drag_outcome), true)
             }
             Ok(DragDelivery::NotSent(err)) => {
                 armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.drag_start = None;
                 (Err(crate::page::driver_error(err)), false)
             }
             Ok(DragDelivery::Uncertain { err, button_may_be_held }) => {
                 if button_may_be_held {
-                    // The button is released later, by reset() or the next input action. Releasing it over the target
-                    // would drop a drag already reported as failed, so the pointer goes back to the start first.
+                    // The button is released later, by reset() or the next input action, outside the viewport so it
+                    // neither drops on the target nor clicks where the drag started.
                     cancel_guard.state.pointer = Some(to);
                     cancel_guard.state.drag_start = Some(from);
                 } else {
                     armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                    cancel_guard.state.drag_start = None;
                 }
                 (Err(crate::page::driver_error(err)), true)
             }
             Err(error) => {
                 armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.drag_start = None;
                 (Err(error), false)
             }
         };
@@ -1402,19 +1417,9 @@ impl<'a> Input<'a> {
                 let _ = self.key_up(&def).await;
             }
         }
-        for button in ["left", "right", "middle", "back", "forward"] {
-            let bit = Self::button_bit(button);
-            if (self.state.buttons | self.state.abandoned_buttons) & bit != 0 {
-                if button == "left" && self.page.dialog().is_none() {
-                    match self.release_failed_drag().await {
-                        Ok(false) => {}
-                        // Released at the start, or still abandoned: the next input action tries again, never at the target.
-                        Ok(true) | Err(_) => continue,
-                    }
-                }
-                let _ = self.up(button, 1).await;
-            }
-        }
+        let held = self.state.buttons;
+        self.state.abandoned_buttons |= held;
+        let _ = self.release_abandoned().await;
     }
 
     pub fn set_pointer(&mut self, point: Point) {
@@ -2230,20 +2235,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_drag_moves_back_to_its_start_before_releasing() {
+    async fn abandoned_press_releases_outside_viewport_without_poisoning_pointer() {
+        let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
+        {
+            let mut input = Input::new(&page, false).await;
+            let stopped = tokio::time::timeout(std::time::Duration::from_millis(60), input.hold(Point { x: 10.0, y: 20.0 }, "left", 30_000)).await;
+            assert!(stopped.is_err());
+        }
+        let input = Input::new(&page, false).await;
+        assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, None));
+        drop(input);
+        {
+            let events = cdp.mouse_events.lock().unwrap();
+            let released = events.iter().find(|e| e["type"] == "mouseReleased").expect("missing release");
+            assert_eq!((&released["x"], &released["y"], &released["clickCount"]),
+                (&serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(0)));
+            assert!(events.iter().all(|e| e["type"] != "mouseMoved" || e["buttons"] == 0), "{events:?}");
+        }
+
+        // reset() after a failed click also releases outside the viewport rather than clicking the pressed point.
+        let (cdp, page) = RealPointerCdp::attach(RealCdpCase::MoveErrorAfterDown).await;
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.click(Point { x: 10.0, y: 20.0 }, "left", 1).await.is_err());
+            input.reset().await;
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, None));
+        }
+        let events = cdp.mouse_events.lock().unwrap();
+        let released = events.iter().find(|e| e["type"] == "mouseReleased").expect("missing release");
+        assert_eq!((&released["x"], &released["y"], &released["clickCount"]),
+            (&serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(0)));
+    }
+
+    #[tokio::test]
+    async fn failed_drag_moves_outside_viewport_before_releasing() {
         // A popup took over before the release at the target went out. Neither the cleanup nor the next action
-        // (Escape, say) may drop it there: the pointer goes back to the start with the button held, then releases.
-        fn assert_returned_to_start(events: &[serde_json::Value]) {
+        // (Escape, say) may drop it on the target or click the start: move outside the viewport, then release.
+        fn assert_released_outside(events: &[serde_json::Value]) {
             let after: Vec<_> = events.iter().skip_while(|e| e["type"] != "mousePressed").skip(1).collect();
             let release = after.iter().rposition(|e| e["type"] == "mouseReleased").expect("no release");
             assert!(release > 0, "{after:?}");
             let (moved, released) = (after[release - 1], after[release]);
             assert_eq!((&moved["type"], &moved["x"], &moved["y"], &moved["buttons"]),
-                (&serde_json::json!("mouseMoved"), &serde_json::json!(10.0), &serde_json::json!(20.0), &serde_json::json!(1)), "{after:?}");
-            assert_eq!((&released["x"], &released["y"]), (&serde_json::json!(10.0), &serde_json::json!(20.0)));
-            // After the drag's own failed release, nothing else goes out at the target.
+                (&serde_json::json!("mouseMoved"), &serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(1)), "{after:?}");
+            assert_eq!((&released["x"], &released["y"], &released["clickCount"]),
+                (&serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(0)));
+            // After the drag's own failed release, nothing else goes out at the target or start.
             let drag_release = after.iter().position(|e| e["type"] == "mouseReleased").unwrap();
-            assert!(after[drag_release + 1..].iter().all(|e| (&e["x"], &e["y"]) != (&serde_json::json!(80.0), &serde_json::json!(90.0))), "{after:?}");
+            assert!(after[drag_release + 1..].iter().all(|e| {
+                let pt = (&e["x"], &e["y"]);
+                pt != (&serde_json::json!(80.0), &serde_json::json!(90.0))
+                    && pt != (&serde_json::json!(10.0), &serde_json::json!(20.0))
+            }), "{after:?}");
         }
         let (from, to) = (Point { x: 10.0, y: 20.0 }, Point { x: 80.0, y: 90.0 });
 
@@ -2255,8 +2298,8 @@ mod tests {
             assert!(input.drag(from, to, 1).await.is_err());
         }
         drop(Input::new(&page, false).await);
-        assert_returned_to_start(&cdp.mouse_events.lock().unwrap());
-        assert_eq!(page.input.lock().await.pointer, Some(from));
+        assert_released_outside(&cdp.mouse_events.lock().unwrap());
+        assert_eq!(page.input.lock().await.pointer, None);
 
         // reset() after the failed drag releases it.
         let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
@@ -2265,11 +2308,11 @@ mod tests {
             let mut input = Input::new(&page, false).await;
             assert!(input.drag(from, to, 1).await.is_err());
             input.reset().await;
-            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, Some(from)));
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, None));
         }
-        assert_returned_to_start(&cdp.mouse_events.lock().unwrap());
+        assert_released_outside(&cdp.mouse_events.lock().unwrap());
 
-        // In a hidden tab the move back can stall: the release still goes out at the start, so the button isn't stuck.
+        // In a hidden tab the move out can stall: the release still goes out outside the viewport, so the button isn't stuck.
         for use_reset in [false, true] {
             let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
             cdp.queue_up(&[UpAction::Fail]);
@@ -2282,10 +2325,10 @@ mod tests {
                 }
             }
             drop(Input::new(&page, false).await);
-            assert_returned_to_start(&cdp.mouse_events.lock().unwrap());
+            assert_released_outside(&cdp.mouse_events.lock().unwrap());
             {
                 let st = page.input.lock().await;
-                assert_eq!((st.abandoned_buttons, st.buttons, st.pointer), (0, 0, Some(from)), "reset: {use_reset}");
+                assert_eq!((st.abandoned_buttons, st.buttons, st.pointer), (0, 0, None), "reset: {use_reset}");
             }
             cdp.held_moves_pend.store(false, std::sync::atomic::Ordering::SeqCst);
             cdp.assert_next_move_clean(&page).await;
@@ -2371,7 +2414,7 @@ mod tests {
             assert!(input.dispatched());
             assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start), (1, 1, Some(from)));
             input.reset().await;
-            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start, input.state.pointer), (0, 0, None, Some(from)));
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start, input.state.pointer), (0, 0, None, None));
         }
         assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "move-ack", "up"]);
     }

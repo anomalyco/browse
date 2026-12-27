@@ -617,6 +617,8 @@ impl MouseButton {
 pub enum PointerEvent {
     Move { x: f64, y: f64, modifiers: Modifiers },
     Down { x: f64, y: f64, button: MouseButton, click_count: u32, modifiers: Modifiers },
+    /// `click_count: 0` marks a cancelling release without clicking the target (e.g. reconciling a cancelled press or
+    /// failed drag; negative coordinates release outside the viewport where the driver allows it).
     Up { x: f64, y: f64, button: MouseButton, click_count: u32, modifiers: Modifiers },
     Wheel { x: f64, y: f64, delta_x: f64, delta_y: f64, modifiers: Modifiers },
 }

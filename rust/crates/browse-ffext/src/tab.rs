@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use browse_core::{
     Arg, CallOptions, CaptureDriver, CloseReason, DocumentId, DragDelivery, DriverError, DriverResult, Eval, Evaluated,
-    Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, NavigationId, NetQuiet, NetQuietDisarm, PageEvent,
-    PointerEvent, PointerStep, Realm, Receiver, RemoteRef, Screenshot, TabDriver, Viewport, World, is_fragment_change,
-    order_frames,
+    Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, MouseButton, NavigationId, NetQuiet, NetQuietDisarm,
+    PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, Screenshot, TabDriver, Viewport, World,
+    is_fragment_change, order_frames,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -42,9 +42,17 @@ pub(crate) struct NetCaptureState {
     pub(crate) leases: HashMap<String, CaptureLeaseEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PressedFrame {
+    pub(crate) button: MouseButton,
+    pub(crate) frame_id: i64,
+    pub(crate) doc: DocumentId,
+}
+
 pub(crate) struct TabState {
     pub(crate) frames: HashMap<FrameId, Frame>,
     pub(crate) doc_tokens: HashMap<FrameId, String>,
+    pub(crate) pressed_frames: Vec<PressedFrame>,
     pub(crate) frame_epoch: u64,
     pub(crate) net: NetActivity,
     pub(crate) closed: Option<CloseReason>,
@@ -451,6 +459,7 @@ impl FfExtTabDriver {
             state: Mutex::new(TabState {
                 frames,
                 doc_tokens: HashMap::new(),
+                pressed_frames: Vec::new(),
                 frame_epoch: 0,
                 net: NetActivity::default(),
                 closed: None,

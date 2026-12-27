@@ -355,6 +355,10 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
                 }
             };
             if let Some(press) = press {
+                if click_count == 0 {
+                    // Cancelling release for a press that was never sent to Firefox: drop it without clicking.
+                    return Ok(());
+                }
                 let hold = press.at.elapsed().as_millis().min(MAX_HOLD_MS) as u64;
                 let mut actions: Vec<Value> =
                     shared.input.lock().unwrap().move_to(&press.route.context, press.x, press.y).into_iter().collect();
@@ -362,15 +366,36 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
                 return perform(shared, &press.route.context, vec![mouse(actions)]).await;
             }
             flush(shared).await?;
-            let held = shared.input.lock().unwrap().held.take();
+            let (held, held_seq) = {
+                let state = shared.input.lock().unwrap();
+                (state.held.clone(), state.seq)
+            };
             let route = match held {
                 Some(route) => route,
                 None => route(shared, x, y).await,
             };
             let (x, y) = route.local(x, y);
-            let mut actions: Vec<Value> = shared.input.lock().unwrap().move_to(&route.context, x, y).into_iter().collect();
+            let target = (route.context.clone(), x, y);
+            let mut actions = Vec::with_capacity(2);
+            if shared.input.lock().unwrap().at.as_ref() != Some(&target) {
+                actions.push(move_to(x, y, 0));
+            }
             actions.push(button_action("pointerUp", button));
-            perform(shared, &route.context, vec![mouse(actions)]).await
+            let result = perform(shared, &route.context, vec![mouse(actions)]).await;
+            if matches!(result, Ok(()) | Err(DriverError::Stale)) {
+                let mut state = shared.input.lock().unwrap();
+                // Keep `held` and `at` across transient failures so retries still move and release in the pressed
+                // frame; clear `held` on `Stale` so a detached iframe cannot pin all future input.
+                if state.seq == held_seq {
+                    state.held = None;
+                }
+                if result.is_ok() {
+                    state.at = Some(target);
+                } else if state.at.as_ref().is_some_and(|(ctx, ..)| ctx == &route.context) {
+                    state.at = None;
+                }
+            }
+            result
         }
         PointerEvent::Wheel { x, y, delta_x, delta_y, .. } => {
             flush(shared).await?;
