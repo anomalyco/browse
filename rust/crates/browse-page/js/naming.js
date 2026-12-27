@@ -170,7 +170,7 @@
     accessibleNameCache.set(element, result);
     return result;
   }, roleFor = (element) => {
-    const explicit = element.getAttribute("role");
+    const explicit = element.getAttribute("role")?.trim().toLowerCase();
     if (explicit)
       return explicit;
     if (/^H[1-6]$/.test(element.tagName))

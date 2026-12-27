@@ -196,7 +196,7 @@ export const snapshotNamingInBrowser = () => {
     return result
   }
   const roleFor = (element: Element): string => {
-    const explicit = element.getAttribute("role")
+    const explicit = element.getAttribute("role")?.trim().toLowerCase()
     if (explicit) return explicit
     if (/^H[1-6]$/.test(element.tagName)) return "heading"
     if (element.tagName.toLowerCase() === "a" && element.hasAttribute("href")) return "link"
