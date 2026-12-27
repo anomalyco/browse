@@ -21,6 +21,7 @@ mod quiet;
 mod tab;
 mod transport;
 mod value;
+mod window;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -60,6 +61,7 @@ pub struct BiDiBrowserDriver {
     client: Option<Arc<BiDiClient>>,
     events: broadcast::Sender<BrowserEvent>,
     subscription: Mutex<Option<String>>,
+    claimed: window::Claimed,
     pump: tokio::task::AbortHandle,
 }
 
@@ -120,11 +122,16 @@ impl BiDiBrowserDriver {
         let subscription = subscribed.get("subscription").and_then(Value::as_str).map(str::to_string);
         let (events, _) = broadcast::channel(256);
         let sender = events.clone();
+        let claimed = window::Claimed::default();
+        let forget = claimed.clone();
         let pump = tokio::spawn(async move {
             loop {
                 match raw.recv().await {
                     Ok(event) => {
                         if let Some(mapped) = browser_event(&event) {
+                            if let BrowserEvent::TabClosed { target } = &mapped {
+                                forget.lock().unwrap().remove(target.as_str());
+                            }
                             let _ = sender.send(mapped);
                         }
                     }
@@ -140,6 +147,7 @@ impl BiDiBrowserDriver {
             client,
             events,
             subscription: Mutex::new(subscription),
+            claimed,
             pump: pump.abort_handle(),
         }))
     }
@@ -218,21 +226,25 @@ impl BrowserDriver for BiDiBrowserDriver {
                 json!({ "type": "tab", "referenceContext": reference.as_str(), "background": true })
             }
         };
-        let created = self.transport.send("browsingContext.create", params).await.map_err(|error| {
-            // A vanished referenceContext makes Firefox answer "no such frame" or "invalid argument": report it as
-            // Stale so callers can distinguish a gone reference from a protocol failure.
-            if matches!(placement, WindowPlacement::Beside(_))
-                && matches!(error.code(), Some("no such frame" | "invalid argument"))
-            {
-                return DriverError::Stale;
-            }
-            map_error(error)
-        })?;
-        let context = created
-            .get("context")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DriverError::Protocol("browsingContext.create returned no context".into()))?
-            .to_string();
+        let context = if matches!(placement, WindowPlacement::NewWindow) {
+            window::create_window(&self.transport, &self.claimed, params).await?
+        } else {
+            let created = self.transport.send("browsingContext.create", params).await.map_err(|error| {
+                // A vanished referenceContext makes Firefox answer "no such frame" or "invalid argument": report it as
+                // Stale so callers can distinguish a gone reference from a protocol failure.
+                if matches!(placement, WindowPlacement::Beside(_))
+                    && matches!(error.code(), Some("no such frame" | "invalid argument"))
+                {
+                    return DriverError::Stale;
+                }
+                map_error(error)
+            })?;
+            created
+                .get("context")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DriverError::Protocol("browsingContext.create returned no context".into()))?
+                .to_string()
+        };
         // A sole tab in a brand-new window is already active in its window; activating it would raise that window over
         // the user's, contradicting background `newWindow`.
         if opts.keep_visible && !matches!(placement, WindowPlacement::NewWindow) {

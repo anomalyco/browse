@@ -407,6 +407,43 @@ async fn open_placed_asks_for_the_requested_window() {
     assert!(fake.sent("browsingContext.activate").is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_new_window_firefox_never_answers_for_is_used_once_it_appears() {
+    use browse_core::BrowserDriver;
+    // Firefox waits for focus to come back before answering a background window create; a window manager that denies
+    // focus requests means it never does.
+    let fake = Fake::new(|method, _| match method {
+        "browsingContext.create" => None,
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([
+        { "context": "old", "url": "http://a/", "clientWindow": "win-1" },
+        { "context": "user-tab", "url": "about:blank", "clientWindow": "win-1" },
+        { "context": "new", "url": "about:blank", "clientWindow": "win-2" },
+    ]));
+    let driver = crate::BiDiBrowserDriver::new(driver_info(), fake.clone()).await.unwrap();
+    let opening = {
+        let driver = driver.clone();
+        tokio::spawn(async move { driver.open_placed(None, &TabOptions::default(), &WindowPlacement::NewWindow).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A tab the user opened in an existing window isn't taken for the new window.
+    fake.emit("browsingContext.contextCreated", json!({ "context": "user-tab", "parent": null, "url": "about:blank" }));
+    fake.emit("browsingContext.contextCreated", json!({ "context": "new", "parent": null, "url": "about:blank" }));
+    let opened = tokio::time::timeout(Duration::from_secs(5), opening).await.expect("open finishes").unwrap().unwrap();
+    assert_eq!(opened, TargetId::from("new"));
+
+    // With no window showing up at all, the open gives up instead of hanging.
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        driver.open_placed(None, &TabOptions::default(), &WindowPlacement::NewWindow),
+    )
+    .await
+    .expect("open gives up")
+    .unwrap_err();
+    assert!(matches!(err, DriverError::Timeout(_)), "{err:?}");
+}
+
 #[tokio::test]
 async fn open_placed_beside_missing_reference_maps_to_stale() {
     use browse_core::{BrowserDriver, DriverError};
