@@ -558,6 +558,9 @@ pub struct CallTracker {
     pub reserved_chosen: HashMap<String, Instant>,
     /// The chosen-id tabs running calls hold, by call id: a second call on one gets a busy error instead of interleaving.
     pub chosen: HashMap<u64, i64>,
+    /// Running calls that wait on the user, not the page (`handoff`, `demonstrate`): they don't make a chosen-id tab
+    /// refuse the calls after them.
+    pub waits_on_user: HashSet<u64>,
 }
 
 impl CallTracker {
@@ -840,6 +843,13 @@ impl State {
     /// A call is running in the tab.
     pub fn tab_call_busy(&self, tab: i64) -> bool {
         self.calls.running.values().any(|c| c.tabs.contains(&tab)) || self.calls.chosen.values().any(|held| *held == tab)
+    }
+
+    /// A call that uses the page is running in the tab, so a call by its chosen id would interleave with it. Calls
+    /// waiting on the user (`handoff`, `demonstrate`) don't count: they wait their turn but don't hold up later calls.
+    pub fn chosen_tab_busy(&self, tab: i64) -> bool {
+        let waits = &self.calls.waits_on_user;
+        self.calls.running.iter().any(|(id, c)| !waits.contains(id) && c.tabs.contains(&tab)) || self.calls.chosen.iter().any(|(id, held)| !waits.contains(id) && *held == tab)
     }
 
     /// A call is running in the tab, or a capture or recording.

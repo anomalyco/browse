@@ -834,10 +834,11 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     if let Some(chosen) = chosen.as_ref().filter(|_| request.name != "dialog") {
         let tab = arguments["tab"].as_i64().unwrap_or_default();
         // A second call on a chosen-id tab gets a clear error instead of interleaving with the one running there.
-        // A capture or recording is background work, not a call, so it doesn't refuse calls by the chosen id.
+        // A capture or recording is background work, not a call, so it doesn't refuse calls by the chosen id; neither
+        // does a handoff or demonstrate waiting on the user.
         let busy = {
             let mut st = relay.st();
-            let busy = st.tab_call_busy(tab) || st.chosen_reserved(chosen);
+            let busy = st.chosen_tab_busy(tab) || st.chosen_reserved(chosen);
             if !busy {
                 st.calls.chosen.insert(id, tab);
             }
@@ -846,6 +847,11 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         if busy {
             return Ok(ToolOutput::error(format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again.")));
         }
+    }
+    // A handoff or demonstrate waits on the user, so it doesn't make the tab's chosen id refuse later calls, whichever
+    // id it was called by. call_finished forgets it.
+    if matches!(request.name.as_str(), "handoff" | "demonstrate") {
+        relay.st().calls.waits_on_user.insert(id);
     }
     let tab = arguments.get("tab").and_then(Value::as_i64);
     let name = request.name.clone();

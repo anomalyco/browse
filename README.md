@@ -251,7 +251,9 @@ extension from your browser to finish.
   that tab once: asking again returns the same tab without navigating it, and every tool takes `work-mail` as `tab`.
   The id lasts while the tab stays open: a relay restart or extension reload keeps it, and a browser restart loses it
   (opening that id again is a fresh tab). `tabs` lists each tab's id, url, title, group, last use, whether a call is
-  running in it, the browser window it's in, and a waiting handoff's message. A tab opened with `keepOpen: true` stays
+  running in it, the browser window it's in, and a waiting handoff's message. A call by the id while another call is
+  running in that tab says the tab is busy instead of interleaving with it; a waiting `handoff` or `demonstrate`
+  doesn't count, so the agent can still look at or close the tab. A tab opened with `keepOpen: true` stays
   until an agent or you close it; every other tab closes when idle like the rest. `keepOpen` needs extension 0.1.2 or
   newer: an older one can't hold a tab open, so it still closes when idle and browse tells the agent.
 - **A task keeps to its window.** A new tab with a `group` label opens in the window where that label's tabs are, in

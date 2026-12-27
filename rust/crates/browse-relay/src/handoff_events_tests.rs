@@ -1,4 +1,5 @@
-//! Non-blocking handoff (`wait: false`) and `GET /events/handoff` event buffer, long-polling, replay and truncation.
+//! Non-blocking handoff (`wait: false`) and `GET /events/handoff` event buffer, long-polling, replay and truncation;
+//! a waiting handoff not holding up calls by its tab's chosen id.
 
 use super::*;
 
@@ -294,4 +295,24 @@ async fn handoff_finished_event_waits_for_reattach_after_handoff() {
     assert!(seen.cdp("Target.setAutoAttach").len() > auto_attaches_before, "reattach finished setup_tab before emitting handoff.finished");
     assert_eq!(relay.st().tabs.get(&tab).map(|t| t.url.as_str()), Some("https://example.com/after-handoff"));
     assert!(relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.debugger_detached));
+}
+
+/// A waiting handoff, called by either id, doesn't make calls by the tab's chosen id busy (#836).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_handoff_does_not_make_a_chosen_tab_busy() {
+    let (h, _seen, _events) = connected("profile-chosen-handoff", 411).await;
+    let relay = h.handle.relay.clone();
+    for numeric in [false, true] {
+        let tab = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap())["tab"].as_i64().unwrap();
+        let by = if numeric { json!(tab) } else { json!("work-mail") };
+        let waiting = {
+            let relay = relay.clone();
+            tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "wait", "tab": by, "timeoutSeconds": 30 })).await })
+        };
+        eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+        let close = tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await;
+        assert!(!close.is_error, "numeric {numeric}: {}", tool_text(&close));
+        let handoff = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        assert!(tool_text(&handoff).contains("closed"), "numeric {numeric}: {}", tool_text(&handoff));
+    }
 }

@@ -288,6 +288,7 @@ impl Relay {
             let mut st = self.st();
             st.calls.stopped.remove(&id);
             st.calls.chosen.remove(&id);
+            st.calls.waits_on_user.remove(&id);
             let Some(call) = st.calls.running.remove(&id) else { return Vec::new() };
             let mut tabs: Vec<i64> = call.tabs.into_iter().collect();
             tabs.sort();

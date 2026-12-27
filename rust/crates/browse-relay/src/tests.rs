@@ -1873,11 +1873,9 @@ async fn a_second_call_on_a_chosen_tab_says_it_is_busy() {
     let (h, _seen, _events) = connected("profile-chosen-busy", 410).await;
     let relay = h.handle.relay.clone();
     let tab = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap())["tab"].as_i64().unwrap();
-    let waiting = {
-        let relay = relay.clone();
-        tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "wait", "tab": "work-mail", "timeoutSeconds": 30 })).await })
-    };
-    eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    let running = tokio::spawn(async { std::future::pending::<()>().await });
+    relay.call_started(u64::MAX, running.abort_handle(), None, None);
+    relay.st().calls.running.get_mut(&u64::MAX).unwrap().tabs.insert(tab);
     let second = tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await;
     assert!(second.is_error, "{}", tool_text(&second));
     assert!(tool_text(&second).contains("work-mail is busy"), "{}", tool_text(&second));
@@ -1886,9 +1884,8 @@ async fn a_second_call_on_a_chosen_tab_says_it_is_busy() {
     relay.tools.write().unwrap().push(Arc::new(DialogStub));
     let dialog = tool(&relay, "dialog", json!({ "action": "accept", "tab": "work-mail" })).await;
     assert_eq!(tool_text(&dialog), "answered");
-    relay.finish_handoff(tab, "continued");
-    tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
-    eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
+    relay.call_finished(u64::MAX);
+    running.abort();
     let after = tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await;
     assert!(!after.is_error, "{}", tool_text(&after));
 }
