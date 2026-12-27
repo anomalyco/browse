@@ -1,51 +1,20 @@
 //! The user's browse settings (cli/src/relay/user-settings.ts): the extension's options page owns them; the relay
 //! reads and writes them through it (`settings.get`, `settings.set`). Environment variables on the relay override some.
 
+use std::sync::OnceLock;
+
+use browse_core::features_gen::SETTINGS;
+pub use browse_core::features_gen::{AGENT_KEYS, LAB_ACTIONS, LAB_ARGS, LAB_TOOLS, LABS};
 use serde_json::{Map, Value, json};
-
-pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleMinutes", "humanInput", "muteTabs", "handoffNotifications"];
-
-/// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
-/// event) or the relay's environment does (OPENCODE_BROWSER_LABS). Their tools are left out of tool lists, and refuse, while off in every connected browser. `staleSnapshot`
-/// has no tool or argument: with it on, a page tool that refuses a stale ref also returns a fresh snapshot. Nor has
-/// `pageInResults`: with it on, navigate and the input tools return `page`, and target errors end with the outline. Nor
-/// has `keyLayouts`: with it on, typing sends Cyrillic and Greek letters as keys on their layout's keys.
-pub const LABS: [&str; 8] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts", "shiftEnter"];
-
-/// Labs features that add an argument to a tool rather than a tool: (tool, argument, lab). Tool lists leave the
-/// argument out while the lab is off in every connected browser, and the tool refuses it.
-pub const LAB_ARGS: [(&str, &str, &str); 8] = [
-    ("click", "hold", "hold"),
-    ("type", "shiftEnter", "shiftEnter"),
-    ("click", "frame", "inputFrame"),
-    ("fill", "frame", "inputFrame"),
-    ("type", "frame", "inputFrame"),
-    ("press", "frame", "inputFrame"),
-    ("select", "frame", "inputFrame"),
-    ("hover", "frame", "inputFrame"),
-];
-
-/// Labs features that add an `action` to a tool: (tool, action, lab). Tool lists leave the action out of the enum, and
-/// the tool description's paragraph that starts with it, while the lab is off in every connected browser; the tool
-/// refuses it.
-pub const LAB_ACTIONS: [(&str, &str, &str); 1] = [("tabs", "restrict", "restrictTabs")];
 
 pub struct Spec {
     pub label: &'static str,
     pub values: &'static [&'static str],
+    pub default: &'static str,
 }
 
 pub fn spec(key: &str) -> Option<Spec> {
-    Some(match key {
-        "window" => Spec { label: "Where agents open their tabs (current: the user's window; separate: an unfocused window of their own)", values: &["current", "separate"] },
-        "grouping" => Spec { label: "How agent tabs are grouped (one shared group, one group per agent group label, or none)", values: &["shared", "session", "none"] },
-        "groupCollapse" => Spec { label: "Whether browse collapses agent groups by itself (auto: fold them away unless the user is on one; off: leave each group as the user set it)", values: &["auto", "off"] },
-        "idleMinutes" => Spec { label: "Close agent tabs untouched for this many minutes", values: &["10", "30", "60", "never"] },
-        "humanInput" => Spec { label: "Human-like input (off is faster, but easier for sites to flag)", values: &["on", "off"] },
-        "muteTabs" => Spec { label: "Mute the tabs agents open (on keeps them quiet)", values: &["on", "off"] },
-        "handoffNotifications" => Spec { label: "System notification on a handoff (only while recorded, or every handoff)", values: &["recording", "always"] },
-        _ => return None,
-    })
+    SETTINGS.iter().find(|s| s.id == key).map(|s| Spec { label: s.label, values: s.values, default: s.default })
 }
 
 pub const SECURITY_VARIABLES: [&str; 6] = [
@@ -78,8 +47,9 @@ pub fn human_input_override() -> Option<bool> {
 
 /// Labs features the relay's environment turns on in every connected browser, whatever their options pages say:
 /// OPENCODE_BROWSER_LABS, a comma-separated list of `LABS` names (any case) or `all`. Unknown names are left out.
-pub fn labs_override() -> Vec<&'static str> {
-    std::env::var("OPENCODE_BROWSER_LABS").map(|raw| parse_labs(&raw).0).unwrap_or_default()
+pub fn labs_override() -> &'static [&'static str] {
+    static CACHED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    CACHED.get_or_init(|| std::env::var("OPENCODE_BROWSER_LABS").map(|raw| parse_labs(&raw).0).unwrap_or_default())
 }
 
 /// Splits an OPENCODE_BROWSER_LABS value into the known Labs features it names, in `LABS` order, and the unknown names.
@@ -129,7 +99,7 @@ pub fn extension_overrides() -> Value {
     }
     let labs = labs_override();
     if !labs.is_empty() {
-        map.insert("labs".into(), labs.into());
+        map.insert("labs".into(), json!(labs));
     }
     Value::Object(map)
 }
@@ -179,17 +149,16 @@ pub fn from_extension(answer: &Value) -> Result<Vec<(String, String)>, String> {
     Ok(AGENT_KEYS
         .iter()
         .map(|key| {
+            let s = spec(key).unwrap();
             let value = values.get(*key);
             let text = match (*key, value) {
                 ("idleMinutes", Some(Value::Number(n))) if n.as_u64() == Some(0) => "never".to_string(),
                 ("idleMinutes", Some(Value::Number(n))) => n.to_string(),
-                ("idleMinutes", _) => "10".to_string(),
-                // Only exactly "on" mutes. An older extension doesn't send muteTabs at all, and its default is off,
-                // not its first listed value; the same goes for a value this relay doesn't know.
-                ("muteTabs", Some(Value::String(s))) if s == "on" => "on".to_string(),
-                ("muteTabs", _) => "off".to_string(),
-                (_, Some(Value::String(s))) => s.clone(),
-                _ => spec(key).unwrap().values[0].to_string(),
+                // Only exactly "on" mutes; missing or unknown values fall back to the setting's default ("off").
+                ("muteTabs", Some(Value::String(v))) if v == "on" => "on".to_string(),
+                ("idleMinutes" | "muteTabs", _) => s.default.to_string(),
+                (_, Some(Value::String(v))) => v.clone(),
+                _ => s.default.to_string(),
             };
             (key.to_string(), text)
         })
@@ -200,7 +169,16 @@ pub fn from_extension(answer: &Value) -> Result<Vec<(String, String)>, String> {
 pub fn to_extension(changes: &[(String, String)]) -> Value {
     let mut map = Map::new();
     for (key, value) in changes {
-        let wire = if key == "idleMinutes" { json!(if value == "never" { 0 } else { value.parse::<u64>().unwrap_or(10) }) } else { json!(value) };
+        let wire = if key == "idleMinutes" {
+            let minutes = if value == "never" {
+                0
+            } else {
+                value.parse::<u64>().unwrap_or_else(|_| spec("idleMinutes").unwrap().default.parse::<u64>().unwrap_or(0))
+            };
+            json!(minutes)
+        } else {
+            json!(value)
+        };
         map.insert(key.clone(), wire);
     }
     Value::Object(map)
@@ -316,6 +294,16 @@ mod tests {
         // Only exactly "on" mutes; any other value the extension might send reads as off, as in the extension.
         let odd = from_extension(&json!({ "settings": { "muteTabs": "sometimes" } })).unwrap();
         assert_eq!(lookup(&odd, "muteTabs"), "off", "only on is on");
+    }
+
+    #[test]
+    fn empty_extension_settings_use_spec_defaults() {
+        let stored = from_extension(&json!({ "settings": {} })).unwrap();
+        let expected: Vec<(String, String)> = SETTINGS.iter().map(|s| (s.id.to_string(), s.default.to_string())).collect();
+        assert_eq!(stored, expected);
+        assert_eq!(lookup(&stored, "idleMinutes"), "10");
+        assert_eq!(lookup(&stored, "muteTabs"), "off");
+        assert_ne!(spec("muteTabs").unwrap().default, spec("muteTabs").unwrap().values[0]);
     }
 
     #[test]

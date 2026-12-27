@@ -1,4 +1,4 @@
-// Generates Rust and TypeScript protocol constant tables from protocol.json.
+// Generates Rust and TypeScript tables from protocol.json and features.json.
 // Usage: bun scripts/gen-tables.ts [--check]
 import { readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
@@ -33,8 +33,43 @@ type ProtocolSpec = {
   readonly storeHosts: readonly string[]
 }
 
+type LabEntry = {
+  readonly id: string
+  readonly key: string
+  readonly scope: "relay" | "handshake"
+  readonly label: string
+  readonly description: string
+}
+
+type LabGates = {
+  readonly tools: readonly (readonly [string, string])[]
+  readonly args: readonly (readonly [string, string, string])[]
+  readonly actions: readonly (readonly [string, string, string])[]
+}
+
+type SettingEntry = {
+  readonly id: string
+  readonly key: string
+  readonly label: string
+  readonly values: readonly string[]
+  readonly storageValues?: readonly (string | number)[]
+  readonly default: string | number
+}
+
+export type FeaturesSpec = {
+  readonly labs: readonly LabEntry[]
+  readonly gates: LabGates
+  readonly settings: readonly SettingEntry[]
+}
+
+export type TableTarget = {
+  readonly rel: string
+  readonly source: string
+  readonly content: string
+}
+
 const root = path.resolve(import.meta.dir, "..")
-const HEADER = "// Generated from protocol.json by scripts/gen-tables.ts. Do not edit."
+const header = (source: string) => `// Generated from ${source} by scripts/gen-tables.ts. Do not edit.`
 
 const rsStr = (value: string) => JSON.stringify(value)
 const rsStrList = (items: readonly string[]) => items.map(rsStr).join(", ")
@@ -47,6 +82,148 @@ const screamingToPascal = (value: string) =>
     .join("")
 const camelToScreaming = (value: string) => value.replace(/[A-Z]/g, (ch) => `_${ch}`).toUpperCase()
 
+const SAFE_KEY = /^[a-z][a-zA-Z0-9]*$/
+const SAFE_GATE_NAME = /^[a-zA-Z][a-zA-Z0-9_-]*$/
+
+function isUnsafeObjectKey(value: string): boolean {
+  return value === "__proto__" || value === "prototype" || value === "constructor" || Object.hasOwn(Object.prototype, value)
+}
+
+function asRecord(value: unknown, where: string, allowed: readonly string[]): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new Error(`features.json: ${where} must be an object`)
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) throw new Error(`features.json: unexpected field ${JSON.stringify(key)} in ${where}`)
+  }
+  return record
+}
+
+function asArray(value: unknown, where: string): readonly unknown[] {
+  if (!Array.isArray(value)) throw new Error(`features.json: ${where} must be an array`)
+  return value
+}
+
+function asNonEmptyString(value: unknown, where: string): string {
+  if (typeof value !== "string" || value.trim().length === 0)
+    throw new Error(`features.json: ${where} must be a non-empty string`)
+  return value
+}
+
+function asSafeKey(value: unknown, kind: string): string {
+  if (typeof value !== "string" || !SAFE_KEY.test(value) || isUnsafeObjectKey(value))
+    throw new Error(`features.json: unsafe or invalid ${kind} ${JSON.stringify(value)}`)
+  return value
+}
+
+function asGateName(value: unknown, where: string): string {
+  if (typeof value !== "string" || !SAFE_GATE_NAME.test(value))
+    throw new Error(`features.json: invalid ${where} ${JSON.stringify(value)}`)
+  return value
+}
+
+function asTuple(value: unknown, length: number, where: string): string[] {
+  if (!Array.isArray(value) || value.length !== length)
+    throw new Error(`features.json: ${where} must be a ${length}-element [string, ...] tuple`)
+  return value.map((item, i) => asGateName(item, `${where}[${i}]`))
+}
+
+export function parseFeatures(raw: unknown): FeaturesSpec {
+  const doc = asRecord(raw, "root", ["labs", "gates", "settings"])
+  const labIds = new Set<string>()
+  const relayLabIds = new Set<string>()
+  const settingIds = new Set<string>()
+  const keys = new Set<string>()
+  const addUnique = (set: Set<string>, value: string, kind: string) => {
+    if (set.has(value)) throw new Error(`features.json: duplicate ${kind} ${JSON.stringify(value)}`)
+    set.add(value)
+  }
+
+  const labs: LabEntry[] = asArray(doc.labs, "labs").map((item, i) => {
+    const where = `labs[${i}]`
+    const entry = asRecord(item, where, ["id", "key", "scope", "label", "description"])
+    const id = asSafeKey(entry.id, "lab id")
+    const key = asSafeKey(entry.key, "storage key")
+    addUnique(labIds, id, "lab id")
+    addUnique(keys, key, "storage key")
+    if (entry.scope !== "relay" && entry.scope !== "handshake")
+      throw new Error(`features.json: lab ${id} has invalid scope ${JSON.stringify(entry.scope)}`)
+    if (entry.scope === "relay") relayLabIds.add(id)
+    return {
+      id,
+      key,
+      scope: entry.scope,
+      label: asNonEmptyString(entry.label, `${where}.label`),
+      description: asNonEmptyString(entry.description, `${where}.description`),
+    }
+  })
+
+  const requireRelayLab = (lab: string, where: string) => {
+    if (relayLabIds.has(lab)) return
+    if (labIds.has(lab)) throw new Error(`features.json: non-relay lab ${lab} cannot gate tools, args, or actions`)
+    throw new Error(`features.json: ${where} references unknown lab ${JSON.stringify(lab)}`)
+  }
+
+  const gatesDoc = asRecord(doc.gates, "gates", ["tools", "args", "actions"])
+  const toolGates = new Set<string>()
+  const tools = asArray(gatesDoc.tools, "gates.tools").map((item, i): readonly [string, string] => {
+    const where = `gates.tools[${i}]`
+    const [tool, lab] = asTuple(item, 2, where) as [string, string]
+    requireRelayLab(lab, where)
+    addUnique(toolGates, tool, "tool gate")
+    return [tool, lab]
+  })
+  const argGates = new Set<string>()
+  const args = asArray(gatesDoc.args, "gates.args").map((item, i): readonly [string, string, string] => {
+    const where = `gates.args[${i}]`
+    const [tool, arg, lab] = asTuple(item, 3, where) as [string, string, string]
+    requireRelayLab(lab, where)
+    addUnique(argGates, `${tool}\0${arg}`, "arg gate")
+    return [tool, arg, lab]
+  })
+  const actionGates = new Set<string>()
+  const actions = asArray(gatesDoc.actions, "gates.actions").map((item, i): readonly [string, string, string] => {
+    const where = `gates.actions[${i}]`
+    const [tool, action, lab] = asTuple(item, 3, where) as [string, string, string]
+    requireRelayLab(lab, where)
+    addUnique(actionGates, `${tool}\0${action}`, "action gate")
+    return [tool, action, lab]
+  })
+
+  const settings: SettingEntry[] = asArray(doc.settings, "settings").map((item, i) => {
+    const where = `settings[${i}]`
+    const entry = asRecord(item, where, ["id", "key", "label", "values", "storageValues", "default"])
+    const id = asSafeKey(entry.id, "setting id")
+    const key = asSafeKey(entry.key, "storage key")
+    addUnique(settingIds, id, "setting id")
+    addUnique(keys, key, "storage key")
+    const label = asNonEmptyString(entry.label, `${where}.label`)
+    const values = asArray(entry.values, `${where}.values`).map((v, j) => asNonEmptyString(v, `${where}.values[${j}]`))
+    if (!values.length) throw new Error(`features.json: setting ${id} has empty values`)
+    if (new Set(values).size !== values.length) throw new Error(`features.json: setting ${id} has duplicate values`)
+    let storageValues: (string | number)[] | undefined
+    if (entry.storageValues !== undefined) {
+      storageValues = asArray(entry.storageValues, `${where}.storageValues`).map((v, j) => {
+        if (typeof v === "number" && Number.isFinite(v)) return v
+        if (typeof v === "string" && v.trim().length > 0) return v
+        throw new Error(`features.json: ${where}.storageValues[${j}] must be a non-empty string or finite number`)
+      })
+      if (storageValues.length !== values.length)
+        throw new Error(`features.json: setting ${id} has mismatched storageValues length`)
+      if (new Set(storageValues).size !== storageValues.length)
+        throw new Error(`features.json: setting ${id} has duplicate storageValues`)
+    }
+    const def = entry.default
+    if (typeof def !== "string" && (typeof def !== "number" || !Number.isFinite(def)))
+      throw new Error(`features.json: setting ${id} default ${JSON.stringify(def)} is not in allowed values`)
+    const parsed: SettingEntry = storageValues ? { id, key, label, values, storageValues, default: def } : { id, key, label, values, default: def }
+    canonicalSettingDefault(parsed)
+    return parsed
+  })
+
+  return { labs, gates: { tools, args, actions }, settings }
+}
+
 function renderRust(spec: ProtocolSpec): string {
   const terminal = spec.closeCodes.filter((entry) => entry.terminal).map((entry) => entry.code)
   const capLines = Object.entries(spec.capabilities).map(
@@ -56,7 +233,7 @@ function renderRust(spec: ProtocolSpec): string {
     (entry) => `pub const CLOSE_${entry.name}: u16 = ${entry.code};`,
   )
   return [
-    HEADER,
+    header("protocol.json"),
     "",
     `pub const EXTENSION_PROTOCOL_VERSION: i64 = ${spec.version};`,
     `pub const MIN_EXTENSION_PROTOCOL_VERSION: i64 = ${spec.minVersion};`,
@@ -96,7 +273,7 @@ function renderTs(spec: ProtocolSpec): string {
     (entry) => `  ${entry.code}: ${JSON.stringify(entry.description)},`,
   )
   return [
-    HEADER,
+    header("protocol.json"),
     "",
     `export const extensionProtocolVersion = ${spec.version}`,
     `export const minExtensionProtocolVersion = ${spec.minVersion}`,
@@ -128,11 +305,97 @@ function renderTs(spec: ProtocolSpec): string {
   ].join("\n")
 }
 
-export async function protocolTargets(): Promise<ReadonlyArray<{ readonly rel: string; readonly content: string }>> {
-  const spec = JSON.parse(await readFile(path.join(root, "protocol.json"), "utf8")) as ProtocolSpec
+function canonicalSettingDefault(setting: SettingEntry): string {
+  const allowed: readonly (string | number)[] = setting.storageValues ?? setting.values
+  const index = allowed.indexOf(setting.default)
+  const resolved = index === -1 ? undefined : setting.values[index]
+  if (resolved === undefined)
+    throw new Error(`features.json: setting ${setting.id} default ${JSON.stringify(setting.default)} is not in allowed values`)
+  return resolved
+}
+
+function renderFeaturesRust(spec: FeaturesSpec): string {
+  const relay = spec.labs.filter((lab) => lab.scope === "relay")
+  const labConsts = spec.labs.map((lab) => `pub const LAB_${camelToScreaming(lab.id)}: &str = ${rsStr(lab.id)};`)
+  const tools = spec.gates.tools.map(([tool, lab]) => `(${rsStr(tool)}, ${rsStr(lab)})`)
+  const args = spec.gates.args.map(([tool, arg, lab]) => `    (${rsStr(tool)}, ${rsStr(arg)}, ${rsStr(lab)}),`)
+  const actions = spec.gates.actions.map(([tool, action, lab]) => `(${rsStr(tool)}, ${rsStr(action)}, ${rsStr(lab)})`)
+  const settings = spec.settings.map(
+    (s) =>
+      `    SettingSpec { id: ${rsStr(s.id)}, label: ${rsStr(s.label)}, values: &[${rsStrList(s.values)}], default: ${rsStr(canonicalSettingDefault(s))} },`,
+  )
   return [
-    { rel: "rust/crates/browse-core/src/protocol_gen.rs", content: renderRust(spec) },
-    { rel: "src/shared/protocol.gen.ts", content: renderTs(spec) },
+    header("features.json"),
+    "",
+    ...labConsts,
+    "",
+    `pub const LABS: [&str; ${relay.length}] = [${rsStrList(relay.map((lab) => lab.id))}];`,
+    `pub const LAB_TOOLS: &[(&str, &str)] = &[${tools.join(", ")}];`,
+    `pub const LAB_ARGS: [(&str, &str, &str); ${args.length}] = [`,
+    ...args,
+    `];`,
+    `pub const LAB_ACTIONS: [(&str, &str, &str); ${actions.length}] = [${actions.join(", ")}];`,
+    "",
+    `pub const AGENT_KEYS: [&str; ${spec.settings.length}] = [${rsStrList(spec.settings.map((s) => s.id))}];`,
+    "",
+    "pub struct SettingSpec {",
+    "    pub id: &'static str,",
+    "    pub label: &'static str,",
+    "    pub values: &'static [&'static str],",
+    "    pub default: &'static str,",
+    "}",
+    "",
+    "pub const SETTINGS: &[SettingSpec] = &[",
+    ...settings,
+    "];",
+    "",
+  ].join("\n")
+}
+
+function renderFeaturesTs(spec: FeaturesSpec): string {
+  const labLines = spec.labs.map(
+    (lab) =>
+      `  { id: ${JSON.stringify(lab.id)}, key: ${JSON.stringify(lab.key)}, scope: ${JSON.stringify(lab.scope)}, label: ${JSON.stringify(lab.label)}, description: ${JSON.stringify(lab.description)} },`,
+  )
+  const settingLines = spec.settings.map((s) => {
+    const values = (s.storageValues ?? s.values).map((v) => JSON.stringify(v)).join(", ")
+    return `  { id: ${JSON.stringify(s.id)}, key: ${JSON.stringify(s.key)}, values: [${values}], default: ${JSON.stringify(s.default)} },`
+  })
+  return [
+    header("features.json"),
+    "",
+    "export const labs = [",
+    ...labLines,
+    "] as const",
+    "",
+    "export type Lab = (typeof labs)[number]",
+    'export const relayLabs: readonly Extract<Lab, { scope: "relay" }>[] = labs.filter(',
+    '  (lab): lab is Extract<Lab, { scope: "relay" }> => lab.scope === "relay",',
+    ")",
+    'export type RelayLab = (typeof relayLabs)[number]["id"]',
+    "",
+    "export const agentSettings = [",
+    ...settingLines,
+    "] as const",
+    "",
+    "export type AgentSetting = (typeof agentSettings)[number]",
+    'export type AgentSettingId = AgentSetting["id"]',
+    "",
+  ].join("\n")
+}
+
+export async function protocolTargets(): Promise<ReadonlyArray<TableTarget>> {
+  const [protocolRaw, featuresRaw] = await Promise.all([
+    readFile(path.join(root, "protocol.json"), "utf8"),
+    readFile(path.join(root, "features.json"), "utf8"),
+  ])
+  const protocol = JSON.parse(protocolRaw) as ProtocolSpec
+  const features = parseFeatures(JSON.parse(featuresRaw))
+  return [
+    { rel: "rust/crates/browse-core/src/protocol_gen.rs", source: "protocol.json", content: renderRust(protocol) },
+    { rel: "src/shared/protocol.gen.ts", source: "protocol.json", content: renderTs(protocol) },
+    { rel: "rust/crates/browse-core/src/features_gen.rs", source: "features.json", content: renderFeaturesRust(features) },
+    { rel: "src/shared/features.gen.ts", source: "features.json", content: renderFeaturesTs(features) },
   ]
 }
 
@@ -143,7 +406,7 @@ export async function protocolTableProblems(baseDir = root): Promise<string[]> {
   for (const target of await protocolTargets()) {
     const actual = await readFile(path.join(baseDir, target.rel), "utf8").catch(() => null)
     if (actual === null || normalizeLf(actual) !== target.content) {
-      problems.push(`${target.rel} is out of date with protocol.json (run \`bun run gen:protocol\`)`)
+      problems.push(`${target.rel} is out of date with ${target.source} (run \`bun run gen:tables\`)`)
     }
   }
   return problems

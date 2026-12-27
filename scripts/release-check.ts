@@ -58,7 +58,7 @@ export async function versionProblems(options: { tag?: string; requireChangelog?
   return { version: cli, problems }
 }
 
-/** Verifies generated Rust/TypeScript protocol tables match protocol.json and src/ never imports legacy `cli/` sources. */
+/** Verifies generated Rust/TypeScript tables match protocol.json and features.json, and src/ never imports legacy `cli/` sources. */
 export async function protocolParityProblems(): Promise<string[]> {
   const problems = await protocolTableProblems()
 
