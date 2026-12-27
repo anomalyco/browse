@@ -783,13 +783,14 @@ pub async fn call_tool(relay: &Arc<Relay>, request: ToolCallRequest, client_pid:
 /// Rewrites `tab` (and every entry of `tabs`) from a caller-chosen id like `work-mail` to the relay's numeric id, and
 /// says which chosen id `tab` named. A numeric id sent as a string (some MCP clients do that) becomes the number.
 /// Arguments every tool shares pass through here once.
-fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Option<String>, String> {
+async fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Option<String>, String> {
     let Some(map) = arguments.as_object_mut() else { return Ok(None) };
     let mut chosen = None;
     if let Some(value) = map.get_mut("tab").filter(|value| !value.is_null()) {
         match browse_core::tab_argument(value).map_err(|error| format!("{error:#}"))? {
             browse_core::TabArg::Id(tab) => *value = json!(tab),
             browse_core::TabArg::Chosen(name) => {
+                relay.await_chosen_tab(&name).await;
                 let tab = relay.resolve_chosen_tab(&name).map_err(|error| format!("{error:#}"))?;
                 *value = json!(tab);
                 chosen = Some(name);
@@ -801,6 +802,7 @@ fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Op
             match browse_core::tab_argument(value).map_err(|error| format!("{error:#}"))? {
                 browse_core::TabArg::Id(tab) => *value = json!(tab),
                 browse_core::TabArg::Chosen(name) => {
+                    relay.await_chosen_tab(&name).await;
                     let tab = relay.resolve_chosen_tab(&name).map_err(|error| format!("{error:#}"))?;
                     *value = json!(tab);
                 }
@@ -825,52 +827,77 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         Ok(note) => note,
         Err(message) => return Ok(ToolOutput::error(message)),
     };
-    // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
-    let chosen = match resolve_tab_arguments(relay, &mut arguments) {
-        Ok(chosen) => chosen,
-        Err(message) => return Ok(ToolOutput::error(message)),
-    };
+    enum CallOutcome {
+        Early(ToolOutput),
+        Ran(anyhow::Result<ToolOutput>),
+    }
     // `handoff` and `demonstrate` wait on the user, not the page: they still respect a call already running in the
     // tab, then let later calls on the same chosen id proceed (matching numeric-id tabs and MCP ordering).
     let waits_on_user = matches!(request.name.as_str(), "handoff" | "demonstrate");
-    // `dialog` never waits or holds the tab: the dialog it answers can be what keeps the running call from finishing.
-    if let Some(chosen) = chosen.as_ref().filter(|_| request.name != "dialog") {
-        let tab = arguments["tab"].as_i64().unwrap_or_default();
-        // A second call on a chosen-id tab gets a clear error instead of interleaving with the one running there.
-        // A capture, recording, or call waiting on the user doesn't refuse ordinary calls by the chosen id, while
-        // a second user wait is refused so it cannot replace the active handoff or demonstration.
-        let busy = {
-            let mut st = relay.st();
-            let busy = st.tab_chosen_busy(tab)
-                || st.tabs.chosen_reserved(chosen)
-                || (waits_on_user && st.tab_user_wait_busy(tab));
-            if !busy {
-                if waits_on_user {
-                    st.calls.user_waits.insert(id, tab);
-                } else {
-                    st.calls.chosen.insert(id, tab);
-                }
-            }
-            busy
-        };
-        if busy {
-            return Ok(ToolOutput::error(format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again.")));
-        }
-    } else if waits_on_user
-        && let Some(tab) = arguments.get("tab").and_then(Value::as_i64)
-    {
-        // Numeric-id user waits may still replace each other, but record the slot from admission so a concurrent
-        // chosen-id user wait will not clobber one (including during `demonstrate` setup).
-        relay.st().calls.user_waits.insert(id, tab);
-    }
-    let tab = arguments.get("tab").and_then(Value::as_i64);
+    let initial_tab = arguments.get("tab").and_then(Value::as_i64);
     let name = request.name.clone();
     let started = Instant::now();
-    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab, since: started });
+    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab: initial_tab, since: started });
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+    let task_relay = relay.clone();
+    let task_name = name.clone();
+    // Resolve chosen ids inside the registered task so POST /tools/cancel and client disconnects interrupt any
+    // reconnect wait, while keeping the chosen-id reservation atomic under the state lock afterward.
     let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
-        let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
-        tool.call(context, arguments).await
+        let Ok(()) = start_rx.await else {
+            return CallOutcome::Ran(Err(anyhow::anyhow!("call cancelled before start")));
+        };
+        // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
+        let chosen = match resolve_tab_arguments(&task_relay, &mut arguments).await {
+            Ok(chosen) => chosen,
+            Err(message) => return CallOutcome::Early(ToolOutput::error(message)),
+        };
+        // `dialog` never waits or holds the tab: the dialog it answers can be what keeps the running call from finishing.
+        if let Some(chosen) = chosen.as_ref().filter(|_| task_name != "dialog") {
+            let tab = arguments["tab"].as_i64().unwrap_or_default();
+            // A second call on a chosen-id tab gets a clear error instead of interleaving with the one running there.
+            // A capture, recording, or call waiting on the user doesn't refuse ordinary calls by the chosen id, while
+            // a second user wait is refused so it cannot replace the active handoff or demonstration.
+            let reserved = {
+                let mut st = task_relay.st();
+                if st.calls.stopped.contains_key(&id) || !st.calls.running.contains_key(&id) {
+                    Err(st.calls.stopped.get(&id).cloned().unwrap_or_else(|| "The call was stopped.".into()))
+                } else if st.tab_chosen_busy(tab)
+                    || st.tabs.chosen_reserved(chosen)
+                    || (waits_on_user && st.tab_user_wait_busy(tab))
+                {
+                    Err(format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again."))
+                } else {
+                    if waits_on_user {
+                        st.calls.user_waits.insert(id, tab);
+                    } else {
+                        st.calls.chosen.insert(id, tab);
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(message) = reserved {
+                return CallOutcome::Early(ToolOutput::error(message));
+            }
+        } else if waits_on_user
+            && let Some(tab) = arguments.get("tab").and_then(Value::as_i64)
+        {
+            // Numeric-id user waits may still replace each other, but record the slot from admission so a concurrent
+            // chosen-id user wait will not clobber one (including during `demonstrate` setup).
+            let mut st = task_relay.st();
+            if st.calls.stopped.contains_key(&id) || !st.calls.running.contains_key(&id) {
+                let message = st.calls.stopped.get(&id).cloned().unwrap_or_else(|| "The call was stopped.".into());
+                return CallOutcome::Early(ToolOutput::error(message));
+            }
+            st.calls.user_waits.insert(id, tab);
+        }
+        let resolved_tab = arguments.get("tab").and_then(Value::as_i64);
+        if resolved_tab != initial_tab
+            && let Some(entry) = task_relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(&id)
+        {
+            entry.tab = resolved_tab;
+        }
+        CallOutcome::Ran(tool.call(context, arguments).await)
     })))));
     let abort = task.abort_handle();
     relay.call_started(id, abort.clone(), client_pid, key, !waits_on_user);
@@ -899,12 +926,19 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     call_guard.armed = false;
     let stopped = relay.st().calls.stopped.remove(&id);
     let used = relay.call_finished(id);
-    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+    let tab = relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id).and_then(|entry| entry.tab).or(initial_tab);
     let ms = started.elapsed().as_millis() as u64;
     let cancelled = matches!(&outcome, Err(join) if join.is_cancelled());
     let mut output = match outcome {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => ToolOutput::error(format!("{error:#}")),
+        Ok(CallOutcome::Early(output)) => {
+            if let Some(reason) = stopped {
+                rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = Some(reason.clone()));
+                return Ok(ToolOutput::error(reason));
+            }
+            return Ok(output);
+        }
+        Ok(CallOutcome::Ran(Ok(output))) => output,
+        Ok(CallOutcome::Ran(Err(error))) => ToolOutput::error(format!("{error:#}")),
         Err(_) if cancelled => {
             rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = stopped.clone());
             ToolOutput::error(stopped.unwrap_or_else(|| "The call was stopped.".into()))

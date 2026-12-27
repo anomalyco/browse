@@ -403,8 +403,14 @@ impl Relay {
             st.drop_unrestored(&link.key, &keep_tabs);
             st.last_connected = Some(Instant::now());
             let has_update_notice = st.update_notice.is_some();
-            link.mark_ready();
             let lost = if already_ready { Vec::new() } else { lost };
+            if !lost.is_empty() {
+                let mut pending = link.inventory_pending.lock().unwrap();
+                for (_, known, _) in &lost {
+                    pending.insert(known.tab);
+                }
+            }
+            link.mark_ready();
             (slow_tabs, failed, orphaned, detached, lost, own, has_update_notice)
         };
         if !slow_tabs.is_empty() {
@@ -479,6 +485,8 @@ impl Relay {
                         }
                     }
                 }
+                link.inventory_pending.lock().unwrap().remove(&tab);
+                relay.browsers_changed();
             });
         }
         self.send_relay_settings(Some(&link));

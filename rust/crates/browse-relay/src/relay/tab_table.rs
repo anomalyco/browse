@@ -504,6 +504,16 @@ impl TabTable {
         matches!(self.slots.get(&tab), Some(TabPhase::Away(_)))
     }
 
+    /// The browser key holding an away tab, or `None` if the tab is not away.
+    pub fn away_browser_key(&self, tab: i64) -> Option<&str> {
+        self.slots.get(&tab).and_then(TabPhase::away).map(AwayTab::browser_key)
+    }
+
+    /// Browser keys of all currently away tabs (may contain duplicates).
+    pub fn away_browser_keys(&self) -> impl Iterator<Item = &str> {
+        self.slots.values().filter_map(TabPhase::away).map(AwayTab::browser_key)
+    }
+
     /// The tab's options across every known phase (active, closing, or away), or `None` if gone/unknown.
     pub fn options(&self, tab: i64) -> Option<&TabOptions> {
         self.slots.get(&tab).map(TabPhase::options)

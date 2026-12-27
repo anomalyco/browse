@@ -1001,8 +1001,14 @@ async fn refresh_title(relay: &Arc<Relay>, tab: i64) {
 }
 
 /// The `tabs` list's refresh for direct tabs.
-pub(crate) async fn refresh_direct_titles(relay: &Arc<Relay>) {
-    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| t.is_direct()).map(Tab::id).collect();
+pub(crate) async fn refresh_direct_titles(relay: &Arc<Relay>, browser_key: Option<&str>) {
+    let tabs: Vec<i64> = relay
+        .st()
+        .tabs
+        .values()
+        .filter(|t| t.is_direct() && browser_key.is_none_or(|key| t.link_key() == key))
+        .map(Tab::id)
+        .collect();
     futures_util::future::join_all(tabs.into_iter().map(|tab| refresh_title(relay, tab))).await;
 }
 

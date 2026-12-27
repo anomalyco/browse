@@ -99,6 +99,19 @@ impl Relay {
         ids.into_iter().filter_map(|tab| self.tab_info(&st, tab)).collect()
     }
 
+    /// Whether an extension link has finished announcing and restoring its tabs.
+    fn link_settled(link: &Link) -> bool {
+        link.is_ready() && !link.inventory_pending()
+    }
+
+    /// Whether an extension profile is currently mid-reconnect or expected back within the restart/disconnect window.
+    fn extension_key_reconnecting(&self, st: &State, key: &str, paired: bool) -> bool {
+        if let Some(link) = st.links.iter().find(|l| l.key == key) {
+            return !Self::link_settled(link);
+        }
+        paired && (self.age() < COLD_START_WAIT || st.last_disconnected.get(key).is_some_and(|at| at.elapsed() < RECENT_CONNECTION))
+    }
+
     /// A tab a call names that isn't attached yet comes back with a reconnecting browser's inventory (after a relay
     /// or worker restart): wait for that, briefly, instead of failing at once.
     pub async fn await_tab(&self, tab: i64) {
@@ -113,14 +126,174 @@ impl Relay {
             }
             let known = st.tabs.is_away(tab);
             let recent = self.started.elapsed() < Duration::from_secs(60) || st.last_connected.is_some_and(|at| at.elapsed() < Duration::from_secs(120));
-            st.links.iter().any(|l| !l.is_ready() || l.inventory_pending()) || (st.links.is_empty() && (recent || known))
+            st.links.iter().any(|l| !Self::link_settled(l)) || (st.links.is_empty() && (recent || known))
         };
         if reconnecting {
             self.wait_until(TAB_WAIT, |st| {
-                st.tabs.contains_key(&tab) || (!st.links.is_empty() && st.links.iter().all(|l| l.is_ready() && !l.inventory_pending()))
+                st.tabs.contains_key(&tab) || (!st.links.is_empty() && st.links.iter().all(|l| Self::link_settled(l)))
             })
             .await;
         }
+    }
+
+    /// A caller-chosen id whose tab is away comes back with its browser's inventory (after a relay or worker restart):
+    /// wait for that, briefly, instead of failing at once.
+    pub async fn await_chosen_tab(&self, chosen: &str) {
+        if !browse_core::valid_chosen_id(chosen) {
+            return;
+        }
+        let owner = {
+            let st = self.st();
+            if st.tabs.tab_by_chosen(chosen).is_some() {
+                return;
+            }
+            let Some(tab) = st.tabs.away_tab_by_chosen(chosen) else {
+                return;
+            };
+            st.tabs.away_browser_key(tab).map(str::to_string)
+        };
+        let Some(owner) = owner else { return };
+        let pairings = crate::pairing::read_browser_pairings(&self.paths);
+        let should_wait = {
+            let st = self.st();
+            if st.tabs.away_tab_by_chosen(chosen).is_none() {
+                return;
+            }
+            let paired = pairings.get(&owner).is_some_and(|p| !Self::is_ffext_pairing(&st, &owner, p));
+            self.extension_key_reconnecting(&st, &owner, paired)
+        };
+        if should_wait {
+            self.wait_until(TAB_WAIT, |st| {
+                st.tabs.tab_by_chosen(chosen).is_some()
+                    || st.tabs.away_tab_by_chosen(chosen).is_none()
+                    || st.links.iter().any(|l| l.key == owner && Self::link_settled(l))
+            })
+            .await;
+        }
+    }
+
+    /// Waits briefly before `tabs list` for one named browser when it is reconnecting or still restoring its tabs,
+    /// without waiting on unrelated browsers.
+    async fn await_named_tabs_list(&self, name: &str) {
+        {
+            let st = self.st();
+            match st.browser_by_name(name) {
+                Some(BrowserRef::Direct(_)) => return,
+                Some(BrowserRef::Extension(link)) if Self::link_settled(&link) => return,
+                Some(BrowserRef::Extension(_)) | None => {}
+            }
+        }
+        let pairings = crate::pairing::read_browser_pairings(&self.paths);
+        let (keys, away_only) = {
+            let st = self.st();
+            match st.browser_by_name(name) {
+                Some(BrowserRef::Direct(_)) => return,
+                Some(BrowserRef::Extension(link)) if Self::link_settled(&link) => return,
+                Some(BrowserRef::Extension(link)) => (vec![link.key.clone()], false),
+                None => {
+                    let wanted = name.to_lowercase();
+                    let mut keys: Vec<String> = st
+                        .known_browser_keys(name)
+                        .filter(|key| !key.starts_with("driver:"))
+                        .map(str::to_string)
+                        .collect();
+                    if st.exact_browser_key(name).is_none() {
+                        for (key, pairing) in &pairings {
+                            if !Self::is_ffext_pairing(&st, key, pairing)
+                                && (key.as_str() == name
+                                    || pairing.id.as_deref() == Some(wanted.as_str())
+                                    || pairing.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
+                            {
+                                keys.push(key.clone());
+                            }
+                        }
+                    }
+                    keys.sort();
+                    keys.dedup();
+                    keys.retain(|key| {
+                        let paired = pairings.get(key).is_some_and(|p| !Self::is_ffext_pairing(&st, key, p));
+                        self.extension_key_reconnecting(&st, key, paired)
+                    });
+                    let away: Vec<String> = keys
+                        .iter()
+                        .filter(|key| st.tabs.away_browser_keys().any(|k| k == key.as_str()))
+                        .cloned()
+                        .collect();
+                    if !away.is_empty() { (away, true) } else { (keys, false) }
+                }
+            }
+        };
+        if keys.is_empty() {
+            return;
+        }
+        self.wait_until(TAB_WAIT, |st| {
+            if matches!(st.browser_by_name(name), Some(BrowserRef::Direct(_))) {
+                return true;
+            }
+            if st.links.iter().any(|l| keys.iter().any(|k| k == &l.key) && Self::link_settled(l)) {
+                return true;
+            }
+            away_only
+                && !st.links.iter().any(|l| keys.iter().any(|k| k == &l.key) && !Self::link_settled(l))
+                && keys.iter().all(|key| !st.tabs.away_browser_keys().any(|k| k == key.as_str()))
+        })
+        .await;
+    }
+
+    /// Waits briefly before `tabs list` while a paired extension is reconnecting or still restoring its tabs after a
+    /// relay or worker restart, so callers don't mistake a reconnect gap for an empty list. When `browser` is set,
+    /// waits only on that browser.
+    pub async fn await_tabs_list(&self, browser: Option<&str>) {
+        if let Some(name) = browser.map(str::trim).filter(|n| !n.is_empty()) {
+            self.await_named_tabs_list(name).await;
+            return;
+        }
+        let (away_keys, need_pairings) = {
+            let st = self.st();
+            let any_unsettled = st.links.iter().any(|l| !Self::link_settled(l));
+            let mut away_keys: Vec<String> = st.tabs.away_browser_keys().map(str::to_string).collect();
+            away_keys.sort();
+            away_keys.dedup();
+            if !any_unsettled && away_keys.is_empty() && st.any_connected() {
+                return;
+            }
+            let need_pairings = !away_keys.is_empty() || (!any_unsettled && st.links.is_empty() && !st.any_connected());
+            (away_keys, need_pairings)
+        };
+        let pairings = if need_pairings { crate::pairing::read_browser_pairings(&self.paths) } else { Default::default() };
+        let (pending_keys, wait_for_any, any_unsettled) = {
+            let st = self.st();
+            let any_unsettled = st.links.iter().any(|l| !Self::link_settled(l));
+            let pending_keys: Vec<String> = away_keys
+                .into_iter()
+                .filter(|key| {
+                    let paired = pairings.get(key).is_some_and(|p| !Self::is_ffext_pairing(&st, key, p));
+                    st.tabs.away_browser_keys().any(|k| k == key.as_str()) && self.extension_key_reconnecting(&st, key, paired)
+                })
+                .collect();
+            let wait_for_any = pending_keys.is_empty()
+                && !any_unsettled
+                && st.links.is_empty()
+                && !st.any_connected()
+                && pairings.iter().any(|(key, p)| !Self::is_ffext_pairing(&st, key, p) && self.extension_key_reconnecting(&st, key, true));
+            (pending_keys, wait_for_any, any_unsettled)
+        };
+        if !any_unsettled && pending_keys.is_empty() && !wait_for_any {
+            return;
+        }
+        self.wait_until(TAB_WAIT, |st| {
+            if !st.links.iter().all(|l| Self::link_settled(l)) {
+                return false;
+            }
+            if wait_for_any {
+                return !st.links.is_empty();
+            }
+            pending_keys.iter().all(|key| {
+                !st.tabs.away_browser_keys().any(|k| k == key.as_str())
+                    || st.links.iter().any(|l| l.key == *key && Self::link_settled(l))
+            })
+        })
+        .await;
     }
 
     /// Whether calls can use the tab, or why not. A tab the user didn't lend is not attached at all, so it is not a
