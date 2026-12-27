@@ -22,6 +22,20 @@ fn generation(page: &TabPage) -> Option<u64> {
     page.frame(&page.main_frame()).map(|f| f.generation)
 }
 
+/// Reads the main frame's title after a completed navigation, recording protected-UI observation failures as warnings.
+pub(crate) async fn read_title(page: &TabPage, out: &mut Map<String, Value>) {
+    let main = page.main_frame();
+    match tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
+        Ok(Ok(info)) => {
+            out.insert("title".into(), info["title"].clone());
+        }
+        Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => {
+            out.insert("warning".into(), json!(crate::navigation::observation_warning(&error)));
+        }
+        _ => {}
+    }
+}
+
 /// The tabs this tab's page opened (its popups), which become agent tabs too.
 async fn popups_of(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Vec<browse_core::TabInfo>> {
     Ok(ctx.browser.tabs().await?.into_iter().filter(|t| t.opener == Some(tab)).collect())
@@ -177,7 +191,7 @@ async fn describe_aftermath(
             }
             Err(error) if crate::navigation::is_protected_ui_error(&error) => {
                 protected_ui = true;
-                out.insert("warning".into(), json!(error.to_string()));
+                out.insert("warning".into(), json!(crate::navigation::observation_warning(&error)));
             }
             _ => {}
         }
@@ -423,7 +437,7 @@ mod tests {
                 Mode::ErrorPage(status) => json!({
                     "readyState": "loading", "errorPage": true, "status": status, "netError": "net::ERR_CONNECTION_REFUSED",
                 }),
-                Mode::ProtectedUi => return Err(DriverError::Protocol("Another extension's popup is covering the page.".into())),
+                Mode::ProtectedUi => return Err(DriverError::ProtectedUi { message: "Another extension's popup is covering the page. Press Escape, then retry.".into(), interrupted: false }),
                 Mode::Fail => return Err(DriverError::Unsupported("frameInfo")),
                 Mode::PauseFrameInfo => {
                     self.probed.notify_one();
@@ -464,8 +478,8 @@ mod tests {
         async fn insert_text(&self, _: &str) -> DriverResult<()> {
             Ok(())
         }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> DriverResult<browse_core::DragOutcome> {
-            Ok(browse_core::DragOutcome::NotDraggable)
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> browse_core::DragDelivery {
+            browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable)
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> {
             self.resume.notified().await;
@@ -654,7 +668,10 @@ mod tests {
     #[tokio::test]
     async fn specific_warnings_take_priority_over_dcl_timeout() {
         let out = run(Mode::ProtectedUi).await;
-        assert!(out["warning"].as_str().unwrap().contains("Another extension's popup"));
+        let warning = out["warning"].as_str().unwrap();
+        assert!(warning.contains("Another extension's popup"), "{warning}");
+        let lower = warning.to_ascii_lowercase();
+        assert!(!lower.contains("retry") && !lower.contains("try again"), "{warning}");
         assert!(!out.contains_key("challenge"));
         let out = run(Mode::ErrorPage(None)).await;
         assert_eq!(out["warning"], format!("The browser could not load {SHOP} (net::ERR_CONNECTION_REFUSED) and shows its error page instead."));

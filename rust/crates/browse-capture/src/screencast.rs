@@ -350,8 +350,8 @@ mod tests {
         async fn insert_text(&self, _text: &str) -> DriverResult<()> {
             Ok(())
         }
-        async fn drag(&self, _from: (f64, f64), _to: (f64, f64), _steps: &[PointerStep], _modifiers: Modifiers) -> DriverResult<DragOutcome> {
-            Ok(DragOutcome::Dropped)
+        async fn drag(&self, _from: (f64, f64), _to: (f64, f64), _steps: &[PointerStep], _modifiers: Modifiers) -> browse_core::DragDelivery {
+            browse_core::DragDelivery::Acked(DragOutcome::Dropped)
         }
         async fn answer_dialog(&self, _accept: bool, _text: Option<&str>) -> DriverResult<()> {
             Ok(())

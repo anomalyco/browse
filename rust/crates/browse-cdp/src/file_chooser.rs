@@ -25,7 +25,7 @@ pub(crate) fn file_chooser_frame(st: &DriverState, named: &str, session: &Option
 /// Errors that just mean the child session went away while it was being armed.
 pub(crate) fn file_chooser_session_gone(error: &CdpError) -> bool {
     match error {
-        CdpError::TargetClosed | CdpError::Disconnected => true,
+        CdpError::TargetClosed | CdpError::Disconnected | CdpError::Detached(_) | CdpError::Interrupted { .. } => true,
         CdpError::Protocol(message) => [
             "No session with given id",
             "Session closed",
@@ -35,7 +35,7 @@ pub(crate) fn file_chooser_session_gone(error: &CdpError) -> bool {
         ]
         .iter()
         .any(|needle| message.contains(needle)),
-        CdpError::Timeout(_) => false,
+        CdpError::ProtectedUi { .. } | CdpError::Timeout(_) => false,
     }
 }
 

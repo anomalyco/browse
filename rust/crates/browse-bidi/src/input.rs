@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use browse_core::{DragOutcome, DriverError, DriverResult, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep};
+use browse_core::{DragDelivery, DragOutcome, DriverError, DriverResult, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep};
 use serde_json::{Value, json};
 
 use crate::BiDiError;
@@ -508,8 +508,10 @@ pub(crate) async fn drag(
     to: (f64, f64),
     steps: &[PointerStep],
     _modifiers: Modifiers,
-) -> DriverResult<DragOutcome> {
-    flush(shared).await?;
+) -> DragDelivery {
+    if let Err(err) = flush(shared).await {
+        return DragDelivery::NotSent(err);
+    }
     {
         let mut state = shared.input.lock().unwrap();
         state.held = None;
@@ -531,28 +533,53 @@ pub(crate) async fn drag(
         }
         actions.push(move_to(tx, ty, 0));
         actions.push(button_action("pointerUp", 0));
-        perform(shared, &route.context, vec![mouse(actions)]).await?;
-        return Ok(DragOutcome::NotDraggable);
+        return match perform(shared, &route.context, vec![mouse(actions)]).await {
+            Ok(()) => DragDelivery::Acked(DragOutcome::NotDraggable),
+            Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_) | DriverError::Stale)) => {
+                DragDelivery::NotSent(err)
+            }
+            Err(err) => DragDelivery::Uncertain { err, button_may_be_held: true },
+        };
     }
-    perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await?;
+    if let Err(err) = perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await {
+        return DragDelivery::NotSent(err);
+    }
+    // Synthetic HTML5 drag dispatches DragEvents only and never presses a mouse button.
     let end = if shared.has_child_frames() { self::route(shared, to.0, to.1).await } else { route.clone() };
     let outcome = if end.context == route.context {
-        let outcome = shared
+        match shared
             .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
-            .await?;
-        outcome.get("value").and_then(Value::as_str).unwrap_or_default().to_string()
+            .await
+        {
+            Ok(outcome) => outcome.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
+            Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_))) => return DragDelivery::NotSent(err),
+            Err(err) => return DragDelivery::Uncertain { err, button_may_be_held: false },
+        }
     } else {
-        cross_frame_drag(shared, &route, &end, (fx, fy), to).await?
+        match cross_frame_drag(shared, &route, &end, (fx, fy), to).await {
+            Ok(outcome) => outcome,
+            Err(delivery) => return delivery,
+        }
     };
     let (ex, ey) = end.local(to.0, to.1);
-    perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await?;
-    drag_outcome(&outcome)
+    if let Err(err) = perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await {
+        return DragDelivery::Uncertain { err, button_may_be_held: false };
+    }
+    match drag_outcome(&outcome) {
+        Ok(outcome) => DragDelivery::Acked(outcome),
+        // `dragstart` already fired for cancelled/rejected drops, so the page may have observed the drag.
+        Err(err) => DragDelivery::Uncertain { err, button_may_be_held: false },
+    }
 }
 
 /// A drag whose drop target is in another document than its source: each document gets its own `DataTransfer`, the
 /// target's carrying the data the source's `dragstart` set (files aside).
-async fn cross_frame_drag(shared: &Shared, from: &Route, to: &Route, (fx, fy): (f64, f64), page_to: (f64, f64)) -> DriverResult<String> {
-    let started = shared.sandbox_call(&from.context, DRAG_START, &[json!(fx), json!(fy)]).await?;
+async fn cross_frame_drag(shared: &Shared, from: &Route, to: &Route, (fx, fy): (f64, f64), page_to: (f64, f64)) -> Result<String, DragDelivery> {
+    let started = match shared.sandbox_call(&from.context, DRAG_START, &[json!(fx), json!(fy)]).await {
+        Ok(started) => started,
+        Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_))) => return Err(DragDelivery::NotSent(err)),
+        Err(err) => return Err(DragDelivery::Uncertain { err, button_may_be_held: false }),
+    };
     let items: Vec<String> = started
         .get("value")
         .and_then(Value::as_array)
@@ -567,8 +594,9 @@ async fn cross_frame_drag(shared: &Shared, from: &Route, to: &Route, (fx, fy): (
     let dropped = shared.sandbox_call(&to.context, DRAG_DROP, &[json!(tx), json!(ty), json!(effect), json!(data)]).await;
     let (sx, sy) = from.local(page_to.0, page_to.1);
     let ended = shared.sandbox_call(&from.context, DRAG_END, &[json!(sx), json!(sy)]).await;
-    let dropped = dropped?;
-    ended?;
+    // `dragstart` already ran on the source, so any failure in drop or dragend is uncertain.
+    let dropped = dropped.map_err(|err| DragDelivery::Uncertain { err, button_may_be_held: false })?;
+    ended.map_err(|err| DragDelivery::Uncertain { err, button_may_be_held: false })?;
     Ok(dropped.get("value").and_then(Value::as_str).unwrap_or_default().to_string())
 }
 

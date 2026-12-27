@@ -2,14 +2,22 @@ import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { DebuggerHub } from "../debugger-hub"
 import { PageScripts } from "../page-scripts"
 import type { RelayContext } from "./context"
-import { DETACHED_COMMAND, FOREIGN_FRAME, INTERRUPTED_COMMAND, NAVIGATE_DETACHED, number, sleep, string, text, withTimeout } from "./wire"
+import {
+  INTERRUPTED_COMMAND,
+  NAVIGATE_DETACHED,
+  number,
+  sleep,
+  string,
+  tagChromeDebuggerError,
+  tagChromeTabError,
+  taggedError,
+  text,
+  wireErrorOf,
+  withTimeout,
+} from "./wire"
 
 /** How long eviction waits on the page: a wedged frame must not hold up recovery. */
 const EVICT_TIMEOUT = 1_500
-/** A failed reattach the relay should hear about instead of a bare detach: a foreign frame, or a page Chrome keeps it out of. */
-const ATTACH_REFUSED = /Cannot access a chrome-extension:\/\/ URL|Cannot attach to this target/i
-/** Chrome refused attach specifically because another extension's frame (password manager, passkey prompt) is open. */
-const PROTECTED_UI_ERROR = /chrome-extension:\/\//i
 /**
  * Commands that change nothing in the page, so running one twice is harmless: a detach loses a command's answer, not
  * proof that Chrome didn't run it, and only these are sent again after one. A script, input, or navigation may already
@@ -94,10 +102,14 @@ export function createRelayDebugger(
     if (!tab) throw error
     const url = tab.pendingUrl ?? tab.url ?? ""
     deps.log.add("cdp.navigateDetached", { tabId, reattached: recovery.ok, status: tab.status ?? "" })
-    if (!recovery.ok && PROTECTED_UI_ERROR.test(text(recovery.error))) {
-      throw new Error(`${NAVIGATE_DETACHED}${url}\n${text(recovery.error)}`)
+    if (!recovery.ok && wireErrorOf(recovery.error)?.code === "protected_ui") {
+      throw taggedError(`${NAVIGATE_DETACHED}${url}\n${text(recovery.error)}`, {
+        code: "nav_detached",
+        url,
+        cause: { code: "protected_ui", interrupted: false },
+      })
     }
-    throw new Error(`${NAVIGATE_DETACHED}${url}`)
+    throw taggedError(`${NAVIGATE_DETACHED}${url}`, { code: "nav_detached", url })
   }
 
   /**
@@ -119,7 +131,8 @@ export function createRelayDebugger(
   const onDetached = (tabId: number, sessionId?: string, reason?: string) => {
     if (sessionId === undefined && reason !== undefined) detachReasons.set(tabId, reason)
     for (const entry of inflight.get(tabId) ?? []) {
-      if (sessionId === undefined || entry.sessionId === sessionId) entry.reject(new Error("Detached while handling command."))
+      if (sessionId === undefined || entry.sessionId === sessionId)
+        entry.reject(taggedError("Detached while handling command.", { code: "detached", interrupted: true }))
     }
   }
 
@@ -154,26 +167,30 @@ export function createRelayDebugger(
           },
           (error: unknown) => {
             settle()
-            reject(error)
+            reject(tagChromeDebuggerError(error))
           },
         )
       })
     try {
       return await call()
     } catch (error) {
-      if (sessionId === undefined && navigateUrl !== undefined && DETACHED_COMMAND.test(text(error))) return navigateDetached(tabId, error)
-      if (FOREIGN_FRAME.test(text(error))) {
+      const code = wireErrorOf(error)?.code
+      const topNavigate = sessionId === undefined && cdpParams?.frameId === undefined && navigateUrl !== undefined
+      if (topNavigate && code === "detached") return navigateDetached(tabId, error)
+      if (code === "protected_ui" || code === "not_attached") {
         // Navigating an existing tab away from a page blocked by a foreign frame still works via chrome.tabs.update
         // (after the relay already checked the tab's domain allowlist), without touching the page DOM.
-        if (!isWaiting(tabId) && sessionId === undefined && method === "Page.navigate" && navigateUrl !== undefined) {
+        if (!isWaiting(tabId) && topNavigate) {
           deps.log.add("cdp.navigateFallback", { tabId })
-          await chrome.tabs.update(tabId, { url: navigateUrl })
+          await chrome.tabs.update(tabId, { url: navigateUrl }).catch((err: unknown) => {
+            throw tagChromeTabError(err)
+          })
           return { frameId: String(tabId) }
         }
         throw error
       }
       // Recover transient top-session detaches without ever evicting foreign extension UI.
-      const detached = sessionId === undefined && DETACHED_COMMAND.test(text(error))
+      const detached = sessionId === undefined && code === "detached"
       if (!detached || isWaiting(tabId)) throw error
       // A closed tab detaches the same way, and stays reported as such.
       if (!(await chrome.tabs.get(tabId).catch(() => undefined))) throw error
@@ -184,11 +201,15 @@ export function createRelayDebugger(
       deps.log.add("cdp.recover", { tabId, cdp: method, attempt: 0, error: text(error), replay })
       const recovery = await recoverTab(tabId)
       if (!recovery.ok) {
-        // Keep the original mid-flight detach text alongside the attach refusal so the relay knows the command may
-        // already have executed and must not replay non-idempotent input.
-        throw ATTACH_REFUSED.test(text(recovery.error)) ? new Error(`${text(error)} (${text(recovery.error)})`) : error
+        // Keep the original mid-flight detach text and interrupted flag alongside the attach refusal so the relay
+        // knows the command may already have executed and must not replay non-idempotent input.
+        const refusal = wireErrorOf(recovery.error)?.code
+        if (refusal === "protected_ui" || refusal === "unattachable") {
+          throw taggedError(`${text(error)} (${text(recovery.error)})`, { code: refusal, interrupted: true })
+        }
+        throw error
       }
-      if (!replay) throw new Error(`${method} ${INTERRUPTED_COMMAND}`)
+      if (!replay) throw taggedError(`${method} ${INTERRUPTED_COMMAND}`, { code: "detached", interrupted: true, reattached: true })
       return await call()
     }
   }
@@ -196,7 +217,7 @@ export function createRelayDebugger(
   /**
    * Chrome reports a foreign extension frame taking over as target_closed, the same as a closed tab. Preserve foreign
    * extension UI by default (never evict autonomously): while waiting on the user, stay detached; otherwise try one
-   * plain non-evicting attach, and if Chrome refuses it (`ATTACH_REFUSED`), keep the tab in `relayTabs` and tell the
+   * plain non-evicting attach, and if Chrome refuses it (`protected_ui` or `unattachable`), keep the tab in `relayTabs` and tell the
    * relay it is blocked so passkey prompts stay alive until the user finishes or the relay authorizes eviction.
    */
   const recover = async (tabId: number, reason: string) => {
@@ -219,9 +240,9 @@ export function createRelayDebugger(
       deps.send({ method: "debugger.detached", params: { tabId, reason, reattached: true } })
       return
     }
-    const message = text(recovery.error)
-    if (ATTACH_REFUSED.test(message)) {
-      const protectedUi = PROTECTED_UI_ERROR.test(message)
+    const refusal = wireErrorOf(recovery.error)?.code
+    if (refusal === "protected_ui" || refusal === "unattachable") {
+      const protectedUi = refusal === "protected_ui"
       deps.log.add("debugger.blocked", { tabId, reason, protectedUi })
       deps.send({
         method: "debugger.detached",

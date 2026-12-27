@@ -526,6 +526,7 @@ test("a command the debugger detaches under reattaches transiently without evict
   const { createRelayDebugger } = await import("../../src/background/agent-relay/debugger")
   const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
   const { DebuggerHub } = await import("../../src/background/debugger-hub")
+  const { wireErrorOf } = await import("../../src/shared/wire")
   const tab = await stub.chrome.tabs.create({ url: "https://shop.example/checkout" })
   const tabId = tab.id!
   const relayTabs = new Set<number>([tabId])
@@ -548,7 +549,10 @@ test("a command the debugger detaches under reattaches transiently without evict
   try {
     // Transient detach where attach succeeds immediately: no eviction, and non-replayable command reports cut-off.
     const before = attaches
-    await expect(fill()).rejects.toThrow("Runtime.callFunctionOn was cut off when another extension's UI took the debugger")
+    const recoveredErr = await fill().catch((err: unknown) => err)
+    expect(recoveredErr).toBeInstanceOf(Error)
+    expect((recoveredErr as Error).message).toContain("Runtime.callFunctionOn was cut off when another extension's UI took the debugger")
+    expect(wireErrorOf(recoveredErr)).toEqual({ code: "detached", interrupted: true, reattached: true })
     expect(submitted).toBe(1)
     expect(calls).toBe(1)
     expect(messages).toEqual([])
@@ -595,10 +599,18 @@ test("a command the debugger detaches under reattaches transiently without evict
     await DebuggerHub.detach(tabId)
     refuseMessage = "Cannot access a chrome-extension:// URL of different extension"
     calls = 0
-    const interrupted = await fill().catch((err: Error) => err.message)
-    expect(interrupted).toContain("Detached while handling command.")
-    expect(interrupted).toContain("Cannot access a chrome-extension:// URL of different extension")
+    const interruptedErr = await fill().catch((err: unknown) => err)
+    expect((interruptedErr as Error).message).toContain("Detached while handling command.")
+    expect((interruptedErr as Error).message).toContain("Cannot access a chrome-extension:// URL of different extension")
+    expect(wireErrorOf(interruptedErr)).toEqual({ code: "protected_ui", interrupted: true })
     expect(messages).toEqual([])
+
+    // Refused reattach with unattachable after a mid-flight detach also preserves interrupted: true.
+    refuseMessage = "Cannot attach to this target."
+    calls = 0
+    const unattachableErr = await fill().catch((err: unknown) => err)
+    expect(wireErrorOf(unattachableErr)).toEqual({ code: "unattachable", interrupted: true })
+    refuseMessage = "Cannot access a chrome-extension:// URL of different extension"
 
     // Page.navigate detaching because a foreign extension UI opened includes the chrome-extension refusal so the
     // relay preserves the live tab with protected-UI guidance instead of closing it as a block page.
@@ -607,6 +619,32 @@ test("a command the debugger detaches under reattaches transiently without evict
       .catch((err: Error) => err.message)
     expect(navBlocked).toContain("Navigation detached the debugger; the tab is at https://shop.example/checkout\n")
     expect(navBlocked).toContain("Cannot access a chrome-extension:// URL of different extension")
+
+    // Prefixed rejections and child-frame Page.navigate (frameId without sessionId) must never call chrome.tabs.update.
+    const tabsUpdate = stub.chrome.tabs as unknown as { update: (id: number, props: unknown) => Promise<unknown> }
+    const realUpdate = tabsUpdate.update
+    let updates = 0
+    tabsUpdate.update = async () => {
+      updates++
+      return {}
+    }
+    try {
+      debuggerApi.sendCommand = async () => {
+        throw new Error("Prefix: Debugger is not attached to the tab with id: 1.")
+      }
+      await expect(
+        debuggerOps.sendCommand({ tabId, method: "Page.navigate", params: { url: "https://shop.example/other" } }),
+      ).rejects.toThrow("Prefix: Debugger is not attached")
+      debuggerApi.sendCommand = async () => {
+        throw new Error("Debugger is not attached to the tab with id: 1.")
+      }
+      await expect(
+        debuggerOps.sendCommand({ tabId, method: "Page.navigate", params: { url: "https://shop.example/frame", frameId: "child" } }),
+      ).rejects.toThrow("Debugger is not attached")
+      expect(updates).toBe(0)
+    } finally {
+      tabsUpdate.update = realUpdate
+    }
   } finally {
     debuggerApi.attach = realAttach
     debuggerApi.sendCommand = realSend

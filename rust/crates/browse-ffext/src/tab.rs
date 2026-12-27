@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use browse_core::{
-    Arg, CallOptions, CaptureDriver, CloseReason, DocumentId, DragOutcome, DriverError, DriverResult, Eval, Evaluated,
+    Arg, CallOptions, CaptureDriver, CloseReason, DocumentId, DragDelivery, DriverError, DriverResult, Eval, Evaluated,
     Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, NavigationId, NetQuiet, NetQuietDisarm, PageEvent,
     PointerEvent, PointerStep, Realm, Receiver, RemoteRef, Screenshot, TabDriver, Viewport, World, is_fragment_change,
     order_frames,
@@ -877,7 +877,7 @@ impl TabDriver for FfExtTabDriver {
         to: (f64, f64),
         steps: &[PointerStep],
         modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
+    ) -> DragDelivery {
         self.do_drag(from, to, steps, modifiers).await
     }
 

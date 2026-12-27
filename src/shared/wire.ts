@@ -5,33 +5,50 @@ export type JsonPrimitive = string | number | boolean | null
 export type JsonValue = JsonPrimitive | JsonValue[] | { readonly [key: string]: JsonValue }
 export type JsonObject = { readonly [key: string]: JsonValue }
 
-/** Used by extension workers, the relay handshake and the public /version probe. */
-export const extensionProtocolVersion = 3
-export const extensionRoute = "/extension"
-export const firefoxExtensionRoute = "/firefox-extension"
+import {
+  closeCodeConflict,
+  closeCodeHelloOrLiveness,
+  closeCodeIncompatible,
+  closeCodePairingFailed,
+  closeCodeReplaced,
+  closeCodeUserDisconnect,
+  defaultRelayPort,
+  extensionCapabilityFfextHelpers,
+  extensionCapabilityKeepOpen,
+  extensionCapabilityNetQuiet,
+  extensionCapabilityTabPages,
+  extensionCapabilityTabRelease,
+  extensionCapabilityTabWindows,
+  extensionProtocolVersion,
+  extensionRoute,
+  firefoxExtensionRoute,
+  protocolCloseCodes,
+  relayFallbackPorts,
+  terminalCloseCodes,
+  type WireErrorCode,
+} from "./protocol.gen"
 
-/** The extension can keep a released agent tab open and tracked for idle cleanup (`debugger.detach` release). */
-export const extensionCapabilityTabRelease = "tab-release"
-/** The extension places a new tab by `newWindow`, `beside` and `follow`, and answers `tabs.windows`. */
-export const extensionCapabilityTabWindows = "tab-windows"
-/** The extension can hold a tab past its own idle cleanup (`tabs.keepOpen`, `keepOpen` on `tabs.create`). */
-export const extensionCapabilityKeepOpen = "keep-open"
-/** The extension answers `tabs.pages`: the url and title of tabs whose debugger is detached. */
-export const extensionCapabilityTabPages = "tab-pages"
-/** The extension answers `net.quiet`: whether an agent tab's network went quiet in the 5 s after its document committed. */
-export const extensionCapabilityNetQuiet = "net-quiet"
-/** The Firefox WebExtension packages browse's isolated-world helpers + InjectedScript locally at this version. */
-export const extensionCapabilityFfextHelpers = "ffext-helpers-v1"
+export {
+  closeCodeConflict,
+  closeCodeHelloOrLiveness,
+  closeCodeIncompatible,
+  closeCodePairingFailed,
+  closeCodeReplaced,
+  closeCodeUserDisconnect,
+  defaultRelayPort,
+  extensionCapabilityFfextHelpers,
+  extensionCapabilityKeepOpen,
+  extensionCapabilityNetQuiet,
+  extensionCapabilityTabPages,
+  extensionCapabilityTabRelease,
+  extensionCapabilityTabWindows,
+  extensionProtocolVersion,
+  extensionRoute,
+  firefoxExtensionRoute,
+  relayFallbackPorts,
+  type WireErrorCode,
+}
 export const firefoxHelperBundleVersion = extensionCapabilityFfextHelpers
-
-/** The relay's default port (rust/crates/browse-relay/src/protocol.rs DEFAULT_PORT). */
-export const defaultRelayPort = 19988
-
-/**
- * The ports an unpinned relay falls back to when another program holds 19988, in the order it tries them. Must match
- * rust/crates/browse-relay/src/protocol.rs FALLBACK_PORTS (19989 is Browser Control's, so it is skipped there and here).
- */
-export const relayFallbackPorts = [19990, 19991, 19992, 19993, 19994, 19995, 19996, 19997] as const
 
 /** Every port a browse relay can listen on, in the order the extension dials and scans them. */
 export const relayPorts: readonly number[] = [defaultRelayPort, ...relayFallbackPorts]
@@ -53,25 +70,52 @@ export function retryDelay(attempt: number, opened: boolean, random = Math.rando
   return Math.round(base * (0.75 + random * 0.5))
 }
 
-/** Explicit user-initiated disconnect (`browse disconnect`), distinct from transient drops. */
-export const closeCodeUserDisconnect = 4007
-
 export const CLOSE_CODES: Record<number, string> = {
   1000: "normal",
   1001: "going away",
   1006: "abnormal (no relay, or the connection dropped)",
   1011: "handshake failed",
-  4001: "replaced by a newer connection",
-  4002: "hello missing or liveness probe failed",
-  4003: "protocol incompatible",
-  4004: "another browser or profile is connected",
-  4005: "relay requires pairing (this extension is too old)",
-  4006: "pairing failed",
-  [closeCodeUserDisconnect]: "disconnected by user",
+  ...protocolCloseCodes,
 }
 
 /** Close codes that represent a deliberate or permanent refusal and MUST NOT trigger automatic reconnection. */
-export const TERMINAL_CLOSE_CODES: ReadonlySet<number> = new Set([4001, 4002, 4003, 4004, 4005, 4006, closeCodeUserDisconnect])
+export const TERMINAL_CLOSE_CODES: ReadonlySet<number> = new Set(terminalCloseCodes)
+
+/** Structured sibling `err` payload matching `browse_core::WireError` (sent beside the string `error`). */
+export type WireErrorPayload =
+  | { readonly code: "missing_tab" }
+  | { readonly code: "already_attached"; readonly ours?: boolean }
+  | { readonly code: "foreign_debugger" }
+  | { readonly code: "protected_ui"; readonly interrupted?: boolean; readonly extId?: string }
+  | { readonly code: "unattachable"; readonly interrupted?: boolean }
+  | { readonly code: "not_attached" }
+  | { readonly code: "detached"; readonly interrupted?: boolean; readonly reattached?: boolean }
+  | { readonly code: "timeout"; readonly ms?: number }
+  | { readonly code: "nav_detached"; readonly url: string; readonly cause?: WireErrorPayload }
+  | { readonly code: "crashed" }
+  | { readonly code: "disconnected" }
+  | { readonly code: "overloaded" }
+  | { readonly code: "unsupported"; readonly op?: string }
+  | { readonly code: "protocol"; readonly message: string }
+
+type AssertNever<T extends never> = T
+export type _WireErrorPayloadExhaustive = [
+  AssertNever<Exclude<WireErrorCode, WireErrorPayload["code"]>>,
+  AssertNever<Exclude<WireErrorPayload["code"], WireErrorCode>>,
+]
+
+const WIRE_ERROR = Symbol("wireError")
+type TaggedError = Error & { [WIRE_ERROR]?: WireErrorPayload }
+
+export function taggedError(message: string, err?: WireErrorPayload): Error {
+  const error: TaggedError = new Error(message)
+  if (err) error[WIRE_ERROR] = err
+  return error
+}
+
+export function wireErrorOf(error: unknown): WireErrorPayload | undefined {
+  return error instanceof Error ? (error as TaggedError)[WIRE_ERROR] : undefined
+}
 
 export function isTerminalCloseCode(code: number): boolean {
   return TERMINAL_CLOSE_CODES.has(code)
