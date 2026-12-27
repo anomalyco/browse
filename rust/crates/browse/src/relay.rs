@@ -359,12 +359,16 @@ fn detach_flags(command: &mut Command, breakaway: bool) {
 }
 
 fn send(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> Result<http::Response, http::Error> {
+    send_at(&relay_api::endpoint(), method, path, extra, body, timeout)
+}
+
+fn send_at(endpoint: &str, method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> Result<http::Response, http::Error> {
     let auth = format!("Bearer {}", relay_api::token().unwrap_or_default());
     // The relay stops the calls of a process that is gone.
     let pid = std::process::id().to_string();
     let mut headers = vec![("Authorization", auth.as_str()), ("OpenCode-Browser-Client-Pid", pid.as_str())];
     headers.extend_from_slice(extra);
-    http::request(&relay_api::endpoint(), method, path, &headers, body, timeout)
+    http::request(endpoint, method, path, &headers, body, timeout)
 }
 
 /// An authorized request to the relay. A relay that is gone (restarted for an update, crashed) is started again and
@@ -419,9 +423,16 @@ fn client_header<'a>(client: Option<&'a str>, requested: Option<&'a str>) -> Vec
     headers
 }
 
-/// The tools the relay offers `client` (every tool for None, the CLI), given the tools it asked for.
-pub fn tools(client: Option<&str>, requested: Option<&str>) -> anyhow::Result<Vec<ToolSpec>> {
-    Ok(serde_json::from_value(authorized("GET", "/tools", &client_header(client, requested), None, Some(Duration::from_secs(30)))?)?)
+/// A running relay's tools for `client`, without starting a relay if none is running or it stops mid-request.
+pub fn tools_if_running(client: Option<&str>, requested: Option<&str>) -> Option<Vec<ToolSpec>> {
+    let (endpoint, Probe::Running(_)) = probe_endpoint() else {
+        return None;
+    };
+    let response = send_at(&endpoint, "GET", "/tools", &client_header(client, requested), None, Some(Duration::from_secs(10))).ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    serde_json::from_slice(&response.body).ok()
 }
 
 pub fn call(request: &ToolCallRequest, client: Option<&str>) -> anyhow::Result<ToolOutput> {
@@ -572,12 +583,12 @@ pub fn local_specs() -> Vec<ToolSpec> {
 /// A running relay's tools for `client` (authoritative), else this build's, without starting a relay. `requested` is
 /// the tools the client asked for (`browse mcp --tools`).
 pub fn specs(client: Option<&str>, requested: Option<&str>) -> Vec<ToolSpec> {
-    // Without a relay no browser says which Labs features are on: they're off.
-    let local = || browse_relay::surface::labs(browse_relay::surface::tools(client, requested, local_specs()), |_| false);
-    match probe() {
-        Probe::Running(_) => tools(client, requested).unwrap_or_else(|_| local()),
-        _ => local(),
-    }
+    // Without a relay no browser says which Labs features are on, so only OPENCODE_BROWSER_LABS applies.
+    let local = || {
+        let enabled = browse_relay::settings::labs_override();
+        browse_relay::surface::labs(browse_relay::surface::tools(client, requested, local_specs()), |lab| enabled.contains(&lab))
+    };
+    tools_if_running(client, requested).unwrap_or_else(local)
 }
 
 /// [specs] for the CLI, with the Labs tools a tool list leaves out while they're off: a CLI call still reaches the
