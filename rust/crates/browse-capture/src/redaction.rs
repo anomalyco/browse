@@ -228,11 +228,13 @@ impl SecretRedactor {
     /// The body-string pass. Values from a secret-named URL query or fragment field are credentials by name, so they
     /// are replaced at the ordinary floor even where body strings use a higher one.
     pub fn redact_known_body_substrings(&self, text: &str, minimum: usize) -> String {
-        self.redact_known(text, |value| {
-            value.chars().count() >= minimum
-                || value.chars().count() >= MINIMUM_KNOWN_SUBSTRING_LENGTH && self.named_fields.contains(value)
-                || self.always.contains(value)
-        })
+        self.redact_known(text, |value| self.matches_in_body(value, minimum))
+    }
+
+    fn matches_in_body(&self, value: &str, minimum: usize) -> bool {
+        value.chars().count() >= minimum
+            || value.chars().count() >= MINIMUM_KNOWN_SUBSTRING_LENGTH && self.named_fields.contains(value)
+            || self.always.contains(value)
     }
 
     fn redact_known(&self, text: &str, include: impl Fn(&str) -> bool) -> String {
@@ -257,14 +259,16 @@ impl SecretRedactor {
         output
     }
 
-    /// Redacts scalars that equal a known value (numbers and booleans included).
-    pub fn redact_scalar(&self, value: &Value) -> Value {
+    /// Redacts a JSON body's number or boolean that equals a known value, under the same length and source rules as
+    /// body strings, so a short cookie such as `consent=true` doesn't mask every `true`.
+    pub fn redact_body_scalar(&self, value: &Value, minimum: usize) -> Value {
         let text = match value {
             Value::Number(number) => number.to_string(),
             Value::Bool(flag) => flag.to_string(),
             _ => return value.clone(),
         };
-        if self.known.contains(&text) || self.always.contains(&text) { Value::String(REDACTED.into()) } else { value.clone() }
+        let known = self.known.contains(&text) || self.always.contains(&text);
+        if known && self.matches_in_body(&text, minimum) { Value::String(REDACTED.into()) } else { value.clone() }
     }
 
     /// Remember `value` for redaction everywhere.

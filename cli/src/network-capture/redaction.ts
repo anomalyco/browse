@@ -141,10 +141,24 @@ export class SecretRedactor {
    * by name, so they are replaced at the ordinary floor even where body strings use a higher one.
    */
   redactKnownBodySubstrings(text: string, minimumLength: number): string {
-    return this.redactKnown(text, (value) =>
-      value.length >= minimumLength
+    return this.redactKnown(text, (value) => this.matchesInBody(value, minimumLength))
+  }
+
+  /**
+   * A JSON body's number or boolean that equals a known value, under the same length and source
+   * rules as body strings, so a short cookie such as `consent=true` doesn't mask every `true`.
+   */
+  redactBodyScalar(value: unknown, minimumLength: number): unknown {
+    if (!Predicate.isNumber(value) && !Predicate.isBoolean(value)) return value
+    const text = String(value)
+    const known = this.knownValues.has(text) || this.alwaysRedacted.has(text)
+    return known && this.matchesInBody(text, minimumLength) ? redactedPlaceholder : value
+  }
+
+  private matchesInBody(value: string, minimumLength: number): boolean {
+    return value.length >= minimumLength
       || value.length >= minimumKnownSubstringLength && this.namedFields.has(value)
-      || this.alwaysRedacted.has(value))
+      || this.alwaysRedacted.has(value)
   }
 
   /** Remember `value` for redaction everywhere; nothing is stored on disk. */

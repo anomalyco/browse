@@ -237,6 +237,27 @@ describe("SecretRedactor", () => {
     expect(JSON.parse(note?.response?.body?.text ?? "{}")).toEqual({ note: "sid=abcdef1234" })
   })
 
+  test("leaves short values from other sources alone in body numbers and booleans", () => {
+    const body = { ok: true, count: 1, ids: [1, 2], text: "true" }
+    const base = capturedEntry("flags", body)
+    const { exchanges } = finishCapture(activeCapture([
+      {
+        ...base,
+        request: { ...base.request, headers: [{ name: "cookie", value: "consent=true; visits=1" }] },
+      },
+    ]))
+    const flags = exchanges[0]
+    expect(flags?.request.headers).toContainEqual({ name: "cookie", value: `consent=${redacted}; visits=${redacted}` })
+    expect(JSON.parse(flags?.response?.body?.text ?? "{}")).toEqual(body)
+  })
+
+  test("still redacts a typed one-time code that comes back as a body number", () => {
+    const { exchanges } = finishCapture(activeCapture([capturedEntry("verify", { verified: 492817 }, { otp: "492817" })]))
+    const verify = exchanges[0]
+    expect(JSON.parse(verify?.request.body?.text ?? "{}")).toEqual({ otp: redacted })
+    expect(JSON.parse(verify?.response?.body?.text ?? "{}")).toEqual({ verified: redacted })
+  })
+
   test("leaves short secret-named form values alone in body strings", () => {
     const base = capturedEntry("form", { url: "https://x.example.com/y?api_key=k1234567890" })
     const form = "api_key=k1234567890"
