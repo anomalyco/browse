@@ -572,7 +572,8 @@ fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result
     if st.tabs.is_away(tab) {
         return Err(format!("Tab {tab} isn't attached"));
     }
-    if st.tabs.has_handoff(tab) {
+    // Answering a JS dialog stays allowed during a handoff so a blocking dialog can still be accepted or dismissed.
+    if action != "dialog" && st.tabs.has_handoff(tab) {
         return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
     }
     Ok(())

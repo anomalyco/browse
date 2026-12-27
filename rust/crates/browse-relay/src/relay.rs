@@ -3,6 +3,7 @@
 //! link's edge (cli/src/relay/browser-links.ts).
 
 mod attach;
+mod calls;
 mod tab_ids;
 mod tab_table;
 
@@ -26,12 +27,13 @@ use crate::browser::BrowserRef;
 use crate::link::{Link, RpcError, Timeouts};
 use crate::paths::Paths;
 use crate::protocol::NOT_CONNECTED;
-use crate::registry::{PersistedTab, RunningCall};
+use crate::registry::PersistedTab;
 
 pub use attach::{
     AttachEffect, AttachEvent, AttachState, BlockCause, DetachCause, ExtAttribution, ext_id_from_url, log_attach_effect,
     navigate_detached_message, protected_ui_message, resolve_ext_id, step_attach, unattachable_message,
 };
+pub use calls::CallTracker;
 pub use tab_ids::TabIdMap;
 pub use tab_table::{ChosenClaim, ChosenId, CloseToken, PublishError, ReserveChosen, StartHandoffError, TabInit, TabKey, TabTable};
 
@@ -479,31 +481,6 @@ pub struct HandshakeStats {
     pub mismatch: Option<(Option<i64>, Option<String>)>,
 }
 
-/// Active tool calls, client PIDs, pre-arrival cancellations, and chosen-id call reservations.
-#[derive(Default)]
-pub struct CallTracker {
-    /// Tool calls running, by call id.
-    pub running: HashMap<u64, RunningCall>,
-    /// Why running calls were stopped (the toolbar button, their client exiting), by call id.
-    pub stopped: HashMap<u64, String>,
-    /// Keys of calls cancelled before they reached the relay (POST /tools/cancel won the race), and when.
-    pub cancelled: HashMap<String, Instant>,
-    /// Every client process that has called (OpenCode-Browser-Client-Pid), while it lives.
-    pub clients: HashSet<u32>,
-    /// The chosen-id tabs running calls hold, by call id: a second call on one gets a busy error instead of interleaving.
-    pub chosen: HashMap<u64, i64>,
-}
-
-impl CallTracker {
-    pub fn stop_ids(&mut self, ids: &[u64], message: &str) -> usize {
-        for id in ids {
-            self.stopped.insert(*id, message.to_string());
-            self.running[id].abort.abort();
-        }
-        ids.len()
-    }
-}
-
 pub struct State {
     pub links: Vec<Arc<Link>>,
     /// Browsers driven directly (WebDriver BiDi), connected ones only.
@@ -535,12 +512,6 @@ pub struct State {
 }
 
 impl State {
-    /// Ends the running calls among `ids` that work in `tab`, with `message` as their error; returns how many.
-    pub fn stop_calls_with_ids(&mut self, ids: &[u64], tab: i64, message: &str) -> usize {
-        let picked: Vec<u64> = ids.iter().copied().filter(|id| self.calls.running.get(id).is_some_and(|call| call.tabs.contains(&tab))).collect();
-        self.calls.stop_ids(&picked, message)
-    }
-
     pub fn link(&self, key: &str) -> Option<Arc<Link>> {
         self.links.iter().find(|l| l.key == key).cloned()
     }
@@ -732,28 +703,6 @@ impl State {
         let _ = crate::paths::write_private_json(&paths.browsers(), &self.known);
         (id, name.to_string())
     }
-
-
-    /// A call is running in the tab.
-    pub fn tab_call_busy(&self, tab: i64) -> bool {
-        self.calls.running.values().any(|c| c.tabs.contains(&tab)) || self.calls.chosen.values().any(|held| *held == tab)
-    }
-
-    /// A call is running in the tab, or a capture or recording.
-    pub fn tab_busy(&self, tab: i64) -> bool {
-        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.tab_call_busy(tab)
-    }
-
-    /// Background work or another call is using the tab. The chosen-id hold a running call takes on its own tab is
-    /// not counted, so a tool can still decide whether that tab is idle.
-    pub fn tab_work_busy(&self, tab: i64) -> bool {
-        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.calls.running.values().any(|call| call.tabs.contains(&tab))
-    }
-
-    pub fn busy(&self) -> bool {
-        !self.calls.running.is_empty() || self.tabs.values().any(|t| !t.busy_keys.is_empty())
-    }
-
 }
 
 thread_local! {

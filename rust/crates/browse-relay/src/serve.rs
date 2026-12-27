@@ -830,22 +830,38 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         Ok(chosen) => chosen,
         Err(message) => return Ok(ToolOutput::error(message)),
     };
+    // `handoff` and `demonstrate` wait on the user, not the page: they still respect a call already running in the
+    // tab, then let later calls on the same chosen id proceed (matching numeric-id tabs and MCP ordering).
+    let waits_on_user = matches!(request.name.as_str(), "handoff" | "demonstrate");
     // `dialog` never waits or holds the tab: the dialog it answers can be what keeps the running call from finishing.
     if let Some(chosen) = chosen.as_ref().filter(|_| request.name != "dialog") {
         let tab = arguments["tab"].as_i64().unwrap_or_default();
         // A second call on a chosen-id tab gets a clear error instead of interleaving with the one running there.
-        // A capture or recording is background work, not a call, so it doesn't refuse calls by the chosen id.
+        // A capture, recording, or call waiting on the user doesn't refuse ordinary calls by the chosen id, while
+        // a second user wait is refused so it cannot replace the active handoff or demonstration.
         let busy = {
             let mut st = relay.st();
-            let busy = st.tab_call_busy(tab) || st.tabs.chosen_reserved(chosen);
+            let busy = st.tab_chosen_busy(tab)
+                || st.tabs.chosen_reserved(chosen)
+                || (waits_on_user && st.tab_user_wait_busy(tab));
             if !busy {
-                st.calls.chosen.insert(id, tab);
+                if waits_on_user {
+                    st.calls.user_waits.insert(id, tab);
+                } else {
+                    st.calls.chosen.insert(id, tab);
+                }
             }
             busy
         };
         if busy {
             return Ok(ToolOutput::error(format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again.")));
         }
+    } else if waits_on_user
+        && let Some(tab) = arguments.get("tab").and_then(Value::as_i64)
+    {
+        // Numeric-id user waits may still replace each other, but record the slot from admission so a concurrent
+        // chosen-id user wait will not clobber one (including during `demonstrate` setup).
+        relay.st().calls.user_waits.insert(id, tab);
     }
     let tab = arguments.get("tab").and_then(Value::as_i64);
     let name = request.name.clone();
@@ -857,7 +873,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         tool.call(context, arguments).await
     })))));
     let abort = task.abort_handle();
-    relay.call_started(id, abort.clone(), client_pid, key);
+    relay.call_started(id, abort.clone(), client_pid, key, !waits_on_user);
     let _ = start_tx.send(());
 
     /// If Hyper drops this route future (e.g. client TCP disconnect) before the tool completes, abort the spawned tool

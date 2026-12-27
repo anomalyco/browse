@@ -283,13 +283,13 @@ impl Relay {
         });
     }
 
-    pub fn call_started(self: &Arc<Self>, id: u64, abort: tokio::task::AbortHandle, pid: Option<u32>, key: Option<String>) {
+    pub fn call_started(self: &Arc<Self>, id: u64, abort: tokio::task::AbortHandle, pid: Option<u32>, key: Option<String>, holds_chosen: bool) {
         let mut st = self.st();
         if key.as_ref().is_some_and(|key| st.calls.cancelled.remove(key).is_some()) {
             st.calls.stopped.insert(id, CANCELLED.into());
             abort.abort();
         }
-        st.calls.running.insert(id, crate::registry::RunningCall { abort, pid, key, tabs: std::collections::HashSet::new() });
+        st.calls.running.insert(id, crate::registry::RunningCall { abort, pid, key, tabs: std::collections::HashSet::new(), holds_chosen });
         if let Some(pid) = pid {
             st.calls.clients.insert(pid);
         }
@@ -302,6 +302,7 @@ impl Relay {
             let mut st = self.st();
             st.calls.stopped.remove(&id);
             st.calls.chosen.remove(&id);
+            st.calls.user_waits.remove(&id);
             let Some(call) = st.calls.running.remove(&id) else { return Vec::new() };
             let mut tabs: Vec<i64> = call.tabs.into_iter().collect();
             tabs.sort();
