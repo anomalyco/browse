@@ -60,6 +60,9 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         "toolbar.clicked" => {
             if let Some(tab) = tab {
                 let lending = params.get("lending").and_then(Value::as_bool);
+                if lending.is_none() && relay.complete_away_toolbar_handoff(link, tab) {
+                    return;
+                }
                 if let Some(intent) = relay.prepare_toolbar_click(link, tab, lending) {
                     let relay = relay.clone();
                     let link = link.clone();

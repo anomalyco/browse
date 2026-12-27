@@ -23,7 +23,7 @@ pub const CHOSEN_RESERVATION_TTL: Duration = Duration::from_secs(120);
 
 /// A tab whose browser is currently away (disconnected, or held across a relay restart).
 pub enum AwayTab {
-    Reconnect { target_id: String, known: KnownOwner },
+    Reconnect { target_id: String, known: KnownOwner, handoff: Option<Box<Handoff>>, away_token: u64 },
     Restorable(PersistedTab),
 }
 
@@ -75,6 +75,35 @@ impl AwayTab {
             Self::Reconnect { known, .. } => known.owner == Owner::Relay,
             Self::Restorable(held) => !held.lent,
         }
+    }
+
+    fn handoff(&self) -> Option<&Handoff> {
+        match self {
+            Self::Reconnect { handoff, .. } => handoff.as_deref(),
+            Self::Restorable(_) => None,
+        }
+    }
+
+    fn take_handoff(&mut self) -> Option<Handoff> {
+        match self {
+            Self::Reconnect { handoff, .. } => handoff.take().map(|h| *h),
+            Self::Restorable(_) => None,
+        }
+    }
+
+    fn into_handoff(self) -> Option<Handoff> {
+        match self {
+            Self::Reconnect { handoff, .. } => handoff.map(|h| *h),
+            Self::Restorable(_) => None,
+        }
+    }
+}
+
+fn close_handoff(handoff: Option<Handoff>) {
+    if let Some(mut handoff) = handoff
+        && let Some(done) = handoff.done.take()
+    {
+        let _ = done.send("closed");
     }
 }
 
@@ -187,7 +216,17 @@ impl TabPhase {
     }
 
     fn handoff(&self) -> Option<&Handoff> {
-        self.active().and_then(|a| a.state.handoff())
+        match self {
+            Self::Active(active) => active.state.handoff(),
+            Self::Away(away) => away.handoff(),
+        }
+    }
+
+    fn into_handoff(self) -> Option<Handoff> {
+        match self {
+            Self::Active(active) => active.state.into_handoff(),
+            Self::Away(away) => away.into_handoff(),
+        }
     }
 
     fn options(&self) -> &TabOptions {
@@ -390,6 +429,7 @@ pub struct TabTable {
     reserved_chosen: HashMap<String, ChosenReservation>,
     next_chosen_token: u64,
     next_close_token: u64,
+    next_away_token: u64,
 }
 
 impl Index<&i64> for TabTable {
@@ -514,14 +554,21 @@ impl TabTable {
         Ok(previous)
     }
 
-    /// Removes and returns the active handoff on `tab`, restoring `Live` (while preserving any in-flight close tokens).
+    /// Removes and returns the waiting handoff on `tab` (active or away), restoring `Live` for an active tab while
+    /// preserving any in-flight close tokens.
     pub fn take_handoff(&mut self, tab: i64) -> Option<Handoff> {
-        let active = self.slots.get_mut(&tab)?.active_mut()?;
-        if !matches!(active.state, ActiveState::Handoff(_)) {
-            return None;
+        let taken = match self.slots.get_mut(&tab)? {
+            TabPhase::Active(active) => {
+                if !matches!(active.state, ActiveState::Handoff(_)) {
+                    return None;
+                }
+                std::mem::replace(&mut active.state, ActiveState::Live).into_handoff()
+            }
+            TabPhase::Away(away) => away.take_handoff(),
+        };
+        if taken.is_some() {
+            self.debug_assert_invariants();
         }
-        let taken = std::mem::replace(&mut active.state, ActiveState::Live).into_handoff();
-        self.debug_assert_invariants();
         taken
     }
 
@@ -588,15 +635,21 @@ impl TabTable {
         build: impl FnOnce(Option<Tab>) -> TabInit,
     ) -> Vec<Handoff> {
         let id = key.id;
-        let (prev_chosen, prev_active) = match self.remove_slot_unindexed(id) {
-            Some(phase) => (phase.chosen().map(str::to_string), phase.into_active()),
-            None => (None, None),
+        let (prev_chosen, prev_key, prev_tab, prev_handoff, prev_presented, prev_closing) = match self.remove_slot_unindexed(id) {
+            Some(TabPhase::Active(active)) => {
+                let active = *active;
+                let chosen = active.tab.chosen.clone();
+                let key = (active.tab.link_key.clone(), active.tab.target_id.clone(), active.tab.is_direct());
+                (chosen, Some(key), Some(active.tab), active.state.into_handoff(), Some(active.presented), active.closing)
+            }
+            Some(TabPhase::Away(away)) => {
+                let away = *away;
+                let chosen = away.chosen().map(str::to_string);
+                let key = (away.browser_key().to_string(), away.target_id().to_string(), false);
+                (chosen, Some(key), None, away.into_handoff(), None, Vec::new())
+            }
+            None => (None, None, None, None, None, Vec::new()),
         };
-        let (prev_tab, prev_handoff, prev_presented, prev_closing) = match prev_active {
-            Some(active) => (Some(active.tab), active.state.into_handoff(), Some(active.presented), active.closing),
-            None => (None, None, None, Vec::new()),
-        };
-        let prev_key = prev_tab.as_ref().map(|t| (t.link_key.clone(), t.target_id.clone(), t.is_direct()));
         let init = build(prev_tab);
         let (requested_chosen, chosen_token) = match key.chosen {
             Some(ChosenId::Reserved(claim)) => (Some(claim.id), Some(claim.token)),
@@ -618,7 +671,7 @@ impl TabTable {
                 && let Some(evicted) = self.remove_slot_unindexed(other_id)
             {
                 evicted_chosen = evicted.chosen().map(str::to_string);
-                if let Some(handoff) = evicted.into_active().and_then(|a| a.state.into_handoff()) {
+                if let Some(handoff) = evicted.into_handoff() {
                     ended.push(handoff);
                 }
             }
@@ -706,10 +759,9 @@ impl TabTable {
     }
 
     /// Detaches an active extension (non-direct) tab when its link disconnects:
-    /// - non-closing tabs transition to `Away(AwayTab::Reconnect)` (no `gone` entry, `Presented` dropped);
-    /// - closing tabs are removed and recorded in `gone` with `closing_why`.
-    ///
-    /// Any active `Handoff` is returned so the caller sends `"closed"`.
+    /// - non-closing tabs transition to `Away(AwayTab::Reconnect)` (no `gone` entry, `Presented` dropped), keeping
+    ///   any waiting `Handoff` so a reconnect restores and re-presents it;
+    /// - closing tabs are removed and recorded in `gone` with `closing_why`, returning any `Handoff` to close.
     pub fn detach_to_away(&mut self, tab: i64, closing_why: &str) -> Option<RemovedTab> {
         if self.get(&tab).is_none_or(Tab::is_direct) {
             return None;
@@ -730,9 +782,11 @@ impl TabTable {
             chosen: removed.chosen.clone(),
         };
         let target_id = removed.target_id.clone();
-        self.slots.insert(tab, TabPhase::Away(Box::new(AwayTab::Reconnect { target_id, known })));
+        self.next_away_token += 1;
+        let away_token = self.next_away_token;
+        self.slots.insert(tab, TabPhase::Away(Box::new(AwayTab::Reconnect { target_id, known, handoff: handoff.map(Box::new), away_token })));
         self.debug_assert_invariants();
-        Some(RemovedTab { tab: removed, handoff })
+        Some(RemovedTab { tab: removed, handoff: None })
     }
 
     // --- Away tabs & tombstones ---
@@ -743,7 +797,7 @@ impl TabTable {
 
     #[cfg(test)]
     pub fn insert_reconnect(&mut self, target_id: String, known: KnownOwner) -> bool {
-        self.insert_away(AwayTab::Reconnect { target_id, known })
+        self.insert_away(AwayTab::Reconnect { target_id, known, handoff: None, away_token: 0 })
     }
 
     fn insert_away(&mut self, mut away: AwayTab) -> bool {
@@ -761,9 +815,9 @@ impl TabTable {
             if self.slots.get(&other_id).is_some_and(TabPhase::is_active) {
                 return false;
             }
-            self.remove_slot_unindexed(other_id);
+            close_handoff(self.remove_slot_unindexed(other_id).and_then(TabPhase::into_handoff));
         }
-        self.remove_slot_unindexed(id);
+        close_handoff(self.remove_slot_unindexed(id).and_then(TabPhase::into_handoff));
         if let Some(chosen) = away.chosen().map(str::to_string) {
             self.prune_expired_chosen(Instant::now());
             if self.by_chosen.contains_key(&chosen) || self.reserved_chosen.contains_key(&chosen) {
@@ -800,7 +854,7 @@ impl TabTable {
 
     pub fn reconnect_owners(&self) -> impl Iterator<Item = (&str, &KnownOwner)> {
         self.slots.values().filter_map(|phase| match phase.away()? {
-            AwayTab::Reconnect { target_id, known } => Some((target_id.as_str(), known)),
+            AwayTab::Reconnect { target_id, known, .. } => Some((target_id.as_str(), known)),
             AwayTab::Restorable(_) => None,
         })
     }
@@ -813,11 +867,54 @@ impl TabTable {
             return None;
         }
         let removed = match self.remove_slot_unindexed(id).and_then(TabPhase::into_away) {
-            Some(AwayTab::Reconnect { known, .. }) => Some(known),
+            Some(AwayTab::Reconnect { known, handoff, .. }) => {
+                close_handoff(handoff.map(|h| *h));
+                Some(known)
+            }
             _ => None,
         };
         self.debug_assert_invariants();
         removed
+    }
+
+    /// Removes an `Away(Reconnect)` slot for `tab` owned by `browser_key`, closing any waiting handoff.
+    pub fn remove_reconnect_tab(&mut self, browser_key: &str, tab: i64) -> Option<KnownOwner> {
+        if !self.reconnect_owner_by_tab(tab).is_some_and(|known| known.browser == browser_key) {
+            return None;
+        }
+        let removed = match self.remove_slot_unindexed(tab).and_then(TabPhase::into_away) {
+            Some(AwayTab::Reconnect { known, handoff, .. }) => {
+                close_handoff(handoff.map(|h| *h));
+                Some(known)
+            }
+            _ => None,
+        };
+        self.debug_assert_invariants();
+        removed
+    }
+
+    /// Returns the current `Away(Reconnect)` token when `tab` is away with a waiting handoff.
+    pub fn away_handoff_token(&self, tab: i64) -> Option<u64> {
+        match self.slots.get(&tab)?.away()? {
+            AwayTab::Reconnect { handoff: Some(_), away_token, .. } => Some(*away_token),
+            _ => None,
+        }
+    }
+
+    /// Takes and returns the waiting handoff on `tab` only if it is still in the `Away(Reconnect)` incarnation
+    /// identified by `token`, keeping retained ownership for a later reconnect.
+    pub fn take_away_handoff(&mut self, tab: i64, token: u64) -> Option<Handoff> {
+        let taken = match self.slots.get_mut(&tab)? {
+            TabPhase::Away(away) => match away.as_mut() {
+                AwayTab::Reconnect { handoff, away_token, .. } if *away_token == token => handoff.take().map(|h| *h),
+                _ => None,
+            },
+            TabPhase::Active(_) => None,
+        };
+        if taken.is_some() {
+            self.debug_assert_invariants();
+        }
+        taken
     }
 
     pub fn retain_reconnect(&mut self, mut keep: impl FnMut(&str, &KnownOwner) -> bool) {
@@ -825,12 +922,12 @@ impl TabTable {
             .slots
             .iter()
             .filter_map(|(&id, phase)| match phase.away()? {
-                AwayTab::Reconnect { target_id, known } if !keep(target_id, known) => Some(id),
+                AwayTab::Reconnect { target_id, known, .. } if !keep(target_id, known) => Some(id),
                 _ => None,
             })
             .collect();
         for id in drop_ids {
-            self.remove_slot_unindexed(id);
+            close_handoff(self.remove_slot_unindexed(id).and_then(TabPhase::into_handoff));
         }
         self.debug_assert_invariants();
     }
@@ -884,7 +981,10 @@ impl TabTable {
             return false;
         };
         let (chosen, state) = match away {
-            AwayTab::Reconnect { known, .. } => (known.chosen, known.state),
+            AwayTab::Reconnect { known, handoff, .. } => {
+                close_handoff(handoff.map(|h| *h));
+                (known.chosen, known.state)
+            }
             AwayTab::Restorable(held) => (held.chosen, Arc::new(TabState::default())),
         };
         self.push_gone(tab, chosen, why.to_string(), state);
@@ -929,7 +1029,7 @@ impl TabTable {
                 })
                 .collect();
             for id in away_ids {
-                self.remove_slot_unindexed(id);
+                close_handoff(self.remove_slot_unindexed(id).and_then(TabPhase::into_handoff));
             }
             self.by_target.insert((String::new(), target_id.to_string()), TargetEntry::Tombstoned);
             self.debug_assert_invariants();
@@ -940,7 +1040,7 @@ impl TabTable {
             if self.slots.get(&id).is_some_and(TabPhase::is_active) {
                 return false;
             }
-            self.remove_slot_unindexed(id);
+            close_handoff(self.remove_slot_unindexed(id).and_then(TabPhase::into_handoff));
         }
         self.by_target.insert(key, TargetEntry::Tombstoned);
         self.debug_assert_invariants();
@@ -999,7 +1099,7 @@ impl TabTable {
                     })
                 }
                 TabPhase::Away(away) => Some(match away.as_ref() {
-                    AwayTab::Reconnect { target_id, known } => PersistedTab {
+                    AwayTab::Reconnect { target_id, known, .. } => PersistedTab {
                         tab: known.tab,
                         local_tab: local_of(known.tab),
                         target_id: target_id.clone(),
@@ -1256,18 +1356,70 @@ mod tests {
         assert!(table.presented(1).is_none());
         assert_eq!(table.gone_tab(1).unwrap().why, "closed");
 
-        // 2. detach_to_away
+        // 2. detach_to_away keeps a non-closing handoff until reconnect restores or drops the Away slot
         publish_ext(&mut table, 2, "b1", "T2", Some("mail"));
-        let (h, _rx) = make_handoff("h2", 2, "T2");
+        let (h, mut rx2) = make_handoff("h2", 2, "T2");
         table.start_handoff(2, h).unwrap();
         table.presented_mut(2).unwrap().epoch = 9;
         let detached = table.detach_to_away(2, "disconnected").unwrap();
-        assert_eq!(detached.handoff.unwrap().id, "h2");
+        assert!(detached.handoff.is_none());
         assert!(table.is_away(2));
+        assert_eq!(table.handoff(2).unwrap().id, "h2");
+        assert_eq!(rx2.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert!(table.presented(2).is_none());
         assert!(table.gone_tab(2).is_none(), "non-closing detach must not record gone");
         assert_eq!(table.away_tab_by_chosen("mail"), Some(2));
         assert_eq!(table.tab_by_chosen("mail"), None);
+        // Same-target reconnect restores the handoff with a fresh Presented state; dropping Away closes it.
+        assert!(publish_ext(&mut table, 2, "b1", "T2", Some("mail")).is_empty());
+        assert_eq!(table.handoff(2).unwrap().id, "h2");
+        assert_eq!(table.presented(2).unwrap().epoch, 0);
+        assert!(table.detach_to_away(2, "disconnected").unwrap().handoff.is_none());
+        assert!(table.remove_reconnect("b1", "T2").is_some());
+        assert_eq!(rx2.try_recv(), Ok("closed"));
+        assert!(!table.has_handoff(2));
+        // Tombstoning, retain_reconnect, and different-target publish also close or return an Away handoff.
+        publish_ext(&mut table, 20, "b1", "T20", None);
+        let (h20, mut rx20) = make_handoff("h20", 20, "T20");
+        table.start_handoff(20, h20).unwrap();
+        table.detach_to_away(20, "disconnected").unwrap();
+        assert!(table.tombstone("b1", "T20"));
+        assert_eq!(rx20.try_recv(), Ok("closed"));
+        publish_ext(&mut table, 21, "b1", "T21", None);
+        let (h21, mut rx21) = make_handoff("h21", 21, "T21");
+        table.start_handoff(21, h21).unwrap();
+        table.detach_to_away(21, "disconnected").unwrap();
+        table.retain_reconnect(|_, known| known.tab != 21);
+        assert_eq!(rx21.try_recv(), Ok("closed"));
+        publish_ext(&mut table, 22, "b1", "T22", None);
+        let (h22, _rx22) = make_handoff("h22", 22, "T22");
+        table.start_handoff(22, h22).unwrap();
+        table.detach_to_away(22, "disconnected").unwrap();
+        let displaced = publish_ext(&mut table, 22, "b1", "T22-new", None);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].id, "h22");
+        // remove_reconnect_tab checks browser ownership; take_away_handoff is fenced to the Away incarnation.
+        publish_ext(&mut table, 23, "b1", "T23", None);
+        let (h23, mut rx23) = make_handoff("h23", 23, "T23");
+        table.start_handoff(23, h23).unwrap();
+        table.detach_to_away(23, "disconnected").unwrap();
+        assert!(table.remove_reconnect_tab("b2", 23).is_none());
+        let first_token = table.away_handoff_token(23).unwrap();
+        assert!(publish_ext(&mut table, 23, "b1", "T23", None).is_empty());
+        assert!(table.take_away_handoff(23, first_token).is_none());
+        table.detach_to_away(23, "disconnected").unwrap();
+        let second_token = table.away_handoff_token(23).unwrap();
+        assert_ne!(first_token, second_token);
+        assert!(table.take_away_handoff(23, first_token).is_none());
+        assert_eq!(table.take_away_handoff(23, second_token).unwrap().id, "h23");
+        assert!(table.has_reconnect_owner(23));
+        assert_eq!(rx23.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        publish_ext(&mut table, 24, "b1", "T24", None);
+        let (h24, mut rx24) = make_handoff("h24", 24, "T24");
+        table.start_handoff(24, h24).unwrap();
+        table.detach_to_away(24, "disconnected").unwrap();
+        assert!(table.remove_reconnect_tab("b1", 24).is_some());
+        assert_eq!(rx24.try_recv(), Ok("closed"));
 
         // 3. replace with different target_id
         publish_ext(&mut table, 3, "b1", "T3", None);

@@ -734,12 +734,14 @@ mod tests {
             assert!(Arc::ptr_eq(&st.links[0], &link2));
             assert!(!st.tabs.contains_key(&10));
             assert!(st.tabs.presented(10).is_none());
-            assert!(!st.tabs.has_handoff(10));
+            assert!(st.tabs.has_handoff(10));
             assert!(st.tabs.reconnect_owner("key-1", "T10").is_some());
         }
-        assert_eq!(done_rx.try_recv(), Ok("closed"));
+        assert_eq!(done_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 
         publish_tab(&mut relay.st().tabs, 10, "key-1", "T10-v2");
+        assert!(!relay.st().tabs.has_handoff(10));
+        assert_eq!(done_rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         let (ws3, _ev3, _c3) = handle().await;
         let link3 = Arc::new(crate::link::Link::new(
             crate::link::LinkInfo {

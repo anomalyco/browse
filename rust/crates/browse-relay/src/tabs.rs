@@ -503,7 +503,7 @@ impl Relay {
     }
 
     fn remove_tab_inner(self: &Arc<Self>, expected: Option<&Arc<Link>>, expected_token: Option<u64>, expected_close: Option<CloseToken>, tab: i64, options: Release, reason: &str) -> bool {
-        let (removed, handoff_done, target) = {
+        let (removed, handoff_done, target, dropped_away) = {
             let mut st = self.st();
             if expected.is_some_and(|link| !st.is_current_link(link)) {
                 return false;
@@ -527,9 +527,16 @@ impl Relay {
                 None
             };
             let (removed, handoff_done) = remove_tab_locked(&mut st, tab, reason);
-            (removed, handoff_done, target)
+            let dropped_away = expected
+                .filter(|_| removed.is_none() && expected_token.is_none() && expected_close.is_none())
+                .and_then(|link| st.tabs.remove_reconnect_tab(&link.key, tab));
+            (removed, handoff_done, target, dropped_away)
         };
-        self.finish_remove_tab(tab, removed, handoff_done, target, options, reason);
+        if let Some(known) = dropped_away {
+            self.finish_remove_away(tab, known, target, options, reason);
+        } else {
+            self.finish_remove_tab(tab, removed, handoff_done, target, options, reason);
+        }
         true
     }
 
@@ -1051,7 +1058,8 @@ impl Relay {
         let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
         {
             let st = self.st();
-            if !st.is_current_link(link) || !st.tabs.is_open(tab) {
+            let away_release = reason == "canceled_by_user" && st.tabs.reconnect_owner_by_tab(tab).is_some_and(|k| k.browser == link.key);
+            if !st.is_current_link(link) || (!st.tabs.is_open(tab) && !away_release) {
                 return;
             }
         }

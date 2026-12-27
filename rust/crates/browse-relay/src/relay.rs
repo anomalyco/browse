@@ -1062,7 +1062,7 @@ impl Relay {
             }
             st.browser_tab(tab).ok_or_else(|| RpcError::NotConnected(NOT_CONNECTED.into()))?
         };
-        self.ext_tab_on_inner(&link, tab, local, Some(close_token), method, params).await
+        self.ext_tab_on_inner(&link, tab, local, Some(close_token), None, method, params).await
     }
 
     /// Sends a tab command pinned to `link` so a replacement socket can never receive a stale call or lose its tab.
@@ -1074,34 +1074,55 @@ impl Relay {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        self.ext_tab_on_inner(link, tab, local, None, method, params).await
+        self.ext_tab_on_inner(link, tab, local, None, None, method, params).await
     }
 
+    /// Sends a tab command pinned to `link` and `attachment_epoch` so neither a replacement socket nor a newer
+    /// attachment on the same socket receives a stale call or is dropped by a delayed `MissingTab`.
+    pub(crate) async fn ext_tab_on_fenced(
+        &self, link: &Arc<Link>, tab: i64, local: i64, attachment_epoch: u64, method: &str, params: Value,
+    ) -> Result<Value, RpcError> {
+        self.ext_tab_on_inner(link, tab, local, None, Some(attachment_epoch), method, params).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn ext_tab_on_inner(
         &self,
         link: &Arc<Link>,
         tab: i64,
         local: i64,
         expected_close: Option<CloseToken>,
+        expected_epoch: Option<u64>,
         method: &str,
         mut params: Value,
     ) -> Result<Value, RpcError> {
-        let expected_target = {
+        params["tabId"] = local.into();
+        // Validate the link/epoch/close fence and enqueue under one `State` lock so a replacement cannot slip in.
+        let (expected_target, call) = {
             let st = self.st();
             if !st.is_current_link(link) {
                 return Err(RpcError::NotConnected(NOT_CONNECTED.into()));
             }
+            if expected_epoch.is_some_and(|epoch| !crate::observe::same_extension_attachment(&st, link, tab, local, epoch)) {
+                return Err(RpcError::Closed { message: format!("Tab {tab} attachment changed before {method}"), cause: crate::link::CloseCause::TargetClosed, interrupted: false });
+            }
             if expected_close.is_some_and(|token| !st.tabs.is_closing_with(tab, token)) {
                 return Ok(Value::Null);
             }
-            st.tabs.get(&tab).map(|t| t.target_id.clone())
+            (st.tabs.get(&tab).map(|t| t.target_id.clone()), link.enqueue(method, params, None)?)
         };
-        params["tabId"] = local.into();
-        let result = self.ext_link_raw(link, method, params, None).await;
-        if matches!(result, Err(RpcError::Wire { kind: WireError::MissingTab, .. }))
-            && let Some(target_id) = expected_target.as_deref()
+        let mut result = call.wait().await;
+        if let Ok(value) = &mut result
+            && let Some(reply_local) = value.get("tabId").and_then(Value::as_i64)
         {
-            self.me().forget_missing_tab_on(link, expected_close, Some(target_id), tab, method);
+            value["tabId"] = self.st().relay_tab_id(&link.key, reply_local).into();
+        }
+        if matches!(result, Err(RpcError::Wire { kind: WireError::MissingTab, .. })) {
+            if let Some(epoch) = expected_epoch {
+                self.me().forget_missing_tab_fenced(link, tab, local, epoch, method);
+            } else if let Some(target_id) = expected_target.as_deref() {
+                self.me().forget_missing_tab_on(link, expected_close, Some(target_id), tab, method);
+            }
         }
         result
     }

@@ -56,6 +56,13 @@ function waiting() {
   return current?.state === "waiting" && current.handoffId !== undefined && !current.recording
 }
 
+/** An extension reload invalidates this isolated world; drop its orphaned card instead of fighting the new copy. */
+function alive() {
+  if (chrome.runtime?.id) return true
+  clear()
+  return false
+}
+
 function render() {
   if (!current) return
   const showing = waiting()
@@ -82,7 +89,7 @@ function render() {
   // or disconnect it.
   if (showing && document.documentElement) {
     observer ??= new MutationObserver((records) => {
-      if (!current || !waiting()) return
+      if (!alive() || !current || !waiting()) return
       // A dialog the page opens (showModal sets `open`) goes into the top layer above the card.
       if (records.some((record) => record.attributeName === "open" && record.target !== host && opened(record.target) && covers(record.target)))
         retop()
@@ -124,13 +131,17 @@ function covers(element: Node) {
   })
 }
 
+const ALIVE_CHECK_MS = 500
 let watching = false
+let aliveTimer: ReturnType<typeof setInterval> | undefined
 /**
  * While the card shows, puts it back on top when the page puts something in the top layer after it: a popover or
  * modal dialog (toggle events, which don't bubble but reach a capturing listener; dialogs fire them in recent
- * Chrome, the observer above catches them in older ones) or a fullscreen element. Event-driven, so it costs nothing
- * while the page does neither. Over a modal dialog or a fullscreen element the card shows but Chrome makes it inert
- * like the rest of the page, so Continue takes clicks again once the dialog closes; the toolbar button works anyway.
+ * Chrome, the observer above catches them in older ones) or a fullscreen element. Also checks `chrome.runtime.id`
+ * while the card is visible so an invalidated copy clears its orphaned card on a static page without touching the
+ * DOM or emitting page-visible events. Over a modal dialog or a fullscreen element the card shows but Chrome makes it
+ * inert like the rest of the page, so Continue takes clicks again once the dialog closes; the toolbar button works
+ * anyway.
  */
 function watchTopLayer(on: boolean) {
   if (on === watching) return
@@ -138,10 +149,16 @@ function watchTopLayer(on: boolean) {
   const method = on ? "addEventListener" : "removeEventListener"
   document[method]("toggle", onTopLayer, true)
   document[method]("fullscreenchange", onTopLayer, true)
+  if (on) {
+    aliveTimer ??= setInterval(alive, ALIVE_CHECK_MS)
+  } else if (aliveTimer !== undefined) {
+    clearInterval(aliveTimer)
+    aliveTimer = undefined
+  }
 }
 
 function onTopLayer(event: Event) {
-  if (!waiting() || event.target === host) return
+  if (!alive() || !waiting() || event.target === host) return
   if (event.type === "toggle" && ((event as ToggleEvent).newState !== "open" || !covers(event.target as Node))) return
   if (event.type === "fullscreenchange" && !document.fullscreenElement) return
   retop()
@@ -413,7 +430,7 @@ function create() {
     <div id="pill" role="status" aria-live="polite">${MARK}<span id="label"></span><span id="light"></span></div>`
   root.getElementById("continue")!.addEventListener("click", (event) => {
     // Page scripts can't reach the closed root, and only the user's own click counts.
-    if (!event.isTrusted) return
+    if (!event.isTrusted || !alive()) return
     const handoffId = current?.handoffId
     if (!handoffId || completing === handoffId) return
     completing = handoffId
@@ -425,7 +442,7 @@ function create() {
   })
   // The page can close the popover (hidePopover); open it again while the handoff waits.
   host.addEventListener("toggle", () => {
-    if (waiting()) queueMicrotask(raise)
+    if (alive() && waiting()) queueMicrotask(raise)
   })
   return root
 }
