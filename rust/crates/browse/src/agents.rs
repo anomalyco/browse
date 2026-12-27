@@ -736,23 +736,54 @@ fn edit_yaml(before: &str, key: &str, expected: &Value, remove: bool) -> anyhow:
     Ok((Some(after), outcome))
 }
 
-/// The browse server in an agent's config (not OpenCode's), if it has one.
-pub fn current(location: &Location) -> Option<Value> {
-    let text = std::fs::read_to_string(&location.file).ok()?;
+/// The browse server in an agent's config (not OpenCode's), if it has one. Missing files return `Ok(None)`.
+pub fn read_current(location: &Location) -> anyhow::Result<Option<Value>> {
+    let text = match std::fs::read_to_string(&location.file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("can't read {}", location.file.display())),
+    };
+    let invalid = || format!("{} isn't valid {}", location.file.display(), kind(location.name));
     match format(location.name) {
-        Format::Json(key) => jsonc::parse(&text).ok()?.get(key)?.get("browse").cloned(),
+        Format::Json(key) => {
+            let doc = jsonc::parse(&text).with_context(invalid)?;
+            let Some(root) = doc.as_object() else { bail!(invalid()) };
+            match root.get(key) {
+                None => Ok(None),
+                Some(Value::Object(map)) => Ok(map.get("browse").cloned()),
+                Some(_) => bail!(invalid()),
+            }
+        }
         Format::Toml => {
-            let doc: toml_edit::DocumentMut = text.parse().ok()?;
-            doc.get("mcp_servers")?.get("browse").map(toml_to_json)
+            let doc: toml_edit::DocumentMut = text.parse().with_context(invalid)?;
+            match doc.get("mcp_servers") {
+                None => Ok(None),
+                Some(servers) if servers.is_table_like() => Ok(servers.get("browse").map(toml_to_json)),
+                Some(_) => bail!(invalid()),
+            }
         }
         Format::TomlList => {
-            let doc: toml_edit::DocumentMut = text.parse().ok()?;
-            let list = server_list(doc.get("mcp_servers")?.clone())?;
-            list.iter().find(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some("browse")).map(|t| toml_to_json(&toml_edit::Item::Table(t.clone())))
+            let doc: toml_edit::DocumentMut = text.parse().with_context(invalid)?;
+            let Some(item) = doc.get("mcp_servers") else { return Ok(None) };
+            let list = server_list(item.clone()).with_context(invalid)?;
+            Ok(list.iter().find(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some("browse")).map(|t| toml_to_json(&toml_edit::Item::Table(t.clone()))))
         }
-        Format::Yaml(key) => serde_json::to_value(yaml_value(&text).ok()?.get(key)?.get("browse")?).ok(),
-        Format::Dsh => crate::dsh::read(&text),
+        Format::Yaml(key) => {
+            let doc = yaml_value(&text).with_context(invalid)?;
+            let serde_yaml::Value::Mapping(map) = &doc else { bail!(invalid()) };
+            match map.get(key) {
+                None | Some(serde_yaml::Value::Null) => Ok(None),
+                Some(serde_yaml::Value::Mapping(servers)) => servers.get("browse").map(serde_json::to_value).transpose().with_context(invalid),
+                Some(_) => bail!(invalid()),
+            }
+        }
+        Format::Dsh => crate::dsh::read(&text).with_context(invalid),
     }
+}
+
+/// The browse server in an agent's config (not OpenCode's), if it has one.
+pub fn current(location: &Location) -> Option<Value> {
+    read_current(location).ok().flatten()
 }
 
 /// The MCP entry most stdio clients take, for an agent install doesn't know.

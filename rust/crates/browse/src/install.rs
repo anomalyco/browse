@@ -220,8 +220,15 @@ fn other_browses(entry: &Path) -> Vec<(PathBuf, bool)> {
     found
 }
 
-fn warn_other_browses(entry: &Path) {
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn warn_other_browses(entry: &Path, skip: Option<&Path>) {
     for (file, first) in other_browses(entry) {
+        if skip.is_some_and(|s| same_file(&file, s)) {
+            continue;
+        }
         let order = if first { ", ahead of this one on PATH" } else { "" };
         println!("! Another browse is installed at {}{order}. Remove it ({}) so your terminal and your agents run the same browse.", tilde(&file), removal(&file));
     }
@@ -257,21 +264,203 @@ fn self_updating(binary: &Path, flags: &Flags) {
     {
         println!("✓ Added {} to your PATH ({file}). Open a new terminal to use `browse` there.", tilde(binary.parent().unwrap_or(binary)));
     }
-    warn_other_browses(binary);
+    warn_other_browses(binary, None);
 }
 
-/// Puts browse where it stays up to date (see the module comment) and returns the command agents run.
-fn place(flags: &Flags) -> anyhow::Result<PathBuf> {
+/// A separate self-updating binary that a package-managed install replaces once no agent still runs it.
+struct Superseded {
+    copy: PathBuf,
+    manager: &'static str,
+    updates: bool,
+}
+
+fn same_executable_for(exec: &str, binary: &Path, windows: bool) -> bool {
+    let path = Path::new(exec);
+    // A bare name like `browse` resolves through PATH rather than pinning this file; relative paths (such as from a
+    // relative OPENCODE_BROWSER_HOME) still have a directory component and pin the file.
+    if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return false;
+    }
+    same_file(path, binary) || (windows && path.extension().is_none() && same_file(&path.with_extension("exe"), binary))
+}
+
+/// Whether an MCP server entry runs `binary` directly as `browse mcp` (not via `ssh`, `docker`, `env`, or PATH).
+/// Separate from `agents::owned`: `browse mcp` ignores extra flags, so an entry we won't rewrite still depends on it.
+fn runs_binary(server: &Value, binary: &Path) -> bool {
+    let line = agents::command_line(server);
+    matches!(line.as_slice(), [exec, sub, ..] if sub == "mcp" && same_executable_for(exec, binary, cfg!(windows)))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Dependents {
+    /// Current agent locations whose owned browse entry still runs `binary`.
+    current: Vec<&'static str>,
+    /// Config files with a custom browse entry running `binary` that `install` won't rewrite.
+    manual: Vec<(&'static str, PathBuf)>,
+    /// Recorded config files outside the current `locations` whose owned browse entry still runs `binary`.
+    historical: Vec<(&'static str, PathBuf)>,
+    /// Recorded config files that could not be read or parsed.
+    unchecked: Vec<(&'static str, PathBuf)>,
+}
+
+impl Dependents {
+    fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.manual.is_empty() && self.historical.is_empty() && self.unchecked.is_empty()
+    }
+}
+
+fn read_server(location: &Location) -> anyhow::Result<Option<Value>> {
+    if location.name == "opencode" { setup::opencode_server(&location.file) } else { agents::read_current(location) }
+}
+
+/// Configured agents (including files recorded by earlier installs) that still run `binary`, or whose recorded config
+/// could not be read or parsed.
+fn dependents(binary: &Path, locations: &[Location], receipts: &[Value], opencode_configs: &[Value]) -> Dependents {
+    let mut deps = Dependents::default();
+    let mut seen: Vec<(&'static str, PathBuf)> = Vec::new();
+    let is_recorded = |name: &str, file: &Path| {
+        if name == "opencode" {
+            opencode_configs.iter().filter_map(Value::as_str).any(|f| same_file(Path::new(f), file))
+        } else {
+            receipts.iter().any(|r| {
+                r["name"].as_str().and_then(agents::agent_name) == Some(name)
+                    && r["file"].as_str().is_some_and(|f| same_file(Path::new(f), file))
+            })
+        }
+    };
+    let mut check = |location: &Location, is_current: bool, recorded: bool| {
+        if seen.iter().any(|(n, f)| *n == location.name && same_file(f, &location.file)) {
+            return;
+        }
+        seen.push((location.name, location.file.clone()));
+        match read_server(location) {
+            Ok(Some(server)) if runs_binary(&server, binary) => {
+                let owned = if location.name == "opencode" { setup::owned(&server, Path::new("")) } else { agents::owned(&server) };
+                if !owned {
+                    deps.manual.push((location.name, location.file.clone()));
+                } else if is_current {
+                    if !deps.current.contains(&location.name) {
+                        deps.current.push(location.name);
+                    }
+                } else {
+                    deps.historical.push((location.name, location.file.clone()));
+                }
+            }
+            Err(_) if recorded => deps.unchecked.push((location.name, location.file.clone())),
+            Ok(_) | Err(_) => {}
+        }
+    };
+    for location in locations {
+        check(location, true, is_recorded(location.name, &location.file));
+    }
+    for file in opencode_configs.iter().filter_map(Value::as_str).map(PathBuf::from) {
+        check(&Location { name: "opencode", file, installed: true }, false, true);
+    }
+    for receipt in receipts {
+        let (Some(name), Some(file)) = (receipt["name"].as_str().and_then(agents::agent_name), receipt["file"].as_str()) else { continue };
+        if name != "opencode" {
+            check(&Location { name, file: PathBuf::from(file), installed: true }, false, true);
+        }
+    }
+    deps
+}
+
+/// Formats `path` for pasting into a shell command, quoting it when it contains spaces or metacharacters.
+fn shell_arg_for(path: &Path, windows: bool) -> String {
+    let raw = path.to_string_lossy();
+    if windows {
+        if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | '^' | '<' | '>' | '(' | ')' | ';')) {
+            return format!("\"{}\"", raw.replace('"', "\\\""));
+        }
+        return raw.into_owned();
+    }
+    let display = tilde(path);
+    let body = display.strip_prefix("~/").unwrap_or(&display);
+    if !body.is_empty() && body.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@')) {
+        display
+    } else {
+        // Quote the full path rather than `~/...`: POSIX shells do not expand `~` inside single quotes.
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+/// Formats an executable `path` for invocation; PowerShell requires `&` before a quoted command path.
+fn shell_invoke_for(path: &Path, windows: bool) -> String {
+    let arg = shell_arg_for(path, windows);
+    if windows && arg.starts_with('"') { format!("& {arg}") } else { arg }
+}
+
+fn format_files(list: &[(&'static str, PathBuf)]) -> String {
+    list.iter().map(|(name, file)| format!("{} ({})", agents::label(name), tilde(file))).collect::<Vec<_>>().join(", ")
+}
+
+fn kept_message(superseded: &Superseded, entry: &Path, ahead: bool, deps: &Dependents) -> String {
+    let (manager, copy) = (superseded.manager, tilde(&superseded.copy));
+    let tail = if superseded.updates { " and updates" } else { "" };
+    let order = if ahead { " (ahead of this one on PATH)" } else { "" };
+    let target = shell_arg_for(entry, cfg!(windows));
+    let invoke = if ahead { shell_invoke_for(entry, cfg!(windows)) } else { "browse".to_owned() };
+    let (mut reasons, mut actions) = (Vec::new(), Vec::new());
+    if !deps.current.is_empty() {
+        let (verb, pronoun) = if deps.current.len() == 1 { ("runs", "it") } else { ("run", "them") };
+        reasons.push(format!("{} still {verb} it", names(&deps.current)));
+        actions.push(format!("Run `{invoke} install --agent {}` to switch {pronoun}.", deps.current.join(" ")));
+    }
+    if !deps.manual.is_empty() {
+        let (noun, verb) = if deps.manual.len() == 1 { ("a custom browse entry", "runs") } else { ("custom browse entries", "run") };
+        let files = deps.manual.iter().map(|(_, f)| tilde(f)).collect::<Vec<_>>().join(", ");
+        reasons.push(format!("{noun} in {} still {verb} it", format_files(&deps.manual)));
+        actions.push(format!("Edit {files} manually to run {target} (install won't rewrite custom entries) before deleting {copy}."));
+    }
+    if !deps.historical.is_empty() {
+        let (noun, verb) = if deps.historical.len() == 1 { ("config", "runs") } else { ("configs", "run") };
+        let files = deps.historical.iter().map(|(_, f)| tilde(f)).collect::<Vec<_>>().join(", ");
+        reasons.push(format!("earlier {noun} {} still {verb} it", format_files(&deps.historical)));
+        actions.push(format!("Update {files} to run {target} (or rerun `{invoke} install` with the environment that selects each config) before deleting {copy}."));
+    }
+    if !deps.unchecked.is_empty() {
+        let files = deps.unchecked.iter().map(|(_, f)| tilde(f)).collect::<Vec<_>>().join(", ");
+        reasons.push(format!("{} couldn't be read or parsed", format_files(&deps.unchecked)));
+        actions.push(format!("Fix or check {files}, then rerun `{invoke} install` to remove the old copy."));
+    }
+    format!("! Kept the separate browse at {copy}{order} because {}. {} Once updated, only the {manager} install runs{tail}.", reasons.join("; "), actions.join(" "))
+}
+
+/// Removes a leftover self-updating binary once a package-managed install has updated the selected agents, or keeps it
+/// when another configured agent still runs it (or a recorded config can't be checked). Returns true when kept.
+fn finish_superseded(superseded: &Superseded, entry: &Path, locations: &[Location], receipts: &[Value], opencode_configs: &[Value]) -> bool {
+    let copy = &superseded.copy;
+    if !copy.is_file() || same_file(copy, entry) || !is_browse(copy) {
+        return false;
+    }
+    let deps = dependents(copy, locations, receipts, opencode_configs);
+    if !deps.is_empty() {
+        let ahead = other_browses(entry).iter().any(|(file, first)| *first && same_file(file, copy));
+        println!("{}", kept_message(superseded, entry, ahead, &deps));
+        return true;
+    }
+    let manager = superseded.manager;
+    let tail = if superseded.updates { " and updates" } else { "" };
+    match std::fs::remove_file(copy) {
+        Ok(()) => println!("✓ Removed the separate browse at {}, so only the {manager} install runs{tail}", tilde(copy)),
+        Err(error) => println!("! Couldn't remove the separate browse at {} ({error}); delete it so only the {manager} install runs.", tilde(copy)),
+    }
+    false
+}
+
+/// Puts browse where it stays up to date (see the module comment) and returns the command agents run, plus any
+/// separate self-updating copy to clean up once the selected agents are updated.
+fn place(flags: &Flags) -> anyhow::Result<(PathBuf, Option<Superseded>)> {
     let exe = relay::current_exe()?;
     let copy = bin_root().join(method::EXECUTABLE);
     place_install(method::install(), exe, &copy, flags)
 }
 
-fn place_install(install: Install, exe: PathBuf, copy: &Path, flags: &Flags) -> anyhow::Result<PathBuf> {
+fn place_install(install: Install, exe: PathBuf, copy: &Path, flags: &Flags) -> anyhow::Result<(PathBuf, Option<Superseded>)> {
     match install {
         Install::Binary(binary) => {
             self_updating(&binary, flags);
-            Ok(binary)
+            Ok((binary, None))
         }
         Install::Global(global) => {
             let manager = global.manager.name();
@@ -282,15 +471,7 @@ fn place_install(install: Install, exe: PathBuf, copy: &Path, flags: &Flags) -> 
                 None => global.binary().unwrap_or(exe),
             };
             println!("✓ browse {VERSION} is installed with {manager} ({}). {manager} keeps it up to date; nothing else is installed.", tilde(&entry));
-            let separate = copy.is_file() && std::fs::canonicalize(copy).ok() != std::fs::canonicalize(&entry).ok();
-            if separate && is_browse(copy) {
-                match std::fs::remove_file(copy) {
-                    Ok(()) => println!("✓ Removed the separate browse at {}, so only the {manager} install runs and updates", tilde(copy)),
-                    Err(error) => println!("! Couldn't remove the separate browse at {} ({error}); delete it so only the {manager} install runs.", tilde(copy)),
-                }
-            }
-            warn_other_browses(&entry);
-            Ok(entry)
+            Ok((entry, Some(Superseded { copy: copy.to_path_buf(), manager, updates: true })))
         }
         Install::Pacman(pacman) => {
             let entry = pacman.binary;
@@ -301,24 +482,16 @@ fn place_install(install: Install, exe: PathBuf, copy: &Path, flags: &Flags) -> 
                 pacman.package,
                 pacman.package,
             );
-            let separate = copy.is_file() && std::fs::canonicalize(copy).ok() != std::fs::canonicalize(&entry).ok();
-            if separate && is_browse(copy) {
-                match std::fs::remove_file(copy) {
-                    Ok(()) => println!("✓ Removed the separate browse at {}, so only the pacman install runs", tilde(copy)),
-                    Err(error) => println!("! Couldn't remove the separate browse at {} ({error}); delete it so only the pacman install runs.", tilde(copy)),
-                }
-            }
-            warn_other_browses(&entry);
-            Ok(entry)
+            Ok((entry, Some(Superseded { copy: copy.to_path_buf(), manager: "pacman", updates: false })))
         }
         Install::Checkout => {
             println!("✓ Using this checkout's build ({}). It doesn't update itself: rebuild, then run install again.", exe.display());
-            Ok(exe)
+            Ok((exe, None))
         }
         Install::Runner(_) | Install::Other => {
             let binary = copy_binary()?;
             self_updating(&binary, flags);
-            Ok(binary)
+            Ok((binary, None))
         }
     }
 }
@@ -345,6 +518,67 @@ fn names(list: &[&str]) -> String {
     list.iter().map(|n| agents::label(n)).collect::<Vec<_>>().join(", ")
 }
 
+fn record_receipt(receipts: &mut Vec<Value>, location: &Location, entry: &Path) {
+    let file = std::path::absolute(&location.file).unwrap_or_else(|_| location.file.clone());
+    receipts.retain(|r| {
+        let same_name = r["name"].as_str().and_then(agents::agent_name) == Some(location.name);
+        let same_path = r["file"].as_str().is_some_and(|f| same_file(Path::new(f), &file));
+        !(same_name && same_path)
+    });
+    receipts.push(json!({ "name": location.name, "file": file, "entry": entry }));
+}
+
+fn configure_selected(locations: &[Location], selected: &[&'static str], entry: &Path, port: Option<u16>, receipts: &mut Vec<Value>, opencode_configs: &mut Vec<Value>) -> i32 {
+    let command = [entry.to_string_lossy().into_owned(), "mcp".to_owned()];
+    let mut status = 0;
+    for location in locations.iter().filter(|l| selected.contains(&l.name)) {
+        let label = agents::label(location.name);
+        let file = tilde(&location.file);
+        if location.name == "opencode" {
+            let configured = match setup::configure_opencode(&location.file, entry, port) {
+                Ok(McpEdit::Added) => { println!("✓ Added browse to {label} ({file})"); true }
+                Ok(McpEdit::Updated) => { println!("✓ Updated browse in {label} ({file})"); true }
+                Ok(McpEdit::UpToDate) => { println!("✓ {label} already has browse"); true }
+                Ok(McpEdit::Conflict) => {
+                    println!("! {label} already has a different server named browse in {file}; left it unchanged.");
+                    status = 1;
+                    false
+                }
+                Err(error) => {
+                    println!("! Couldn't add browse to {label}: {error:#}");
+                    status = 1;
+                    false
+                }
+            };
+            if configured {
+                let abs = std::path::absolute(&location.file).unwrap_or_else(|_| location.file.clone());
+                opencode_configs.retain(|f| !f.as_str().is_some_and(|f| same_file(Path::new(f), &abs)));
+                opencode_configs.push(json!(abs));
+            }
+            continue;
+        }
+        let configured = match agents::edit(location, &command, false, port) {
+            Ok(Edit::Added) => { println!("✓ Added browse to {label} ({file})"); true }
+            Ok(Edit::Updated) => { println!("✓ Updated browse in {label} ({file})"); true }
+            Ok(Edit::Unchanged | Edit::Removed) => { println!("✓ {label} already has browse"); true }
+            Ok(Edit::Conflict) => {
+                println!("! {label} already has a different server named browse in {file}; left it unchanged.");
+                status = 1;
+                false
+            }
+            Err(error) => {
+                println!("! Couldn't add browse to {label}: {error:#}. Fix the file, then run `browse install --agent {}`.", location.name);
+                status = 1;
+                false
+            }
+        };
+        if configured {
+            record_receipt(receipts, location, entry);
+        }
+    }
+    status
+}
+
 pub fn install(args: &[String]) -> anyhow::Result<i32> {
     let flags = parse(args)?;
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -352,7 +586,7 @@ pub fn install(args: &[String]) -> anyhow::Result<i32> {
     if let Some(caller) = caller.filter(|_| flags.requested.is_empty() && !flags.all && !flags.none) {
         println!("{} is running this, so browse is set up for {}.", agents::label(caller), agents::label(caller));
     }
-    let entry = place(&flags)?;
+    let (entry, superseded) = place(&flags)?;
     let command = vec![entry.to_string_lossy().into_owned(), "mcp".to_owned()];
     // A pinned relay port goes in every entry, so an agent that starts the server with a bare environment still dials
     // the relay the extension is paired with.
@@ -386,46 +620,12 @@ pub fn install(args: &[String]) -> anyhow::Result<i32> {
         initial
     };
 
-    let mut status = 0;
     let mut receipts: Vec<Value> = saved.get("agents").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut opencode_configs: Vec<Value> = saved.get("opencodeConfigs").and_then(Value::as_array).cloned().unwrap_or_default();
-    for location in locations.iter().filter(|l| selected.contains(&l.name)) {
-        let label = agents::label(location.name);
-        let file = tilde(&location.file);
-        if location.name == "opencode" {
-            match setup::configure_opencode(&location.file, &entry, port) {
-                Ok(McpEdit::Added) => println!("✓ Added browse to {label} ({file})"),
-                Ok(McpEdit::Updated) => println!("✓ Updated browse in {label} ({file})"),
-                Ok(McpEdit::UpToDate) => println!("✓ {label} already has browse"),
-                Ok(McpEdit::Conflict) => {
-                    println!("! {label} already has a different server named browse in {file}; left it unchanged.");
-                    status = 1;
-                }
-                Err(error) => {
-                    println!("! Couldn't add browse to {label}: {error:#}");
-                    status = 1;
-                }
-            }
-            if !opencode_configs.iter().any(|f| f.as_str() == Some(&location.file.to_string_lossy())) {
-                opencode_configs.push(json!(location.file));
-            }
-            continue;
-        }
-        match agents::edit(location, &command, false, port) {
-            Ok(Edit::Added) => println!("✓ Added browse to {label} ({file})"),
-            Ok(Edit::Updated) => println!("✓ Updated browse in {label} ({file})"),
-            Ok(Edit::Unchanged | Edit::Removed) => println!("✓ {label} already has browse"),
-            Ok(Edit::Conflict) => {
-                println!("! {label} already has a different server named browse in {file}; left it unchanged.");
-                status = 1;
-            }
-            Err(error) => {
-                println!("! Couldn't add browse to {label}: {error:#}. Fix the file, then run `browse install --agent {}`.", location.name);
-                status = 1;
-            }
-        }
-        receipts.retain(|r| r["name"].as_str() != Some(location.name));
-        receipts.push(json!({ "name": location.name, "file": location.file, "entry": entry }));
+    let status = configure_selected(&locations, &selected, &entry, port, &mut receipts, &mut opencode_configs);
+    if let Some(superseded) = &superseded {
+        let kept = finish_superseded(superseded, &entry, &locations, &receipts, &opencode_configs);
+        warn_other_browses(&entry, kept.then_some(superseded.copy.as_path()));
     }
     if selected.is_empty() {
         let intro = if flags.none || ask { "Add browse to your agent as an MCP server (stdio):" } else { "No agent was set up: couldn't tell which agent is running this, and OpenCode isn't installed. Add browse to your agent as an MCP server (stdio):" };
@@ -641,20 +841,28 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_script(file: &Path, output: &str) {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        // Write from a child process so this process never holds a writable fd that another test's `fork()`
+        // could inherit and turn the immediate exec into ETXTBSY on Linux.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '#!/bin/sh\necho "%s"\n' "$1" > "$2" && chmod 755 "$2""#, "sh", output])
+            .arg(file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn only_browse_versions_count() {
         let dir = std::env::temp_dir().join(format!("browse-is-browse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = |name: &str, output: &str| {
             let file = dir.join(name);
-            // Write from a child process so this process never holds a writable fd that another test's `fork()`
-            // could inherit and turn the immediate exec into ETXTBSY on Linux.
-            let status = std::process::Command::new("/bin/sh")
-                .args(["-c", r#"printf '#!/bin/sh\necho "%s"\n' "$1" > "$2" && chmod 755 "$2""#, "sh", output])
-                .arg(&file)
-                .status()
-                .unwrap();
-            assert!(status.success());
+            write_script(&file, output);
             file
         };
         // xdg-utils on Debian/Ubuntu installs /usr/bin/browse as a link to xdg-open.
@@ -674,10 +882,259 @@ mod tests {
         std::fs::create_dir_all(dir.join("var/lib/pacman/local/opencode-browse-bin-0.4.0-1")).unwrap();
         let copy = dir.join("home/.local/bin").join(method::EXECUTABLE);
         let install = Install::Pacman(method::Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() });
-        let entry = place_install(install, usr_bin.clone(), &copy, &Flags::default()).unwrap();
+        let (entry, superseded) = place_install(install, usr_bin.clone(), &copy, &Flags::default()).unwrap();
         assert_eq!(entry, usr_bin);
+        assert!(superseded.is_some());
         assert!(!copy.exists(), "pacman install must not create a second copy in ~/.local/bin");
         assert_eq!(removal_with_root(&usr_bin, &dir), "`sudo pacman -R opencode-browse-bin`");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn superseded_copy_stays_until_no_agent_runs_it() {
+        let dir = std::env::temp_dir().join(format!("browse-superseded-{}", crate::session::random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let copy = dir.join("home/.local/bin/browse");
+        write_script(&copy, "0.5.2");
+        let npm_prefix = dir.join("home/npm");
+        let npm_bin = npm_prefix.join("bin/browse");
+        write_script(&npm_bin, "0.5.2");
+
+        let locations = [
+            Location { name: "opencode", file: dir.join("home/.config/opencode/opencode.json"), installed: true },
+            Location { name: "claude", file: dir.join("home/.claude.json"), installed: true },
+            Location { name: "cursor", file: dir.join("home/.cursor/mcp.json"), installed: true },
+            Location { name: "codex", file: dir.join("home/.codex/config.toml"), installed: true },
+        ];
+        let old_cmd = [copy.to_string_lossy().into_owned(), "mcp".to_owned()];
+        setup::configure_opencode(&locations[0].file, &copy, None).unwrap();
+        agents::edit(&locations[2], &old_cmd, false, None).unwrap();
+        agents::edit(&locations[3], &old_cmd, false, None).unwrap();
+
+        let global = Global {
+            package: npm_prefix.join("lib/node_modules/@opencode/browse"),
+            platform: "browse-linux-x64".into(),
+            manager: Manager::Npm { prefix: npm_prefix },
+            launcher: method::Launcher::default(),
+        };
+        let (entry, superseded) = place_install(Install::Global(global), npm_bin.clone(), &copy, &Flags::default()).unwrap();
+        let superseded = superseded.expect("global install tracks the superseded binary");
+        assert_eq!(entry, npm_bin);
+        assert!(copy.is_file(), "place_install must not remove the old binary before agents are updated");
+
+        // `browse install -a claude` only edits Claude; OpenCode, Cursor, and Codex still run `copy`.
+        let new_cmd = [entry.to_string_lossy().into_owned(), "mcp".to_owned()];
+        let (_, selected) = plan(&locations, &parse(&args(&["-a", "claude"])).unwrap(), false, None, None);
+        assert_eq!(selected, ["claude"]);
+        agents::edit(&locations[1], &new_cmd, false, None).unwrap();
+        assert_eq!(dependents(&copy, &locations, &[], &[]).current, ["opencode", "cursor", "codex"]);
+        assert!(finish_superseded(&superseded, &entry, &locations, &[], &[]));
+        assert!(is_browse(&copy), "old binary stays usable for agents that were not selected");
+
+        // Updating OpenCode and Cursor still keeps `copy` while Codex runs it.
+        setup::configure_opencode(&locations[0].file, &entry, None).unwrap();
+        agents::edit(&locations[2], &new_cmd, false, None).unwrap();
+        assert_eq!(dependents(&copy, &locations, &[], &[]).current, ["codex"]);
+        assert!(finish_superseded(&superseded, &entry, &locations, &[], &[]));
+        assert!(copy.is_file());
+
+        // Once every configured agent points at the new install, the leftover copy is removed.
+        agents::edit(&locations[3], &new_cmd, false, None).unwrap();
+        assert!(dependents(&copy, &locations, &[], &[]).is_empty());
+        assert!(!finish_superseded(&superseded, &entry, &locations, &[], &[]));
+        assert!(!copy.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn superseded_copy_checks_pacman_receipts_symlinks_and_wrappers() {
+        let dir = std::env::temp_dir().join(format!("browse-superseded-extra-{}", crate::session::random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let copy = dir.join("home/.local/bin/browse");
+        write_script(&copy, "0.5.2");
+        let usr_bin = dir.join("usr/bin/browse");
+        write_script(&usr_bin, "0.5.2");
+        let copy_str = copy.to_str().unwrap();
+
+        assert!(runs_binary(&json!({ "command": copy_str, "args": ["mcp", "--tools", "plain"] }), &copy));
+        let extra_flag = json!({ "command": copy_str, "args": ["mcp", "--other"] });
+        assert!(runs_binary(&extra_flag, &copy), "extra mcp flags still run the binary");
+        assert!(!agents::owned(&extra_flag), "dependency detection stays separate from rewrite ownership");
+        assert!(runs_binary(&json!({ "cmd": copy_str, "args": ["mcp"] }), &copy));
+        assert!(runs_binary(&json!({ "command": [copy_str, "mcp"] }), &copy));
+        assert!(runs_binary(&json!({ "command": "rel-home/bin/browse", "args": ["mcp"] }), Path::new("rel-home/bin/browse")));
+        assert!(!runs_binary(&json!({ "command": "browse", "args": ["mcp"] }), Path::new("rel-home/bin/browse")));
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let mut rel_copy = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel_copy.push("..");
+        }
+        rel_copy.push(copy.strip_prefix("/").unwrap());
+        assert!(rel_copy.is_relative());
+        assert!(runs_binary(&json!({ "command": rel_copy.to_str().unwrap(), "args": ["mcp"] }), &copy));
+        assert!(same_executable_for("/tmp/x/bin/browse", Path::new("/tmp/x/bin/browse.exe"), true));
+        assert!(!same_executable_for("/tmp/x/bin/browse", Path::new("/tmp/x/bin/browse.exe"), false));
+        assert!(same_executable_for("rel-home/bin/browse", Path::new("rel-home/bin/browse.exe"), true));
+        assert!(!same_executable_for("browse", Path::new("browse.exe"), true));
+        assert!(!runs_binary(&json!({ "command": "ssh", "args": ["studio", copy_str, "mcp"] }), &copy));
+        assert!(!runs_binary(&json!({ "command": "docker", "args": ["run", "-i", "--rm", copy_str, "mcp"] }), &copy));
+        assert!(!runs_binary(&json!({ "command": "env", "args": ["A=1", copy_str, "mcp"] }), &copy));
+        assert!(!runs_binary(&json!({ "command": "browse", "args": ["mcp"] }), &copy));
+        assert!(!runs_binary(&json!({ "command": copy_str, "args": ["status"] }), &copy));
+
+        let link_dir = dir.join("link-bin");
+        std::os::unix::fs::symlink(copy.parent().unwrap(), &link_dir).unwrap();
+        let linked = link_dir.join("browse");
+        assert!(runs_binary(&json!({ "command": linked.to_str().unwrap(), "args": ["mcp"] }), &copy));
+
+        let extra_codex = Location { name: "codex", file: dir.join("alt-codex/config.toml"), installed: true };
+        let extra_opencode = dir.join("alt-opencode/opencode.json");
+        let old_cmd = [linked.to_string_lossy().into_owned(), "mcp".to_owned()];
+        agents::edit(&extra_codex, &old_cmd, false, None).unwrap();
+        setup::configure_opencode(&extra_opencode, &copy, None).unwrap();
+        let receipts = [json!({ "name": "codex", "file": extra_codex.file, "entry": copy })];
+        let opencode_configs = [json!(extra_opencode)];
+
+        let install = Install::Pacman(method::Pacman { binary: usr_bin.clone(), package: "opencode-browse-bin".into() });
+        let (entry, superseded) = place_install(install, usr_bin, &copy, &Flags::default()).unwrap();
+        let superseded = superseded.expect("pacman install tracks the superseded binary");
+        let deps = dependents(&copy, &[], &receipts, &opencode_configs);
+        assert!(deps.current.is_empty());
+        assert_eq!(deps.historical, vec![("opencode", extra_opencode.clone()), ("codex", extra_codex.file.clone())]);
+        assert!(finish_superseded(&superseded, &entry, &[], &receipts, &opencode_configs));
+        assert!(copy.is_file());
+
+        // Stale receipts whose browse entry was removed do not keep the leftover copy around.
+        setup::remove_opencode(&extra_opencode).unwrap();
+        agents::edit(&extra_codex, &old_cmd, true, None).unwrap();
+        assert!(!finish_superseded(&superseded, &entry, &[], &receipts, &opencode_configs));
+        assert!(!copy.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipts_preserved_by_file_and_unreadable_recorded_configs_keep_copy() {
+        let dir = std::env::temp_dir().join(format!("browse-superseded-receipts-{}", crate::session::random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let copy = dir.join("home/.local/bin/browse");
+        write_script(&copy, "0.5.2");
+        let entry = dir.join("my npm/bin/browse");
+        write_script(&entry, "0.5.2");
+        let superseded = Superseded { copy: copy.clone(), manager: "npm", updates: true };
+
+        let old_codex = Location { name: "codex", file: dir.join("codex-a/config.toml"), installed: true };
+        let new_codex = Location { name: "codex", file: dir.join("codex-b/config.toml"), installed: true };
+        let opencode = Location { name: "opencode", file: dir.join("opencode/opencode.json"), installed: true };
+        let unrecorded_cursor = Location { name: "cursor", file: dir.join("cursor/mcp.json"), installed: true };
+        std::fs::create_dir_all(unrecorded_cursor.file.parent().unwrap()).unwrap();
+        std::fs::write(&unrecorded_cursor.file, "{not json").unwrap();
+
+        let mut receipts = Vec::new();
+        let mut opencode_configs = Vec::new();
+        assert_eq!(configure_selected(&[old_codex.clone(), opencode.clone()], &["codex", "opencode"], &copy, None, &mut receipts, &mut opencode_configs), 0);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(opencode_configs, vec![json!(opencode.file)]);
+
+        // Relative config paths (e.g. a relative CODEX_HOME) are persisted as absolute paths.
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let to_rel = |target: &Path| {
+            let mut rel = PathBuf::new();
+            for _ in cwd.components().skip(1) {
+                rel.push("..");
+            }
+            rel.push(target.strip_prefix("/").unwrap());
+            rel
+        };
+        let rel_codex = Location { name: "codex", file: to_rel(&old_codex.file), installed: true };
+        let rel_opencode = Location { name: "opencode", file: to_rel(&opencode.file), installed: true };
+        assert!(rel_codex.file.is_relative() && rel_opencode.file.is_relative());
+        let (mut rel_receipts, mut rel_opencode_configs) = (Vec::new(), Vec::new());
+        assert_eq!(configure_selected(&[rel_codex, rel_opencode], &["codex", "opencode"], &copy, None, &mut rel_receipts, &mut rel_opencode_configs), 0);
+        let stored_codex = Path::new(rel_receipts[0]["file"].as_str().unwrap());
+        let stored_opencode = Path::new(rel_opencode_configs[0].as_str().unwrap());
+        assert!(stored_codex.is_absolute() && same_file(stored_codex, &old_codex.file), "{stored_codex:?}");
+        assert!(stored_opencode.is_absolute() && same_file(stored_opencode, &opencode.file), "{stored_opencode:?}");
+
+        // Selecting Codex under a different CODEX_HOME keeps the earlier receipt and leaves `copy` in place.
+        assert_eq!(configure_selected(std::slice::from_ref(&new_codex), &["codex"], &entry, None, &mut receipts, &mut opencode_configs), 0);
+        assert_eq!(receipts.len(), 2);
+        let deps = dependents(&copy, &[new_codex.clone(), opencode.clone(), unrecorded_cursor.clone()], &receipts, &opencode_configs);
+        assert_eq!(deps.current, ["opencode"]);
+        assert_eq!(deps.historical, vec![("codex", old_codex.file.clone())]);
+        assert!(deps.unchecked.is_empty(), "unrecorded broken config does not block cleanup");
+        assert!(finish_superseded(&superseded, &entry, &[new_codex.clone(), opencode.clone()], &receipts, &opencode_configs));
+        assert!(copy.is_file());
+
+        // A conflict (unowned extra mcp flag) leaves the old receipt intact and still keeps `copy`.
+        std::fs::write(&old_codex.file, format!("[mcp_servers.browse]\ncommand = {:?}\nargs = [\"mcp\", \"--other\"]\n", copy.to_str().unwrap())).unwrap();
+        assert_eq!(configure_selected(std::slice::from_ref(&old_codex), &["codex"], &entry, None, &mut receipts, &mut opencode_configs), 1);
+        assert_eq!(receipts.iter().find(|r| r["file"] == json!(old_codex.file)).unwrap()["entry"], json!(copy));
+        let conflict_deps = dependents(&copy, std::slice::from_ref(&old_codex), &receipts, &[]);
+        assert!(conflict_deps.current.is_empty());
+        assert_eq!(conflict_deps.manual, vec![("codex", old_codex.file.clone())]);
+        assert!(finish_superseded(&superseded, &entry, std::slice::from_ref(&old_codex), &receipts, &[]));
+        assert!(copy.is_file());
+
+        // Failed edits on unreadable/unparseable recorded configs preserve receipts and keep `copy`.
+        std::fs::write(&old_codex.file, "[mcp_servers\n").unwrap();
+        std::fs::write(&opencode.file, b"\xff\xfe").unwrap();
+        assert_eq!(configure_selected(&[old_codex.clone(), opencode.clone()], &["codex", "opencode"], &entry, None, &mut receipts, &mut opencode_configs), 1);
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts.iter().find(|r| r["file"] == json!(old_codex.file)).unwrap()["entry"], json!(copy));
+        assert_eq!(opencode_configs, vec![json!(opencode.file)]);
+        let deps = dependents(&copy, &[new_codex.clone(), opencode.clone(), unrecorded_cursor.clone()], &receipts, &opencode_configs);
+        assert_eq!(deps.unchecked, vec![("opencode", opencode.file.clone()), ("codex", old_codex.file.clone())]);
+        assert!(finish_superseded(&superseded, &entry, &[new_codex.clone(), opencode.clone(), unrecorded_cursor.clone()], &receipts, &opencode_configs));
+        assert!(copy.is_file());
+
+        // Missing recorded files don't block cleanup, and an unrecorded broken config doesn't either.
+        std::fs::remove_file(&old_codex.file).unwrap();
+        std::fs::remove_file(&opencode.file).unwrap();
+        assert!(!finish_superseded(&superseded, &entry, &[new_codex, opencode, unrecorded_cursor], &receipts, &opencode_configs));
+        assert!(!copy.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kept_message_quotes_paths_and_distinguishes_historical_and_unchecked() {
+        assert_eq!(shell_arg_for(Path::new("/usr/bin/browse"), false), "/usr/bin/browse");
+        assert_eq!(shell_arg_for(Path::new("/opt/my browse/bin/browse"), false), "'/opt/my browse/bin/browse'");
+        assert_eq!(shell_arg_for(Path::new("/opt/o'b/bin/browse"), false), "'/opt/o'\\''b/bin/browse'");
+        assert_eq!(shell_arg_for(Path::new(r"C:\Program Files\nodejs\browse.cmd"), true), r#""C:\Program Files\nodejs\browse.cmd""#);
+        assert_eq!(shell_arg_for(Path::new(r"C:\npm\browse.cmd"), true), r"C:\npm\browse.cmd");
+        assert_eq!(shell_invoke_for(Path::new(r"C:\Program Files\nodejs\browse.cmd"), true), r#"& "C:\Program Files\nodejs\browse.cmd""#);
+        assert_eq!(shell_invoke_for(Path::new(r"C:\npm\browse.cmd"), true), r"C:\npm\browse.cmd");
+        assert_eq!(shell_invoke_for(Path::new("/opt/my browse/bin/browse"), false), "'/opt/my browse/bin/browse'");
+
+        let superseded = Superseded { copy: PathBuf::from("/opt/old/browse"), manager: "npm", updates: true };
+        let entry = Path::new("/opt/my browse/bin/browse");
+        let quoted = shell_arg_for(entry, cfg!(windows));
+        let invoke = shell_invoke_for(entry, cfg!(windows));
+
+        let current_msg = kept_message(&superseded, entry, true, &Dependents { current: vec!["codex"], ..Default::default() });
+        assert!(current_msg.contains(&format!("`{invoke} install --agent codex`")), "{current_msg}");
+
+        let manual_file = PathBuf::from("/opt/custom/config.toml");
+        let manual_msg = kept_message(&superseded, entry, true, &Dependents { manual: vec![("codex", manual_file)], ..Default::default() });
+        assert!(manual_msg.contains("/opt/custom/config.toml") && manual_msg.contains("manually"), "{manual_msg}");
+        assert!(manual_msg.contains(&quoted), "{manual_msg}");
+        assert!(!manual_msg.contains("install --agent") && !manual_msg.contains("rerun"), "{manual_msg}");
+
+        let hist_file = PathBuf::from("/opt/alt codex/config.toml");
+        let hist_msg = kept_message(&superseded, entry, true, &Dependents { historical: vec![("codex", hist_file)], ..Default::default() });
+        assert!(hist_msg.contains("/opt/alt codex/config.toml"), "{hist_msg}");
+        assert!(hist_msg.contains(&quoted), "{hist_msg}");
+        assert!(!hist_msg.contains("install --agent codex"), "{hist_msg}");
+
+        let bad_file = PathBuf::from("/opt/bad/config.toml");
+        let bad_msg = kept_message(&superseded, entry, false, &Dependents { unchecked: vec![("codex", bad_file)], ..Default::default() });
+        assert!(bad_msg.contains("/opt/bad/config.toml") && bad_msg.contains("couldn't be read or parsed"), "{bad_msg}");
+        assert!(!bad_msg.contains("install --agent codex"), "{bad_msg}");
     }
 }
