@@ -55,7 +55,7 @@ impl Browser for FakeBrowser {
     }
 }
 
-/// `echo` returns its arguments, `fail` fails with `message`, `picture` returns an image, `handoff` waits `ms`, `cut`
+/// `echo` returns its arguments, `fail` fails with `message`, `picture` returns an image, `snap` returns text and an image, `handoff` waits `ms`, `cut`
 /// returns a result cut to fit like an oversized eval's.
 struct Fake(&'static str);
 
@@ -69,6 +69,15 @@ impl Tool for Fake {
             "echo" => ToolOutput::text(args.to_string()),
             "fail" => ToolOutput::error(args["message"].as_str().unwrap_or("failed").to_string()),
             "picture" => ToolOutput { content: vec![Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }], is_error: false, structured_content: None },
+            // Like the real screenshot tool: text with the size and format, then the image.
+            "snap" => ToolOutput {
+                content: vec![
+                    Content::Text { text: json!({ "width": 2, "height": 1, "format": "png" }).to_string() },
+                    Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() },
+                ],
+                is_error: false,
+                structured_content: None,
+            },
             // Without a tab, navigate opens tab 7. A url with "hang" times out: still pending, no status, the tab on about:blank.
             "navigate" if args["url"].as_str().is_some_and(|u| u.contains("hang")) => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": "about:blank", "title": "", "navigated": false, "pending": true, "warning": "did not finish" }).to_string()),
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
@@ -101,7 +110,7 @@ fn front_context() -> (ToolContext, Arc<Front>) {
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "click"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "snap", "navigate", "handoff", "upload", "cut", "pdf", "click"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -588,6 +597,11 @@ async fn files_read_and_write_bytes_utf8_and_base64() {
       const shot = await browse.picture()
       await files.write("shot.png", shot)
       const shotB64 = await files.read("shot.png", "base64")
+      const snap = await browse.snap()
+      await files.write("snap.png", snap)
+      const snapB64 = await files.read("snap.png", "base64")
+      await files.write("meta.json", { width: snap.width, image: "none" })
+      const meta = await files.read("meta.json", "utf8")
       return {
         hasPath: p === files.path("hello.txt"),
         hasDir: typeof files.dir === "string" && files.roots.length === 1,
@@ -599,6 +613,9 @@ async fn files_read_and_write_bytes_utf8_and_base64() {
         binVals: Array.from(binBytes),
         binB64,
         shotB64,
+        snapWidth: snap.width,
+        snapB64,
+        meta,
       }
     "#;
     let (text, out) = run_in(&ctx, json!({ "code": code })).await;
@@ -614,6 +631,9 @@ async fn files_read_and_write_bytes_utf8_and_base64() {
     assert_eq!(v["binVals"], json!([0, 1, 2, 255]));
     assert_eq!(v["binB64"], "AAEC/w==");
     assert_eq!(v["shotB64"], "iVBORw0KGgo=");
+    assert_eq!(v["snapWidth"], 2);
+    assert_eq!(v["snapB64"], "iVBORw0KGgo=");
+    assert_eq!(v["meta"], r#"{"width":2,"image":"none"}"#);
 }
 
 #[tokio::test]
