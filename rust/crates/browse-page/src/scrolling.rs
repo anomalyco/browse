@@ -3,11 +3,23 @@
 //! the scroller reaches where the wheel should take it, so a late wheel is neither reported early nor sent twice.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use browse_core::{DriverError, Modifiers, PointerEvent, TabDriver};
 use serde_json::Value;
 use tokio::time::Instant;
+
+use crate::human::{self, Point};
+use crate::input::Interrupted;
+use crate::page::TabPage;
+
+/// A wheel frame ack at or above this means input delivery is throttled (for example, a background tab's ~1 Hz
+/// compositor tick, even when `Emulation.setFocusEmulationEnabled(true)` makes `document.hidden` report `false`).
+pub(crate) const WHEEL_SLOW_ACK: Duration = Duration::from_millis(100);
+/// Upper bound on draining already-sent human wheel frames so a completely paused hidden tab cannot hang.
+pub(crate) const WHEEL_DRAIN_WAIT: Duration = Duration::from_secs(5);
 
 /// How long to wait for scrolling to start, to stay still before it counts as done, and at most.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,12 +33,88 @@ impl Patience {
     /// A visible tab, or a scroll that isn't a wheel (it lands at once).
     pub(crate) const VISIBLE: Patience =
         Patience { idle: Duration::from_millis(400), still: Duration::from_millis(150), cap: Duration::from_millis(1_200) };
-    const HIDDEN: Patience =
-        Patience { idle: Duration::from_millis(3_000), still: Duration::from_millis(1_000), cap: Duration::from_millis(5_000) };
+    /// A hidden or throttled tab: Chromium commits queued wheel deltas on a ~1 Hz tick, so a partial scroll can pause
+    /// slightly over 1 s before the rest lands.
+    pub(crate) const HIDDEN: Patience =
+        Patience { idle: Duration::from_millis(3_000), still: Duration::from_millis(1_500), cap: Duration::from_millis(5_000) };
+
+    /// For a wheel in the tab whose `scrollState` is `state`, also using the longer wait when wheel acks were slow.
+    pub(crate) fn for_wheel(state: &Value, slow: bool) -> Patience {
+        if slow || state["hidden"].as_bool().unwrap_or(false) { Patience::HIDDEN } else { Patience::VISIBLE }
+    }
 
     /// For a wheel in the tab whose `scrollState` is `state`.
+    #[cfg(test)]
     pub(crate) fn for_tab(state: &Value) -> Patience {
-        if state["hidden"].as_bool().unwrap_or(false) { Patience::HIDDEN } else { Patience::VISIBLE }
+        Self::for_wheel(state, false)
+    }
+}
+
+/// Sends a human wheel glide at ~60 Hz without dropping slow in-flight frames, then waits for every frame's ack up to
+/// `drain_wait`. Returns `true` when any frame ack took at least `WHEEL_SLOW_ACK` or draining timed out.
+pub(crate) async fn send_glide(
+    page: &TabPage,
+    driver: &Arc<dyn TabDriver>,
+    at: Point,
+    delta: (f64, f64),
+    modifiers: Modifiers,
+    drain_wait: Duration,
+) -> Result<bool> {
+    let frames = human::glide(delta.0, delta.1);
+    let last = frames.len().saturating_sub(1);
+    let mut pending = tokio::task::JoinSet::new();
+    let mut slow = false;
+    let mut last_err: Option<DriverError> = None;
+    let record = |joined: std::result::Result<(std::result::Result<(), DriverError>, Duration), tokio::task::JoinError>,
+                  slow: &mut bool,
+                  last_err: &mut Option<DriverError>| {
+        if let Ok((res, took)) = joined {
+            *slow |= took >= WHEEL_SLOW_ACK;
+            if let Err(err) = res {
+                *last_err = Some(err);
+            }
+        }
+    };
+    for (i, frame) in frames.into_iter().enumerate() {
+        if page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        let event = PointerEvent::Wheel {
+            x: at.x,
+            y: at.y,
+            delta_x: (frame.x * 100.0).round() / 100.0,
+            delta_y: (frame.y * 100.0).round() / 100.0,
+            modifiers,
+        };
+        let d = driver.clone();
+        pending.spawn(async move {
+            let sent = Instant::now();
+            let res = d.pointer(event).await;
+            (res, sent.elapsed())
+        });
+        while let Some(joined) = pending.try_join_next() {
+            record(joined, &mut slow, &mut last_err);
+        }
+        if i < last {
+            human::sleep_ms(human::random(15.5, 18.0)).await;
+        }
+    }
+    let deadline = tokio::time::sleep(drain_wait);
+    tokio::pin!(deadline);
+    while !pending.is_empty() {
+        tokio::select! {
+            biased;
+            _ = page.dialog_pauses() => return Err(Interrupted.into()),
+            Some(joined) = pending.join_next() => record(joined, &mut slow, &mut last_err),
+            _ = &mut deadline => {
+                slow = true;
+                break;
+            }
+        }
+    }
+    match last_err {
+        Some(err) => Err(crate::page::driver_error(err)),
+        None => Ok(slow),
     }
 }
 
@@ -172,5 +260,15 @@ mod tests {
         let read = || std::future::ready(Ok(page(0.0, false)));
         settle_scroll(&read, &start, goal(&start, 0.0, 400.0), Patience::for_tab(&start)).await.unwrap();
         assert!(began.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_wheel_with_hidden_false_waits_past_a_one_second_pause() {
+        // Focus emulation reports `hidden: false` on a background tab while Chromium still commits the rest of a
+        // partially applied wheel on the next ~1 Hz tick (just over 1 s after the ack).
+        let start = page(0.0, false);
+        let read = timeline(vec![(0, 150.0), (1_100, 500.0)]);
+        let state = settle_scroll(&read, &start, goal(&start, 0.0, 500.0), Patience::for_wheel(&start, true)).await.unwrap();
+        assert_eq!(state["y"], 500.0);
     }
 }

@@ -1093,6 +1093,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 }
             };
             let start = read().await?;
+            let mut wheel_slow = false;
             if let Some(edge) = &to {
                 let arg = element.as_ref().map(|r| Arg::Element(r.element.clone())).unwrap_or(Arg::Value(Value::Null));
                 c.page.call_value(&frame, "scrollTo", vec![arg, v(edge)], false).await?;
@@ -1126,12 +1127,12 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 let chain_start = chain().await?;
                 let room = scrolling::has_room(&start, dx, dy);
                 let goal = if element.is_none() { scrolling::goal(&start, dx, dy) } else { None };
-                input.wheel(at, dx, dy).await?;
+                wheel_slow = input.wheel_timed(at, dx, dy).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
                 // once, when nothing moved but there was room to. A hidden tab gets its wheel late, so it waits
                 // longer before calling it dropped.
                 if room {
-                    let chain_moved = scrolling::settle_scroll(&chain, &chain_start, goal, scrolling::Patience::for_tab(&start)).await?;
+                    let chain_moved = scrolling::settle_scroll(&chain, &chain_start, goal, scrolling::Patience::for_wheel(&start, wheel_slow)).await?;
                     if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] {
                         input.wheel_direct(at, dx, dy).await?;
                     }
@@ -1144,7 +1145,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             // A wheel that can move what `read` reports is waited for as long as the tab needs, until it lands.
             let wheeled = to.is_none() && (dx != 0.0 || dy != 0.0) && (element.is_none() || scrolls_itself) && scrolling::has_room(&start, dx, dy);
             let (goal, patience) = match wheeled {
-                true => (scrolling::goal(&start, dx, dy), scrolling::Patience::for_tab(&start)),
+                true => (scrolling::goal(&start, dx, dy), scrolling::Patience::for_wheel(&start, wheel_slow)),
                 false => (None, scrolling::Patience::VISIBLE),
             };
             let state = scrolling::settle_scroll(&read, &start, goal, patience).await?;

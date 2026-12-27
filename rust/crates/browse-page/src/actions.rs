@@ -330,21 +330,39 @@ async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Elem
             input.move_to(rest, 1).await?
         }
     };
+    let read_scroll = || page.call_value(&element.frame, "scrollState", vec![v(Value::Null)], false);
+    let read_chain = || page.call_element(element, "scrollChain", vec![], false);
     for _ in 0..12 {
         if at.0.abs() <= 2.0 {
             break;
         }
         let amount = at.0.signum() * at.0.abs().min(human::random(450.0, 900.0));
-        input.wheel(pointer, 0.0, amount).await?;
+        let start = read_scroll().await.ok();
+        let room = start.as_ref().is_some_and(|s| crate::scrolling::has_room(s, 0.0, amount));
+        let chain_start = if room { None } else { read_chain().await.ok() };
+        let slow = input.wheel_timed(pointer, 0.0, amount).await?;
+        let settle_began = Instant::now();
+        // Chromium can ack `mouseWheel` a full compositor tick before committing the scroll offset, so wait for the
+        // sent flick to settle before `scroll_element_into_view` or a click reads coordinates.
+        if let Some(ref start) = start
+            && room
+        {
+            let patience = crate::scrolling::Patience::for_wheel(start, slow);
+            let _ = crate::scrolling::settle_scroll(&read_scroll, start, crate::scrolling::goal(start, 0.0, amount), patience).await;
+        } else if slow && let Some(ref chain_start) = chain_start {
+            let _ = crate::scrolling::settle_scroll(&read_chain, chain_start, None, crate::scrolling::Patience::HIDDEN).await;
+        }
         let Some(next) = measure().await else { break };
         if (next.0 - at.0).abs() < 1.0 {
             break;
         }
         at = next;
-        if at.1 || at.0.abs() <= 2.0 {
+        // Once a throttled tab's flick has landed, let `scroll_element_into_view` finish the jump instead of
+        // queueing more ~1 Hz flicks.
+        if slow || at.1 || at.0.abs() <= 2.0 {
             break;
         }
-        human::sleep_ms(human::random(90.0, 240.0)).await;
+        human::sleep_ms(human::random(90.0, 240.0) - settle_began.elapsed().as_secs_f64() * 1000.0).await;
     }
     Ok(())
 }
