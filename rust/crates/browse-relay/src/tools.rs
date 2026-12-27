@@ -74,9 +74,29 @@ impl Tool for TabsTool {
         let action = string(&args, "action").unwrap_or_else(|| "list".into());
         match action.as_str() {
             "list" => {
-                refresh_titles(&relay).await;
+                let browser = string(&args, "browser");
+                relay.await_tabs_list(browser.as_deref()).await;
+                let selected = match browser.as_deref() {
+                    Some(name) => {
+                        let Some(target) = relay.st().browser_by_name(name) else {
+                            return Ok(json_output(json!({ "tabs": [] })));
+                        };
+                        Some(match target {
+                            crate::browser::BrowserRef::Extension(link) => (link.key.clone(), link.id.clone()),
+                            crate::browser::BrowserRef::Direct(driver) => (driver.key.clone(), driver.id.clone()),
+                        })
+                    }
+                    None => None,
+                };
+                let browser_key = selected.as_ref().map(|(key, _)| key.as_str());
+                let browser_id = selected.as_ref().map(|(_, id)| id.as_str());
+                refresh_titles(&relay, browser_key).await;
                 let group = group_arg(&args);
-                let tabs: Vec<_> = relay.tab_infos().into_iter().filter(|t| group.is_none() || t.options.group == group).collect();
+                let tabs: Vec<_> = relay
+                    .tab_infos()
+                    .into_iter()
+                    .filter(|t| (group.is_none() || t.options.group == group) && (browser_id.is_none() || t.options.browser.as_deref() == browser_id))
+                    .collect();
                 let windows = relay.tab_windows(&tabs.iter().map(|t| t.tab).collect::<Vec<_>>()).await;
                 let tabs = tabs
                     .into_iter()
@@ -96,6 +116,7 @@ impl Tool for TabsTool {
                 let options = TabOptions::from_args(&args)?;
                 let mut reservation = None;
                 if let Some(id) = &chosen {
+                    relay.await_chosen_tab(id).await;
                     let outcome = relay.st().tabs.reserve_chosen(id);
                     match outcome {
                         ReserveChosen::Live(tab) => {
@@ -175,7 +196,7 @@ const RESTRICT_OFF: &str = "Narrowing an open tab's allowed sites is a browse La
 /// page it shows now stays allowed.
 async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     let Some(raw) = args.get("tab").filter(|v| !v.is_null()) else { bail!("restrict needs the tab to narrow: pass tab") };
-    let tab = picked_tab(relay, raw)?;
+    let tab = picked_tab(relay, raw).await?;
     relay.await_tab(tab).await;
     relay.usable_tab(tab)?;
     let (target_id, direct, attachment_epoch, nav_seq, current) = {
@@ -242,9 +263,15 @@ pub(crate) async fn fresh_tab_page(relay: &Relay, tab: i64, direct: bool, target
 }
 
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.
-async fn refresh_titles(relay: &Arc<Relay>) {
-    crate::drivers::refresh_direct_titles(relay).await;
-    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.is_direct()).map(|t| t.id()).collect();
+async fn refresh_titles(relay: &Arc<Relay>, browser_key: Option<&str>) {
+    crate::drivers::refresh_direct_titles(relay, browser_key).await;
+    let tabs: Vec<i64> = relay
+        .st()
+        .tabs
+        .values()
+        .filter(|t| !t.is_direct() && browser_key.is_none_or(|key| t.link_key() == key))
+        .map(|t| t.id())
+        .collect();
     let lookups = tabs.into_iter().map(|tab| async move { (tab, relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await) });
     let mut unanswered = Vec::new();
     for (tab, result) in futures_util::future::join_all(lookups).await {
@@ -276,23 +303,26 @@ async fn refresh_titles(relay: &Arc<Relay>) {
 }
 
 /// A `tab` or `tabs` entry: the numeric id (possibly sent as a digit string), or a chosen id like `work-mail`.
-fn picked_tab(relay: &Arc<Relay>, value: &Value) -> anyhow::Result<i64> {
+async fn picked_tab(relay: &Arc<Relay>, value: &Value) -> anyhow::Result<i64> {
     match browse_core::tab_argument(value)? {
         browse_core::TabArg::Id(tab) => Ok(tab),
-        browse_core::TabArg::Chosen(chosen) => relay.resolve_chosen_tab(&chosen),
+        browse_core::TabArg::Chosen(chosen) => {
+            relay.await_chosen_tab(&chosen).await;
+            relay.resolve_chosen_tab(&chosen)
+        }
     }
 }
 
 async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutput> {
     let mut picked: Vec<i64> = Vec::new();
     if let Some(tab) = args.get("tab").filter(|v| !v.is_null()) {
-        picked.push(picked_tab(relay, tab)?);
+        picked.push(picked_tab(relay, tab).await?);
     }
     match args.get("tabs") {
         None | Some(Value::Null) => {}
         Some(Value::Array(list)) => {
             for tab in list.iter().filter(|v| !v.is_null()) {
-                picked.push(picked_tab(relay, tab)?);
+                picked.push(picked_tab(relay, tab).await?);
             }
         }
         Some(other) => bail!("tabs must be an array of tab ids, not {other}"),
@@ -328,6 +358,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     picked.dedup();
     if !forgotten.is_empty() {
         relay.schedule_persist();
+        relay.browsers_changed();
     }
     let (mut closed, mut released, mut failed) = (forgotten, Vec::new(), Vec::new());
     for tab in picked {

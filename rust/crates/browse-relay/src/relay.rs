@@ -1343,9 +1343,12 @@ impl Relay {
         });
     }
 
-    /// Waits until `ready` holds (re-checked whenever browsers change) or `limit` passes.
+    /// Waits until `ready` holds (re-checked whenever browsers change), the relay stops, or `limit` passes.
     pub async fn wait_until(&self, limit: Duration, ready: impl Fn(&State) -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
+        let stopped = self.stopped.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -1353,8 +1356,16 @@ impl Relay {
             if ready(&self.st()) {
                 return true;
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return ready(&self.st());
+            if self.is_stopping() {
+                return false;
+            }
+            tokio::select! {
+                _ = &mut stopped => return ready(&self.st()),
+                res = tokio::time::timeout_at(deadline, notified) => {
+                    if res.is_err() {
+                        return ready(&self.st());
+                    }
+                }
             }
         }
     }

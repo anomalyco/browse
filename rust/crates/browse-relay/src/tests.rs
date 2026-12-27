@@ -42,6 +42,8 @@ mod protected_ui_tests;
 mod surface_tests;
 #[path = "allowlist_tests.rs"]
 mod allowlist_tests;
+#[path = "reconnect_wait_tests.rs"]
+mod reconnect_wait_tests;
 
 struct Harness {
     handle: RelayHandle,
@@ -1939,6 +1941,8 @@ async fn a_chosen_id_whose_browser_is_disconnected_says_so() {
     let link = relay.st().links[0].clone();
     relay.link_closed(&link, "test");
     eventually("the tab to be remembered", || !relay.st().tabs.contains_key(&tab) && relay.st().tabs.away_tab_by_chosen("work-mail") == Some(tab)).await;
+    relay.set_age_for_test(Duration::from_secs(600));
+    relay.st().last_disconnected.remove(&link.key);
     let again = tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail", "url": "https://example.com/" })).await;
     assert!(again.is_error, "{}", tool_text(&again));
     assert!(tool_text(&again).contains("isn't connected"), "{}", tool_text(&again));

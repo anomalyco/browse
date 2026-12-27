@@ -746,7 +746,10 @@ impl Relay {
             Some(named) => {
                 let tab = match browse_core::tab_argument(&json!(named))? {
                     browse_core::TabArg::Id(tab) => tab,
-                    browse_core::TabArg::Chosen(chosen) => self.resolve_chosen_tab(&chosen)?,
+                    browse_core::TabArg::Chosen(chosen) => {
+                        self.await_chosen_tab(&chosen).await;
+                        self.resolve_chosen_tab(&chosen)?
+                    }
                 };
                 Some((named.to_string(), tab))
             }
