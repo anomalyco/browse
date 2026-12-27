@@ -1093,6 +1093,13 @@ pub trait TabDriver: Send + Sync {
 
     /// Whether a hidden-tab pointer `Move` ack is flushed by a following `Down` (Chromium CDP).
     fn flushes_move_on_down(&self) -> bool { false }
+    /// Ensures the browser's compositor hit-test table routes pointer input at `at` (main-frame viewport CSS pixels)
+    /// to `frame` at `local` (frame-local client CSS pixels) before a press is sent, preserving held `modifiers`.
+    /// Returns `Ok(true)` when it moved the pointer to `at` and confirmed `frame` received it near `local`, or
+    /// `Ok(false)` when no sync is needed (main frame, same-process iframe, or drivers without OOPIF routing).
+    async fn sync_hit_test(&self, _frame: &FrameId, _at: (f64, f64), _local: (f64, f64), _modifiers: Modifiers, _timeout: Duration) -> DriverResult<bool> {
+        Ok(false)
+    }
     /// Whether one `Down`/`Up` pair with a `click_count` of n makes all n clicks (Firefox over WebDriver BiDi, which
     /// only counts consecutive clicks within one command), instead of one pair per click.
     fn clicks_at_once(&self) -> bool { false }
@@ -1290,6 +1297,7 @@ guarded_tab_driver! {
         "upload"   => async fn set_files(&self, input: &RemoteRef, paths: &[PathBuf]) -> DriverResult<()>;
         "upload"   => async fn arm_file_chooser_interception(&self, arm: FileChooserArm) -> DriverResult<()>;
         "upload"   => async fn take_file_chooser(&self, timeout: Duration) -> DriverResult<Option<FileChooser>>;
+        "pointer"  => async fn sync_hit_test(&self, frame: &FrameId, at: (f64, f64), local: (f64, f64), modifiers: Modifiers, timeout: Duration) -> DriverResult<bool>;
         "key"      => async fn key(&self, event: KeyEvent) -> DriverResult<()>;
         "type"     => async fn insert_text(&self, text: &str) -> DriverResult<()>;
         "dialog"   => async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
