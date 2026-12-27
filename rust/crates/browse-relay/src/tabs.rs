@@ -306,6 +306,16 @@ impl Relay {
                 budget.note_evicted(tab);
             }
         }
+        // Fresh non-popup creates are closed with tabs.remove by their caller on failure; every other attach we made
+        // here must detach on post-attach failure or cancellation so a hung tab is not left attached as a zombie.
+        let mut detach_guard = reconnect::DetachGuard::new(
+            self,
+            &link,
+            tab,
+            local,
+            take_back_gen,
+            !already_attached && !matches!(attach.kind, AttachKind::Fresh { fresh_popup: false, .. }),
+        );
         let enable_limit = if matches!(attach.kind, AttachKind::Fresh { .. }) { Some(FRESH_ENABLE_TIMEOUT) } else { limit };
         self.debugger_on(&link, tab, local, None, "Page.enable", json!({}), enable_limit).await?;
         if let Err(err @ RpcError::Timeout { .. }) =
@@ -321,10 +331,12 @@ impl Relay {
             if !already_attached {
                 self.ext_best_effort_on(&link, tab, local, "debugger.detach", json!({}));
             }
+            detach_guard.disarm();
             bail!("Tab {tab} shows another page now");
         }
         let (revoked, current_gen) = link.take_back_state(tab);
         if revoked || current_gen != take_back_gen {
+            detach_guard.disarm();
             return Err(reconnect::PublishBlock::TakenBack { detach: revoked }.apply(self, &link, tab, local).into());
         }
         let (reconnect_check, chosen, prior) = match attach.kind {
@@ -367,6 +379,7 @@ impl Relay {
             }
             if let Some(block) = reconnect::check_reconnect_publish(&st, &link, tab, &target_id, reconnect_check, already_attached, take_back_gen) {
                 drop(st);
+                detach_guard.disarm();
                 return Err(block.apply(self, &link, tab, local).into());
             }
             let attachment_epoch = st.next_epoch();
@@ -422,6 +435,7 @@ impl Relay {
             }
             attachment_epoch
         };
+        detach_guard.disarm();
         self.schedule_persist();
         self.ext_best_effort_on(&link, tab, local, "action.setAttached", json!({ "attached": true }));
         // The extension runs its own idle cleanup, so it needs the same exemption the relay has. Always send the
@@ -1190,34 +1204,6 @@ impl Relay {
         Ok(())
     }
 
-    async fn setup_reattach(self: &Arc<Self>, expected: Option<&Arc<Link>>, attach: &mut Attach) -> anyhow::Result<()> {
-        let pinned = if expected.is_none() { self.st().browser_tab(attach.tab).map(|(l, _)| l) } else { None };
-        let expected = expected.or(pinned.as_ref());
-        if attach.take_back_gen.is_none() && let Some(link) = expected {
-            let (revoked, generation) = link.take_back_state(attach.tab);
-            if revoked { return Err(reconnect::ReconnectCancelled(attach.tab).into()); }
-            attach.take_back_gen = Some(generation);
-        }
-        match self.setup_tab_inner(expected, attach.clone()).await {
-            Ok(_) => Ok(()),
-            Err(error) if !attach.already_attached && matches!(classify_reattach_failure(&error), DebuggerFailure::AlreadyAttached) => {
-                attach.already_attached = true;
-                self.setup_tab_inner(expected, attach.clone()).await.map(|_| ())
-            }
-            Err(error) if attach.already_attached && stale_already_attached(&error) => {
-                attach.already_attached = false;
-                match self.setup_tab_inner(expected, attach.clone()).await {
-                    Ok(_) => Ok(()),
-                    Err(retry_err) if matches!(classify_reattach_failure(&retry_err), DebuggerFailure::AlreadyAttached) => {
-                        attach.already_attached = true;
-                        Err(error)
-                    }
-                    Err(retry_err) => Err(retry_err),
-                }
-            }
-            Err(error) => Err(error),
-        }
-    }
 
     fn mark_attach_blocked(&self, fence: reconnect::ReattachFence<'_>, expected_token: Option<u64>, tab: i64, unattachable: bool, raw_ext: Option<&str>, mark_detached: bool) -> Option<(String, Option<String>)> {
         let mut st = self.st();

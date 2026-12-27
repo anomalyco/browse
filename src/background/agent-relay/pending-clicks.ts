@@ -3,7 +3,7 @@ import type { AgentRelayStatus } from "../../shared/protocol"
 import { serialQueue } from "../serial"
 import { ToolbarNotice } from "../toolbar-notice"
 import type { RelayContext } from "./context"
-import type { AgentBadge } from "./wire"
+import { classifyChromeTabError, STORAGE_TIMEOUT_MS, text, TIMED_OUT, withTimeout, type AgentBadge } from "./wire"
 
 /**
  * chrome.storage.session: the toolbar clicks waiting for a relay, as `{ tabId, lending }`. A worker stop would
@@ -45,12 +45,15 @@ export function createPendingClicks(ctx: RelayContext) {
   let inFlight: { tabId: number; lending: boolean; cancelled: boolean } | undefined
   /** Tabs closed while the stored queue loaded; a `tabs.get` answer that came first must not queue them. */
   let closedWhileRestoring: Set<number> | undefined
+  /** True once session storage was read successfully; prevents overwriting unread revocations/clicks on failure. */
+  let restoreOk = false
   /** Writes run in order and each carries the queue as it is when it runs, so an older list can't land last. */
   const writeSerially = serialQueue()
   const flushSerially = serialQueue()
 
   const save = (): Promise<boolean> =>
     writeSerially(async () => {
+      if (!restoreOk) return false
       if (!pendingAttach.size) await chrome.storage.session.remove(PENDING_KEY)
       else {
         const list = Array.from(pendingAttach, ([tabId, lending]) => ({ tabId, lending }))
@@ -61,6 +64,7 @@ export function createPendingClicks(ctx: RelayContext) {
 
   const saveRevoked = (): Promise<boolean> =>
     writeSerially(async () => {
+      if (!restoreOk) return false
       if (!ctx.revokedTabs.size) await chrome.storage.session.remove(REVOKED_KEY)
       else await chrome.storage.session.set({ [REVOKED_KEY]: Array.from(ctx.revokedTabs) })
       return true
@@ -105,54 +109,88 @@ export function createPendingClicks(ctx: RelayContext) {
     ctx.log.add("attach.dropped", { reason, tabs })
   }
 
-  /** The queue and revocations a previous worker left. attachTab and flush wait for it, so neither acts on half a queue. */
-  const restored = (async () => {
-    const closing = (closedWhileRestoring = new Set<number>())
-    const stored = (await chrome.storage.session.get([PENDING_KEY, REVOKED_KEY]).catch(() => ({}))) as Record<string, unknown>
-    const revokedList = Array.isArray(stored[REVOKED_KEY]) ? stored[REVOKED_KEY].filter(isTabId) : []
-    const list = Array.isArray(stored[PENDING_KEY]) ? stored[PENDING_KEY].filter(pendingClick) : []
-    let revokedDirty = false
-    for (const tabId of revokedList) {
-      const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-      if (!tab || closing.has(tabId)) {
-        revokedDirty = true
-        continue
-      }
-      ctx.revokedTabs.add(tabId)
+  const lookupTab = async (tabId: number): Promise<"present" | "missing" | "unknown"> => {
+    try {
+      const tab = await withTimeout(chrome.tabs.get(tabId), STORAGE_TIMEOUT_MS)
+      if (tab === TIMED_OUT) return "unknown"
+      return tab ? "present" : "missing"
+    } catch (error: unknown) {
+      return classifyChromeTabError(text(error))?.code === "missing_tab" ? "missing" : "unknown"
     }
-    let dropped = 0
-    for (const { tabId, lending } of list) {
-      const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-      // A tab closed while no worker ran isn't handed over; nor is one whose close landed while Chrome answered.
-      if (!tab || closing.has(tabId)) {
-        dropped++
-        continue
-      }
-      pendingAttach.set(tabId, lending)
-      if (!lending && !ctx.revokedTabs.has(tabId)) {
+  }
+
+  let restoreRun: Promise<void> | undefined
+
+  /**
+   * Reads the queue and revocations a previous worker left. Rejects if session storage cannot be read in time so
+   * callers fail closed instead of treating unread revocations as empty; non-missing tab lookup failures keep entries.
+   * A failed attempt leaves `restoreOk` false (so writes never clobber unread state) and can be retried by calling
+   * `restore()` again on a subsequent reconnect.
+   */
+  const restore = (): Promise<void> => {
+    if (restoreRun) return restoreRun
+    if (restoreOk) return Promise.resolve()
+    const closing = (closedWhileRestoring ??= new Set<number>())
+    const run = (async () => {
+      const read = await withTimeout(chrome.storage.session.get([PENDING_KEY, REVOKED_KEY]), STORAGE_TIMEOUT_MS)
+      if (read === TIMED_OUT) throw new Error("pending-release restore timed out")
+      const stored = read as Record<string, unknown>
+      const revokedList = Array.isArray(stored[REVOKED_KEY]) ? stored[REVOKED_KEY].filter(isTabId) : []
+      const list = Array.isArray(stored[PENDING_KEY]) ? stored[PENDING_KEY].filter(pendingClick) : []
+      const ids = Array.from(new Set([...revokedList, ...list.map((entry) => entry.tabId)]))
+      const states = new Map(await Promise.all(ids.map(async (tabId) => [tabId, await lookupTab(tabId)] as const)))
+      const storedRevoked = new Set(revokedList)
+      let revokedDirty = Array.from(ctx.revokedTabs).some((tabId) => !storedRevoked.has(tabId))
+      for (const tabId of revokedList) {
+        if (states.get(tabId) === "missing" || closing.has(tabId)) {
+          revokedDirty = true
+          continue
+        }
         ctx.revokedTabs.add(tabId)
-        revokedDirty = true
       }
-    }
-    closedWhileRestoring = undefined
-    if (revokedDirty) await saveRevoked()
-    if (dropped) void save()
-    if (list.length) ctx.log.add("attach.restored", { queued: pendingAttach.size, ...(dropped ? { dropped } : {}) })
-    // A relay that refused this browser, or speaks another version, was found while the queue loaded: drop it.
-    if (isUnusableRelay(ctx.status)) dropNow(ctx.status)
-    else if (pendingAttach.size) ctx.badgesChanged()
-  })()
+      const hadLocalPending = pendingAttach.size > 0
+      let dropped = 0
+      for (const { tabId, lending } of list) {
+        // Only a confirmed-missing tab (or one closed while restoring) is dropped; failed lookups fail closed.
+        if (states.get(tabId) === "missing" || closing.has(tabId)) {
+          dropped++
+          continue
+        }
+        if (!pendingAttach.has(tabId)) pendingAttach.set(tabId, lending)
+        if (!lending && !ctx.revokedTabs.has(tabId)) {
+          ctx.revokedTabs.add(tabId)
+          revokedDirty = true
+        }
+      }
+      restoreOk = true
+      closedWhileRestoring = undefined
+      if (revokedDirty) await withTimeout(saveRevoked(), STORAGE_TIMEOUT_MS)
+      if (dropped || hadLocalPending) void save()
+      if (list.length) ctx.log.add("attach.restored", { queued: pendingAttach.size, ...(dropped ? { dropped } : {}) })
+      // A relay that refused this browser, or speaks another version, was found while the queue loaded: drop it.
+      if (isUnusableRelay(ctx.status)) dropNow(ctx.status)
+      else if (pendingAttach.size) ctx.badgesChanged()
+    })().finally(() => {
+      if (restoreRun === run) restoreRun = undefined
+    })
+    restoreRun = run
+    // Callers observe rejection explicitly; prevent an unhandled rejection before the first await.
+    void run.catch(() => undefined)
+    return run
+  }
+  void restore()
 
   /** Waits for the queue a previous worker left, then drops it if the relay still can't take it. */
   const dropIfUnusable = async () => {
-    await restored
-    if (isUnusableRelay(ctx.status)) dropNow(ctx.status)
+    await restoreRun?.catch(() => undefined)
+    if (restoreOk && isUnusableRelay(ctx.status)) dropNow(ctx.status)
   }
 
   /** Sends the clicks that waited for the relay; one made meanwhile waits for the next connection. */
   const flush = () =>
     flushSerially(async () => {
-      await restored
+      if (restoreRun) await restoreRun.catch(() => undefined)
+      if (!restoreOk) return
       // Only a relay that is connected right now gets them.
       if (!ctx.open() || ctx.status !== "connected" || !pendingAttach.size) return
       const queued = Array.from(pendingAttach)
@@ -220,7 +258,7 @@ export function createPendingClicks(ctx: RelayContext) {
     pendingAttach.get(tabId) ?? (inFlight?.tabId === tabId && !inFlight.cancelled ? inFlight.lending : undefined)
 
   return {
-    restored,
+    restore,
     get,
     has: (tabId: number) => get(tabId) !== undefined,
     // Offline take-backs detach immediately and clear the badge; only a queued lend shows "…".

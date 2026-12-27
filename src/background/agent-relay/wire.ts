@@ -75,6 +75,8 @@ export const KEEPALIVE = 20_000
 export const STABLE_AFTER = 5_000
 /** CDP commands are frequent; only slow or failed ones go to the log. */
 export const SLOW_CDP = 2_000
+/** Storage reads and caller waits during startup/pairing must settle well inside the relay's 10 s pre-auth timeout. */
+export const STORAGE_TIMEOUT_MS = 3_000
 /**
  * Follows the method of a command the debugger detached under, which browse attached again but didn't send twice: it
  * may have run. A caller whose command only reads the page can retry it (INTERRUPTED_COMMAND in snapshot.rs).
