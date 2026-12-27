@@ -33,7 +33,7 @@ export async function start(page: Page) {
   })
   session.on("Runtime.exceptionThrown", (event: { exceptionDetails: { text: string; exception?: RemoteObject } }) => {
     if (!live) return
-    emit(page, { source: "page", type: "pageerror", text: event.exceptionDetails.exception?.description ?? event.exceptionDetails.text })
+    emit(page, { source: "page", type: "pageerror", text: exceptionText(event.exceptionDetails) })
   })
   await session.send("Runtime.enable")
   live = true
@@ -64,6 +64,13 @@ export function listen(page: Page, listener: Listener) {
 
 function emit(page: Page, entry: ExecuteLogEntry) {
   for (const listener of listeners.get(page) ?? []) listener(entry)
+}
+
+/** A thrown primitive such as a string has no description; its message is only in `value`. */
+function exceptionText(details: { text: string; exception?: RemoteObject }) {
+  const exception = details.exception
+  if (exception?.description !== undefined) return exception.description
+  return exception ? `${details.text} ${describe(exception)}` : details.text
 }
 
 function describe(arg: RemoteObject) {
