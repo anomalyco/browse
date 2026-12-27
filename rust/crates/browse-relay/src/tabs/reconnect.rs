@@ -13,7 +13,7 @@ use crate::protocol::CAPABILITY_TAB_RELEASE;
 use crate::relay::{DIRECT_TAB_BASE, Handoff, KnownOwner, Owner, Relay, State, Tab};
 use crate::rlog;
 
-use super::{Attach, PriorTab, Release, remove_tab_locked};
+use super::{Attach, DebuggerFailure, PriorTab, Release, classify_reattach_failure, remove_tab_locked, stale_already_attached};
 
 /// How long a reconnecting browser's announced tabs may take before it counts as connected anyway.
 const INVENTORY_GRACE: Duration = Duration::from_millis(1500);
@@ -23,6 +23,66 @@ const INVENTORY_GRACE: Duration = Duration::from_millis(1500);
 pub(crate) const AWAY_HANDOFF_TTL: Duration = Duration::from_secs(35);
 
 pub(crate) type DetachedTab = (Tab, Option<oneshot::Sender<&'static str>>);
+
+/// Best-effort `debugger.detach` when `setup_tab` attached a tab itself and fails (or is dropped) before publishing it,
+/// so a hung tab whose `Page.enable` times out does not stay attached as a zombie in the extension.
+pub(super) struct DetachGuard<'a> {
+    relay: &'a Relay,
+    link: &'a Arc<Link>,
+    tab: i64,
+    local: i64,
+    take_back_gen: u64,
+    armed: bool,
+}
+
+impl<'a> DetachGuard<'a> {
+    pub(super) fn new(relay: &'a Relay, link: &'a Arc<Link>, tab: i64, local: i64, take_back_gen: u64, armed: bool) -> Self {
+        Self { relay, link, tab, local, take_back_gen, armed }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DetachGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed || std::thread::panicking() || !self.link.accepts_commands() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // Validate link, local mapping, publication, and take-back generation and enqueue under one `State` lock
+        // (lock order: `Relay::state` -> `Link::pending`) so a newly published or re-lent tab cannot be detached.
+        let call = {
+            let st = self.relay.st();
+            if !st.is_current_link(self.link)
+                || st.local_tab_for(self.link, self.tab) != Some(self.local)
+                || st.tabs.contains_key(&self.tab)
+            {
+                return;
+            }
+            let (revoked, current_gen) = self.link.take_back_state(self.tab);
+            let params = if revoked {
+                json!({ "tabId": self.local, "takenBack": true })
+            } else if current_gen != self.take_back_gen || !self.link.supports(CAPABILITY_TAB_RELEASE) {
+                // Without `tab-release`, a plain `debugger.detach` means "finished" and closes tracked agent tabs.
+                return;
+            } else {
+                // Release instead of finishing so a transient timeout keeps tracked agent tabs open for recovery.
+                json!({ "tabId": self.local, "release": true })
+            };
+            let Ok(call) = self.link.enqueue("debugger.detach", params, None) else {
+                return;
+            };
+            call
+        };
+        handle.spawn(async move {
+            let _ = call.wait().await;
+        });
+    }
+}
 
 /// A pending reconnect or inventory attach was cancelled because its tab was closed or lost retained ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,7 +268,13 @@ impl Relay {
                         }
                         break;
                     }
-                    Err(error) if attempt == 2 || matches!(error.downcast_ref::<RpcError>(), Some(RpcError::Timeout { .. })) => {
+                    Err(error)
+                        if attempt == 2
+                            || matches!(
+                                error.downcast_ref::<RpcError>(),
+                                Some(RpcError::Timeout { .. } | RpcError::Wire { kind: WireError::Timeout { .. }, .. })
+                            ) =>
+                    {
                         rlog!("extension.inventory.failed", tabId = tab, error = error.to_string());
                         let transient = is_transient_reconnect_error(&error);
                         // Coordinate with `link_ready` under `st` so a transient failure before `mark_ready` is
@@ -786,6 +852,35 @@ impl Relay {
         }
         rlog!("target.detached", tabId = tab, reason = reason, owner = known.owner.name());
         self.schedule_persist();
+    }
+
+    pub(super) async fn setup_reattach(self: &Arc<Self>, expected: Option<&Arc<Link>>, attach: &mut Attach) -> anyhow::Result<()> {
+        let pinned = if expected.is_none() { self.st().browser_tab(attach.tab).map(|(l, _)| l) } else { None };
+        let expected = expected.or(pinned.as_ref());
+        if attach.take_back_gen.is_none() && let Some(link) = expected {
+            let (revoked, generation) = link.take_back_state(attach.tab);
+            if revoked { return Err(ReconnectCancelled(attach.tab).into()); }
+            attach.take_back_gen = Some(generation);
+        }
+        match self.setup_tab_inner(expected, attach.clone()).await {
+            Ok(_) => Ok(()),
+            Err(error) if !attach.already_attached && matches!(classify_reattach_failure(&error), DebuggerFailure::AlreadyAttached) => {
+                attach.already_attached = true;
+                self.setup_tab_inner(expected, attach.clone()).await.map(|_| ())
+            }
+            Err(error) if attach.already_attached && stale_already_attached(&error) => {
+                attach.already_attached = false;
+                match self.setup_tab_inner(expected, attach.clone()).await {
+                    Ok(_) => Ok(()),
+                    Err(retry_err) if matches!(classify_reattach_failure(&retry_err), DebuggerFailure::AlreadyAttached) => {
+                        attach.already_attached = true;
+                        Err(error)
+                    }
+                    Err(retry_err) => Err(retry_err),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1738,6 +1833,69 @@ mod tests {
             let ext = entry.extension().expect("extension tab");
             assert!(!ext.attach.is_detached());
             assert!(ext.attach.block_cause().is_none());
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn hung_lost_tab_page_enable_timeout_detaches_without_blocking_healthy_tab() {
+        let (relay, paths) = test_relay("reconnect-hung-page-enable");
+        let mut timeouts = relay.timeouts.clone();
+        timeouts.debugger = Duration::from_millis(150);
+        timeouts.liveness = Duration::from_secs(10);
+        let caps = HashSet::from([crate::protocol::CAPABILITY_TAB_RELEASE.to_string()]);
+        let (link, _events, mut peer) = attach_link_with_caps(&relay, 4096, WRITE_TIMEOUT, timeouts, caps).await;
+        {
+            let mut st = relay.st();
+            assert_eq!(st.relay_tab_id("key-1", 50), 50);
+            assert_eq!(st.relay_tab_id("key-1", 51), 51);
+            assert!(st.tabs.insert_reconnect("T-hung".into(), known_owner(50)));
+            assert!(st.tabs.insert_reconnect("T-ok".into(), known_owner(51)));
+        }
+        relay.link_ready(link.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_hung_enable = false;
+        let mut saw_hung_detach = false;
+        while tokio::time::Instant::now() < deadline {
+            if saw_hung_detach && relay.st().tabs.contains_key(&51) {
+                break;
+            }
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            let method = msg.get("method").and_then(Value::as_str);
+            let tab_id = msg.pointer("/params/tabId").and_then(Value::as_i64);
+            let Some(id) = msg.get("id").and_then(Value::as_u64) else { continue };
+            if method == Some("debugger.detach") && tab_id == Some(50) {
+                assert_eq!(msg.pointer("/params/release"), Some(&Value::Bool(true)), "transient timeout must release, not finish, tab 50");
+                saw_hung_detach = true;
+                link.handle_response(&json!({ "id": id, "result": {} }));
+                continue;
+            }
+            let cdp = (method == Some("debugger.sendCommand")).then(|| msg.pointer("/params/method").and_then(Value::as_str)).flatten();
+            if tab_id == Some(50) && cdp == Some("Page.enable") {
+                saw_hung_enable = true;
+                // Leave unanswered so Page.enable times out like a frozen restored renderer.
+                continue;
+            }
+            let result = if tab_id == Some(51) && cdp == Some("Target.getTargetInfo") {
+                json!({ "targetInfo": { "targetId": "T-ok", "type": "page", "url": "https://example.com/", "title": "OK" } })
+            } else {
+                json!({})
+            };
+            link.handle_response(&json!({ "id": id, "result": result }));
+        }
+
+        assert!(saw_hung_enable, "expected Page.enable on hung tab 50");
+        assert!(saw_hung_detach, "expected best-effort debugger.detach after Page.enable timed out on tab 50");
+        {
+            let st = relay.st();
+            assert!(st.is_current_link(&link) && link.accepts_commands(), "hung tab must not kill the link");
+            assert!(st.tabs.contains_key(&51), "healthy tab 51 must reattach despite hung tab 50");
+            assert!(!st.tabs.contains_key(&50), "hung tab 50 must not be published");
+            assert_eq!(st.tabs.reconnect_owner("key-1", "T-hung").map(|k| k.tab), Some(50), "transient timeout keeps reconnect owner");
+            assert!(st.tabs.reconnect_owner("key-1", "T-ok").is_none());
         }
         let _ = std::fs::remove_dir_all(&paths.data);
     }

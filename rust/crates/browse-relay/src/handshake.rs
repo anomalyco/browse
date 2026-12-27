@@ -91,11 +91,21 @@ struct Handshake {
     peer: SocketAddr,
     origin: Option<String>,
     route: Route,
+    saw_protocol: bool,
     challenge: Option<Challenge>,
     out: Vec<Message>,
 }
 
 impl Handshake {
+    fn phase(&self) -> &'static str {
+        match &self.challenge {
+            None if self.saw_protocol => "hello",
+            None => "protocol",
+            Some(c) if c.code.is_some() => "auth.code",
+            Some(_) => "auth.response",
+        }
+    }
+
     fn send(&mut self, value: Value) {
         self.out.push(Message::Text(value.to_string().into()));
     }
@@ -132,6 +142,7 @@ impl Handshake {
                 }
                 self.relay.st().handshake.mismatch = None;
                 if method == "protocol" {
+                    self.saw_protocol = true;
                     if message["params"]["unpaired"] == true {
                         self.relay.st().handshake.last_unpaired = Some(Instant::now());
                         return close(1000, "Waiting for pairing");
@@ -401,7 +412,7 @@ pub(crate) async fn run_with_write_timeout<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut lookup = Some(tokio::spawn(computer_name(peer)));
-    let mut handshake = Handshake { relay: relay.clone(), peer, origin, route, challenge: None, out: Vec::new() };
+    let mut handshake = Handshake { relay: relay.clone(), peer, origin, route, saw_protocol: false, challenge: None, out: Vec::new() };
     let deadline = tokio::time::sleep(PRE_AUTH_TIMEOUT);
     tokio::pin!(deadline);
     let stopped = relay.stopped.notified();
@@ -411,7 +422,7 @@ pub(crate) async fn run_with_write_timeout<S>(
         let next = tokio::select! {
             next = ws.next() => next,
             _ = &mut deadline => {
-                rlog!("extension.rejected", reason = "handshake timeout");
+                rlog!("extension.rejected", reason = "handshake timeout", phase = handshake.phase());
                 let _ = send_pre_auth(&mut ws, close_frame(1008, "Handshake timed out"), write_timeout).await;
                 return;
             }
@@ -705,7 +716,7 @@ mod tests {
         .unwrap();
         let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let hello = json!({ "method": "hello", "params": { "browser": "Chrome", "profileId": "key-1" } });
-        let hs = Handshake { relay: relay.clone(), peer: local, origin: None, route: Route::Chromium, challenge: None, out: Vec::new() };
+        let hs = Handshake { relay: relay.clone(), peer: local, origin: None, route: Route::Chromium, saw_protocol: false, challenge: None, out: Vec::new() };
 
         let (ws1, _ev1, _c1) = handle().await;
         let link1 = hs.accept(&hello, "key-1".into(), ("host".into(), false), Brand::Hello, None, ws1);
@@ -827,7 +838,7 @@ mod tests {
                 "protocolVersion": crate::protocol::EXTENSION_PROTOCOL_VERSION,
             }
         });
-        let hs = Handshake { relay: relay.clone(), peer: local, origin: None, route: Route::Chromium, challenge: None, out: Vec::new() };
+        let hs = Handshake { relay: relay.clone(), peer: local, origin: None, route: Route::Chromium, saw_protocol: false, challenge: None, out: Vec::new() };
 
         // 1. Hold link1's link_ready behind an inventory handle, queue ext_best_effort and queue_inventory, then replace with link2.
         let (ws1, _ev1, _peer1) = pair().await;

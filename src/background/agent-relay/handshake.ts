@@ -52,6 +52,9 @@ import {
   PROFILE_KEY,
   PROVEN_PORT_KEY,
   SPENT_KEY,
+  STORAGE_TIMEOUT_MS,
+  text,
+  TIMED_OUT,
   TOKENS_KEY,
   withTimeout,
   type Credential,
@@ -62,8 +65,19 @@ declare const __OPENCODE_BROWSER_BUILD__: string
 
 /** A tab's ownership lookup must not hold `ready` on a hung storage read. */
 const OWNER_TIMEOUT_MS = 2_000
+/** A hung read of the optional unpacked pairing file must not block or poison later reconnects. */
+const PAIRING_FILE_TIMEOUT_MS = 2_000
 
 type PairingFile = { readonly code?: PairingCode; readonly port?: number }
+
+/** Everything `hello` needs, gathered before opening the WebSocket so slow storage never burns the relay's deadline. */
+export type PreparedHello = {
+  readonly profile: { readonly id: string; readonly name?: string }
+  readonly credential: Credential
+  readonly name: string | undefined
+  readonly profileNames: "on" | "off"
+  readonly ecdh: Awaited<ReturnType<typeof ecdhKeyPair>> | undefined
+}
 
 /**
  * The token a loopback relay on another port may still accept: the most recently stored loopback token for a port
@@ -91,6 +105,14 @@ export function createRelayHandshake(
   const credentials = new WeakMap<WebSocket, Credential>()
   /** The handshake in flight on a socket: this extension's nonce, and the code exchange's state once it started. */
   const handshakes = new WeakMap<WebSocket, Handshake>()
+  /** The challenge deadline timer per socket, cleared once paired, refused, or closed. */
+  const challengeTimers = new WeakMap<WebSocket, ReturnType<typeof setTimeout>>()
+  const clearChallengeTimer = (current: WebSocket) => {
+    const timer = challengeTimers.get(current)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    challengeTimers.delete(current)
+  }
   /** The relay (`host:port`) that refused this browser's token since the worker started: a code goes first there. */
   let tokenRefused: string | undefined
   /** This worker is removing a used code from storage: that change mustn't restart the connection. */
@@ -99,12 +121,45 @@ export function createRelayHandshake(
   let pairingFileRead: Promise<PairingFile | undefined> | undefined
   /** The file code whose port was applied, so the same code never overrides a later scan. */
   let pairingHintFileCode: string | undefined
-  const enqueueStorage = createStorageQueue()
   const chromeStorage = {
     get: (keys: string | string[]) => chrome.storage.local.get(keys) as Promise<Record<string, unknown>>,
     set: (items: Record<string, unknown>) => chrome.storage.local.set(items),
     remove: (keys: string | string[]) => chrome.storage.local.remove(keys),
   }
+  const storageQueue = createStorageQueue()
+  const provenQueue = createStorageQueue()
+  const tokenWriteGen = new Map<string, number>()
+  let pairingCodeGen = 0
+  let provenWriteGen = 0
+  let pendingSpend: Promise<void> | undefined
+  // Keep mutations strictly serialized (chrome.storage.local has no cancellation, so releasing the queue mid-write
+  // would let a delayed write overwrite newer credentials). Bound reads only, cancelling the step before any write;
+  // callers bound their own wait on the returned promise with withTimeout.
+  const enqueueStorage = <T>(work: (storage: typeof chromeStorage) => Promise<T>): Promise<T> =>
+    storageQueue(async () => {
+      let cancelled = false
+      const fenced: typeof chromeStorage = {
+        get: async (keys) => {
+          if (cancelled) throw new Error("storage cancelled")
+          const result = await withTimeout(chromeStorage.get(keys), STORAGE_TIMEOUT_MS)
+          if (result === TIMED_OUT) {
+            cancelled = true
+            throw new Error("storage read timed out")
+          }
+          if (cancelled) throw new Error("storage cancelled")
+          return result
+        },
+        set: async (items) => {
+          if (cancelled) throw new Error("storage cancelled")
+          await chromeStorage.set(items)
+        },
+        remove: async (keys) => {
+          if (cancelled) throw new Error("storage cancelled")
+          await chromeStorage.remove(keys)
+        },
+      }
+      return await work(fenced)
+    })
   const chromeKeys = { pairing: PAIRING_KEY, codePort: CODE_PORT_KEY, tokens: TOKENS_KEY, spent: SPENT_KEY }
 
   /**
@@ -128,15 +183,24 @@ export function createRelayHandshake(
    * Reconnect or a pairing change.
    */
   const pairingFile = async () => {
-    const reading = (pairingFileRead ??= fetch(chrome.runtime.getURL(PAIRING_FILE))
-      .then((response) => (response.ok ? (response.json() as Promise<unknown>) : undefined))
-      .then((value): PairingFile | undefined => {
-        if (!isJsonObject(value)) return undefined
-        const code = normalizePairingCode(value.code)
-        const port = relayPortHint(value.port)
-        return code === undefined && port === undefined ? undefined : { ...(code ? { code } : {}), ...(port ? { port } : {}) }
-      })
-      .catch(() => undefined))
+    const reading = (pairingFileRead ??= (async (): Promise<PairingFile | undefined> => {
+      const controller = new AbortController()
+      const load = fetch(chrome.runtime.getURL(PAIRING_FILE), { signal: controller.signal })
+        .then((response) => (response.ok ? (response.json() as Promise<unknown>) : undefined))
+        .then((value): PairingFile | undefined => {
+          if (!isJsonObject(value)) return undefined
+          const code = normalizePairingCode(value.code)
+          const port = relayPortHint(value.port)
+          return code === undefined && port === undefined ? undefined : { ...(code ? { code } : {}), ...(port ? { port } : {}) }
+        })
+        .catch(() => undefined)
+      const result = await withTimeout(load, PAIRING_FILE_TIMEOUT_MS)
+      if (result === TIMED_OUT) {
+        controller.abort()
+        return undefined
+      }
+      return result
+    })())
     const file = await reading
     if (file === undefined && pairingFileRead === reading) pairingFileRead = undefined
     return file
@@ -219,26 +283,56 @@ export function createRelayHandshake(
 
   /** A code that was tried is never tried again; one entered is removed (without restarting the connection). */
   const spendCode = (code: string) =>
-    enqueueStorage(() =>
-      spendPairingCode(chromeStorage, chromeKeys, code, true, () => {
-        clearingCode = true
-      }),
-    )
+    enqueueStorage(async (storage) => {
+      const gen = pairingCodeGen
+      await spendPairingCode(
+        {
+          ...storage,
+          // Re-verify PAIRING_KEY right before removal so a delayed spent-list write cannot delete a newly entered code.
+          remove: async (keys) => {
+            if (pairingCodeGen !== gen) return
+            const latest = await storage.get(PAIRING_KEY)
+            if (pairingCodeGen !== gen || normalizePairingCode(latest[PAIRING_KEY])?.code !== code) return
+            clearingCode = true
+            try {
+              await storage.remove(keys)
+            } catch (error) {
+              clearingCode = false
+              throw error
+            }
+          },
+        },
+        chromeKeys,
+        code,
+        true,
+      )
+    })
+
+  /** Gathers profile, display name, labs, and any ECDH key before the socket opens so `hello` sends without awaiting. */
+  const prepareHello = async (using: Credential, isCurrent: () => boolean = () => true): Promise<PreparedHello | undefined> => {
+    const [stored, name, ecdh] = await Promise.all([
+      chrome.storage.local.get([PROFILE_KEY, LABS_PROFILE_NAMES_KEY]),
+      browserName(),
+      using.kind === "code" ? ecdhKeyPair() : Promise.resolve(undefined),
+    ])
+    if (!isCurrent()) return undefined
+    const saved = stored[PROFILE_KEY] as { id: string; name?: string } | undefined
+    const profile = saved ?? { id: crypto.randomUUID() }
+    if (!saved) {
+      await chrome.storage.local.set({ [PROFILE_KEY]: profile })
+      if (!isCurrent()) return undefined
+    }
+    return { profile, credential: using, name, profileNames: labToggle(stored[LABS_PROFILE_NAMES_KEY]), ecdh }
+  }
 
   /**
-   * Opens the pairing handshake: the hello carries a fresh nonce (and, to exchange a code, an ECDH public key), and
-   * nothing the relay sends is obeyed until it proved it holds this browser's token or knows the code (`verify`).
+   * Opens the pairing handshake synchronously on an open socket: the hello carries a fresh nonce (and, to exchange a
+   * code, an ECDH public key), and nothing the relay sends is obeyed until it proved it holds this browser's token or
+   * knows the code (`verify`).
    */
-  const hello = async (current: WebSocket) => {
-    const stored = (await chrome.storage.local.get(PROFILE_KEY))[PROFILE_KEY] as { id: string; name?: string } | undefined
-    const profile = stored ?? { id: crypto.randomUUID() }
-    if (!stored) await chrome.storage.local.set({ [PROFILE_KEY]: profile })
-    const using = await credential(() => ctx.socket === current && current.readyState === WebSocket.OPEN)
-    const name = await browserName()
-    const profileNames = labToggle((await chrome.storage.local.get(LABS_PROFILE_NAMES_KEY))[LABS_PROFILE_NAMES_KEY])
-    const ecdh = using?.kind === "code" ? await ecdhKeyPair() : undefined
+  const hello = (current: WebSocket, prepared: PreparedHello) => {
     if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
-    if (using === undefined) return current.close(1000, "Not paired")
+    const { profile, credential: using, name, profileNames, ecdh } = prepared
     const nonce = randomNonce()
     // The proofs are bound to the port this socket dialled (see pairing.ts).
     handshakes.set(current, {
@@ -249,12 +343,16 @@ export function createRelayHandshake(
     })
     credentials.set(current, using)
     // An older relay waits for commands it never gets; one that doesn't pair in time isn't ours.
-    setTimeout(() => {
-      if (ctx.socket === current && current.readyState === WebSocket.OPEN && !ctx.trusted.has(current)) {
-        ctx.log.add("pairing.rejected", { reason: "no challenge" })
-        current.close(closeCodePairingFailed, "Relay did not pair")
-      }
-    }, CONNECT_TIMEOUT)
+    challengeTimers.set(
+      current,
+      setTimeout(() => {
+        challengeTimers.delete(current)
+        if (ctx.socket === current && current.readyState === WebSocket.OPEN && !ctx.trusted.has(current)) {
+          ctx.log.add("pairing.rejected", { reason: "no challenge" })
+          current.close(closeCodePairingFailed, "Relay did not pair")
+        }
+      }, CONNECT_TIMEOUT),
+    )
     const mode = using.kind === "token" ? "token" : using.code.legacy ? "legacy" : "code"
     if (using.kind === "code") ctx.log.add("pairing.code", { source: using.source, legacy: using.code.legacy })
     current.send(
@@ -291,8 +389,8 @@ export function createRelayHandshake(
   }
 
   /** Keeps the token a code was exchanged for, and spends the code. */
-  const adoptToken = async (token: string, code: PairingCode) => {
-    await rememberToken(token)
+  const adoptToken = async (token: string, code: PairingCode, address: string) => {
+    await rememberToken(token, address)
     await spendCode(code.code)
     tokenRefused = undefined
     ctx.pairing.codeRejected = false
@@ -304,9 +402,35 @@ export function createRelayHandshake(
    * fallback prefers the token stored most recently. A relay found on a new port keeps the token it already proved;
    * the proof is bound to the port, so a wrong relay simply rejects it.
    */
-  const rememberToken = (token: string) => {
-    const address = `${ctx.host}:${ctx.port}`
-    return enqueueStorage(() => rememberPairingToken(chromeStorage, TOKENS_KEY, address, token))
+  const rememberToken = (token: string, address = `${ctx.host}:${ctx.port}`) => {
+    const gen = (tokenWriteGen.get(address) ?? 0) + 1
+    tokenWriteGen.set(address, gen)
+    return enqueueStorage(async (storage) => {
+      const check = () => {
+        if (tokenWriteGen.get(address) !== gen) throw new Error("token write superseded")
+      }
+      check()
+      await rememberPairingToken(
+        {
+          ...storage,
+          set: async (items) => {
+            check()
+            await storage.set(items)
+          },
+        },
+        TOKENS_KEY,
+        address,
+        token,
+      )
+    })
+  }
+
+  const rememberProvenPort = (port: number) => {
+    const gen = ++provenWriteGen
+    return provenQueue(async () => {
+      if (provenWriteGen !== gen) return
+      await chrome.storage.local.set({ [PROVEN_PORT_KEY]: port })
+    })
   }
 
   /**
@@ -319,6 +443,7 @@ export function createRelayHandshake(
     const message = decodeJsonMessage(data)
     const refuse = (reason: string) => {
       handshakes.delete(current)
+      clearChallengeTimer(current)
       // An older relay, or a program posing as one on this port: it gets nothing.
       ctx.log.add("pairing.rejected", { reason })
       if (ctx.socket === current && current.readyState === WebSocket.OPEN)
@@ -345,15 +470,41 @@ export function createRelayHandshake(
     }
     if (step.protocol) pending.protocol = step.protocol
     handshakes.delete(current)
-    if (using.kind === "code") await adoptToken(step.token, using.code)
-    else await rememberToken(step.token)
+    const logStorageError = (error: unknown) => ctx.log.add("pairing.storage.error", { error: text(error) })
+    const address = `${ctx.host}:${pending.port}`
+    // Persist a newly exchanged token before finishing auth, bounded so a stalled storage call cannot blow the relay's
+    // 10 s pre-auth deadline or be misreported as a pairing failure. Never authenticate with an unpersisted token:
+    // close with 1000 (browsers throw InvalidAccessError on 1011; avoid 4006 so the code is not marked rejected
+    // and a later retry can pick up a delayed write).
+    if (using.kind === "code") {
+      const adopted = await withTimeout(
+        adoptToken(step.token, using.code, address).then(
+          () => true as const,
+          (error: unknown) => {
+            logStorageError(error)
+            return false as const
+          },
+        ),
+        STORAGE_TIMEOUT_MS,
+      )
+      if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
+      if (adopted !== true) {
+        if (adopted === TIMED_OUT) ctx.log.add("pairing.storage.error", { error: "adoptToken timed out" })
+        clearChallengeTimer(current)
+        current.close(1000, "Could not store pairing token")
+        return
+      }
+    }
+    const proof = await pairingProof(step.token, "extension", pending.port, pending.nonce, step.relayNonce)
     if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
-    current.send(
-      JSON.stringify({
-        method: "auth.response",
-        params: { proof: await pairingProof(step.token, "extension", pending.port, pending.nonce, step.relayNonce) },
-      }),
-    )
+    current.send(JSON.stringify({ method: "auth.response", params: { proof } }))
+    // Mark trusted before any post-auth await: the relay may send messages as soon as auth.response arrives, and
+    // handshakes.delete(current) already ran above.
+    clearChallengeTimer(current)
+    ctx.relayCapabilities.set(current, new Set(pending.capabilities ?? []))
+    ctx.trusted.add(current)
+    tokenRefused = undefined
+    ctx.pairing.codeRejected = false
     // The protocols the relay speaks (newer relays say): outside them, the relay keeps this connection but sends no
     // work, so show which side to update instead of "connected".
     const range = pending.protocol
@@ -363,20 +514,34 @@ export function createRelayHandshake(
         : typeof range?.min === "number" && extensionProtocolVersion < range.min
           ? "update-extension"
           : undefined
+    ctx.log.add("pairing.ok", { source: using.kind })
+    // Start bounded post-auth persistence alongside pending-release restore and per-tab ownership lookups so neither a
+    // stalled storage call nor N attached tabs can stall `ready` indefinitely.
+    const persistToken =
+      using.kind === "token"
+        ? withTimeout(rememberToken(step.token, address).catch(logStorageError), STORAGE_TIMEOUT_MS)
+        : Promise.resolve(undefined)
     // Only this computer's automatic connection makes a port proven: a remote relay and the PORT_KEY dev pin are
     // dialled exactly as given, so they must not overwrite the port the form and scans treat as proven.
-    if (ctx.automatic && ctx.host === "127.0.0.1")
-      await chrome.storage.local.set({ [PROVEN_PORT_KEY]: pending.port })
-    ctx.relayCapabilities.set(current, new Set(pending.capabilities ?? []))
-    ctx.trusted.add(current)
-    tokenRefused = undefined
-    ctx.pairing.codeRejected = false
-    ctx.log.add("pairing.ok", { source: using.kind })
-    // Wait for any queued offline take-backs restored from session storage so they are never re-announced.
-    if (ops.beforeAnnounce) {
-      await ops.beforeAnnounce()
-      if (ctx.socket !== current) return
-    }
+    const persistProven =
+      ctx.automatic && ctx.host === "127.0.0.1"
+        ? withTimeout(rememberProvenPort(pending.port).catch(logStorageError), STORAGE_TIMEOUT_MS)
+        : Promise.resolve(undefined)
+    // Wait for any queued offline take-backs restored from session storage so they are never re-announced. Bound the
+    // wait and fail closed (omit inventory) if pending-release state cannot be read in time.
+    const pendingOutcome = ops.beforeAnnounce
+      ? await withTimeout(
+          ops.beforeAnnounce().then(
+            () => true as const,
+            (error: unknown) => {
+              logStorageError(error)
+              return false as const
+            },
+          ),
+          STORAGE_TIMEOUT_MS,
+        )
+      : true
+    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     // Tabs an agent opened say so: a relay that can't match one to a session after a restart releases it rather
     // than closing it, and a released tab stays tracked so the user's idle-cleanup setting decides when it goes.
     // Only announce tabs whose debugger is actually attached: a tab temporarily detached during a waiting handoff
@@ -384,28 +549,52 @@ export function createRelayHandshake(
     // reconnect and close it.
     const canAnnounce = (tabId: number) => !ctx.revokedTabs.has(tabId) && !ops.isPendingRelease?.(tabId)
     const liveAttached = new Set(DebuggerHub.attachedTabs())
-    const announced = Array.from(ctx.relayTabs).filter((tabId) => liveAttached.has(tabId) && canAnnounce(tabId))
-    for (const tabId of announced) {
-      // The cleanup tracking says who opened the tab: a tab it doesn't track (or couldn't tell us about) is not an
-      // agent's, so the relay releases it rather than closing it.
-      const agent = (await withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS)) === true
-      if (ctx.socket !== current) return
+    const candidates =
+      pendingOutcome === true ? Array.from(ctx.relayTabs).filter((tabId) => liveAttached.has(tabId) && canAnnounce(tabId)) : []
+    if (pendingOutcome === TIMED_OUT) {
+      const omitted = Array.from(ctx.relayTabs).filter((tabId) => liveAttached.has(tabId)).length
+      ctx.log.add("pairing.storage.error", { error: "pending-release restore timed out", omittedTabs: omitted })
+    }
+    const [tokenSaved, provenSaved, ownership] = await Promise.all([
+      persistToken,
+      persistProven,
+      Promise.all(
+        candidates.map(async (tabId) =>
+          // The cleanup tracking says who opened the tab: a tab it doesn't track (or couldn't tell us about) is not an
+          // agent's, so the relay releases it rather than closing it.
+          (await withTimeout(TabCleanup.isTracked(tabId).catch(() => false), OWNER_TIMEOUT_MS)) === true,
+        ),
+      ),
+    ])
+    if (tokenSaved === TIMED_OUT) ctx.log.add("pairing.storage.error", { error: "token persist timed out" })
+    if (provenSaved === TIMED_OUT) ctx.log.add("pairing.storage.error", { error: "proven port persist timed out", port: pending.port })
+    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
+    let announced = 0
+    for (let i = 0; i < candidates.length; i++) {
+      const tabId = candidates[i]!
       if (!canAnnounce(tabId)) continue
-      current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(agent ? { agent: true } : {}) } }))
+      current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(ownership[i] ? { agent: true } : {}) } }))
+      announced++
     }
     current.send(JSON.stringify({ method: "ready" }))
-    ctx.log.add("hello", { tabs: announced.length, protocol: extensionProtocolVersion })
+    ctx.log.add("hello", { tabs: announced, protocol: extensionProtocolVersion })
     ops.onAuthenticated(current)
   }
 
   const onCloseRefusal = (current: WebSocket, code: number) => {
+    clearChallengeTimer(current)
     const used = credentials.get(current)
     if (used && !ctx.trusted.has(current) && code === closeCodePairingFailed) {
       const { host, port } = ctx
       if (used.kind === "token") tokenRefused = `${host}:${port}`
       else {
         ctx.pairing.codeRejected = true
-        void spendCode(used.code.code).catch(() => undefined)
+        const spending = spendCode(used.code.code)
+          .catch(() => undefined)
+          .finally(() => {
+            if (pendingSpend === spending) pendingSpend = undefined
+          })
+        pendingSpend = spending
       }
     }
   }
@@ -422,7 +611,10 @@ export function createRelayHandshake(
       clearingCode = false
       return
     }
-    if (PAIRING_KEY in changes && changes[PAIRING_KEY]?.newValue !== undefined) ctx.pairing.codeRejected = false
+    if (PAIRING_KEY in changes && changes[PAIRING_KEY]?.newValue !== undefined) {
+      pairingCodeGen++
+      ctx.pairing.codeRejected = false
+    }
     ctx.log.add("pairing.changed")
     pairingFileRead = undefined
     ctx.resetAndConnect("pairing", "Pairing changed")
@@ -487,7 +679,8 @@ export function createRelayHandshake(
     // Removed before the write, so the reconnect the write triggers already dials 19988 instead of the scanned port.
     if (clearDiscovered) await chrome.storage.local.remove([DISCOVERED_PORT_KEY, DISCOVERED_KIND_KEY])
     // One write, so storage.onChanged reconnects once.
-    if (changed)
+    if (changed) {
+      if (code !== undefined) pairingCodeGen++
       await chrome.storage.local.set({
         [RELAY_ADDRESS_KEY]: value,
         ...(hinted !== undefined
@@ -501,12 +694,14 @@ export function createRelayHandshake(
             }
           : {}),
       })
-    else {
+    } else {
       pairingFileRead = undefined
       tokenRefused = undefined
       ctx.resetAndConnect("user", "Checking the connection")
     }
-    return { status: await outcome, address: relaySnapshot(ctx).relay.address }
+    const status = await outcome
+    if (pendingSpend) await withTimeout(pendingSpend, STORAGE_TIMEOUT_MS)
+    return { status, address: relaySnapshot(ctx).relay.address }
   }
 
   /**
@@ -529,6 +724,7 @@ export function createRelayHandshake(
     // A link without a port is for 19988. Drop a port only a scan found first, so the reconnect this write triggers
     // dials 19988 with the code instead of carrying it to whatever answered a scan.
     if (port === undefined) await chrome.storage.local.remove([DISCOVERED_PORT_KEY, DISCOVERED_KIND_KEY])
+    pairingCodeGen++
     await chrome.storage.local.set({
       [RELAY_ADDRESS_KEY]: address,
       [PAIRING_KEY]: code.code,
@@ -553,6 +749,7 @@ export function createRelayHandshake(
     settle,
     credential,
     pairingHint,
+    prepareHello,
     hello,
     verify,
     onCloseRefusal,

@@ -55,7 +55,12 @@ import {
   retryDelay,
   serialize,
   STABLE_AFTER,
+  STORAGE_TIMEOUT_MS,
+  taggedError,
   text,
+  TIMED_OUT,
+  wireErrorOf,
+  withTimeout,
   type AgentBadge,
 } from "./agent-relay/wire"
 import { DebuggerHub } from "./debugger-hub"
@@ -304,7 +309,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     ungroup: grouping.ungroup,
     consumeCanceledUngroup: (tabId) => canceledAgentTabs.delete(tabId),
     isTabClaimed,
-    beforeAttach: () => restored,
+    beforeAttach: () => requireRestored(STORAGE_TIMEOUT_MS),
     isRevoked: (tabId) => ctx.revokedTabs.has(tabId),
     revocationGen: (tabId) => ctx.revocationGen.get(tabId) ?? 0,
     revoke: (tabId) => pending.revoke(tabId),
@@ -314,9 +319,25 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   const connect = (reason: string, options?: { supersede?: boolean }) => {
     if (starting && !options?.supersede) return starting
     const gen = ++connectGen
-    const run = start(reason, gen).finally(() => {
-      if (starting === run) starting = undefined
-    })
+    // start() finishes once the WebSocket is created; bound its pre-socket reads so a hung storage call cannot wedge
+    // `starting` forever or silently drop reconnects.
+    const run = withTimeout(start(reason, gen), CONNECT_TIMEOUT)
+      .then((outcome) => {
+        if (outcome === TIMED_OUT && gen === connectGen) {
+          connectGen++
+          ctx.log.add("connect.timeout", { phase: "prepare", ms: CONNECT_TIMEOUT })
+          schedule(false, false)
+        }
+      })
+      .catch((error: unknown) => {
+        if (gen === connectGen) {
+          ctx.log.add("connect.error", { error: text(error) })
+          schedule(false, false)
+        }
+      })
+      .finally(() => {
+        if (starting === run) starting = undefined
+      })
     starting = run
     return run
   }
@@ -337,6 +358,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   const start = async (reason: string, gen: number) => {
     const currentGen = () => gen === connectGen
     if (!currentGen()) return
+    if (reason !== "startup") void ensureRestored()
     if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) {
       if (ctx.open() && ctx.status === "connected") void pending.flush()
       return
@@ -359,12 +381,16 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) return
     // Without a credential announce only the protocol and that pairing is needed. No identity, tabs or
     // commands on this socket. A sleeping worker repeats this presence on the regular reconnect alarm.
-    const presenceOnly = (await handshake.credential(currentGen)) === undefined
+    const using = await handshake.credential(currentGen)
     if (!currentGen()) return
+    const presenceOnly = using === undefined
     if (presenceOnly) {
       if (ctx.status !== "unpaired") ctx.log.add("pairing.missing")
       setStatus("unpaired")
     }
+    // Gather hello metadata before opening the socket so slow storage/crypto does not burn the relay's 10 s deadline.
+    const prepared = using ? await handshake.prepareHello(using, currentGen) : undefined
+    if (!currentGen() || (!presenceOnly && !prepared)) return
     if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) return
     const url = `ws://${ctx.host}:${ctx.port}/extension`
     const mine = ++ctx.generation
@@ -400,10 +426,12 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
         }, CONNECT_TIMEOUT)
         return
       }
-      void handshake.hello(current).catch((error: unknown) => {
+      try {
+        handshake.hello(current, prepared!)
+      } catch (error: unknown) {
         ctx.log.add("hello.error", { error: text(error) })
         current.close(1011, "Handshake failed")
-      })
+      }
     }
     current.onmessage = (event) => {
       if (ctx.socket !== current || presenceOnly || typeof event.data !== "string") return
@@ -420,11 +448,13 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       current.onopen = current.onmessage = current.onclose = null
       if (ctx.socket !== current) return
       ctx.socket = undefined
+      const wasConnectedAt = connectedAt
       connectedAt = undefined
       clearInterval(keepalive)
       keepalive = undefined
       const lasted = openedAt === undefined ? undefined : Date.now() - openedAt
-      if (lasted !== undefined && lasted >= STABLE_AFTER) attempts = 0
+      // Only an authenticated connection counts as stable; a 10 s handshake timeout must still back off.
+      if (wasConnectedAt !== undefined && Date.now() - wasConnectedAt >= STABLE_AFTER) attempts = 0
       if (!quiet || openedAt !== undefined)
         ctx.log.add("close", {
           code: event.code,
@@ -558,20 +588,57 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   void chrome.alarms.create(ALARM, { periodInMinutes: extensionReconnectAlarmPeriodMs / 60_000 })
   // Shared startup barrier: clicks, handshake announcements, and attaches wait until both prior debugger
   // attachments and persisted pending clicks/revocations are restored and every restored release is cleaned up.
-  const restored = Promise.all([DebuggerHub.restore(), pending.restored]).then(async () => {
-    const releases = new Set<number>([...ctx.revokedTabs, ...pending.releases()])
-    for (const tabId of DebuggerHub.attachedTabs()) {
-      if (!releases.has(tabId)) ctx.relayTabs.add(tabId)
+  const debuggerRestored = DebuggerHub.restore().catch((error: unknown) => ctx.log.add("restore.error", { error: text(error) }))
+  let restoreFailed = false
+  const startRestore = () => {
+    restoreFailed = false
+    const run = Promise.all([debuggerRestored, pending.restore()])
+      .then(async () => {
+        const releases = new Set<number>([...ctx.revokedTabs, ...pending.releases()])
+        for (const tabId of DebuggerHub.attachedTabs()) {
+          if (!releases.has(tabId)) ctx.relayTabs.add(tabId)
+        }
+        // Replay cleanup for every restored release, not only still-attached tabs: a prior worker may have stopped
+        // after persisting the debugger detach but before forgetting/ungrouping an agent-opened tab.
+        await Promise.all(Array.from(releases, (tabId) => withTimeout(revokeLocally(tabId), STORAGE_TIMEOUT_MS)))
+      })
+      .catch((error: unknown) => {
+        restoreFailed = true
+        ctx.log.add("restore.error", { phase: "pending", error: text(error) })
+        throw error
+      })
+    void run.catch(() => undefined)
+    return run
+  }
+  let restored = startRestore()
+  const ensureRestored = () => {
+    if (restoreFailed) restored = startRestore()
+    return restored
+  }
+  const requireRestored = async (ms: number) => {
+    try {
+      if ((await withTimeout(restored, ms)) === TIMED_OUT) {
+        throw taggedError("Cannot attach to this target: startup revocation restore timed out", { code: "timeout", ms })
+      }
+    } catch (error: unknown) {
+      if (wireErrorOf(error)) throw error
+      throw taggedError(`Cannot attach to this target: offline take-back state unavailable (${text(error)})`, {
+        code: "timeout",
+        ms,
+      })
     }
-    // Replay cleanup for every restored release, not only still-attached tabs: a prior worker may have stopped
-    // after persisting the debugger detach but before forgetting/ungrouping an agent-opened tab.
-    for (const tabId of releases) await revokeLocally(tabId)
-  })
-  void restored
+  }
+  void debuggerRestored
     .then(async () => {
+      const outcome = await withTimeout(restored.then(() => true as const, () => false as const), CONNECT_TIMEOUT)
+      if (outcome === TIMED_OUT) {
+        // Fail closed: do not adopt restored tabs while queued offline take-backs cannot be read.
+        ctx.log.add("restore.timeout", { phase: "pending", ms: CONNECT_TIMEOUT })
+      }
       // Untracked tabs with a recorded tabId from a stopped or aborted create: the relay never learned of them.
       // Tracked unattached tabs are left alone until a relay sync barrier exists (otherwise normal idle cleanup).
-      const orphans = await TabCleanup.reconcileCreates(isTabClaimed).catch(() => [])
+      const reconciled = await withTimeout(TabCleanup.reconcileCreates(isTabClaimed).catch(() => []), CONNECT_TIMEOUT)
+      const orphans = reconciled === TIMED_OUT ? [] : reconciled
       ctx.log.add("worker.start", { restoredTabs: ctx.relayTabs.size, ...(orphans.length ? { closedOrphans: orphans.length } : {}) })
     })
     .then(() => connect("startup"))
@@ -583,9 +650,25 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     /** The user lets agents use this tab, or stops them (the toolbar button); toggles. */
     async attachTab(tabId: number) {
       ctx.log.add("attach.requested", { tabId, connected: !!ctx.open() })
-      // Wait for both prior attachments and the stored queue so a cold-worker click never misclassifies an
-      // attached tab as a new lend.
-      await restored
+      // Wait (bounded) for both prior attachments and the stored queue so a cold-worker click never misclassifies an
+      // attached tab as a new lend, and never blocks forever if restoration hangs or fails.
+      const restoredOk = await requireRestored(STORAGE_TIMEOUT_MS).then(
+        () => true,
+        (error: unknown) => {
+          ctx.log.add("restore.error", { phase: "attachTab", tabId, error: text(error) })
+          return false
+        },
+      )
+      if (!restoredOk) {
+        if (ctx.relayTabs.has(tabId) || ctx.attachingTabs.has(tabId) || DebuggerHub.attachedTabs().includes(tabId)) {
+          await withTimeout(revokeLocally(tabId), STORAGE_TIMEOUT_MS)
+          const socket = ctx.open()
+          if (socket && ctx.status === "connected" && ctx.relayCapabilities.get(socket)?.has(extensionCapabilityToolbarIntent)) {
+            ctx.send({ method: "toolbar.clicked", params: { tabId, lending: false } })
+          }
+        }
+        return
+      }
       // A lend makes the tab the user's again; do that before the relay answers the click with `tabs.ungroup`, which
       // must leave a lent tab open. A take-back (the tab is already an agent tab, or a queued lend) keeps tracking.
       // A queued lend not sent yet: a second click cancels it. A queued take-back was already detached locally, so a
