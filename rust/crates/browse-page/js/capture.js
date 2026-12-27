@@ -644,7 +644,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const level = best >= 0 ? rootHeadings[best].level : 0;
     headingDepthCache.set(element, level);
     return level;
-  }, structuralTags = new Set(["fieldset", "dialog", "details", "table", "tr", "ul", "ol", "li", "pre"]), structuralRoles = new Set(["group", "radiogroup", "dialog", "alertdialog", "listbox", "menu", "tablist", "table", "row", "list", "listitem"]), interactiveTags = new Set(["button", "input", "textarea", "select", "summary"]), interactiveRoles = new Set([
+  }, structuralTags = new Set(["fieldset", "dialog", "details", "table", "tr", "ul", "ol", "li", "pre"]), structuralRoles = new Set(["group", "radiogroup", "dialog", "alertdialog", "listbox", "menu", "tablist", "table", "row", "list", "listitem"]), interactiveContainerRoles = new Set(["group", "radiogroup", "dialog", "alertdialog", "listbox", "menu", "tablist"]), interactiveTags = new Set(["button", "input", "textarea", "select", "summary"]), interactiveRoles = new Set([
     "button",
     "link",
     "tab",
@@ -1015,6 +1015,8 @@ return ((rootOrSettings, locatorSettings, naming) => {
       continue;
     if (settings.interactive && isParagraph && !isSafetyText)
       continue;
+    if (settings.interactive && !isSafetyText && (isHeading || isStructural && !isFrame && !interactiveContainerRoles.has(role)))
+      continue;
     if (settings.compact && isParagraph && !isSafetyText && element.parentElement !== null && (element.parentElement.localName === "li" || element.parentElement.getAttribute("role") === "listitem") && !isRedundantListItem(element.parentElement) && safeText(element).length >= safeText(element.parentElement).length * 0.8)
       continue;
     const displayName = isFrame ? frameName(element) : isStructural ? structuralName(element, role) : accessibleName(element);
@@ -1026,7 +1028,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const fallbackName = role === "group" ? "Group" : role === "dialog" || role === "alertdialog" ? "Dialog" : role === "listbox" ? "Listbox" : role === "menu" ? "Menu" : role === "table" ? "Table" : role === "list" ? "List" : role === "tablist" ? "Tab list" : isInteractive ? element.getAttribute("name") || element.getAttribute("data-testid") || element.getAttribute("data-test-id") || element.getAttribute("data-test") || role : "", name = truncate(displayName || fallbackName, isParagraph || isSafetyText || isStructural ? 180 : 120);
     if (!name)
       continue;
-    const unnamed = !displayName && (!isInteractive || fallbackName === role), details = isHeading ? `level=${headingDepth(element) + 1}` : isFrame ? frameSource(element) : detailsFor(element), primaryLink = role === "link" && isPrimaryLink(element) || headerCandidateSet.has(element), baseDepth = headingDepth(element), parentKeys = structuralParentKeys(element), overlayAncestor = element.closest?.("dialog, [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']") ?? null, inActiveOverlay = Boolean((isInteractive || role === "dialog" || role === "alertdialog" || role === "listbox" || role === "menu") && overlayAncestor && overlayAncestor.getAttribute("aria-label") !== "slider" && overlayAncestor.getAttribute("aria-roledescription") !== "carousel"), labelProxy = (() => {
+    const unnamed = !displayName && (!isInteractive || fallbackName === role), details = isHeading ? `level=${headingDepth(element) + 1}` : isFrame ? frameSource(element) : detailsFor(element), primaryLink = role === "link" && isPrimaryLink(element) || headerCandidateSet.has(element), baseDepth = settings.interactive ? 0 : headingDepth(element), parentKeys = structuralParentKeys(element), overlayAncestor = element.closest?.("dialog, [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']") ?? null, inActiveOverlay = Boolean((isInteractive || role === "dialog" || role === "alertdialog" || role === "listbox" || role === "menu") && overlayAncestor && overlayAncestor.getAttribute("aria-label") !== "slider" && overlayAncestor.getAttribute("aria-roledescription") !== "carousel"), labelProxy = (() => {
       if (!isInteractive)
         return;
       const label = visibleAssociatedLabel(element);
