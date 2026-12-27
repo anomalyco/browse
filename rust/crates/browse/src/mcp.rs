@@ -63,10 +63,9 @@ struct Pending {
     cancelled: bool,
 }
 
-/// Poll quickly right after `tools/list` or a `tools/call` so delayed extension connections and async `settings`
-/// emit `notifications/tools/list_changed` without waiting for another call; relax once idle.
+/// Poll briefly right after `tools/list` or a `tools/call` so delayed extension connections and async `settings`
+/// emit `notifications/tools/list_changed` without waiting for another call; park once the window expires.
 const TOOL_WATCH_FAST: Duration = Duration::from_millis(200);
-const TOOL_WATCH_IDLE: Duration = Duration::from_secs(1);
 const TOOL_WATCH_FAST_WINDOW: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +94,7 @@ struct ToolListState {
     known: Option<Value>,
     /// The `clientInfo.name` of the active `initialize`-era `tools/list`.
     client: String,
-    /// Poll at `TOOL_WATCH_FAST` until this instant.
+    /// Poll at `TOOL_WATCH_FAST` until this instant, then park until woken.
     fast_until: Option<Instant>,
     /// Whether the single background watcher thread is running.
     watching: bool,
@@ -122,6 +121,10 @@ impl ToolListState {
 
     fn active_token(&self) -> Option<ToolListToken> {
         (!self.stopped && self.known.is_some()).then_some(ToolListToken { epoch: self.epoch, generation: self.generation })
+    }
+
+    fn is_polling(&self, now: Instant) -> bool {
+        self.known.is_some() && self.fast_until.is_some_and(|until| now < until)
     }
 
     fn observe(&mut self, seen: ToolListToken, current: Value) -> Observe {
@@ -893,6 +896,29 @@ fn notify_if_tools_changed(
     });
 }
 
+fn run_tool_watcher(watch: &ToolListWatch, interval: Duration, mut check: impl FnMut(u64, &str)) {
+    loop {
+        let (epoch, client) = {
+            let state = watch.state.lock().unwrap();
+            let mut state = watch.wake.wait_while(state, |s| !s.stopped && !s.is_polling(Instant::now())).unwrap();
+            if state.stopped {
+                state.watching = false;
+                return;
+            }
+            let (mut state, _) = watch.wake.wait_timeout(state, interval).unwrap();
+            if state.stopped {
+                state.watching = false;
+                return;
+            }
+            if !state.is_polling(Instant::now()) {
+                continue;
+            }
+            (state.epoch, state.client.clone())
+        };
+        check(epoch, &client);
+    }
+}
+
 fn ensure_tool_watcher(watch: &Arc<ToolListWatch>, out: &Arc<Mutex<std::io::Stdout>>, requested: Option<&str>) {
     {
         let mut state = watch.state.lock().unwrap();
@@ -903,32 +929,9 @@ fn ensure_tool_watcher(watch: &Arc<ToolListWatch>, out: &Arc<Mutex<std::io::Stdo
     }
     let (watch, out, requested) = (watch.clone(), out.clone(), requested.map(str::to_owned));
     std::thread::spawn(move || {
-        loop {
-            let (epoch, client) = {
-                let state = watch.state.lock().unwrap();
-                let state = watch.wake.wait_while(state, |s| !s.stopped && s.known.is_none()).unwrap();
-                if state.stopped {
-                    let mut state = state;
-                    state.watching = false;
-                    return;
-                }
-                let delay = if state.fast_until.is_some_and(|until| Instant::now() < until) {
-                    TOOL_WATCH_FAST
-                } else {
-                    TOOL_WATCH_IDLE
-                };
-                let (mut state, _) = watch.wake.wait_timeout(state, delay).unwrap();
-                if state.stopped {
-                    state.watching = false;
-                    return;
-                }
-                if state.known.is_none() {
-                    continue;
-                }
-                (state.epoch, state.client.clone())
-            };
-            notify_if_tools_changed(&watch, &out, Some(epoch), &client, requested.as_deref());
-        }
+        run_tool_watcher(&watch, TOOL_WATCH_FAST, |epoch, client| {
+            notify_if_tools_changed(&watch, &out, Some(epoch), client, requested.as_deref());
+        });
     });
 }
 
@@ -1328,5 +1331,58 @@ mod tests {
 
         assert_eq!(fetches.load(Ordering::SeqCst), 1, "prior-epoch worker must not recheck");
         assert!(out.into_inner().unwrap().is_empty(), "prior-epoch worker must not notify");
+    }
+
+    #[test]
+    fn tool_watcher_parks_after_fast_window_and_resumes_on_wake() {
+        struct Stop<'a>(&'a ToolListWatch);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.stop();
+            }
+        }
+
+        let watch = ToolListWatch::default();
+        {
+            let mut state = watch.state.lock().unwrap();
+            state.record(json!([{ "name": "click" }]), "demo");
+            state.watching = true;
+        }
+        let (probed, on_probe) = std::sync::mpsc::channel();
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let _stop = Stop(&watch);
+            let (watch, probes) = (&watch, &probes);
+            let watcher = scope.spawn(move || {
+                run_tool_watcher(watch, Duration::from_millis(10), |epoch, client| {
+                    let n = probes.fetch_add(1, Ordering::SeqCst);
+                    // Expire the window (first to `now`, then to `None`) before signaling so the next loop must park.
+                    watch.state.lock().unwrap().fast_until = (n == 0).then(Instant::now);
+                    let _ = probed.send((epoch, client.to_owned()));
+                });
+            });
+
+            assert_eq!(on_probe.recv_timeout(Duration::from_secs(5)), Ok((0, "demo".to_owned())));
+            assert_eq!(
+                on_probe.recv_timeout(Duration::from_millis(80)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                "watcher must park once fast_until expires"
+            );
+
+            watch.bump_fast();
+            assert_eq!(on_probe.recv_timeout(Duration::from_secs(5)), Ok((0, "demo".to_owned())));
+            assert_eq!(
+                on_probe.recv_timeout(Duration::from_millis(80)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                "watcher must park when fast_until is None"
+            );
+
+            watch.stop();
+            watcher.join().unwrap();
+        });
+
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert!(!watch.state.lock().unwrap().watching);
     }
 }
