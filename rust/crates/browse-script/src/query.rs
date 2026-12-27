@@ -5,6 +5,7 @@
 use anyhow::Result;
 use browse_core::{Arg, ToolContext};
 use serde_json::Value;
+use std::time::Duration;
 
 /// Turns the function's result into JSON: elements become "<tag#id.class>", cycles and functions are dropped.
 const SERIALIZE: &str = r##"(value) => {
@@ -30,7 +31,7 @@ const SERIALIZE: &str = r##"(value) => {
   return walk(value, 0)
 }"##;
 
-/// `{ selector, function, arg, tab? }`: calls `function(elements, arg, { visible })` and returns its JSON. Like
+/// `{ selector, function, arg, tab? }`: calls `function(elements, arg, { visible, preview })` and returns its JSON. Like
 /// Playwright's reads it doesn't wait: an iframe on the way that isn't on the page means no elements, not an error.
 pub async fn run(ctx: &ToolContext, payload: &Value) -> Result<Value> {
     let selector = payload["selector"].as_str().unwrap_or_default();
@@ -44,7 +45,7 @@ pub async fn run(ctx: &ToolContext, payload: &Value) -> Result<Value> {
     };
     let rest = browse_page::target::normalize_selector(if rest.trim().is_empty() { ":root" } else { rest.trim() });
     let declaration = format!(
-        "async function (selector, argJson, found) {{\nconst elements = found ? this.queryAll(selector) : [];\nconst inj = this.inj;\nconst helpers = {{ visible: (el) => inj.elementState(el, 'visible').matches }};\nconst value = await ({function})(elements, JSON.parse(argJson), helpers);\nreturn ({SERIALIZE})(value) ?? null;\n}}"
+        "async function (selector, argJson, found) {{\nconst elements = found ? this.queryAll(selector) : [];\nconst inj = this.inj;\nconst helpers = {{ visible: (el) => inj.elementState(el, 'visible').matches, preview: (el) => inj.previewNode(el) }};\nconst value = await ({function})(elements, JSON.parse(argJson), helpers);\nreturn ({SERIALIZE})(value) ?? null;\n}}"
     );
     page.call_helpers_fn(
         &frame,
