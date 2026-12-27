@@ -5,7 +5,7 @@
 import assert from "node:assert/strict"
 import { parseArgs } from "node:util"
 import { chromium, type Page } from "patchright-core"
-import { createSnapshotHelpers } from "../src/snapshot.ts"
+import { createSnapshotHelpers, type SnapshotRefRegistry } from "../src/snapshot.ts"
 import { registerRefSelector } from "../src/snapshot/ref-selector.ts"
 
 const { values: options } = parseArgs({ options: { browser: { type: "string" } } })
@@ -20,14 +20,15 @@ async function open(html: string) {
   const page = await context.newPage()
   page.setDefaultTimeout(30_000)
   await page.setContent(`<!doctype html><title>t</title>${html}<script>window.clicked ??= []</script>`)
-  const helpers = createSnapshotHelpers(page, { selectors: new Map() })
+  const registry: SnapshotRefRegistry = { selectors: new Map() }
+  const helpers = createSnapshotHelpers(page, registry)
   const text = await helpers.snapshot()
   const refFor = (line: RegExp): string => {
     const id = new RegExp(`${line.source} \\[ref=(e\\d+)`).exec(text)?.[1]
     assert.ok(id, `no ref for ${line} in:\n${text}`)
     return id
   }
-  return { page, helpers, text, refFor }
+  return { page, helpers, text, refFor, registry }
 }
 // Patchright evaluates in an isolated world, so page script globals are reached through script tags and the DOM.
 const clicked = async (page: Page): Promise<string[]> => {
@@ -48,6 +49,144 @@ const fast = (ms: number) => assert.ok(ms >= 2_500 && ms < 6_000, `took ${ms}ms`
 const results: Record<string, string> = {}
 
 try {
+  {
+    // An empty identity is checked even though the outline uses a stand-in. Label proxies omit identity.
+    const { page, helpers, text, refFor, registry } = await open(`
+      <button id="action" style="width:100px;height:40px"></button>
+      <label><input type="checkbox" style="width:0;height:0">Remember me</label>
+      <div role="textbox" contenteditable style="height:40px"></div>
+      <div contenteditable style="height:40px"></div>`)
+    const action = refFor(/button "button"/)
+    const proxy = refFor(/checkbox "Remember me"/)
+    const editor = refFor(/textbox "textbox"/)
+    const plain = refFor(/div "div"/)
+    assert.doesNotMatch(text, /button ""/)
+    const entry = (id: string) => registry.latestSnapshot?.entries.find((item) => item.refId === id)
+    assert.equal(entry(action)?.identityName, "")
+    assert.equal(entry(proxy)?.role, "label")
+    assert.equal(entry(proxy)?.identityName, undefined)
+    assert.equal(entry(plain)?.identityName, undefined)
+    await helpers.ref(plain).fill("First")
+    await helpers.ref(plain).fill("Second")
+    await helpers.ref(editor).fill("First")
+    await helpers.ref(editor).fill("Second")
+    assert.equal(await helpers.ref(action).count(), 1)
+    await page.locator("#action").evaluate((button) => { button.textContent = "Delete" })
+    assert.equal(await helpers.ref(action).count(), 0)
+    await assert.rejects(helpers.snapshot({ within: helpers.ref(action) }), /no longer identifies/)
+    results.unnamed = "PASS"
+  }
+
+  {
+    // Unlabeled file inputs inside open shadow roots use the shared naming engine (not Patchright's "Choose File"),
+    // go stale once given an ARIA label, and hide when their shadow host gains aria-hidden (case-insensitively).
+    const { page, helpers, refFor, registry } = await open(`
+      <div id="host"></div>
+      <div id="hidden-host"></div>
+      <script>
+        const root = document.getElementById("host").attachShadow({ mode: "open" })
+        root.innerHTML = '<input id="file" type="file"><span id="del">Delete</span><button id="save" aria-label="Save" style="width:80px;height:30px"></button>'
+        root.getElementById("file").onclick = (event) => { event.preventDefault(); clicked.push("file") }
+        root.getElementById("save").onclick = () => clicked.push("save")
+        const hiddenRoot = document.getElementById("hidden-host").attachShadow({ mode: "open" })
+        hiddenRoot.innerHTML = "<button>Secret</button>"
+        hiddenRoot.querySelector("button").onclick = () => clicked.push("secret")
+      </script>`)
+    const file = refFor(/button "button"/)
+    const save = refFor(/button "Save"/)
+    const secret = refFor(/button "Secret"/)
+    assert.ok(registry.selectors.get(file)?.selector.includes(" >> "))
+    assert.equal(await helpers.ref(file).count(), 1)
+    await helpers.ref(file).click()
+    assert.deepEqual(await clicked(page), ["file"])
+    assert.equal(await helpers.ref(secret).count(), 1)
+    for (const value of ["true", "TRUE", "True"]) {
+      await run(page, `document.getElementById("hidden-host").setAttribute("aria-hidden", ${JSON.stringify(value)})`)
+      assert.equal(await helpers.ref(secret).count(), 0)
+    }
+    await assert.rejects(helpers.ref(secret).click({ timeout: 300 }))
+    await run(page, `document.getElementById("hidden-host").setAttribute("aria-hidden", "FALSE")`)
+    assert.equal(await helpers.ref(secret).count(), 1)
+    await run(page, `document.getElementById("host").shadowRoot.getElementById("file").setAttribute("aria-label", "Upload")`)
+    assert.equal(await helpers.ref(file).count(), 0)
+    const stale = await timed(() => helpers.ref(file).click())
+    assert.match(stale.error ?? "", new RegExp(`ref ${file} is stale: unnamed button now reads "Upload"; call snapshot\\(\\) again`))
+    fast(stale.ms)
+    assert.deepEqual(await clicked(page), ["file"])
+    await run(page, `document.getElementById("host").shadowRoot.getElementById("save").setAttribute("aria-labelledby", "del")`)
+    assert.equal(await helpers.ref(save).count(), 0)
+    const relabeled = await timed(() => helpers.ref(save).click())
+    assert.match(relabeled.error ?? "", new RegExp(`ref ${save} is stale: button "Save" now reads "Delete"; call snapshot\\(\\) again`))
+    fast(relabeled.ms)
+    assert.deepEqual(await clicked(page), ["file"])
+    const after = await helpers.snapshot()
+    const fresh = /button "Upload" \[ref=(e\d+)/.exec(after)?.[1]
+    assert.ok(fresh && fresh !== file, after)
+    assert.equal(await helpers.ref(fresh).count(), 1)
+    await helpers.ref(fresh).click()
+    assert.deepEqual(await clicked(page), ["file", "file"])
+    results.shadowFile = `PASS ${stale.ms}ms`
+  }
+
+  {
+    // Image inputs are buttons named by alt/title/"Submit", so swapping an unnamed input to an image button (or
+    // renaming its alt) makes the old ref stale. An empty button gaining an external <label for> also goes stale.
+    const dot = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    const { page, helpers, refFor } = await open(`
+      <input id="x" style="width:80px;height:30px">
+      <input id="img" type="image" alt="Go" src="${dot}" style="width:40px;height:40px" onclick="event.preventDefault(); clicked.push('img')">
+      <button id="ext" style="width:80px;height:30px" onclick="clicked.push('ext')"></button>`)
+    const x = refFor(/textbox "textbox"/)
+    const img = refFor(/button "Go"/)
+    const ext = refFor(/button "button"/)
+    await helpers.ref(img).click()
+    await run(page, `
+      document.getElementById("x").outerHTML = '<input id="x" type="image" alt="Delete" src="${dot}" style="width:40px;height:40px">'
+      document.getElementById("x").onclick = (event) => { event.preventDefault(); clicked.push("delete") }
+      document.getElementById("img").alt = "Delete"
+      const label = document.createElement("label")
+      label.htmlFor = "ext"
+      label.textContent = "Remove"
+      document.body.append(label)`)
+    const swapped = await timed(() => helpers.ref(x).click())
+    assert.match(swapped.error ?? "", new RegExp(`ref ${x} is stale: unnamed textbox is now button "Delete"; call snapshot\\(\\) again`))
+    fast(swapped.ms)
+    const renamed = await timed(() => helpers.ref(img).click())
+    assert.match(renamed.error ?? "", new RegExp(`ref ${img} is stale: button "Go" now reads "Delete"; call snapshot\\(\\) again`))
+    fast(renamed.ms)
+    assert.equal(await helpers.ref(ext).count(), 0)
+    await assert.rejects(helpers.snapshot({ within: helpers.ref(ext) }), /no longer identifies/)
+    assert.deepEqual(await clicked(page), ["img"])
+    results.imageInput = `PASS ${swapped.ms}ms`
+  }
+
+  {
+    // Implicit links require href: removing href from an unnamed <a> makes its ref stale instead of clicking it.
+    // Mixed-case aria-hidden hides unnamed refs rather than letting clicks through.
+    const { page, helpers, refFor } = await open(`
+      <a id="x" href="/safe" style="display:inline-block;width:80px;height:30px"></a>
+      <button id="hidden" style="width:80px;height:30px" onclick="clicked.push('hidden')"></button>`)
+    const link = refFor(/link "link"/)
+    const hidden = refFor(/button "button"/)
+    assert.equal(await helpers.ref(link).count(), 1)
+    assert.equal(await helpers.ref(hidden).count(), 1)
+    await run(page, `
+      const a = document.getElementById("x")
+      a.removeAttribute("href")
+      a.onclick = () => clicked.push("danger")
+      document.getElementById("hidden").setAttribute("aria-hidden", "TRUE")`)
+    assert.equal(await helpers.ref(link).count(), 0)
+    assert.equal(await helpers.ref(hidden).count(), 0)
+    const stale = await timed(() => helpers.ref(link).click())
+    assert.match(stale.error ?? "", new RegExp(`ref ${link} is stale: unnamed link is now a ""; call snapshot\\(\\) again`))
+    fast(stale.ms)
+    await assert.rejects(helpers.ref(hidden).click({ timeout: 300 }))
+    await run(page, `document.getElementById("hidden").setAttribute("aria-hidden", "True")`)
+    assert.equal(await helpers.ref(hidden).count(), 0)
+    assert.deepEqual(await clicked(page), [])
+    results.anchorHrefAndAriaHidden = `PASS ${stale.ms}ms`
+  }
+
   {
     // A control whose name changed fails within the grace period, says what changed and clicks nothing.
     const { page, helpers, refFor } = await open(`<a data-test="shopping-cart-link" role="button" href="#cart" aria-label="Cart, empty" onclick="clicked.push('cart')">cart</a>`)
@@ -122,9 +261,8 @@ try {
       </script>`)
     await helpers.ref(refFor(/button "Open Reports"/)).click()
     await helpers.ref(refFor(/button "Rainbow"/)).click()
-    // Shadow refs are checked by Playwright's getByRole, which reads hidden siblings as a break, so only the name here.
-    refFor(/button "Sunset"/)
-    assert.deepEqual(await clicked(page), ["reports", "rainbow"])
+    await helpers.ref(refFor(/button "Sunset"/)).click()
+    assert.deepEqual(await clicked(page), ["reports", "rainbow", "sunset"])
     results.slottedBlocks = "PASS"
   }
 

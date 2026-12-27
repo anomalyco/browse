@@ -8,9 +8,10 @@ const staleGraceMs = 3_000
 
 // Resolves a snapshot ref: the elements matching its selector that still have the snapshot's role and exact name and
 // aren't hidden from assistive technology, as getByRole matched them before. The body is
-// `<id>.<call> <act|read> <role> <JSON name> <selector>`. For an `act` body, which only actions use, a ref that
-// matches nothing for staleGraceMs throws while Playwright resolves it, so no input is ever sent. Reads such as
-// isVisible() and count() use `read` and never throw. A hidden match keeps waiting the normal way.
+// `<id>.<call> <act|read> <role> <JSON name> <JSON selector>` (quoting the selector keeps Playwright from splitting
+// on `>>` in shadow-root chains). For an `act` body, which only actions use, a ref that matches nothing for
+// staleGraceMs throws while Playwright resolves it, so no input is ever sent. Reads such as isVisible() and count()
+// use `read` and never throw. A hidden match keeps waiting the normal way.
 const refSelectorEngine = (graceMs: number, createNaming: typeof snapshotNamingInBrowser) => {
   const firstMiss = new Map<string, number>()
   const quoted = (value: string): string => {
@@ -18,21 +19,68 @@ const refSelectorEngine = (graceMs: number, createNaming: typeof snapshotNamingI
     return `"${short.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
   }
   const hiddenFromAria = (element: Element): boolean => {
-    if (element.closest("[aria-hidden='true']")) return true
+    for (let current: Element | null = element; current; ) {
+      if (current.closest("[aria-hidden='true' i]")) return true
+      const treeRoot = current.getRootNode?.()
+      current = typeof ShadowRoot !== "undefined" && treeRoot instanceof ShadowRoot ? treeRoot.host : null
+    }
     const visible = (element as Element & { checkVisibility?: (options: object) => boolean }).checkVisibility?.({ visibilityProperty: true })
     if (visible !== undefined) return !visible
     const style = getComputedStyle(element)
     return style.display === "none" || style.visibility === "hidden"
   }
+  // Resolves a CSS selector, or a `host >> inner` chain emitted by cssPath through open shadow roots.
+  const querySelectorChain = (root: Element | Document, selector: string): Element[] => {
+    if (!selector.includes(" >> ")) return Array.from(root.querySelectorAll(selector))
+    const segments: string[] = []
+    let start = 0
+    let quote: string | undefined
+    for (let i = 0; i < selector.length; i++) {
+      const ch = selector[i]
+      if (ch === "\\") {
+        i++
+      } else if (ch === quote) {
+        quote = undefined
+      } else if (!quote && (ch === '"' || ch === "'")) {
+        quote = ch
+      } else if (!quote && selector.startsWith(" >> ", i)) {
+        segments.push(selector.slice(start, i))
+        i += 3
+        start = i + 1
+      }
+    }
+    segments.push(selector.slice(start))
+    if (segments.length === 1) return Array.from(root.querySelectorAll(selector))
+    let matches = Array.from(root.querySelectorAll(segments[0]!))
+    for (let i = 1; i < segments.length; i++) {
+      const next: Element[] = []
+      const seen = new Set<Element>()
+      const segment = segments[i]!
+      for (const host of matches) {
+        const shadow = host.shadowRoot
+        if (!shadow) continue
+        for (const found of shadow.querySelectorAll(segment)) {
+          if (!seen.has(found)) {
+            seen.add(found)
+            next.push(found)
+          }
+        }
+      }
+      matches = next
+      if (matches.length === 0) break
+    }
+    return matches
+  }
   // Without a stack, so the action error shows the message and not frames from inside the page.
   const stale = (message: string): Error => Object.assign(new Error(message), { stack: message })
   const resolve = (root: Element | Document, body: string): Element[] => {
-    const parsed = /^(\S+)\.\d+ (act|read) (\S+) ("(?:[^"\\]|\\.)*") ([\s\S]+)$/.exec(body)
+    const parsed = /^(\S+)\.\d+ (act|read) (\S+) ("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(body)
     if (!parsed) throw new Error(`Malformed snapshot ref selector: ${body}`)
-    const [, id, mode, role, rawName, selector] = parsed as unknown as [string, string, string, string, string, string]
+    const [, id, mode, role, rawName, rawSelector] = parsed as unknown as [string, string, string, string, string, string]
     const name = JSON.parse(rawName) as string
+    const selector = JSON.parse(rawSelector) as string
     const naming = createNaming()
-    const bySelector = Array.from(root.querySelectorAll(selector))
+    const bySelector = querySelectorChain(root, selector)
     const sameRole = bySelector.filter((element) => naming.roleFor(element) === role)
     const matches = sameRole.filter((element) => !hiddenFromAria(element) && naming.identityNameFor(element, role) === name)
     if (matches.length > 0) {
@@ -50,7 +98,7 @@ const refSelectorEngine = (graceMs: number, createNaming: typeof snapshotNamingI
     firstMiss.set(body, first)
     if (now - first < graceMs) return []
     firstMiss.delete(body)
-    const was = `${role} ${quoted(name)}`
+    const was = name === "" ? `unnamed ${role}` : `${role} ${quoted(name)}`
     const current = bySelector.length === 1 ? bySelector[0]! : undefined
     const change = current
       ? naming.roleFor(current) === role
@@ -101,7 +149,7 @@ export function refLocator(
 ): Locator | undefined {
   if (!registeredContexts.has(page.context())) return undefined
   const selector = (mode: "act" | "read") =>
-    `${refSelectorName}=${id}.${nextCall++} ${mode} ${ref.role} ${JSON.stringify(ref.name)} ${ref.selector}`
+    `${refSelectorName}=${id}.${nextCall++} ${mode} ${ref.role} ${JSON.stringify(ref.name)} ${JSON.stringify(ref.selector)}`
   const locator = scope.locator(selector("read"))
   for (const action of actions) {
     // Named like the method it replaces, so execute's per-method checks and warnings treat both alike.
