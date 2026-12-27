@@ -1,7 +1,7 @@
 //! The conformance sweep (`conformance_sweep`, against every installed browser) and its browser-free checks.
 //!
 //! Environment:
-//! - `BROWSE_CONFORMANCE_REQUIRE`: backends that must be found (`chromium-cdp,firefox-bidi`); missing ones fail.
+//! - `BROWSE_CONFORMANCE_REQUIRE`: backends that must be found (`chromium-cdp,firefox-bidi`); missing ones fail (defaults to all selected backends in CI).
 //! - `BROWSE_CONFORMANCE_BACKENDS`: only these backends.
 //! - `BROWSE_CONFORMANCE_ONLY`: only these scenarios (the baseline the leak canary needs is kept).
 //! - `BROWSE_CONFORMANCE_OUT`: write `<backend>.json` transcripts and `diff.json` there.
@@ -46,8 +46,9 @@ fn digest(records: &[StepRecord]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn conformance_sweep() {
-    let required: Vec<String> = list("BROWSE_CONFORMANCE_REQUIRE").unwrap_or_default();
     let backends: Vec<String> = list("BROWSE_CONFORMANCE_BACKENDS").unwrap_or_else(|| BACKENDS.iter().map(|b| b.to_string()).collect());
+    let required: Vec<String> = list("BROWSE_CONFORMANCE_REQUIRE")
+        .unwrap_or_else(|| if browse_core::testing::in_ci() { backends.clone() } else { Vec::new() });
     for name in required.iter().chain(&backends) {
         assert!(BACKENDS.contains(&name.as_str()), "unknown backend {name}; the backends are {BACKENDS:?}");
     }
