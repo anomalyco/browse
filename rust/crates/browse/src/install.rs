@@ -9,9 +9,9 @@
 //!   npx/bunx/dlx, or a binary run from anywhere else   copied to ~/.local/bin, which then updates itself
 //!   checkout build   used where it is; it doesn't update
 
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
@@ -772,9 +772,14 @@ pub fn uninstall(args: &[String]) -> anyhow::Result<i32> {
     if let Some(file) = setup::remove_from_path(&bin_root()) {
         println!("✓ Took {} off your PATH ({file})", tilde(&bin_root()));
     }
-    for dir in relay_api::browse_files() {
+    for dir in unique_paths(relay_api::browse_files()) {
         if dir.exists() {
-            match std::fs::remove_dir_all(&dir) {
+            let removed = if cfg!(windows) {
+                remove_dir_all_with_retry(Duration::from_secs(10), Duration::from_millis(100), || std::fs::remove_dir_all(&dir))
+            } else {
+                std::fs::remove_dir_all(&dir)
+            };
+            match removed {
                 Ok(()) => println!("✓ Removed {}", tilde(&dir)),
                 Err(error) => {
                     println!("! Couldn't remove all of {} ({error}); close running agents and delete what's left.", tilde(&dir));
@@ -793,6 +798,38 @@ pub fn uninstall(args: &[String]) -> anyhow::Result<i32> {
         println!("Remove the browse extension from your browser to finish (chrome://extensions).");
     }
     Ok(status)
+}
+
+fn unique_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    for path in paths {
+        if !seen.contains(&path) {
+            seen.push(path);
+        }
+    }
+    seen
+}
+
+// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), ERROR_DIR_NOT_EMPTY (145):
+// an exiting relay or Firefox child on Windows can briefly hold handles or pending-delete entries open.
+fn is_transient_windows_remove_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145))
+}
+
+fn remove_dir_all_with_retry(timeout: Duration, step: Duration, mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut retried = false;
+    loop {
+        match remove() {
+            Ok(()) => return Ok(()),
+            Err(error) if retried && error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if is_transient_windows_remove_error(&error) && Instant::now() < deadline => {
+                retried = true;
+                std::thread::sleep(step);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1136,5 +1173,71 @@ mod tests {
         let bad_msg = kept_message(&superseded, entry, false, &Dependents { unchecked: vec![("codex", bad_file)], ..Default::default() });
         assert!(bad_msg.contains("/opt/bad/config.toml") && bad_msg.contains("couldn't be read or parsed"), "{bad_msg}");
         assert!(!bad_msg.contains("install --agent codex"), "{bad_msg}");
+    }
+
+    #[test]
+    fn remove_dir_all_retries_transient_windows_errors() {
+        for code in [5, 32, 33, 145] {
+            assert!(is_transient_windows_remove_error(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in [2, 3, 13, 87] {
+            assert!(!is_transient_windows_remove_error(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!is_transient_windows_remove_error(&io::Error::from(io::ErrorKind::PermissionDenied)));
+
+        let mut attempts = 0;
+        let result = remove_dir_all_with_retry(Duration::from_secs(5), Duration::from_millis(1), || {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::Error::from_raw_os_error(32)),
+                2 => Err(io::Error::from_raw_os_error(145)),
+                _ => Ok(()),
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let err = remove_dir_all_with_retry(Duration::from_secs(5), Duration::from_secs(5), || {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(13))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(13));
+        assert_eq!(attempts, 1);
+
+        let mut attempts = 0;
+        let err = remove_dir_all_with_retry(Duration::ZERO, Duration::from_secs(5), || {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(attempts, 1);
+
+        let mut attempts = 0;
+        let result = remove_dir_all_with_retry(Duration::from_secs(5), Duration::from_millis(1), || {
+            attempts += 1;
+            if attempts == 1 { Err(io::Error::from_raw_os_error(5)) } else { Err(io::Error::from(io::ErrorKind::NotFound)) }
+        });
+        assert!(result.is_ok());
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let err = remove_dir_all_with_retry(Duration::from_secs(5), Duration::from_secs(5), || {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn unique_paths_preserves_order() {
+        let a = PathBuf::from("/tmp/a");
+        let b = PathBuf::from("/tmp/b");
+        assert_eq!(unique_paths([a.clone(), a.clone(), a.clone(), a.clone()]), vec![a.clone()]);
+        assert_eq!(unique_paths([b.clone(), a.clone(), b.clone(), a.clone()]), vec![b, a]);
     }
 }
