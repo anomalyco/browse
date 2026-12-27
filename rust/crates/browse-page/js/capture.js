@@ -410,9 +410,11 @@ return ((rootOrSettings, locatorSettings, naming) => {
       }
     }
     if (element instanceof HTMLSelectElement) {
-      const selected = element.selectedOptions[0]?.textContent;
-      if (selected)
-        details.push(`selected="${quote(normalize(selected).slice(0, 80))}"`);
+      const selected = [...element.selectedOptions].map((option) => normalize(option.textContent ?? "")).filter(Boolean);
+      for (const text of selected.slice(0, 5))
+        details.push(`selected="${quote(text.slice(0, 80))}"`);
+      if (selected.length > 5)
+        details.push(`+${selected.length - 5} more selected`);
       details.push(`${element.options.length} options`);
     }
     if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement) {
