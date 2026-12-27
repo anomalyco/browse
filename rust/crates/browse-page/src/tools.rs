@@ -15,6 +15,7 @@ use crate::aftermath::{self, AfterOptions};
 use crate::human::Point;
 use crate::input::{Input, Interrupted};
 use crate::eval;
+use crate::hidden;
 use crate::emulate::emulate;
 use crate::schemas::*;
 use crate::scrolling;
@@ -1028,7 +1029,7 @@ async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     out.insert(key.into(), label.clone());
                 }
             }
-            let outcome = input.drag(from.at, to.at, steps).await?;
+            let outcome = hidden::drag(&c.page, input, from.at, to.at, steps).await?;
             if outcome == DragOutcome::Dropped {
                 out.insert("html5".into(), json!(true));
             }
@@ -1113,14 +1114,15 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 let chain_start = chain().await?;
                 let room = scrolling::has_room(&start, dx, dy);
                 let goal = if element.is_none() { scrolling::goal(&start, dx, dy) } else { None };
-                input.wheel(at, dx, dy).await?;
+                hidden::wheel(&c.page, input, &frame, at, dx, dy).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
                 // once, when nothing moved but there was room to. A hidden tab gets its wheel late, so it waits
-                // longer before calling it dropped.
+                // longer before calling it dropped. A hidden Firefox tab gets the wheel but doesn't scroll for it:
+                // scroll for it instead.
                 if room {
                     let chain_moved = scrolling::settle_scroll(&chain, &chain_start, goal, scrolling::Patience::for_tab(&start)).await?;
                     if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] {
-                        input.wheel_direct(at, dx, dy).await?;
+                        hidden::retry_wheel(&c.page, input, &frame, element.as_ref().map(|r| &r.element), at, dx, dy).await?;
                     }
                 }
             } else if let Some(resolved) = &element {

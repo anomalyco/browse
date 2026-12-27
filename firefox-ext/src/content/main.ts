@@ -38,6 +38,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "count",
   "describe",
   "domQuiet",
+  "dragRange",
   "fileInput",
   "fill",
   "first",
@@ -46,6 +47,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "frameInfo",
   "frameOffset",
   "hasText",
+  "hiddenRangeAt",
   "hitTest",
   "iframeInfo",
   "isChecked",
@@ -73,6 +75,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "rememberRefs",
   "renderAria",
   "scrollChain",
+  "scrollIgnoredWheel",
   "scrollIntoView",
   "scrollState",
   "scrollTo",
@@ -88,6 +91,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "viewport",
   "webmcpCall",
   "webmcpList",
+  "wheelWatch",
 ])
 
 type CodedError = Error & { __bfxCode?: string }

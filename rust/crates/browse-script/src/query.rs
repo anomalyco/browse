@@ -2,6 +2,8 @@
 //! exactly one element, so locators that read several run a function over all matches in browse's isolated world,
 //! with the same Playwright selector engine and frame entering the page tools use.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use browse_core::{Arg, ToolContext};
 use serde_json::Value;

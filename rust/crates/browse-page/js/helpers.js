@@ -997,6 +997,67 @@
       }
       return null
     },
+    // Starts noting the wheel events this document gets, so scroll can tell a wheel the page got but didn't act on
+    // from one that never arrived.
+    wheelWatch() {
+      this.wheels = []
+      if (this.wheelListening) return
+      this.wheelListening = true
+      addEventListener("wheel", (event) => {
+        if (this.wheels && this.wheels.length < 100) this.wheels.push(event)
+      }, { capture: true, passive: true })
+    },
+    // A hidden Firefox tab hands wheel events to the page but doesn't scroll for them. When the page got the wheel,
+    // didn't cancel it and the document is hidden, scroll what the wheel would have: the nearest scroller under the
+    // pointer (or `element`) with room that way, else the page. false when it didn't.
+    scrollIgnoredWheel(element, x, y, dx, dy) {
+      const events = this.wheels || []
+      this.wheels = undefined
+      if (document.visibilityState !== "hidden" || !events.length || events.some((event) => event.defaultPrevented)) return false
+      const roomY = (e) => (dy > 0 ? e.scrollTop + e.clientHeight < e.scrollHeight - 1 : dy < 0 && e.scrollTop > 0)
+      const roomX = (e) => (dx > 0 ? e.scrollLeft + e.clientWidth < e.scrollWidth - 1 : dx < 0 && e.scrollLeft > 0)
+      const scrolls = /(auto|scroll|overlay)/
+      for (let e = element || document.elementFromPoint(x, y); e; e = e.parentElement || e.getRootNode?.()?.host) {
+        if (e === document.documentElement || e === document.body) break
+        const style = getComputedStyle(e)
+        if ((scrolls.test(style.overflowY) && roomY(e)) || (scrolls.test(style.overflowX) && roomX(e))) {
+          e.scrollBy({ left: dx, top: dy, behavior: "instant" })
+          return true
+        }
+      }
+      scrollBy({ left: dx, top: dy, behavior: "instant" })
+      return true
+    },
+    // The range input under a point, for a drag that a hidden Firefox tab doesn't act on; null when there is none
+    // or the document is visible.
+    hiddenRangeAt(x, y) {
+      if (document.visibilityState !== "hidden") return null
+      const element = document.elementFromPoint(x, y)
+      if (!(element instanceof HTMLInputElement) || element.type !== "range" || element.disabled) return null
+      return { value: element.value }
+    },
+    // Moves the range input under `from` to the value at `to` and fires input and change, when the drag left its
+    // value at `before`. true when it moved.
+    dragRange(fromX, fromY, toX, toY, before) {
+      const element = document.elementFromPoint(fromX, fromY)
+      if (!(element instanceof HTMLInputElement) || element.type !== "range" || element.disabled) return false
+      if (element.value !== before) return false
+      const rect = element.getBoundingClientRect()
+      const style = getComputedStyle(element)
+      const vertical = style.writingMode.startsWith("vertical") || style.writingMode.startsWith("sideways")
+      let fraction = vertical
+        ? rect.height > 0 ? (toY - rect.top) / rect.height : 0
+        : rect.width > 0 ? (toX - rect.left) / rect.width : 0
+      if (style.direction === "rtl") fraction = 1 - fraction
+      fraction = Math.min(1, Math.max(0, fraction))
+      const min = Number.isFinite(parseFloat(element.min)) ? parseFloat(element.min) : 0
+      const max = Number.isFinite(parseFloat(element.max)) ? parseFloat(element.max) : 100
+      element.value = String(min + fraction * (max - min))
+      if (element.value === before) return false
+      element.dispatchEvent(new Event("input", { bubbles: true, composed: true }))
+      element.dispatchEvent(new Event("change", { bubbles: true }))
+      return true
+    },
     scrollTo(element, edge) {
       const target = element || document.scrollingElement || document.documentElement
       if (edge === "top") target.scrollTo({ top: 0, behavior: "instant" })
