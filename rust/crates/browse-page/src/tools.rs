@@ -1169,11 +1169,7 @@ const MAX_EVAL_CHARS: usize = 100_000;
 async fn finish_eval_timeout(page: &Arc<TabPage>, frame_used: &str, timeout: Duration) -> anyhow::Error {
     let stopped = eval::stop(page, frame_used).await;
     page.release().await;
-    match stopped {
-        eval::Stop::Stopped => anyhow!("eval timed out after {} ms; the script was still running, so browse stopped it", timeout.as_millis()),
-        eval::Stop::Idle => anyhow!("eval timed out after {} ms waiting for its result (the code may still finish in the page)", timeout.as_millis()),
-        eval::Stop::Stuck => anyhow!("eval timed out after {} ms and browse could not stop the script: the tab is not responding. Close or reload the tab", timeout.as_millis()),
-    }
+    eval::timeout_error(stopped, timeout)
 }
 
 async fn finish_eval_lost<F>(
@@ -1334,8 +1330,12 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         // Phase 2: Dispatch user code guarded against the original document generation. Only an already-dispatched
         // execution gets the 100 ms grace period to finish delivering a synchronous return value.
         let dispatched = std::sync::atomic::AtomicBool::new(false);
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let eval_fut = eval::execute(&page, &target, prepared, arg.as_ref(), callable, generation_intact, &dispatched);
+        let drain_only = std::sync::atomic::AtomicBool::new(false);
+        if tokio::time::Instant::now() >= deadline {
+            return Err(finish_eval_timeout(&page, &frame_used, timeout).await);
+        }
+        let run = eval::Run { arg: arg.as_ref(), callable, deadline: Some(deadline), drain_only: &drain_only };
+        let eval_fut = eval::execute(&page, &target, prepared, run, generation_intact, &dispatched);
         tokio::pin!(eval_fut);
         let mut rx = page.subscribe();
         let frame_waiter = async {
@@ -1349,7 +1349,7 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
         };
         let raced = tokio::select! {
-            res = tokio::time::timeout(remaining, &mut eval_fut) => Some(res),
+            res = tokio::time::timeout_at(deadline, &mut eval_fut) => Some(res),
             _ = frame_waiter => None,
         };
         let result = match raced {
@@ -1367,7 +1367,16 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
         };
         match result {
-            Err(_) => return Err(finish_eval_timeout(&page, &frame_used, timeout).await),
+            Err(_) => {
+                let stopped = eval::stop_inflight(&page, &frame_used, &mut eval_fut, &dispatched, &drain_only).await;
+                page.release().await;
+                return Err(eval::timeout_error(stopped, timeout));
+            }
+            Ok(Err(error)) if eval::is_deadline_elapsed(&error) => return Err(finish_eval_timeout(&page, &frame_used, timeout).await),
+            Ok(Err(error)) if eval::is_terminated(&error) => {
+                page.release().await;
+                return Err(eval::timeout_error(eval::Stop::Stopped, timeout));
+            }
             Ok(Err(error)) if eval::is_lost(&error) => {
                 // The navigation's events can trail the error: give them a moment.
                 let wait = if is_iframe { Duration::from_millis(250) } else { Duration::from_millis(1_000) };

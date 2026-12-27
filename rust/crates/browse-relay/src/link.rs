@@ -438,12 +438,26 @@ impl Link {
     fn timeout_for(&self, method: &str, params: &Value) -> Duration {
         let cdp = params.get("method").and_then(Value::as_str);
         let awaits = matches!(cdp, Some("Runtime.evaluate" | "Runtime.callFunctionOn")) && params["params"]["awaitPromise"] == true;
-        match method {
+        let base = match method {
             _ if method == "debugger.sendCommand" && awaits => self.timeouts.await_promise,
             "ping" => self.timeouts.ping,
             "debugger.sendCommand" => self.timeouts.debugger,
             _ => self.timeouts.command,
+        };
+        if method == "debugger.sendCommand"
+            && cdp == Some("Runtime.evaluate")
+            && let Some(ms) = params["params"]["timeout"].as_f64()
+            && ms.is_finite()
+            && ms > 0.0
+        {
+            // Give V8's own `Runtime.evaluate` timeout room to return its termination error before dropping the RPC
+            // (including when `eval` runs at the 300 s cap matching `await_promise`).
+            let grace = Duration::from_secs(2);
+            let cap = self.timeouts.await_promise.saturating_add(grace);
+            let requested = Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(cap).saturating_add(grace);
+            return base.max(requested.min(cap));
         }
+        base
     }
 
     /// Synchronously registers and enqueues a command onto the WebSocket outbound queue without awaiting or logging,
@@ -637,5 +651,23 @@ mod tests {
         let future = RpcError::from_wire("readable", Some(&json!({ "code": "future_code" })));
         assert!(matches!(future, RpcError::Wire { kind: WireError::Protocol { ref message }, origin: ErrorOrigin::Extension, .. } if message == "readable"));
         assert!(std::mem::size_of::<RpcError>() <= 128);
+    }
+
+    #[tokio::test]
+    async fn runtime_evaluate_rpc_timeout_leaves_grace_for_v8_timeout() {
+        let (ws, _events, _peer) = ws_pair().await;
+        let link = Link::new(info(&[]), ws, Timeouts::from_env());
+        let cmd = |await_promise: bool, timeout: Option<u64>| {
+            let mut inner = json!({ "expression": "1", "awaitPromise": await_promise });
+            if let Some(ms) = timeout {
+                inner["timeout"] = json!(ms);
+            }
+            json!({ "tabId": 1, "method": "Runtime.evaluate", "params": inner })
+        };
+        assert_eq!(link.timeout_for("debugger.sendCommand", &cmd(true, None)), Duration::from_secs(300));
+        assert_eq!(link.timeout_for("debugger.sendCommand", &cmd(true, Some(2_000))), Duration::from_secs(300));
+        assert_eq!(link.timeout_for("debugger.sendCommand", &cmd(true, Some(300_000))), Duration::from_secs(302));
+        assert_eq!(link.timeout_for("debugger.sendCommand", &cmd(false, Some(90_000))), Duration::from_secs(92));
+        assert_eq!(link.timeout_for("debugger.sendCommand", &cmd(false, Some(999_999))), Duration::from_secs(302));
     }
 }

@@ -93,8 +93,12 @@ pub(crate) fn map_cdp_error(error: CdpError) -> DriverError {
 }
 
 pub(crate) fn classify_protocol_error(message: String) -> DriverError {
-    if is_stale_cdp_message(&message) {
+    let text = unwrap_cdp_message(&message);
+    if is_stale_cdp_message(&text) {
         return DriverError::Stale;
+    }
+    if text.starts_with("Execution was terminated") {
+        return DriverError::Terminated;
     }
     if message.trim_start().starts_with("browse blocked") {
         return DriverError::Refused(message);
@@ -121,14 +125,18 @@ fn unwrap_cdp_message(message: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Borrowed(trimmed)
 }
 
+/// Whether a CDP protocol error is the generic JSON-RPC `Internal error` (`-32603`).
+pub(crate) fn is_internal_cdp_error(message: &str) -> bool {
+    unwrap_cdp_message(message) == "Internal error"
+}
+
 /// Whether a CDP protocol error says the target frame ID no longer exists.
 pub(crate) fn is_missing_frame_cdp_message(message: &str) -> bool {
     let text = unwrap_cdp_message(message);
     MISSING_FRAME_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
 }
 
-fn is_stale_cdp_message(message: &str) -> bool {
-    let text = unwrap_cdp_message(message);
+fn is_stale_cdp_message(text: &str) -> bool {
     MISSING_FRAME_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
         || [
             "Cannot find context with specified id",

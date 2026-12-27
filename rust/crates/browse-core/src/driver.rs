@@ -198,6 +198,9 @@ pub enum DriverError {
     Unsupported(&'static str),
     #[error("timed out after {} ms", .0.as_millis())]
     Timeout(Duration),
+    /// The browser stopped a running script (for example when its execution timeout expired).
+    #[error("script execution was terminated")]
+    Terminated,
     /// The browser has no dialog open to answer.
     #[error("no dialog is open")]
     NoDialog,
@@ -222,7 +225,7 @@ impl DriverError {
 
     /// Whether this failure leaves delivery of a dispatched command uncertain (interrupted, timed out, or closed).
     pub fn is_uncertain_delivery(&self) -> bool {
-        self.is_interrupted() || matches!(self, Self::Timeout(_) | Self::Closed(_))
+        self.is_interrupted() || matches!(self, Self::Timeout(_) | Self::Terminated | Self::Closed(_))
     }
 
     /// Whether a command was cut off mid-flight and the debugger is already attached again, so a read-only
@@ -1051,6 +1054,19 @@ pub trait TabDriver: Send + Sync {
 
     async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval;
     async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval;
+    /// Like [`Self::call`], with an optional budget for synchronous script execution. Drivers that can ask the JS
+    /// engine to stop a runaway script do so and return [`DriverError::Terminated`] when it stops; others fall back
+    /// to [`Self::call`] and rely on the caller's outer timeout and [`Self::interrupt`].
+    async fn call_with_timeout(
+        &self,
+        on: &Receiver,
+        function: &str,
+        args: &[Arg],
+        opts: CallOptions,
+        _timeout: Option<Duration>,
+    ) -> Eval {
+        self.call(on, function, args, opts).await
+    }
     async fn release(&self, refs: Vec<RemoteRef>);
     async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef>;
     /// The `<iframe>` element owning `frame`, in its parent frame's `World::Isolated`.
@@ -1255,6 +1271,7 @@ guarded_tab_driver! {
         async fn frames(&self) -> DriverResult<Vec<Frame>>;
         async fn evaluate(&self, realm: &Realm, expression: &str, opts: CallOptions) -> Eval;
         async fn call(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions) -> Eval;
+        async fn call_with_timeout(&self, on: &Receiver, function: &str, args: &[Arg], opts: CallOptions, timeout: Option<Duration>) -> Eval;
         async fn release(&self, refs: Vec<RemoteRef>);
         async fn adopt(&self, node: &RemoteRef, world: World) -> DriverResult<RemoteRef>;
         async fn frame_element(&self, frame: &FrameId) -> DriverResult<RemoteRef>;
