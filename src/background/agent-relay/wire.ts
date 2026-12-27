@@ -28,6 +28,7 @@ export type Handshake = {
   port: number
   credential: Credential
   protocol?: JsonObject
+  capabilities?: readonly string[]
   ecdh?: Awaited<ReturnType<typeof ecdhKeyPair>>
   /** A code exchange after this extension proved the code: the session key and the relay's nonce. */
   session?: { key: Uint8Array; relayNonce: string }

@@ -2,7 +2,7 @@
 //! the extension proves it holds this browser's token, or a pending code from `pair`:
 //!   extension -> protocol     { protocolVersion, unpaired? }       (an older relay never sees it)
 //!   extension -> hello        { profileId, name, pairing: { mode, nonce, ecdh? }, ... }
-//!   relay     -> auth.challenge { nonce, proof | ecdh, protocol }
+//!   relay     -> auth.challenge { nonce, proof | ecdh, protocol, capabilities }
 //!   extension -> auth.code    { proof }  relay -> auth.token { proof, wrapped }   (code exchange only)
 //!   extension -> auth.response { proof }
 //! then the extension re-announces its attached tabs (`debugger.attached`) and sends `ready`.
@@ -24,7 +24,7 @@ use browse_core::ws::{CloseReason as WsCloseReason, WRITE_TIMEOUT, WsActor, WsEv
 use crate::link::{Link, LinkInfo};
 use crate::pairing::{self, Transcript};
 use crate::protocol::{
-    self, CLOSE_HELLO_OR_LIVENESS, CLOSE_INCOMPATIBLE, CLOSE_PAIRING_FAILED, CLOSE_PAIRING_REQUIRED,
+    self, CAPABILITY_TOOLBAR_INTENT, CLOSE_HELLO_OR_LIVENESS, CLOSE_INCOMPATIBLE, CLOSE_PAIRING_FAILED, CLOSE_PAIRING_REQUIRED,
     CLOSE_REPLACED, EVENT_METHODS, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, str_field,
 };
 use crate::relay::Relay;
@@ -195,6 +195,7 @@ impl Handshake {
         }
         let relay_nonce = b64url(&random_bytes::<32>());
         let protocol = json!({ "version": EXTENSION_PROTOCOL_VERSION, "min": MIN_EXTENSION_PROTOCOL_VERSION });
+        let capabilities = json!([CAPABILITY_TOOLBAR_INTENT]);
         let mut challenge = Challenge {
             mode,
             hello: message.clone(),
@@ -213,7 +214,7 @@ impl Handshake {
                 };
                 let route = self.route.path();
                 let proof = pairing::pairing_proof_for(&token, "relay", port, route, &relay_nonce, &extension_nonce);
-                self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "proof": proof, "protocol": protocol } }));
+                self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "proof": proof, "protocol": protocol, "capabilities": capabilities } }));
                 challenge.expected = Some(pairing::pairing_proof_for(&token, "extension", port, route, &extension_nonce, &relay_nonce));
             }
             Mode::Old => {
@@ -221,7 +222,7 @@ impl Handshake {
                     return self.refuse("old extension, no shared code", mode, "Pairing failed: update browse, then pair it with the code `pair` prints");
                 };
                 let proof = pairing::legacy_pairing_proof(&code, "relay", port, &relay_nonce, &extension_nonce);
-                self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "proof": proof, "protocol": protocol } }));
+                self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "proof": proof, "protocol": protocol, "capabilities": capabilities } }));
                 challenge.expected = Some(pairing::legacy_pairing_proof(&code, "extension", port, &extension_nonce, &relay_nonce));
             }
             Mode::Code | Mode::Legacy => {
@@ -229,7 +230,7 @@ impl Handshake {
                 let Some(exchange) = pairing::ecdh_exchange(&extension_key) else { return close(CLOSE_HELLO_OR_LIVENESS, "Invalid pairing key") };
                 let transcript = Transcript { port, extension_nonce: extension_nonce.clone(), relay_nonce: relay_nonce.clone(), extension_key, relay_key: exchange.public_key.clone() };
                 if mode == Mode::Code {
-                    self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "ecdh": exchange.public_key, "protocol": protocol } }));
+                    self.send(json!({ "method": "auth.challenge", "params": { "nonce": relay_nonce, "ecdh": exchange.public_key, "protocol": protocol, "capabilities": capabilities } }));
                     challenge.code = Some((exchange.secret, transcript));
                 } else {
                     let Some(legacy) = pairing::legacy_pairing_code(paths) else {
@@ -240,7 +241,7 @@ impl Handshake {
                     rlog!("extension.pairing", mode = "legacy");
                     self.send(json!({ "method": "auth.challenge", "params": {
                         "nonce": relay_nonce, "ecdh": exchange.public_key, "proof": pairing::session_proof(&session, "relay"),
-                        "wrapped": pairing::wrap_token(&session, &token), "protocol": protocol,
+                        "wrapped": pairing::wrap_token(&session, &token), "protocol": protocol, "capabilities": capabilities,
                     } }));
                     challenge.expected = Some(pairing::pairing_proof(&token, "extension", port, &extension_nonce, &relay_nonce));
                     challenge.issue = Some(token);

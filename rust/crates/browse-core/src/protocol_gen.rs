@@ -18,6 +18,7 @@ pub const CAPABILITY_KEEP_OPEN: &str = "keep-open";
 pub const CAPABILITY_TAB_PAGES: &str = "tab-pages";
 pub const CAPABILITY_NET_QUIET: &str = "net-quiet";
 pub const CAPABILITY_FFEXT_HELPERS: &str = "ffext-helpers-v1";
+pub const CAPABILITY_TOOLBAR_INTENT: &str = "toolbar-intent";
 
 pub const CLOSE_REPLACED: u16 = 4001;
 pub const CLOSE_HELLO_OR_LIVENESS: u16 = 4002;

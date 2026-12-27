@@ -12,7 +12,11 @@ export type RelayWireMessage = {
  * Installs a scripted relay-side WebSocket class on `globalThis.WebSocket` for isolated background tests:
  * answers the pairing handshake with `token` on `port` and records messages sent by the extension.
  */
-export function installFakeRelaySocket(options: { readonly port: number; readonly token: string }) {
+export function installFakeRelaySocket(options: {
+  readonly port: number
+  readonly token: string
+  readonly capabilities?: readonly string[]
+}) {
   class FakeRelaySocket {
     static readonly CONNECTING = 0
     static readonly OPEN = 1
@@ -43,7 +47,11 @@ export function installFakeRelaySocket(options: { readonly port: number; readonl
       const nonce = randomNonce()
       this.deliver({
         method: "auth.challenge",
-        params: { nonce, proof: await pairingProof(options.token, "relay", options.port, nonce, extensionNonce) },
+        params: {
+          nonce,
+          proof: await pairingProof(options.token, "relay", options.port, nonce, extensionNonce),
+          ...(options.capabilities ? { capabilities: [...options.capabilities] } : {}),
+        },
       })
     }
 

@@ -874,6 +874,37 @@ impl TabTable {
         true
     }
 
+    /// Removes an `Away` tab (reconnect or restorable) and records it in `gone` with `why`.
+    /// Does not touch active tabs; returns `true` when an `Away` slot was removed.
+    pub fn remove_away(&mut self, tab: i64, why: &str) -> bool {
+        if !self.is_away(tab) {
+            return false;
+        }
+        let Some(away) = self.remove_slot_unindexed(tab).and_then(TabPhase::into_away) else {
+            return false;
+        };
+        let (chosen, state) = match away {
+            AwayTab::Reconnect { known, .. } => (known.chosen, known.state),
+            AwayTab::Restorable(held) => (held.chosen, Arc::new(TabState::default())),
+        };
+        self.push_gone(tab, chosen, why.to_string(), state);
+        self.debug_assert_invariants();
+        true
+    }
+
+    /// Records a `gone` reason for a tab that is neither active nor away (for example, a queued take-back arriving
+    /// right after `link_ready` dropped an unannounced restorable entry), preserving any prior chosen id and state.
+    pub fn record_gone(&mut self, tab: i64, why: &str) {
+        if self.slots.contains_key(&tab) {
+            return;
+        }
+        let (chosen, state) = self
+            .gone_tab(tab)
+            .map_or_else(|| (None, Arc::new(TabState::default())), |g| (g.chosen.clone(), g.state.clone()));
+        self.push_gone(tab, chosen, why.to_string(), state);
+        self.debug_assert_invariants();
+    }
+
     /// Whether `(browser_key, target_id)` is tombstoned (including legacy wildcard tombstones with an empty browser key).
     pub fn is_tombstoned(&self, browser_key: &str, target_id: &str) -> bool {
         matches!(self.by_target.get(&(browser_key.to_string(), target_id.to_string())), Some(TargetEntry::Tombstoned))

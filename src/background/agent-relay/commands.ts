@@ -132,6 +132,14 @@ export function createRelayCommands(
     readonly consumeCanceledUngroup: (tabId: number) => boolean
     /** Tabs attached, mid-attach, mid-lend, or carrying a queued toolbar click; never closed on create abort. */
     readonly isTabClaimed?: (tabId: number) => boolean
+    /** Waits for startup attachment and revocation restoration before running `debugger.attach`. */
+    readonly beforeAttach?: () => Promise<void>
+    /** Tabs the user took back while offline; refuses stale reconnect attaches until lent again. */
+    readonly isRevoked?: (tabId: number) => boolean
+    /** Monotonic per-tab revocation generation, fencing in-flight attaches against concurrent take-backs. */
+    readonly revocationGen?: (tabId: number) => number
+    /** Marks a tab taken back and advances its revocation generation so delayed recovery cannot reattach it. */
+    readonly revoke?: (tabId: number) => Promise<unknown>
     readonly netQuiet: NetQuiet
   },
 ) {
@@ -341,6 +349,13 @@ export function createRelayCommands(
         return {}
       case "debugger.attach": {
         const tabId = number(params, "tabId")
+        await ops.beforeAttach?.()
+        const isRevoked = () => ops.isRevoked?.(tabId) === true
+        const gen = ops.revocationGen?.(tabId) ?? 0
+        const isStale = () => isRevoked() || (ops.revocationGen?.(tabId) ?? 0) !== gen
+        const revokedError = () =>
+          taggedError("Cannot attach to this target: the user took this tab back", { code: "unattachable" })
+        if (isRevoked()) throw revokedError()
         acquire(ctx.attachingTabs, tabId)
         try {
           TabCleanup.touch(tabId)
@@ -353,15 +368,21 @@ export function createRelayCommands(
               acquire(evictingTabs, tabId)
               try {
                 await AgentGroups.expandTab(tabId)
+                if (isStale()) throw revokedError()
                 evicted = await ops.evictForeignFrames(tabId)
                 await sleep(45)
               } finally {
                 if (release(evictingTabs, tabId)) void AgentGroups.settleTab(tabId)
               }
             }
+            if (isStale()) throw revokedError()
             await DebuggerHub.attach(tabId)
+            if (isStale()) {
+              if (isRevoked()) await DebuggerHub.detach(tabId)
+              throw revokedError()
+            }
           } catch (error) {
-            if (clicked) void ToolbarNotice.failed(tabId, error)
+            if (clicked && !isStale()) void ToolbarNotice.failed(tabId, error)
             throw error
           }
           if (clicked) void ToolbarNotice.clear(tabId)
@@ -376,6 +397,14 @@ export function createRelayCommands(
       }
       case "debugger.detach": {
         const tabId = number(params, "tabId")
+        let revoked: Promise<unknown> | undefined
+        if (params?.takenBack === true) {
+          if (ops.revoke) revoked = ops.revoke(tabId)
+          else {
+            ctx.revocationGen?.set(tabId, (ctx.revocationGen.get(tabId) ?? 0) + 1)
+            ctx.revokedTabs?.add(tabId)
+          }
+        }
         ctx.forget(tabId)
         await DebuggerHub.detach(tabId)
         // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
@@ -384,6 +413,7 @@ export function createRelayCommands(
         if (params?.release === true) await TabCleanup.touchAndFlush(tabId)
         else if (params?.takenBack === true) await ops.ungroup(tabId, { released: true })
         else await ops.ungroup(tabId, { finished: true })
+        await revoked
         return {}
       }
       case "debugger.sendCommand":

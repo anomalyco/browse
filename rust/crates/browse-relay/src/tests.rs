@@ -139,6 +139,7 @@ async fn pair_versioned(port: u16, paths: &Paths, profile: &str, capabilities: &
     let relay_nonce = challenge["params"]["nonce"].as_str().unwrap().to_string();
     assert_eq!(challenge["params"]["proof"], pairing::pairing_proof(&token, "relay", port, &relay_nonce, &nonce));
     assert_eq!(challenge["params"]["protocol"], json!({ "version": 3, "min": 3 }));
+    assert_eq!(challenge["params"]["capabilities"], json!([crate::protocol::CAPABILITY_TOOLBAR_INTENT]));
     send(&mut socket, json!({ "method": "auth.response", "params": { "proof": pairing::pairing_proof(&token, "extension", port, &nonce, &relay_nonce) } })).await;
     socket
 }

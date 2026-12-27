@@ -10,10 +10,10 @@ use tokio::sync::oneshot;
 
 use crate::link::{CloseCause, Link, RpcError};
 use crate::protocol::CAPABILITY_TAB_RELEASE;
-use crate::relay::{KnownOwner, Owner, Relay, State, Tab};
+use crate::relay::{DIRECT_TAB_BASE, KnownOwner, Owner, Relay, State, Tab};
 use crate::rlog;
 
-use super::{Attach, PriorTab, remove_tab_locked};
+use super::{Attach, PriorTab, Release, remove_tab_locked};
 
 /// How long a reconnecting browser's announced tabs may take before it counts as connected anyway.
 const INVENTORY_GRACE: Duration = Duration::from_millis(1500);
@@ -35,6 +35,7 @@ impl std::error::Error for ReconnectCancelled {}
 /// Why a reconnect or inventory tab must not be published under the publication lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PublishBlock {
+    TakenBack { detach: bool },
     Tombstoned,
     OwnershipLost { detach: bool },
 }
@@ -42,6 +43,11 @@ pub(super) enum PublishBlock {
 impl PublishBlock {
     pub(super) fn apply(self, relay: &Relay, link: &Arc<Link>, tab: i64, local: i64) -> ReconnectCancelled {
         match self {
+            Self::TakenBack { detach } => {
+                if detach {
+                    relay.ext_best_effort_on(link, tab, local, "debugger.detach", json!({ "takenBack": true }));
+                }
+            }
             Self::Tombstoned => {
                 rlog!("extension.inventory.orphan", tabId = tab, reason = "closed while its browser was away");
                 relay.ext_best_effort_on(link, tab, local, "tabs.remove", json!({}));
@@ -52,6 +58,36 @@ impl PublishBlock {
             Self::OwnershipLost { detach: false } => {}
         }
         ReconnectCancelled(tab)
+    }
+}
+
+/// Resolved intent for a `toolbar.clicked` event, decided in wire order before spawning async work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolbarIntent {
+    /// Direct `Relay::toolbar_clicked` call without a link.
+    Toggle,
+    /// Bare click on an active tab waiting on a handoff; never lends or takes the tab back.
+    ContinueHandoff,
+    /// Idempotent lend fenced to `generation`; never toggles an active tab off.
+    Lend { generation: u64 },
+    /// Idempotent take-back fenced to `generation`; never lends and never continues a handoff.
+    Release { detach: bool, generation: u64 },
+}
+
+/// Snapshot of the link, take-back generation, and attachment epoch a reattach attempt started against.
+#[derive(Clone, Copy)]
+pub(super) struct ReattachFence<'a> {
+    pub(super) link: Option<&'a Arc<Link>>,
+    pub(super) take_back_gen: Option<u64>,
+    pub(super) epoch: u64,
+}
+
+impl ReattachFence<'_> {
+    /// True when the link was replaced, the tab was taken back or entered a newer generation, or a newer
+    /// attachment replaced `epoch`.
+    pub(super) fn is_stale(self, st: &State, tab: i64) -> bool {
+        self.link.is_some_and(|l| !st.is_current_link(l) || self.take_back_gen.is_some_and(|g| l.take_back_state(tab) != (false, g)))
+            || st.tabs.get(&tab).is_some_and(|entry| entry.attachment_epoch != self.epoch)
     }
 }
 
@@ -68,15 +104,21 @@ pub(super) enum ReconnectCheck {
     Reconnect,
 }
 
-/// Rechecks tombstones and retained ownership under the publication lock before publishing a tab.
+/// Rechecks take-back generation, tombstones, and retained ownership under the publication lock before publishing.
 pub(super) fn check_reconnect_publish(
     st: &State,
-    link_key: &str,
+    link: &Link,
     tab: i64,
     target_id: &str,
     check: Option<ReconnectCheck>,
     already_attached: bool,
+    take_back_gen: u64,
 ) -> Option<PublishBlock> {
+    let (revoked, current_gen) = link.take_back_state(tab);
+    if revoked || current_gen != take_back_gen {
+        return Some(PublishBlock::TakenBack { detach: revoked });
+    }
+    let link_key = link.key.as_str();
     let detach = || !already_attached && !st.tabs.contains_key(&tab);
     if st.tabs.is_tombstoned(link_key, target_id) {
         return Some(if check.is_some() { PublishBlock::Tombstoned } else { PublishBlock::OwnershipLost { detach: detach() } });
@@ -139,21 +181,25 @@ impl Relay {
         }
         link.inventory_transient.lock().unwrap().remove(&tab);
         link.inventory_pending.lock().unwrap().insert(tab);
+        let take_back_gen = link.take_back_state(tab).1;
         let relay = self.clone();
         let owner = link.clone();
         let handle = tokio::spawn(async move {
             let link = owner;
-            let attach = Attach::inventory(tab, agent);
+            let attach = Attach::inventory(tab, agent).with_take_back_gen(take_back_gen);
             for attempt in 0..3 {
                 match relay.setup_tab_on(&link, attach.clone()).await {
                     Ok(_) => break,
-                    Err(error) if error.is::<ReconnectCancelled>() => {
-                        link.announced.lock().unwrap().remove(&tab);
-                        link.announced_agent.lock().unwrap().remove(&tab);
-                        if link.is_ready() {
-                            let mut st = relay.st();
-                            if st.is_current_link(&link) && !st.tabs.contains_key(&tab) {
-                                st.release_seeded_tab(tab);
+                    Err(error) if error.is::<ReconnectCancelled>() || link.take_back_state(tab) != (false, take_back_gen) => {
+                        let (revoked, current_gen) = link.take_back_state(tab);
+                        if revoked || current_gen == take_back_gen {
+                            link.announced.lock().unwrap().remove(&tab);
+                            link.announced_agent.lock().unwrap().remove(&tab);
+                            if link.is_ready() {
+                                let mut st = relay.st();
+                                if st.is_current_link(&link) && !st.tabs.contains_key(&tab) {
+                                    st.release_seeded_tab(tab);
+                                }
                             }
                         }
                         break;
@@ -166,7 +212,9 @@ impl Relay {
                         let detach_local = {
                             let mut st = relay.st();
                             link.inventory_pending.lock().unwrap().remove(&tab);
-                            if !link.is_ready() {
+                            if link.take_back_state(tab) != (false, take_back_gen) {
+                                None
+                            } else if !link.is_ready() {
                                 if transient || !link.accepts_commands() {
                                     link.inventory_transient.lock().unwrap().insert(tab);
                                 }
@@ -252,17 +300,21 @@ impl Relay {
             }
             let own: Vec<i64> = st.tabs.values().filter(|t| t.link_key() == link.key && !t.is_direct()).map(Tab::id).collect();
             let already_ready = link.is_ready();
-            let lost: Vec<(String, KnownOwner)> = st
+            let lost: Vec<(String, KnownOwner, u64)> = st
                 .tabs
                 .reconnect_owners()
-                .filter(|(_, known)| {
-                    known.browser == link.key
-                        && !announced.contains(&known.tab)
-                        && st.owner_key(known.tab) == Some(link.key.as_str())
+                .filter_map(|(target, known)| {
+                    if known.browser != link.key
+                        || announced.contains(&known.tab)
+                        || st.owner_key(known.tab) != Some(link.key.as_str())
+                    {
+                        return None;
+                    }
+                    let (revoked, generation) = link.take_back_state(known.tab);
+                    (!revoked).then(|| (target.to_string(), known.clone(), generation))
                 })
-                .map(|(target, known)| (target.to_string(), known.clone()))
                 .collect();
-            let keep_targets: HashSet<&str> = lost.iter().map(|(target, _)| target.as_str()).collect();
+            let keep_targets: HashSet<&str> = lost.iter().map(|(target, _, _)| target.as_str()).collect();
             if still_pending.is_empty() {
                 st.tabs.clear_tombstones_for(&link.key);
             }
@@ -275,7 +327,7 @@ impl Relay {
                     || transient_failed.contains(&known.tab)
             });
             let mut keep_tabs = still_pending;
-            keep_tabs.extend(lost.iter().map(|(_, known)| known.tab));
+            keep_tabs.extend(lost.iter().map(|(_, known, _)| known.tab));
             keep_tabs.extend(transient_failed);
             // Registry tabs this browser didn't announce again are gone (the browser restarted since).
             st.drop_unrestored(&link.key, &keep_tabs);
@@ -314,13 +366,13 @@ impl Relay {
         }
         // Tabs the browser didn't announce again (its debugger went with the connection): attach them again, as
         // they were.
-        for (target, known) in lost {
+        for (target, known, take_back_gen) in lost {
             let relay = self.clone();
             let link = link.clone();
             tokio::spawn(async move {
                 let tab = known.tab;
                 // This is the tab as it was, not a new one: a keepOpen warning already reached the agent.
-                let attach = Attach::reconnect(tab, PriorTab::from_known(known), target.clone());
+                let attach = Attach::reconnect(tab, PriorTab::from_known(known), target.clone()).with_take_back_gen(take_back_gen);
                 match relay.setup_tab_on(&link, attach).await {
                     // setup_tab_on removes target from reconnect_owners under its publish lock.
                     Ok(_) => rlog!("extension.reconnect.reattached", tabId = tab),
@@ -352,6 +404,285 @@ impl Relay {
         self.schedule_persist();
         rlog!("browsers", connected = self.st().links.iter().map(|l| l.id.clone()).collect::<Vec<_>>().join(", "));
         self.browsers_changed();
+    }
+
+    /// Resolves a `toolbar.clicked` event in wire order, synchronously blocking any in-flight inventory or reconnect
+    /// setup from resurrecting a tab the user took back.
+    pub(crate) fn prepare_toolbar_click(
+        self: &Arc<Self>,
+        link: &Arc<Link>,
+        tab: i64,
+        lending: Option<bool>,
+    ) -> Option<ToolbarIntent> {
+        let (intent, persist) = {
+            let mut st = self.st();
+            if !st.is_current_link(link) {
+                return None;
+            }
+            let active = st.tabs.contains_key(&tab);
+            let handoff = active && st.tabs.has_handoff(tab);
+            let pending_inventory = link.inventory_pending.lock().unwrap().contains(&tab)
+                || link.inventory_transient.lock().unwrap().contains(&tab);
+            let pending_lend = link.has_pending_lend(tab);
+            if lending.is_none() && handoff {
+                link.announced.lock().unwrap().insert(tab);
+                (ToolbarIntent::ContinueHandoff, false)
+            } else if match lending {
+                Some(false) => true,
+                Some(true) => false,
+                // Resolve bare clicks synchronously in wire order: an active (non-handoff), unpublished user lend, or
+                // still-reconnecting tab is a take-back, so a second click or reconciliation can never re-lend it.
+                None => active || pending_inventory || pending_lend || st.tabs.has_reconnect_owner(tab),
+            } {
+                let generation = link.mark_taken_back(tab);
+                let was_announced = link.announced.lock().unwrap().remove(&tab);
+                link.announced_agent.lock().unwrap().remove(&tab);
+                link.inventory_transient.lock().unwrap().remove(&tab);
+                let mut was_away = false;
+                if !active {
+                    let why = lost_reason("taken-back-by-user");
+                    was_away = st.tabs.remove_away(tab, why);
+                    if !was_away {
+                        st.tabs.record_gone(tab, why);
+                    }
+                }
+                (ToolbarIntent::Release { detach: active || was_announced || pending_inventory || pending_lend || was_away, generation }, was_away)
+            } else {
+                let generation = link.begin_lend(tab);
+                link.announced.lock().unwrap().insert(tab);
+                (ToolbarIntent::Lend { generation }, false)
+            }
+        };
+        if persist {
+            self.schedule_persist();
+        }
+        Some(intent)
+    }
+
+    /// Runs a resolved `toolbar.clicked` intent: complete a handoff, take the tab back, or lend it.
+    pub(crate) async fn toolbar_clicked_with(
+        self: &Arc<Self>,
+        link: Option<&Arc<Link>>,
+        tab: i64,
+        intent: ToolbarIntent,
+    ) {
+        struct LendGuard<'a> {
+            link: &'a Link,
+            tab: i64,
+            generation: u64,
+        }
+        impl Drop for LendGuard<'_> {
+            fn drop(&mut self) {
+                self.link.finish_lend(self.tab, self.generation);
+            }
+        }
+        let _lend_guard = match (link, intent) {
+            (Some(link), ToolbarIntent::Lend { generation }) => Some(LendGuard { link: link.as_ref(), tab, generation }),
+            _ => None,
+        };
+        if let (Some(link), ToolbarIntent::Lend { generation }) = (link, intent) {
+            if link.take_back_state(tab) != (false, generation) {
+                return;
+            }
+            // Wait for any in-flight take-back detach to finish removing the old epoch before checking whether the
+            // tab is still registered, so an explicit re-lend during detach re-attaches instead of returning early.
+            link.wait_detach(tab).await;
+        }
+        if let Some(link) = link {
+            let stale = match intent {
+                ToolbarIntent::Lend { generation } => link.take_back_state(tab) != (false, generation),
+                ToolbarIntent::Release { generation, .. } => link.take_back_state(tab) != (true, generation),
+                ToolbarIntent::ContinueHandoff | ToolbarIntent::Toggle => false,
+            };
+            if stale {
+                return;
+            }
+        }
+        let (registered, handoff, busy) = {
+            let st = self.st();
+            if link.is_some_and(|l| !st.is_current_link(l)) {
+                return;
+            }
+            (st.tabs.contains_key(&tab), st.tabs.has_handoff(tab), st.tab_busy(tab))
+        };
+        if intent == ToolbarIntent::ContinueHandoff {
+            if registered && handoff {
+                rlog!("handoff.completed", tabId = tab, from = "toolbar");
+                self.finish_handoff(tab, "continued");
+            }
+            return;
+        }
+        if registered {
+            if matches!(intent, ToolbarIntent::Lend { .. }) {
+                return;
+            }
+            if handoff && intent == ToolbarIntent::Toggle {
+                rlog!("handoff.completed", tabId = tab, from = "toolbar");
+                self.finish_handoff(tab, "continued");
+                return;
+            }
+            if busy {
+                rlog!("call.stopped", tabId = tab, from = "toolbar");
+                self.stop_calls(tab, &format!("The user took tab {tab} back (browse toolbar button) while this ran, so it was stopped. Don't use that tab again unless the user lends it back; ask the user how to continue."));
+            }
+            let expected_gen = match intent {
+                ToolbarIntent::Release { generation, .. } => Some(generation),
+                _ => None,
+            };
+            if let Err(error) = self.take_back_tab_inner(link, tab, expected_gen).await {
+                rlog!("toolbar.toggle_failed", tabId = tab, error = error.to_string());
+            }
+            return;
+        }
+        if let ToolbarIntent::Release { detach, generation } = intent {
+            let target = {
+                let mut st = self.st();
+                if link.is_some_and(|l| !st.is_current_link(l) || l.take_back_state(tab) != (true, generation)) {
+                    return;
+                }
+                let target = if detach {
+                    match link {
+                        Some(link) => st.local_tab_for(link, tab).map(|local| (link.clone(), local)),
+                        None => st.browser_tab(tab),
+                    }
+                } else {
+                    None
+                };
+                if !st.tabs.contains_key(&tab) {
+                    st.tabs.record_gone(tab, lost_reason("taken-back-by-user"));
+                    st.release_seeded_tab(tab);
+                }
+                target
+            };
+            if let Some((link, local)) = target {
+                self.ext_best_effort_on(&link, tab, local, "debugger.detach", json!({ "takenBack": true }));
+                self.ext_best_effort_on(&link, tab, local, "pageStatus.clear", json!({}));
+                self.ext_best_effort_on(&link, tab, local, "action.setAttached", json!({ "attached": false }));
+            }
+            return;
+        }
+        let attach = match intent {
+            ToolbarIntent::Lend { generation } => Attach::user_lend(tab).with_take_back_gen(generation),
+            _ => Attach::user_lend(tab),
+        };
+        let result = match link {
+            Some(link) => self.setup_tab_on(link, attach).await,
+            None => self.setup_tab(attach).await,
+        };
+        if let Err(error) = result {
+            rlog!("toolbar.attach_failed", tabId = tab, error = error.to_string());
+        }
+    }
+
+    /// Detaches a tab the user took back and removes only the attachment epoch observed before detaching, so a
+    /// concurrent newer lend on the same tab id is never lost.
+    pub(super) async fn take_back_tab_inner(
+        self: &Arc<Self>,
+        expected_link: Option<&Arc<Link>>,
+        tab: i64,
+        expected_gen: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let (target, expected_epoch) = {
+            let st = self.st();
+            let expected_epoch = st.tabs.get(&tab).map(|entry| entry.attachment_epoch);
+            let direct = tab >= DIRECT_TAB_BASE || st.tabs.get(&tab).is_some_and(Tab::is_direct);
+            if direct {
+                (None, expected_epoch)
+            } else {
+                let resolved = match expected_link {
+                    Some(link) if st.is_current_link(link) => st.local_tab_for(link, tab).map(|local| (link.clone(), local)),
+                    Some(_) => None,
+                    None => st.browser_tab(tab),
+                };
+                let Some((link, local)) = resolved else {
+                    drop(st);
+                    if expected_gen.is_some() {
+                        self.remove_taken_back_fenced(expected_link, tab, expected_epoch, expected_gen, false);
+                    }
+                    return Err(RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into()).into());
+                };
+                if !link.begin_detach(tab, expected_gen) {
+                    return Ok(());
+                }
+                (Some((link, local)), expected_epoch)
+            }
+        };
+        struct DetachGuard<'a> {
+            link: &'a Link,
+            tab: i64,
+        }
+        impl Drop for DetachGuard<'_> {
+            fn drop(&mut self) {
+                self.link.finish_detach(self.tab);
+            }
+        }
+        let _detach_guard = target.as_ref().map(|(link, _)| DetachGuard { link: link.as_ref(), tab });
+        if let Some((ref link, local)) = target
+            && let Err(error) = self.ext_tab_on(link, tab, local, "debugger.detach", json!({ "takenBack": true })).await
+        {
+            if expected_gen.is_some() {
+                self.remove_taken_back_fenced(Some(link), tab, expected_epoch, expected_gen, false);
+            }
+            return Err(error.into());
+        }
+        self.remove_taken_back_fenced(target.as_ref().map(|(l, _)| l), tab, expected_epoch, expected_gen, true);
+        Ok(())
+    }
+
+    fn remove_taken_back_fenced(
+        self: &Arc<Self>,
+        expected_link: Option<&Arc<Link>>,
+        tab: i64,
+        expected_epoch: Option<u64>,
+        expected_gen: Option<u64>,
+        detached: bool,
+    ) {
+        let (removed, handoff_done, target, update_extension, dropped_away) = {
+            let mut st = self.st();
+            let still_revoked = expected_gen.is_none_or(|g| expected_link.is_none_or(|l| l.take_back_state(tab) == (true, g)));
+            let current_link = expected_link.is_none_or(|l| st.is_current_link(l));
+            if !current_link {
+                let dropped = !detached
+                    && still_revoked
+                    && !st.tabs.contains_key(&tab)
+                    && st.tabs.remove_away(tab, lost_reason("taken-back-by-user"));
+                if !dropped {
+                    return;
+                }
+                (None, None, None, false, true)
+            } else if !detached && !still_revoked {
+                return;
+            } else {
+                let current_epoch = st.tabs.get(&tab).map(|entry| entry.attachment_epoch);
+                if current_epoch.is_none() {
+                    let dropped = !detached && still_revoked && st.tabs.remove_away(tab, lost_reason("taken-back-by-user"));
+                    if !dropped {
+                        return;
+                    }
+                    (None, None, None, false, true)
+                } else if current_epoch != expected_epoch {
+                    return;
+                } else {
+                    let update_extension = detached && still_revoked;
+                    let direct = tab >= DIRECT_TAB_BASE || st.tabs.get(&tab).is_some_and(Tab::is_direct);
+                    let target = if update_extension && !direct {
+                        match expected_link {
+                            Some(link) => st.local_tab_for(link, tab).map(|local| (link.clone(), local)),
+                            None => st.browser_tab(tab),
+                        }
+                    } else {
+                        None
+                    };
+                    let (removed, handoff_done) = remove_tab_locked(&mut st, tab, "taken-back-by-user");
+                    (removed, handoff_done, target, update_extension, false)
+                }
+            }
+        };
+        if dropped_away {
+            self.schedule_persist();
+            return;
+        }
+        self.finish_remove_tab(tab, removed, handoff_done, target, Release { update_extension, gone: true, ..Release::default() }, "taken-back-by-user");
     }
 
     /// A browser's socket closed: its tabs go, remembering who owned them so a reconnect gives them back.
@@ -431,6 +762,16 @@ mod tests {
         write_timeout: Duration,
         timeouts: Timeouts,
     ) -> (Arc<Link>, WsEvents, WebSocketStream<DuplexStream>) {
+        attach_link_with_caps(relay, duplex_bytes, write_timeout, timeouts, HashSet::new()).await
+    }
+
+    async fn attach_link_with_caps(
+        relay: &Arc<Relay>,
+        duplex_bytes: usize,
+        write_timeout: Duration,
+        timeouts: Timeouts,
+        capabilities: HashSet<String>,
+    ) -> (Arc<Link>, WsEvents, WebSocketStream<DuplexStream>) {
         let (server, client) = tokio::io::duplex(duplex_bytes);
         let server_ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let client_ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -445,7 +786,7 @@ mod tests {
                 build: None,
                 origin: None,
                 protocol: crate::protocol::compatibility(Some(&json!(crate::protocol::EXTENSION_PROTOCOL_VERSION))),
-                capabilities: HashSet::new(),
+                capabilities,
                 local: true,
             },
             ws,
@@ -709,6 +1050,609 @@ mod tests {
             let st = relay.st();
             assert!(st.tabs.reconnect_owner("key-1", "T-trans").is_some(), "transient failure must retain reconnect owner");
             assert!(st.tabs.reconnect_owner("key-1", "T-def").is_none(), "definitive failure must drop reconnect owner");
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    fn reply_setup_rpc(link: &Link, msg: &Value, target_id: &str) {
+        let Some(id) = msg.get("id").and_then(Value::as_u64) else { return };
+        let is_target_info = msg.get("method").and_then(Value::as_str) == Some("debugger.sendCommand")
+            && msg.pointer("/params/method").and_then(Value::as_str) == Some("Target.getTargetInfo");
+        let result = if is_target_info {
+            json!({ "targetInfo": { "targetId": target_id, "type": "page", "url": "https://example.com/", "title": "Example" } })
+        } else {
+            json!({})
+        };
+        link.handle_response(&json!({ "id": id, "result": result }));
+    }
+
+    #[tokio::test]
+    async fn toolbar_release_blocks_inflight_inventory_and_keeps_agent_tab_open() {
+        let (relay, paths) = test_relay("toolbar-release-inventory");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        {
+            let mut st = relay.st();
+            assert_eq!(st.relay_tab_id("key-1", 50), 50);
+            assert!(st.tabs.insert_reconnect("T-50".into(), known_owner(50)));
+        }
+        relay.queue_inventory(&link, 50, true);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut sent_release = false;
+        let mut saw_taken_back_detach = false;
+        let mut saw_plain_detach = false;
+        let mut saw_remove = false;
+        let mut saw_attach = false;
+        while (link.inventory_pending() || !saw_taken_back_detach) && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            let method = msg.get("method").and_then(Value::as_str);
+            let tab_id = msg.pointer("/params/tabId").and_then(Value::as_i64);
+            if tab_id == Some(50) {
+                match method {
+                    Some("debugger.sendCommand") if !sent_release => {
+                        sent_release = true;
+                        let click = json!({ "method": "toolbar.clicked", "params": { "tabId": 50, "lending": false } });
+                        crate::extension::handle(&relay, &link, &click.to_string());
+                    }
+                    Some("debugger.detach") => {
+                        if msg.pointer("/params/takenBack") == Some(&Value::Bool(true)) {
+                            saw_taken_back_detach = true;
+                        } else {
+                            saw_plain_detach = true;
+                        }
+                    }
+                    Some("tabs.remove") => saw_remove = true,
+                    Some("debugger.attach") => saw_attach = true,
+                    _ => {}
+                }
+            }
+            reply_setup_rpc(&link, &msg, "T-50");
+        }
+        relay.link_ready(link.clone()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(sent_release && saw_taken_back_detach, "expected takenBack detach for tab 50");
+        assert!(!saw_plain_detach && !saw_remove && !saw_attach, "agent tab must stay open and never be re-attached");
+        {
+            let st = relay.st();
+            assert!(!st.tabs.contains_key(&50) && !st.tabs.is_away(50));
+            assert_eq!(st.tabs.gone_tab(50).map(|g| g.why.as_str()), Some(lost_reason("taken-back-by-user")));
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn toolbar_release_blocks_lost_reconnect_and_never_lends_absent_tab() {
+        let (relay, paths) = test_relay("toolbar-release-away");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        {
+            let mut st = relay.st();
+            assert_eq!(st.relay_tab_id("key-1", 51), 51);
+            assert!(st.tabs.insert_reconnect("T-51".into(), known_owner(51)));
+        }
+        relay.link_ready(link.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut sent_releases = false;
+        let mut detach_51 = 0usize;
+        let mut attach_52 = false;
+        let mut saw_remove = false;
+        while tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else {
+                if sent_releases && detach_51 >= 1 {
+                    break;
+                }
+                continue;
+            };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            let method = msg.get("method").and_then(Value::as_str);
+            let tab_id = msg.pointer("/params/tabId").and_then(Value::as_i64);
+            if method == Some("debugger.attach") && tab_id == Some(51) && !sent_releases {
+                sent_releases = true;
+                for id in [51, 52] {
+                    let click = json!({ "method": "toolbar.clicked", "params": { "tabId": id, "lending": false } });
+                    crate::extension::handle(&relay, &link, &click.to_string());
+                }
+            } else if method == Some("debugger.attach") && tab_id == Some(52) {
+                attach_52 = true;
+            } else if method == Some("debugger.detach") && tab_id == Some(51) {
+                assert_eq!(msg.pointer("/params/takenBack"), Some(&Value::Bool(true)));
+                detach_51 += 1;
+            } else if method == Some("tabs.remove") {
+                saw_remove = true;
+            }
+            reply_setup_rpc(&link, &msg, "T-51");
+        }
+        assert!(sent_releases && detach_51 >= 1 && !attach_52 && !saw_remove);
+        {
+            let st = relay.st();
+            for id in [51, 52] {
+                assert!(!st.tabs.contains_key(&id) && !st.tabs.is_away(id));
+                assert_eq!(st.tabs.gone_tab(id).map(|g| g.why.as_str()), Some(lost_reason("taken-back-by-user")));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn legacy_toggle_during_inventory_takes_back_and_explicit_lend_is_idempotent() {
+        let (relay, paths) = test_relay("toolbar-legacy-and-lend");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        assert_eq!(relay.st().relay_tab_id("key-1", 53), 53);
+        // Old extension + fresh relay: debugger.attached followed immediately by bare toolbar.clicked (no lending).
+        relay.queue_inventory(&link, 53, false);
+        crate::extension::handle(&relay, &link, &json!({ "method": "toolbar.clicked", "params": { "tabId": 53 } }).to_string());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_detach = false;
+        while (link.inventory_pending() || !saw_detach) && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.get("method").and_then(Value::as_str) == Some("debugger.detach") {
+                assert_eq!(msg.pointer("/params/takenBack"), Some(&Value::Bool(true)));
+                saw_detach = true;
+            }
+            reply_setup_rpc(&link, &msg, "T-53");
+        }
+        assert!(saw_detach && !relay.st().tabs.contains_key(&53));
+        assert_eq!(relay.st().tabs.gone_tab(53).map(|g| g.why.as_str()), Some(lost_reason("taken-back-by-user")));
+
+        // Explicit lend clears taken_back and attaches; a duplicate explicit lend must not toggle it off.
+        let lend = json!({ "method": "toolbar.clicked", "params": { "tabId": 53, "lending": true } }).to_string();
+        crate::extension::handle(&relay, &link, &lend);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !relay.st().tabs.contains_key(&53) && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            reply_setup_rpc(&link, &msg, "T-53");
+        }
+        assert_eq!(relay.st().tabs.get(&53).map(|t| t.owner), Some(Owner::User));
+
+        crate::extension::handle(&relay, &link, &lend);
+        let settle_until = tokio::time::Instant::now() + Duration::from_millis(80);
+        while tokio::time::Instant::now() < settle_until {
+            let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(Duration::from_millis(20), peer.next()).await else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            assert_ne!(msg.get("method").and_then(Value::as_str), Some("debugger.detach"), "explicit lend must not toggle off");
+            reply_setup_rpc(&link, &msg, "T-53");
+        }
+        assert!(relay.st().tabs.contains_key(&53));
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn toolbar_release_fences_inflight_user_lend_reattach_and_stale_generation() {
+        let (relay, paths) = test_relay("toolbar-fence-generations");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        {
+            let mut st = relay.st();
+            assert_eq!(st.relay_tab_id("key-1", 54), 54);
+            assert_eq!(st.relay_tab_id("key-1", 55), 55);
+            assert_eq!(st.relay_tab_id("key-1", 56), 56);
+        }
+
+        // 1. In-flight UserLend (tab 54) is cancelled and detached when taken back mid-setup.
+        let lend_task = {
+            let relay = relay.clone();
+            let link = link.clone();
+            tokio::spawn(async move { relay.setup_tab_on(&link, Attach::user_lend(54)).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut revoked_54 = false;
+        let mut detached_54 = false;
+        while (!lend_task.is_finished() || !detached_54) && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.pointer("/params/tabId").and_then(Value::as_i64) == Some(54) {
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("debugger.attach") if !revoked_54 => {
+                        revoked_54 = true;
+                        let click = json!({ "method": "toolbar.clicked", "params": { "tabId": 54, "lending": false } });
+                        crate::extension::handle(&relay, &link, &click.to_string());
+                    }
+                    Some("debugger.detach") => {
+                        assert_eq!(msg.pointer("/params/takenBack"), Some(&Value::Bool(true)));
+                        detached_54 = true;
+                    }
+                    _ => {}
+                }
+            }
+            reply_setup_rpc(&link, &msg, "T-54");
+        }
+        assert!(revoked_54 && detached_54);
+        assert!(lend_task.await.unwrap().unwrap_err().is::<ReconnectCancelled>());
+        assert!(!relay.st().tabs.contains_key(&54));
+
+        // 2. In-flight Reattach (tab 55) taken back after Target.getTargetInfo is blocked at the publication lock.
+        let reattach_task = {
+            let relay = relay.clone();
+            let link = link.clone();
+            let attach = Attach::reattach(55, PriorTab::new(Owner::Relay), false, false, Some("T-55".into()));
+            tokio::spawn(async move { relay.setup_tab_on(&link, attach).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut revoked_55 = false;
+        let mut detached_55 = false;
+        while (!reattach_task.is_finished() || !detached_55) && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.pointer("/params/tabId").and_then(Value::as_i64) == Some(55) {
+                if !revoked_55 && msg.pointer("/params/method").and_then(Value::as_str) == Some("Target.setAutoAttach") {
+                    revoked_55 = true;
+                    link.mark_taken_back(55);
+                } else if msg.get("method").and_then(Value::as_str) == Some("debugger.detach") {
+                    assert_eq!(msg.pointer("/params/takenBack"), Some(&Value::Bool(true)));
+                    detached_55 = true;
+                }
+            }
+            reply_setup_rpc(&link, &msg, "T-55");
+        }
+        assert!(revoked_55 && detached_55);
+        assert!(reattach_task.await.unwrap().unwrap_err().is::<ReconnectCancelled>());
+        assert!(!relay.st().tabs.contains_key(&55));
+
+        // 3. Stale Reattach (tab 56) after take-back + newer re-lend is rejected without detaching the newer lend.
+        let stale_task = {
+            let relay = relay.clone();
+            let link = link.clone();
+            let attach = Attach::reattach(56, PriorTab::new(Owner::Relay), false, false, Some("T-56".into()));
+            tokio::spawn(async move { relay.setup_tab_on(&link, attach).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut cycled_56 = false;
+        let mut detached_56 = false;
+        while !stale_task.is_finished() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.pointer("/params/tabId").and_then(Value::as_i64) == Some(56) {
+                if !cycled_56 && msg.get("method").and_then(Value::as_str) == Some("debugger.attach") {
+                    cycled_56 = true;
+                    link.mark_taken_back(56);
+                    link.clear_taken_back(56);
+                } else if msg.get("method").and_then(Value::as_str) == Some("debugger.detach") {
+                    detached_56 = true;
+                }
+            }
+            reply_setup_rpc(&link, &msg, "T-56");
+        }
+        assert!(cycled_56);
+        assert!(stale_task.await.unwrap().unwrap_err().is::<ReconnectCancelled>());
+        let settle_until = tokio::time::Instant::now() + Duration::from_millis(60);
+        while tokio::time::Instant::now() < settle_until {
+            let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(Duration::from_millis(20), peer.next()).await else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.pointer("/params/tabId").and_then(Value::as_i64) == Some(56)
+                && msg.get("method").and_then(Value::as_str) == Some("debugger.detach")
+            {
+                detached_56 = true;
+            }
+            reply_setup_rpc(&link, &msg, "T-56");
+        }
+        assert!(!detached_56 && !relay.st().tabs.contains_key(&56));
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn legacy_bare_click_on_active_tab_resolves_synchronously_and_preserves_handoff() {
+        let (relay, paths) = test_relay("toolbar-legacy-active");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        assert_eq!(relay.st().relay_tab_id("key-1", 57), 57);
+        assert_eq!(relay.st().relay_tab_id("key-1", 58), 58);
+
+        // Attach tabs 57 and 58 as active user-lent tabs.
+        for (id, target) in [(57, "T-57"), (58, "T-58")] {
+            let task = {
+                let relay = relay.clone();
+                let link = link.clone();
+                tokio::spawn(async move { relay.setup_tab_on(&link, Attach::user_lend(id)).await })
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !task.is_finished() && tokio::time::Instant::now() < deadline {
+                let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+                let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+                let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+                reply_setup_rpc(&link, &msg, target);
+            }
+            assert_eq!(task.await.unwrap().unwrap(), id);
+        }
+
+        // Bare click on active non-handoff tab 57 resolves to Release synchronously; removing it before execution
+        // (as link_ready reconciliation can) must NOT re-lend it.
+        let intent_57 = relay.prepare_toolbar_click(&link, 57, None).expect("intent");
+        assert!(matches!(intent_57, ToolbarIntent::Release { detach: true, .. }));
+        relay.remove_tab(57, Release { gone: true, ..Release::default() }, "inventory-missing");
+        relay.toolbar_clicked_with(Some(&link), 57, intent_57).await;
+
+        let settle_until = tokio::time::Instant::now() + Duration::from_millis(80);
+        let mut saw_detach_57 = false;
+        while tokio::time::Instant::now() < settle_until {
+            let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(Duration::from_millis(20), peer.next()).await else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.pointer("/params/tabId").and_then(Value::as_i64) == Some(57) {
+                let method = msg.get("method").and_then(Value::as_str);
+                assert_ne!(method, Some("debugger.attach"), "bare click on removed active tab must not re-lend");
+                if method == Some("debugger.detach") {
+                    assert_eq!(msg.pointer("/params/takenBack"), Some(&Value::Bool(true)));
+                    saw_detach_57 = true;
+                }
+            }
+            reply_setup_rpc(&link, &msg, "T-57");
+        }
+        assert!(saw_detach_57 && !relay.st().tabs.contains_key(&57));
+        assert_eq!(relay.st().tabs.gone_tab(57).map(|g| g.why.as_str()), Some(lost_reason("taken-back-by-user")));
+
+        // Bare click on active tab 58 waiting on a handoff resolves to ContinueHandoff and finishes it without
+        // marking the tab taken back.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        relay
+            .st()
+            .tabs
+            .start_handoff(
+                58,
+                crate::relay::Handoff {
+                    id: "h-58".into(),
+                    tab: 58,
+                    target_id: "T-58".into(),
+                    message: "continue".into(),
+                    started_at: String::new(),
+                    pid: None,
+                    done: Some(tx),
+                    terminal: Arc::new(std::sync::OnceLock::new()),
+                },
+            )
+            .unwrap();
+        let intent_58 = relay.prepare_toolbar_click(&link, 58, None).expect("intent");
+        assert_eq!(intent_58, ToolbarIntent::ContinueHandoff);
+        assert!(!link.take_back_state(58).0);
+        relay.toolbar_clicked_with(Some(&link), 58, intent_58).await;
+        assert_eq!(rx.await.unwrap(), "continued");
+        assert!(relay.st().tabs.contains_key(&58));
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn bare_click_during_unpublished_lend_releases_and_failed_lend_clears_pending() {
+        let (relay, paths) = test_relay("toolbar-pending-lend");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        assert_eq!(relay.st().relay_tab_id("key-1", 59), 59);
+
+        let first = relay.prepare_toolbar_click(&link, 59, None).expect("first intent");
+        assert_eq!(first, ToolbarIntent::Lend { generation: 0 });
+        assert!(link.has_pending_lend(59));
+
+        // A second bare click before the first UserLend publishes resolves as Release, not another Lend.
+        let second = relay.prepare_toolbar_click(&link, 59, None).expect("second intent");
+        assert_eq!(second, ToolbarIntent::Release { detach: true, generation: 1 });
+        assert!(!link.has_pending_lend(59));
+        // Running the superseded first Lend is a no-op and does not clear a later lend.
+        relay.toolbar_clicked_with(Some(&link), 59, first).await;
+
+        // A failed UserLend drops its pending marker so the next bare click lends again instead of releasing.
+        let third = relay.prepare_toolbar_click(&link, 59, None).expect("third intent");
+        assert_eq!(third, ToolbarIntent::Lend { generation: 1 });
+        let lend_task = {
+            let relay = relay.clone();
+            let link = link.clone();
+            tokio::spawn(async move { relay.toolbar_clicked_with(Some(&link), 59, third).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !lend_task.is_finished() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                link.handle_response(&json!({ "id": id, "error": "Cannot access a chrome:// URL" }));
+            }
+        }
+        lend_task.await.unwrap();
+        assert!(!link.has_pending_lend(59));
+        assert_eq!(relay.prepare_toolbar_click(&link, 59, None), Some(ToolbarIntent::Lend { generation: 1 }));
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn setup_reattach_retry_does_not_adopt_newer_generation() {
+        let (relay, paths) = test_relay("setup-reattach-gen");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        assert_eq!(relay.st().relay_tab_id("key-1", 60), 60);
+
+        let task = {
+            let relay = relay.clone();
+            let link = link.clone();
+            tokio::spawn(async move {
+                let mut attach = Attach::reattach(60, PriorTab::new(Owner::Relay), false, false, Some("T-60".into()));
+                relay.setup_reattach(Some(&link), &mut attach).await
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_attach = false;
+        while !task.is_finished() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.get("method").and_then(Value::as_str) == Some("debugger.attach") {
+                saw_attach = true;
+                link.mark_taken_back(60);
+                link.clear_taken_back(60);
+                let id = msg.get("id").and_then(Value::as_u64).expect("rpc id");
+                link.handle_response(&json!({ "id": id, "error": "Another debugger is already attached to the tab with id: 60." }));
+                continue;
+            }
+            panic!("stale setup_reattach retry must not send {:?}", msg.get("method"));
+        }
+        assert!(saw_attach);
+        assert!(task.await.unwrap().unwrap_err().is::<ReconnectCancelled>());
+        assert!(!relay.st().tabs.contains_key(&60));
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn take_back_tab_does_not_remove_concurrent_newer_lend() {
+        let (relay, paths) = test_relay("take-back-fenced");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        assert_eq!(relay.st().relay_tab_id("key-1", 61), 61);
+
+        let attach_once = |relay: Arc<Relay>, link: Arc<Link>| {
+            tokio::spawn(async move { relay.setup_tab_on(&link, Attach::user_lend(61)).await })
+        };
+        let first = attach_once(relay.clone(), link.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !first.is_finished() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            reply_setup_rpc(&link, &msg, "T-61");
+        }
+        assert_eq!(first.await.unwrap().unwrap(), 61);
+        let first_epoch = relay.st().tabs[&61].attachment_epoch;
+
+        let release = relay.prepare_toolbar_click(&link, 61, Some(false)).expect("release");
+        let take_back = {
+            let relay = relay.clone();
+            let link = link.clone();
+            tokio::spawn(async move { relay.toolbar_clicked_with(Some(&link), 61, release).await })
+        };
+        let mut detach_id = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while detach_id.is_none() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.get("method").and_then(Value::as_str) == Some("debugger.detach") {
+                detach_id = msg.get("id").and_then(Value::as_u64);
+            } else {
+                reply_setup_rpc(&link, &msg, "T-61");
+            }
+        }
+        let detach_id = detach_id.expect("debugger.detach rpc");
+
+        // While debugger.detach is in flight, an explicit toolbar re-lend waits for detach instead of returning early
+        // on the still-registered old epoch, then re-attaches once the detach completes.
+        let lend = relay.prepare_toolbar_click(&link, 61, Some(true)).expect("lend");
+        assert_eq!(lend, ToolbarIntent::Lend { generation: 1 });
+        let relend = {
+            let relay = relay.clone();
+            let link = link.clone();
+            tokio::spawn(async move { relay.toolbar_clicked_with(Some(&link), 61, lend).await })
+        };
+        // Drain any lingering post-attach presentation RPCs from the first lend (refresh_presentation sends
+        // action.setBadge, pageStatus.set, and tabs.ungroup sequentially in a background task); re-lend itself
+        // must not attach while debugger.detach is still in flight.
+        let settle_until = tokio::time::Instant::now() + Duration::from_millis(80);
+        while tokio::time::Instant::now() < settle_until {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(20), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            let method = msg.get("method").and_then(Value::as_str);
+            assert!(
+                matches!(method, Some("action.setAttached" | "action.setBadge" | "pageStatus.set" | "tabs.ungroup")),
+                "re-lend must wait for in-flight debugger.detach before attaching, got {msg}"
+            );
+            if method == Some("action.setAttached") {
+                assert_ne!(msg.pointer("/params/attached").and_then(Value::as_bool), Some(false));
+            }
+            reply_setup_rpc(&link, &msg, "T-61");
+        }
+        assert!(!relend.is_finished(), "re-lend must not return early while detach is in flight");
+
+        link.handle_response(&json!({ "id": detach_id, "result": {} }));
+        take_back.await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !relend.is_finished() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            if msg.get("method").and_then(Value::as_str) == Some("action.setAttached") {
+                assert_ne!(msg.pointer("/params/attached").and_then(Value::as_bool), Some(false));
+            }
+            reply_setup_rpc(&link, &msg, "T-61");
+        }
+        relend.await.unwrap();
+        let second_epoch = relay.st().tabs.get(&61).expect("re-lent tab kept").attachment_epoch;
+        assert_ne!(second_epoch, first_epoch);
+        assert!(!link.has_pending_lend(61));
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn on_demand_reattach_does_not_block_newer_lend_after_page_refresh() {
+        let (relay, paths) = test_relay("on-demand-reattach-fence");
+        let caps = HashSet::from([crate::protocol::CAPABILITY_TAB_PAGES.to_string()]);
+        let (link, _events, mut peer) = attach_link_with_caps(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone(), caps).await;
+        assert_eq!(relay.st().relay_tab_id("key-1", 62), 62);
+
+        let attach_once = |relay: Arc<Relay>, link: Arc<Link>| {
+            tokio::spawn(async move { relay.setup_tab_on(&link, Attach::user_lend(62)).await })
+        };
+        let first = attach_once(relay.clone(), link.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !first.is_finished() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            reply_setup_rpc(&link, &msg, "T-62");
+        }
+        assert_eq!(first.await.unwrap().unwrap(), 62);
+        {
+            let mut st = relay.st();
+            let ext = st.tabs.get_mut(&62).and_then(Tab::extension_mut).expect("extension tab");
+            let _ = ext.apply_attach(crate::relay::AttachEvent::Detached(crate::relay::DetachCause::Transient));
+        }
+
+        let recover = {
+            let relay = relay.clone();
+            tokio::spawn(async move { relay.try_reattach_now(62).await })
+        };
+        let mut pages_id = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pages_id.is_none() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            match msg.get("method").and_then(Value::as_str) {
+                Some("debugger.attach") => {
+                    let id = msg.get("id").and_then(Value::as_u64).expect("rpc id");
+                    link.handle_response(&json!({ "id": id, "error": "Cannot attach to this target.", "err": { "code": "unattachable" } }));
+                }
+                Some("tabs.pages") => {
+                    pages_id = msg.get("id").and_then(Value::as_u64);
+                }
+                _ => reply_setup_rpc(&link, &msg, "T-62"),
+            }
+        }
+        let pages_id = pages_id.expect("tabs.pages rpc");
+
+        // While tabs.pages is in flight, the user takes the tab back and lends it again.
+        link.mark_taken_back(62);
+        link.clear_taken_back(62);
+        let relend = attach_once(relay.clone(), link.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !relend.is_finished() && tokio::time::Instant::now() < deadline {
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            reply_setup_rpc(&link, &msg, "T-62");
+        }
+        assert_eq!(relend.await.unwrap().unwrap(), 62);
+
+        link.handle_response(&json!({ "id": pages_id, "result": { "pages": { "62": { "url": "https://stale.example/", "title": "Stale" } } } }));
+        let err = recover.await.unwrap().expect_err("stale recovery must return gone");
+        assert!(matches!(err, RpcError::Closed { cause: CloseCause::TargetClosed, .. }), "got {err:?}");
+        {
+            let st = relay.st();
+            let entry = st.tabs.get(&62).expect("newer lend kept");
+            assert_eq!(entry.url, "https://example.com/");
+            let ext = entry.extension().expect("extension tab");
+            assert!(!ext.attach.is_detached());
+            assert!(ext.attach.block_cause().is_none());
         }
         let _ = std::fs::remove_dir_all(&paths.data);
     }

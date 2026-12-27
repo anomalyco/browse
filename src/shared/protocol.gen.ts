@@ -18,6 +18,7 @@ export const extensionCapabilityKeepOpen = "keep-open"
 export const extensionCapabilityTabPages = "tab-pages"
 export const extensionCapabilityNetQuiet = "net-quiet"
 export const extensionCapabilityFfextHelpers = "ffext-helpers-v1"
+export const extensionCapabilityToolbarIntent = "toolbar-intent"
 
 export const closeCodeReplaced = 4001
 export const closeCodeHelloOrLiveness = 4002
