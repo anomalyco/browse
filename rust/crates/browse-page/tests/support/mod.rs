@@ -74,6 +74,10 @@ impl Drop for Chrome {
 }
 
 pub async fn launch() -> Option<Chrome> {
+    launch_with_args(&[]).await
+}
+
+pub async fn launch_with_args(extra: &[&str]) -> Option<Chrome> {
     let binary = chrome_binary()?;
     let profile = TempDir::new("profile");
     let mut child = tokio::process::Command::new(binary)
@@ -86,6 +90,7 @@ pub async fn launch() -> Option<Chrome> {
             "--disable-gpu",
             "--window-size=1000,800",
         ])
+        .args(extra)
         .arg(format!("--user-data-dir={}", profile.0.display()))
         .arg("about:blank")
         .stdout(Stdio::null())
@@ -187,6 +192,10 @@ impl TabCdp {
     pub async fn open(connection: &Arc<Connection>) -> Arc<TabCdp> {
         let created = connection.send("Target.createTarget", json!({ "url": "about:blank" }), None).await.unwrap();
         let target = created["targetId"].as_str().unwrap().to_string();
+        Self::attach(connection, target).await
+    }
+
+    pub async fn attach(connection: &Arc<Connection>, target: String) -> Arc<TabCdp> {
         let attached = connection.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await.unwrap();
         let session = attached["sessionId"].as_str().unwrap().to_string();
         let (events, _) = broadcast::channel(4096);
@@ -370,6 +379,8 @@ pub fn text_of(output: &ToolOutput) -> String {
 pub struct Server {
     pub port: u16,
     pages: Arc<Mutex<HashMap<String, String>>>,
+    hits: Arc<Mutex<Vec<String>>>,
+    hit_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Server {
@@ -377,11 +388,17 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let pages: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hit_notify = Arc::new(tokio::sync::Notify::new());
         let served = pages.clone();
+        let recorded = hits.clone();
+        let notify = hit_notify.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { break };
                 let pages = served.clone();
+                let hits = recorded.clone();
+                let hit_notify = notify.clone();
                 tokio::spawn(async move {
                     let mut buffer = vec![0u8; 8192];
                     let n = stream.read(&mut buffer).await.unwrap_or(0);
@@ -418,10 +435,25 @@ impl Server {
                     };
                     let _ = stream.write_all(response.as_bytes()).await;
                     let _ = stream.shutdown().await;
+                    hits.lock().unwrap().push(path);
+                    hit_notify.notify_waiters();
                 });
             }
         });
-        Server { port, pages }
+        Server { port, pages, hits, hit_notify }
+    }
+
+    /// Waits until a registered (or 404) request for `path` has been served.
+    pub async fn wait_for(&self, path: &str) {
+        loop {
+            let notified = self.hit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.hits.lock().unwrap().iter().any(|hit| hit == path) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn page(&self, path: &str, html: &str) -> String {

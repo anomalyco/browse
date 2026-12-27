@@ -1144,7 +1144,11 @@ impl Shared {
             PageEvent::Committed { frame, document, navigation, url, name } => {
                 let id = frame.as_str().to_string();
                 let mut state = self.state.lock().unwrap();
-                let is_main = state.main_frame == id || state.main_frame.is_empty();
+                // A prerender activation or main-frame swap detaches the old main frame before committing a new
+                // top-level frame under a different ID; a child frame with a parent must not claim main_frame.
+                let main_gone = !state.main_frame.is_empty() && !state.frames.contains_key(&state.main_frame);
+                let is_top_level = state.frames.get(&id).is_none_or(|f| f.parent.is_none());
+                let is_main = state.main_frame == id || state.main_frame.is_empty() || (main_gone && is_top_level);
                 if is_main {
                     state.main_frame = id.clone();
                 }
@@ -1633,6 +1637,49 @@ mod tests {
         tab.events.send(PageEvent::DialogClosed { accepted: true }).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         next_dialog_closes(&tab, &page).await;
+    }
+
+    #[tokio::test]
+    async fn a_swapped_main_frame_becomes_main_and_clears_pending_navigation() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        let seq = page.event_seq();
+        let target = "https://example.com/target";
+        tab.events.send(PageEvent::NavigationStarted { frame: FrameId::from("top"), navigation: None, url: target.into() }).unwrap();
+        tab.events.send(PageEvent::FrameDetached(FrameId::from("top"))).unwrap();
+        // A child frame committing while the old main frame is gone must not become main_frame.
+        tab.events.send(PageEvent::FrameAttached(Frame {
+            id: FrameId::from("child"),
+            parent: Some(FrameId::from("next")),
+            url: "https://example.com/child".into(),
+            name: String::new(),
+            document: DocumentId(2),
+        })).unwrap();
+        tab.events.send(PageEvent::Committed {
+            frame: FrameId::from("child"),
+            document: DocumentId(2),
+            navigation: None,
+            url: "https://example.com/child".into(),
+            name: String::new(),
+        }).unwrap();
+        tab.events.send(PageEvent::FrameAttached(Frame {
+            id: FrameId::from("next"),
+            parent: None,
+            url: target.into(),
+            name: String::new(),
+            document: DocumentId(3),
+        })).unwrap();
+        tab.events.send(PageEvent::Committed {
+            frame: FrameId::from("next"),
+            document: DocumentId(3),
+            navigation: None,
+            url: target.into(),
+            name: String::new(),
+        }).unwrap();
+        assert!(page.wait_until(Duration::from_secs(2), Duration::from_millis(10), |p| p.main_frame() == "next").await);
+        assert_eq!(page.main_url(), target);
+        assert_eq!(page.pending_navigation(), None);
+        assert!(page.events_since(seq).iter().any(|e| matches!(e, TabEvent::Navigated { url, same_document: false } if url == target)));
     }
 
     #[test]

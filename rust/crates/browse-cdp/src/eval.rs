@@ -6,7 +6,7 @@ use browse_core::{Arg, CallOptions, CloseReason, DocumentId, DriverError, Driver
 use serde_json::{Value, json};
 
 use crate::{Cdp, CdpError};
-use crate::wire::map_cdp_error;
+use crate::wire::{is_missing_frame_cdp_message, map_cdp_error};
 use crate::{CdpTabDriver, Shared, str_of};
 
 /// Translates a CDP error for an eval/call command. When `session` is a child OOPIF session (not the root tab),
@@ -99,7 +99,7 @@ impl Shared {
             Ok(created) => created,
             // The frame the driver knew is gone (a navigation or reattach it missed): catch up so a retry finds the
             // current one.
-            Err(CdpError::Protocol(message)) if session.is_none() && (message.contains("No frame with given id") || message.contains("Frame with the given id was not found")) => {
+            Err(CdpError::Protocol(message)) if session.is_none() && is_missing_frame_cdp_message(&message) => {
                 let _ = self.reconcile_frame_tree(cdp).await;
                 return Err(DriverError::Stale);
             }

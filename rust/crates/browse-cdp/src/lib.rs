@@ -14,6 +14,7 @@ mod console;
 mod emulation;
 mod eval;
 mod file_chooser;
+mod frames;
 mod input;
 mod network;
 mod pdf;
@@ -90,9 +91,13 @@ pub(crate) struct DriverState {
     pub(crate) reattach_generation: u64,
     /// The newest reattach the driver finished catching up with.
     pub(crate) recovered_generation: u64,
+    /// Incremented on root-session navigations and applied frame trees so stale `Page.getFrameTree` replies drop.
+    pub(crate) navigation_revision: u64,
     /// The loader and document of each frame a reattach dropped until auto-attach brings it back (cross-origin
     /// iframes): one that comes back with the same loader is the same document, so its snapshot refs still hold.
     pub(crate) reattached_documents: HashMap<FrameId, (String, DocumentId)>,
+    /// Coalesced background frame-tree refresh state for unannounced root-session frame IDs.
+    pub(crate) frame_refresh: crate::frames::FrameRefresh,
     /// The emulation overrides child target sessions need too.
     pub(crate) emulation: crate::emulation::ChildEmulation,
 }
@@ -194,11 +199,12 @@ impl Shared {
         // ahead of an unfinished catch-up.
         if self.pending_reattach().is_some() {
             let _guard = self.reattach_lock.lock().await;
-            if let Some(generation) = self.pending_reattach() {
-                self.catch_up_after_reattach(cdp).await?;
-                // A reattach that came while catching up stays pending.
-                let mut st = self.state.lock().unwrap();
-                st.recovered_generation = st.recovered_generation.max(generation);
+            while let Some(generation) = self.pending_reattach() {
+                if self.catch_up_after_reattach(cdp, generation).await? {
+                    // A reattach that came while catching up is handled on the next iteration.
+                    let mut st = self.state.lock().unwrap();
+                    st.recovered_generation = st.recovered_generation.max(generation);
+                }
             }
         }
         Ok(())
@@ -211,61 +217,151 @@ impl Shared {
     }
 
     /// Sets up what the driver needs on a new attachment: it has Page enabled again (by the relay), but nothing else.
-    async fn catch_up_after_reattach(&self, cdp: &dyn Cdp) -> DriverResult<()> {
-        cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None)
-            .await
-            .map_err(map_cdp_error)?;
-        self.reconcile_frame_tree(cdp).await?;
-        let wait_for_debugger = self.wait_for_debugger_on_start();
-        cdp.send(
-            "Target.setAutoAttach",
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
-            None,
-        )
-        .await
-        .map_err(map_cdp_error)?;
-        Ok(())
+    /// Returns `Ok(false)` when a newer reattach superseded `generation`.
+    async fn catch_up_after_reattach(&self, cdp: &dyn Cdp, generation: u64) -> DriverResult<bool> {
+        cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None).await.map_err(map_cdp_error)?;
+        if !frames::reconcile_for_reattach(self, cdp, generation).await? {
+            return Ok(false);
+        }
+        let params = json!({ "autoAttach": true, "waitForDebuggerOnStart": self.wait_for_debugger_on_start(), "flatten": true });
+        cdp.send("Target.setAutoAttach", params, None).await.map_err(map_cdp_error)?;
+        Ok(true)
     }
 
     /// Reads the page's frame tree again and reports what changed since the driver last knew it: frames gone, frames
-    /// new, and documents replaced (the page navigated while the debugger was away).
-    pub(crate) async fn reconcile_frame_tree(&self, cdp: &dyn Cdp) -> DriverResult<()> {
-        let tree = cdp
-            .send("Page.getFrameTree", json!({}), None)
-            .await
-            .map_err(map_cdp_error)?;
-        let mut present = HashSet::new();
-        Self::tree_ids(&tree["frameTree"], &mut present);
-        let (gone, before) = {
+    /// new, and documents replaced (the page navigated while the debugger was away, or a prerendered page swapped in).
+    /// Returns `Ok(false)` when the reply was empty or dropped because the driver closed or the fence changed.
+    pub(crate) async fn reconcile_frame_tree(&self, cdp: &dyn Cdp) -> DriverResult<bool> {
+        let fence = frames::tree_fence(&self.state.lock().unwrap());
+        let tree = cdp.send("Page.getFrameTree", json!({}), None).await.map_err(map_cdp_error)?;
+        let events = {
             let mut st = self.state.lock().unwrap();
-            let gone: Vec<FrameId> = st
-                .frames
-                .values()
-                .filter(|e| e.session.is_none() && !present.contains(e.frame.id.as_str()))
-                .map(|e| e.frame.id.clone())
-                .collect();
-            for id in &gone {
-                Self::remove_frame_tree(&mut st, id);
+            if st.closed || frames::tree_fence(&st) != fence {
+                return Ok(false);
             }
-            let before: HashMap<FrameId, DocumentId> = st.frames.iter().map(|(id, e)| (id.clone(), e.frame.document)).collect();
-            (gone, before)
+            let Some(events) = Self::apply_frame_tree_locked(&mut st, &tree["frameTree"]) else {
+                return Ok(false);
+            };
+            events
         };
-        for id in gone {
-            self.emit(PageEvent::FrameDetached(id));
+        for event in events {
+            self.emit(event);
         }
-        let frames = self.merge_frame_tree(&tree["frameTree"], None, true, None);
-        let main = self.state.lock().unwrap().main_frame.clone();
+        Ok(true)
+    }
+
+    fn apply_frame_tree_locked(st: &mut DriverState, root: &Value) -> Option<Vec<PageEvent>> {
+        let mut present = HashSet::new();
+        Self::tree_ids(root, &mut present);
+        if present.is_empty() {
+            return None;
+        }
+        st.navigation_revision += 1;
+        let gone: Vec<FrameId> = st
+            .frames
+            .values()
+            .filter(|e| e.session.is_none() && !present.contains(e.frame.id.as_str()))
+            .map(|e| e.frame.id.clone())
+            .collect();
+        for id in &gone {
+            Self::remove_frame_tree(st, id);
+        }
+        let before: HashMap<FrameId, DocumentId> = st.frames.iter().map(|(id, e)| (id.clone(), e.frame.document)).collect();
+        let mut frames = Vec::new();
+        Self::merge_node(st, root, None, true, &mut frames);
+        let main = st.main_frame.clone();
+        let mut events = Vec::new();
+        for id in gone {
+            events.push(PageEvent::FrameDetached(id));
+        }
         for frame in frames {
             let known = before.get(&frame.id).copied();
             if known.is_none() {
-                self.emit(PageEvent::FrameAttached(frame.clone()));
+                events.push(PageEvent::FrameAttached(frame.clone()));
             }
             let replaced = known.is_some_and(|document| document != frame.document);
+            if replaced {
+                st.isolated_worlds.retain(|(f, d), _| f != &frame.id || *d == frame.document);
+            }
             if replaced || (known.is_none() && main.as_ref() == Some(&frame.id)) {
-                self.emit(PageEvent::Committed { frame: frame.id, document: frame.document, navigation: None, url: frame.url, name: frame.name });
+                events.push(PageEvent::Committed {
+                    frame: frame.id.clone(),
+                    document: frame.document,
+                    navigation: None,
+                    url: frame.url,
+                    name: frame.name,
+                });
+            }
+            let loader = st.frames.get(&frame.id).map(|e| e.loader_id.as_str()).unwrap_or_default();
+            for state in st.frame_refresh.take_lifecycle(&frame.id, loader) {
+                events.push(PageEvent::Loaded { frame: frame.id.clone(), document: frame.document, state });
             }
         }
-        Ok(())
+        Some(events)
+    }
+
+    fn maybe_refresh_unannounced_frame(self: &Arc<Self>, frame_id: &str) {
+        let spawn_generation = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.main_frame.is_none() || st.reattach_generation > st.recovered_generation {
+                return;
+            }
+            let id = FrameId::from(frame_id);
+            if st.frames.contains_key(&id) || st.sessions.values().any(|target| target == &id) {
+                return;
+            }
+            st.frame_refresh.request(id).then_some(st.reattach_generation)
+        };
+        if let Some(generation) = spawn_generation {
+            tokio::spawn(self.clone().refresh_unannounced_frames(generation));
+        }
+    }
+
+    async fn refresh_unannounced_frames(self: Arc<Self>, generation: u64) {
+        loop {
+            let (batch, revision) = {
+                let mut st = self.state.lock().unwrap();
+                if st.closed || st.reattach_generation != generation {
+                    return;
+                }
+                let batch = st.frame_refresh.take_batch();
+                if batch.is_empty() {
+                    return;
+                }
+                (batch, st.navigation_revision)
+            };
+            let tree = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.cdp.send("Page.getFrameTree", json!({}), None),
+            )
+            .await;
+            let (events, keep_going) = {
+                let mut st = self.state.lock().unwrap();
+                if st.closed || st.reattach_generation != generation {
+                    return;
+                }
+                if matches!(tree, Ok(Err(CdpError::TargetClosed | CdpError::Disconnected | CdpError::Detached(_)))) {
+                    st.frame_refresh.reset();
+                    return;
+                }
+                let (events, outcome) = match tree {
+                    Ok(Ok(ref tree)) if st.navigation_revision == revision => {
+                        Self::apply_frame_tree_locked(&mut st, &tree["frameTree"])
+                            .map_or((Vec::new(), frames::ProbeOutcome::Inconclusive), |e| (e, frames::ProbeOutcome::Observed))
+                    }
+                    _ => (Vec::new(), frames::ProbeOutcome::Inconclusive),
+                };
+                let st = &mut *st;
+                let keep_going = st.frame_refresh.finish_batch(batch, &st.frames, outcome);
+                (events, keep_going)
+            };
+            for event in events {
+                self.emit(event);
+            }
+            if !keep_going {
+                return;
+            }
+        }
     }
 
     fn tree_ids(node: &Value, out: &mut HashSet<String>) {
@@ -320,6 +416,11 @@ impl Shared {
             .get("parentId")
             .and_then(Value::as_str)
             .map(FrameId::from);
+        // A root-session tree never overrides an already-attached OOPIF child session.
+        if session.is_none() && !is_root && let Some(entry) = st.frames.get_mut(&id) && entry.session.is_some() {
+            if entry.frame.parent.is_none() { entry.frame.parent = parent; }
+            return;
+        }
         let url = format!("{}{}", str_of(frame_obj, "url"), str_of(frame_obj, "urlFragment"));
         let name = str_of(frame_obj, "name");
         let loader = str_of(frame_obj, "loaderId");
@@ -375,11 +476,17 @@ impl Shared {
         }
         st.frames.remove(id);
         st.isolated_worlds.retain(|(f, _), _| f != id);
+        st.frame_refresh.mark_absent(id.clone());
     }
 
     fn handle_cdp_event(self: &Arc<Self>, event: CdpEvent) {
         let session = event.session_id.clone();
         let params = &event.params;
+        if session.is_none()
+            && let Some(frame_id) = frames::unannounced_frame_id(&event.method, params)
+        {
+            self.maybe_refresh_unannounced_frame(frame_id);
+        }
         match event.method.as_str() {
             "Page.frameAttached" => {
                 let id = FrameId::from(str_of(params, "frameId"));
@@ -424,8 +531,14 @@ impl Shared {
 
                 let (document, removed_children) = {
                     let mut st = self.state.lock().unwrap();
-                    if is_main {
-                        st.main_frame = Some(id.clone());
+                    st.navigation_revision += u64::from(session.is_none());
+                    let mut replaced_main = None;
+                    if is_main
+                        && let Some(old) = st.main_frame.replace(id.clone())
+                        && old != id
+                    {
+                        Self::remove_frame_tree(&mut st, &old);
+                        replaced_main = Some(old);
                     }
                     let entry = st.frames.entry(id.clone()).or_insert_with(|| FrameEntry {
                         frame: Frame {
@@ -459,7 +572,10 @@ impl Shared {
                     for child in &children {
                         Self::remove_frame_tree(&mut st, child);
                     }
-                    (document, children)
+                    let mut removed = Vec::with_capacity(children.len() + usize::from(replaced_main.is_some()));
+                    removed.extend(replaced_main);
+                    removed.extend(children);
+                    (document, removed)
                 };
                 for child in removed_children {
                     self.emit(PageEvent::FrameDetached(child));
@@ -470,8 +586,12 @@ impl Shared {
             "Page.navigatedWithinDocument" => {
                 let id = FrameId::from(str_of(params, "frameId"));
                 let url = str_of(params, "url");
-                if let Some(entry) = self.state.lock().unwrap().frames.get_mut(&id) {
-                    entry.frame.url = url.clone();
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(entry) = st.frames.get_mut(&id) {
+                        entry.frame.url = url.clone();
+                        st.navigation_revision += u64::from(session.is_none());
+                    }
                 }
                 self.emit(PageEvent::UrlChanged { frame: id, url });
             }
@@ -523,10 +643,23 @@ impl Shared {
                 let id = FrameId::from(str_of(params, "frameId"));
                 let name = str_of(params, "name");
                 let loader = str_of(params, "loaderId");
+                let state = match name.as_str() {
+                    "DOMContentLoaded" => Some(LoadState::DomContentLoaded),
+                    "load" => Some(LoadState::Load),
+                    "networkAlmostIdle" | "networkIdle" => Some(LoadState::NetworkIdle),
+                    _ => None,
+                };
                 let doc = {
                     let mut st = self.state.lock().unwrap();
                     let (doc, changed) = {
-                        let Some(entry) = st.frames.get_mut(&id) else { return };
+                        let Some(entry) = st.frames.get_mut(&id) else {
+                            if session.is_none()
+                                && let Some(state) = state
+                            {
+                                st.frame_refresh.record_lifecycle(&id, loader, state);
+                            }
+                            return;
+                        };
                         let changed = name == "init" && !loader.is_empty() && entry.loader_id != loader;
                         if changed {
                             entry.loader_id = loader;
@@ -536,14 +669,9 @@ impl Shared {
                     };
                     if changed {
                         st.isolated_worlds.retain(|(f, _), _| f != &id);
+                        st.navigation_revision += u64::from(session.is_none());
                     }
                     doc
-                };
-                let state = match name.as_str() {
-                    "DOMContentLoaded" => Some(LoadState::DomContentLoaded),
-                    "load" => Some(LoadState::Load),
-                    "networkAlmostIdle" | "networkIdle" => Some(LoadState::NetworkIdle),
-                    _ => None,
                 };
                 if let Some(state) = state {
                     self.emit(PageEvent::Loaded { frame: id, document: doc, state });
@@ -672,6 +800,7 @@ impl Shared {
                         Self::remove_frame_tree(&mut st, id);
                     }
                     st.reattach_generation += 1;
+                    st.frame_refresh.reset();
                     ids
                 };
                 self.network_domain.lock().unwrap().emulating = false;
@@ -1792,5 +1921,539 @@ mod tests {
         cdp.attach_iframe("after", false);
         cdp.until(|c| c.sent_to("after").iter().any(|m| m == "Target.setAutoAttach")).await;
         assert!(!cdp.sent_to("after").iter().any(|m| m == "Emulation.setUserAgentOverride"));
+    }
+
+    struct PrerenderCdp {
+        events: broadcast::Sender<CdpEvent>,
+        tree: Mutex<Value>,
+        tree_error: Mutex<Option<CdpError>>,
+        tree_calls: std::sync::atomic::AtomicUsize,
+        gate_tree: Mutex<bool>,
+        entered: std::sync::atomic::AtomicUsize,
+        open: tokio::sync::Notify,
+        world_error: Mutex<Option<String>>,
+    }
+
+    impl PrerenderCdp {
+        fn new(tree: Value) -> Arc<Self> {
+            Arc::new(Self {
+                events: broadcast::channel(32).0,
+                tree: Mutex::new(tree),
+                tree_error: Mutex::new(None),
+                tree_calls: Default::default(),
+                gate_tree: Mutex::new(false),
+                entered: Default::default(),
+                open: tokio::sync::Notify::new(),
+                world_error: Mutex::new(None),
+            })
+        }
+
+        fn send_event(&self, method: &str, params: Value, session_id: Option<&str>) {
+            self.events
+                .send(CdpEvent { method: method.into(), params, session_id: session_id.map(str::to_string) })
+                .unwrap();
+        }
+    }
+
+    #[async_trait]
+    impl Cdp for PrerenderCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.getFrameTree" => {
+                    self.tree_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if *self.gate_tree.lock().unwrap() {
+                        let opened = self.open.notified();
+                        self.entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        opened.await;
+                    }
+                    if let Some(error) = self.tree_error.lock().unwrap().take() {
+                        return Err(error);
+                    }
+                    Ok(self.tree.lock().unwrap().clone())
+                }
+                "Page.createIsolatedWorld" => {
+                    if let Some(error) = self.world_error.lock().unwrap().take() {
+                        return Err(CdpError::Protocol(error));
+                    }
+                    Ok(json!({ "executionContextId": 42 }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    fn frame_tree(id: &str, loader: &str, url: &str) -> Value {
+        json!({ "frameTree": { "frame": { "id": id, "loaderId": loader, "url": url } } })
+    }
+
+    async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn an_unannounced_frame_event_reconciles_a_swapped_main_frame() {
+        let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+        let driver = CdpTabDriver::new(cdp.clone());
+        let mut events = driver.events();
+        assert_eq!(main_frame(&driver).await, "A");
+
+        // An isolated world and OOPIF under A should be dropped; an OOPIF already attached under B stays.
+        driver.shared.state.lock().unwrap().isolated_worlds.insert((FrameId::from("A"), DocumentId(1)), 7);
+        driver.shared.merge_frame_tree(
+            &json!({ "frame": { "id": "old-oopif", "parentId": "A", "loaderId": "lo", "url": "https://other.example/a" } }),
+            Some("s-old"),
+            false,
+            None,
+        );
+        driver.shared.merge_frame_tree(
+            &json!({ "frame": { "id": "new-oopif", "parentId": "B", "loaderId": "ln", "url": "https://other.example/b" } }),
+            Some("s-new"),
+            false,
+            None,
+        );
+
+        let new_oopif_doc = driver.shared.state.lock().unwrap().frames[&FrameId::from("new-oopif")].frame.document;
+
+        // Include `new-oopif` in the root tree to verify root reconciliation does not clobber OOPIF ownership.
+        *cdp.tree.lock().unwrap() = json!({
+            "frameTree": {
+                "frame": { "id": "B", "loaderId": "lB", "url": "https://example.com/target" },
+                "childFrames": [{ "frame": { "id": "new-oopif", "parentId": "B", "loaderId": "", "url": "about:blank" } }]
+            }
+        });
+        cdp.send_event("Page.lifecycleEvent", json!({ "frameId": "B", "loaderId": "lB", "name": "DOMContentLoaded" }), None);
+
+        wait_for("main frame B", || driver.shared.state.lock().unwrap().main_frame.as_ref().is_some_and(|id| id.as_str() == "B")).await;
+        {
+            let st = driver.shared.state.lock().unwrap();
+            assert!(!st.frames.contains_key(&FrameId::from("A")));
+            assert!(!st.frames.contains_key(&FrameId::from("old-oopif")));
+            let oopif = st.frames.get(&FrameId::from("new-oopif")).expect("new-oopif preserved");
+            assert_eq!(oopif.session.as_deref(), Some("s-new"));
+            assert_eq!(oopif.loader_id, "ln");
+            assert_eq!(oopif.frame.document, new_oopif_doc);
+            assert_eq!(oopif.frame.url, "https://other.example/b");
+            assert!(st.isolated_worlds.is_empty());
+        }
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(match event {
+                PageEvent::FrameDetached(id) => format!("detached {}", id.as_str()),
+                PageEvent::FrameAttached(frame) => format!("attached {}", frame.id.as_str()),
+                PageEvent::Committed { frame, url, .. } => format!("committed {} {url}", frame.as_str()),
+                PageEvent::Loaded { frame, state: LoadState::DomContentLoaded, .. } => format!("dcl {}", frame.as_str()),
+                _ => continue,
+            });
+        }
+        assert_eq!(seen, vec!["detached A", "attached B", "committed B https://example.com/target", "dcl B"]);
+    }
+
+    #[tokio::test]
+    async fn unannounced_frame_refreshes_coalesce_and_do_not_loop_on_absent_frames() {
+        use std::sync::atomic::Ordering;
+        let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+        let driver = CdpTabDriver::new(cdp.clone());
+        let mut events = driver.events();
+        assert_eq!(main_frame(&driver).await, "A");
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 1);
+
+        // Child-session events never trigger a root Page.getFrameTree.
+        cdp.send_event("Page.lifecycleEvent", json!({ "frameId": "CHILD_UNKNOWN", "name": "load" }), Some("s1"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 1);
+
+        // Multiple root-session events for the same unknown frame coalesce into one lookup.
+        *cdp.gate_tree.lock().unwrap() = true;
+        cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "GHOST" }), None);
+        cdp.send_event("Page.lifecycleEvent", json!({ "frameId": "GHOST", "name": "load" }), None);
+        cdp.send_event("Page.navigatedWithinDocument", json!({ "frameId": "GHOST", "url": "https://example.com/x" }), None);
+        wait_for("gated getFrameTree", || cdp.entered.load(Ordering::SeqCst) == 1).await;
+        *cdp.gate_tree.lock().unwrap() = false;
+        cdp.open.notify_waiters();
+        wait_for("first GHOST probe settled", || {
+            cdp.tree_calls.load(Ordering::SeqCst) == 2 && !driver.shared.state.lock().unwrap().frame_refresh.is_in_flight()
+        })
+        .await;
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 2);
+
+        // One subsequent event may re-probe in case the first was premature; after that GHOST is suppressed.
+        cdp.send_event("Page.lifecycleEvent", json!({ "frameId": "GHOST", "name": "networkIdle" }), None);
+        wait_for("second GHOST probe settled", || {
+            cdp.tree_calls.load(Ordering::SeqCst) == 3 && !driver.shared.state.lock().unwrap().frame_refresh.is_in_flight()
+        })
+        .await;
+        cdp.send_event("Page.lifecycleEvent", json!({ "frameId": "GHOST", "name": "load" }), None);
+        // A frame explicitly detached never triggers a refresh on trailing events.
+        cdp.send_event("Page.frameAttached", json!({ "frameId": "SUB", "parentFrameId": "A" }), None);
+        cdp.send_event("Page.frameDetached", json!({ "frameId": "SUB", "reason": "remove" }), None);
+        cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "SUB" }), None);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 3);
+
+        // A newly discovered child iframe attaches without emitting a spurious Committed for A or the child.
+        *cdp.tree.lock().unwrap() = json!({
+            "frameTree": {
+                "frame": { "id": "A", "loaderId": "lA", "url": "https://example.com/start" },
+                "childFrames": [{ "frame": { "id": "KID", "parentId": "A", "loaderId": "lK", "url": "https://example.com/kid" } }]
+            }
+        });
+        cdp.send_event("Page.lifecycleEvent", json!({ "frameId": "KID", "loaderId": "lK", "name": "load" }), None);
+        wait_for("child KID", || driver.shared.state.lock().unwrap().frames.contains_key(&FrameId::from("KID"))).await;
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 4);
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, PageEvent::Committed { .. }), "unexpected commit: {event:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_unannounced_frame_refresh_is_dropped_after_reattach() {
+        use std::sync::atomic::Ordering;
+        let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+        let driver = CdpTabDriver::new(cdp.clone());
+        assert_eq!(main_frame(&driver).await, "A");
+
+        *cdp.tree.lock().unwrap() = frame_tree("B", "lB", "https://example.com/stale");
+        *cdp.gate_tree.lock().unwrap() = true;
+        cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "B" }), None);
+        wait_for("gated getFrameTree", || cdp.entered.load(Ordering::SeqCst) == 1).await;
+
+        cdp.send_event(DEBUGGER_REATTACHED, json!({}), None);
+        wait_for("reattach 1", || driver.shared.state.lock().unwrap().reattach_generation == 1).await;
+
+        *cdp.gate_tree.lock().unwrap() = false;
+        cdp.open.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(driver.shared.state.lock().unwrap().main_frame.as_ref().map(FrameId::as_str), Some("A"));
+        assert!(pending(&driver));
+    }
+
+    #[tokio::test]
+    async fn unannounced_frame_refresh_recovers_from_failed_and_premature_probes() {
+        use std::sync::atomic::Ordering;
+        let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+        let driver = CdpTabDriver::new(cdp.clone());
+        assert_eq!(main_frame(&driver).await, "A");
+
+        // Protocol failure and timeout do not permanently suppress B.
+        for (expected, error) in [(2, CdpError::Protocol("busy".into())), (3, CdpError::Timeout(5000))] {
+            *cdp.tree_error.lock().unwrap() = Some(error);
+            cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "B" }), None);
+            wait_for("failed probe settled", || {
+                cdp.tree_calls.load(Ordering::SeqCst) == expected
+                    && !driver.shared.state.lock().unwrap().frame_refresh.is_in_flight()
+            })
+            .await;
+        }
+
+        // A premature probe that observes A still allows B's later activation event to reconcile.
+        cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "B" }), None);
+        wait_for("premature probe settled", || {
+            cdp.tree_calls.load(Ordering::SeqCst) == 4 && !driver.shared.state.lock().unwrap().frame_refresh.is_in_flight()
+        })
+        .await;
+        assert_eq!(driver.shared.state.lock().unwrap().main_frame.as_ref().map(FrameId::as_str), Some("A"));
+
+        *cdp.tree.lock().unwrap() = frame_tree("B", "lB", "https://example.com/target");
+        cdp.send_event("Page.lifecycleEvent", json!({ "frameId": "B", "loaderId": "lB", "name": "DOMContentLoaded" }), None);
+        wait_for("main frame B", || {
+            let st = driver.shared.state.lock().unwrap();
+            st.main_frame.as_ref().is_some_and(|id| id.as_str() == "B") && !st.frame_refresh.is_in_flight()
+        })
+        .await;
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 5);
+
+        // Repeated failures for the same ID remain bounded.
+        for expected in 6..=8 {
+            *cdp.tree_error.lock().unwrap() = Some(CdpError::Protocol("boom".into()));
+            cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "BROKEN" }), None);
+            wait_for("broken probe settled", || {
+                cdp.tree_calls.load(Ordering::SeqCst) == expected
+                    && !driver.shared.state.lock().unwrap().frame_refresh.is_in_flight()
+            })
+            .await;
+        }
+        cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "BROKEN" }), None);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn a_stale_background_refresh_is_dropped_after_intervening_navigation() {
+        use std::sync::atomic::Ordering;
+        let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+        let driver = CdpTabDriver::new(cdp.clone());
+        let mut events = driver.events();
+        assert_eq!(main_frame(&driver).await, "A");
+
+        *cdp.tree.lock().unwrap() = frame_tree("B", "lB", "https://example.com/b");
+        *cdp.gate_tree.lock().unwrap() = true;
+        cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "B" }), None);
+        wait_for("gated getFrameTree", || cdp.entered.load(Ordering::SeqCst) == 1).await;
+
+        cdp.send_event(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "C", "loaderId": "lC", "url": "https://example.com/c" } }),
+            None,
+        );
+        wait_for("main frame C", || {
+            driver.shared.state.lock().unwrap().main_frame.as_ref().is_some_and(|id| id.as_str() == "C")
+        })
+        .await;
+
+        *cdp.gate_tree.lock().unwrap() = false;
+        cdp.open.notify_waiters();
+        wait_for("stale refresh settled", || !driver.shared.state.lock().unwrap().frame_refresh.is_in_flight()).await;
+
+        {
+            let st = driver.shared.state.lock().unwrap();
+            assert_eq!(st.main_frame.as_ref().map(FrameId::as_str), Some("C"));
+            assert!(!st.frames.contains_key(&FrameId::from("B")));
+            assert_eq!(st.frames[&FrameId::from("C")].frame.url, "https://example.com/c");
+        }
+        let mut committed = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let PageEvent::Committed { frame, .. } = event {
+                committed.push(frame.as_str().to_string());
+            }
+        }
+        assert_eq!(committed, vec!["C"]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_foreground_reconcile_is_dropped_after_navigation_or_reattach() {
+        use std::sync::atomic::Ordering;
+        // Intervening navigation.
+        {
+            let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+            let driver = CdpTabDriver::new(cdp.clone());
+            let mut events = driver.events();
+            assert_eq!(main_frame(&driver).await, "A");
+
+            *cdp.tree.lock().unwrap() = frame_tree("B", "lB", "https://example.com/b");
+            *cdp.gate_tree.lock().unwrap() = true;
+            let task = tokio::spawn({
+                let driver = driver.clone();
+                async move { driver.shared.reconcile_frame_tree(driver.cdp.as_ref()).await }
+            });
+            wait_for("gated getFrameTree", || cdp.entered.load(Ordering::SeqCst) == 1).await;
+
+            cdp.send_event(
+                "Page.frameNavigated",
+                json!({ "frame": { "id": "C", "loaderId": "lC", "url": "https://example.com/c" } }),
+                None,
+            );
+            wait_for("main frame C", || {
+                driver.shared.state.lock().unwrap().main_frame.as_ref().is_some_and(|id| id.as_str() == "C")
+            })
+            .await;
+
+            *cdp.gate_tree.lock().unwrap() = false;
+            cdp.open.notify_waiters();
+            assert!(!task.await.unwrap().unwrap());
+
+            let st = driver.shared.state.lock().unwrap();
+            assert_eq!(st.main_frame.as_ref().map(FrameId::as_str), Some("C"));
+            assert!(!st.frames.contains_key(&FrameId::from("B")));
+            drop(st);
+            let mut committed = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let PageEvent::Committed { frame, .. } = event {
+                    committed.push(frame.as_str().to_string());
+                }
+            }
+            assert_eq!(committed, vec!["C"]);
+        }
+
+        // Intervening reattach.
+        {
+            let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+            let driver = CdpTabDriver::new(cdp.clone());
+            let mut events = driver.events();
+            assert_eq!(main_frame(&driver).await, "A");
+
+            *cdp.tree.lock().unwrap() = frame_tree("B", "lB", "https://example.com/b");
+            *cdp.gate_tree.lock().unwrap() = true;
+            let task = tokio::spawn({
+                let driver = driver.clone();
+                async move { driver.shared.reconcile_frame_tree(driver.cdp.as_ref()).await }
+            });
+            wait_for("gated getFrameTree", || cdp.entered.load(Ordering::SeqCst) == 1).await;
+
+            cdp.send_event(DEBUGGER_REATTACHED, json!({}), None);
+            wait_for("reattach 1", || driver.shared.state.lock().unwrap().reattach_generation == 1).await;
+
+            *cdp.gate_tree.lock().unwrap() = false;
+            cdp.open.notify_waiters();
+            assert!(!task.await.unwrap().unwrap());
+
+            {
+                let st = driver.shared.state.lock().unwrap();
+                assert_eq!(st.main_frame.as_ref().map(FrameId::as_str), Some("A"));
+                assert!(!st.frames.contains_key(&FrameId::from("B")));
+            }
+            assert!(pending(&driver));
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, PageEvent::Committed { .. }), "unexpected commit: {event:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn in_flight_same_id_event_reprobes_after_failed_or_premature_probe() {
+        use std::sync::atomic::Ordering;
+        for fail_first in [true, false] {
+            let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+            let driver = CdpTabDriver::new(cdp.clone());
+            let mut events = driver.events();
+            assert_eq!(main_frame(&driver).await, "A");
+
+            *cdp.gate_tree.lock().unwrap() = true;
+            if fail_first {
+                *cdp.tree_error.lock().unwrap() = Some(CdpError::Protocol("busy".into()));
+            }
+            cdp.send_event("Page.frameStoppedLoading", json!({ "frameId": "B" }), None);
+            wait_for("first probe gated", || cdp.entered.load(Ordering::SeqCst) == 1).await;
+
+            // A same-ID lifecycle event arrives while the first probe is in flight; no later event follows.
+            cdp.send_event(
+                "Page.lifecycleEvent",
+                json!({ "frameId": "B", "loaderId": "lB", "name": "DOMContentLoaded" }),
+                None,
+            );
+            wait_for("B re-queued in flight", || {
+                driver.shared.state.lock().unwrap().frame_refresh.is_pending(&FrameId::from("B"))
+            })
+            .await;
+
+            cdp.open.notify_waiters();
+            wait_for("second probe gated", || cdp.entered.load(Ordering::SeqCst) == 2).await;
+
+            *cdp.tree.lock().unwrap() = frame_tree("B", "lB", "https://example.com/target");
+            *cdp.gate_tree.lock().unwrap() = false;
+            cdp.open.notify_waiters();
+            wait_for("main frame B", || {
+                let st = driver.shared.state.lock().unwrap();
+                st.main_frame.as_ref().is_some_and(|id| id.as_str() == "B") && !st.frame_refresh.is_in_flight()
+            })
+            .await;
+
+            let mut saw_commit = false;
+            let mut saw_dcl = false;
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    PageEvent::Committed { frame, .. } if frame.as_str() == "B" => saw_commit = true,
+                    PageEvent::Loaded { frame, state: LoadState::DomContentLoaded, .. } if frame.as_str() == "B" => {
+                        saw_dcl = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_commit && saw_dcl, "fail_first={fail_first}: commit={saw_commit} dcl={saw_dcl}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reattach_catch_up_retries_when_child_navigation_invalidates_reconcile() {
+        use std::sync::atomic::Ordering;
+        let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+        let driver = CdpTabDriver::new(cdp.clone());
+        assert_eq!(main_frame(&driver).await, "A");
+
+        *cdp.tree.lock().unwrap() = json!({
+            "frameTree": {
+                "frame": { "id": "B", "loaderId": "lB", "url": "https://example.com/b" },
+                "childFrames": [{ "frame": { "id": "KID", "parentId": "B", "loaderId": "lK2", "url": "https://example.com/kid2" } }]
+            }
+        });
+        cdp.send_event(DEBUGGER_REATTACHED, json!({}), None);
+        wait_for("reattach 1", || driver.shared.state.lock().unwrap().reattach_generation == 1).await;
+
+        *cdp.gate_tree.lock().unwrap() = true;
+        let task = tokio::spawn({
+            let driver = driver.clone();
+            async move { main_frame(&driver).await }
+        });
+        wait_for("first reattach getFrameTree", || cdp.entered.load(Ordering::SeqCst) == 1).await;
+
+        // A same-process child navigation bumps navigation_revision without updating the stale main frame A.
+        cdp.send_event(
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "KID", "parentId": "B", "loaderId": "lK2", "url": "https://example.com/kid2" } }),
+            None,
+        );
+        wait_for("child KID navigated", || {
+            driver.shared.state.lock().unwrap().frames.contains_key(&FrameId::from("KID"))
+        })
+        .await;
+        assert_eq!(driver.shared.state.lock().unwrap().main_frame.as_ref().map(FrameId::as_str), Some("A"));
+
+        *cdp.gate_tree.lock().unwrap() = false;
+        cdp.open.notify_waiters();
+        assert_eq!(task.await.unwrap(), "B");
+        assert!(!pending(&driver));
+        assert_eq!(driver.shared.state.lock().unwrap().recovered_generation, 1);
+        assert_eq!(cdp.tree_calls.load(Ordering::SeqCst), 3);
+
+        // If every retry is invalidated, catch-up fails with Stale and leaves the generation pending.
+        cdp.send_event(DEBUGGER_REATTACHED, json!({}), None);
+        wait_for("reattach 2", || driver.shared.state.lock().unwrap().reattach_generation == 2).await;
+        *cdp.tree.lock().unwrap() = frame_tree("C", "lC", "https://example.com/c");
+        *cdp.gate_tree.lock().unwrap() = true;
+        let base_entered = cdp.entered.load(Ordering::SeqCst);
+        let task = tokio::spawn({
+            let driver = driver.clone();
+            async move { driver.frames().await }
+        });
+        for attempt in 1..=4 {
+            wait_for("reattach retry gated", || cdp.entered.load(Ordering::SeqCst) == base_entered + attempt).await;
+            let loader = format!("lK-storm-{attempt}");
+            cdp.send_event(
+                "Page.frameNavigated",
+                json!({ "frame": { "id": "KID", "parentId": "C", "loaderId": loader.as_str(), "url": "https://example.com/kid" } }),
+                None,
+            );
+            wait_for("storm child navigated", || {
+                driver.shared.state.lock().unwrap().frames.get(&FrameId::from("KID")).is_some_and(|e| e.loader_id == loader)
+            })
+            .await;
+            cdp.open.notify_waiters();
+        }
+        assert!(matches!(task.await.unwrap(), Err(DriverError::Stale)));
+        assert!(pending(&driver));
+        assert_eq!(driver.shared.state.lock().unwrap().recovered_generation, 1);
+
+        *cdp.gate_tree.lock().unwrap() = false;
+        assert_eq!(main_frame(&driver).await, "C");
+        assert!(!pending(&driver));
+        assert_eq!(driver.shared.state.lock().unwrap().recovered_generation, 2);
+    }
+
+    #[tokio::test]
+    async fn create_isolated_world_missing_frame_reconciles_and_returns_stale() {
+        for error in [
+            "No frame for given id found",
+            r#"{"code":-32000,"message":"No frame for given id found"}"#,
+        ] {
+            let cdp = PrerenderCdp::new(frame_tree("A", "lA", "https://example.com/start"));
+            let driver = CdpTabDriver::new(cdp.clone());
+            assert_eq!(main_frame(&driver).await, "A");
+
+            *cdp.tree.lock().unwrap() = frame_tree("B", "lB", "https://example.com/target");
+            *cdp.world_error.lock().unwrap() = Some(error.into());
+            let realm = Realm { frame: FrameId::from("A"), world: World::Isolated };
+            let opts = CallOptions { returns: browse_core::Returns::Json, await_promise: false, user_activation: false };
+            assert!(matches!(driver.evaluate(&realm, "1", opts).await, Err(DriverError::Stale)), "{error}");
+            assert_eq!(main_frame(&driver).await, "B", "{error}");
+        }
     }
 }
