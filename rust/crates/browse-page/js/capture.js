@@ -173,7 +173,7 @@ const naming = (() => {
     accessibleNameCache.set(element, result);
     return result;
   }, roleFor = (element) => {
-    const explicit = element.getAttribute("role");
+    const explicit = element.getAttribute("role")?.trim().toLowerCase();
     if (explicit)
       return explicit;
     if (/^H[1-6]$/.test(element.tagName))
@@ -306,8 +306,21 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return normalize(element.caption?.textContent ?? "");
     if (element instanceof HTMLDetailsElement)
       return normalize(element.querySelector(":scope > summary")?.textContent ?? "");
-    if (role === "dialog" || role === "alertdialog" || role === "group")
-      return normalize(element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']")?.textContent ?? "");
+    if (role === "dialog" || role === "alertdialog" || role === "group") {
+      let heading = null;
+      const findHeading = (child) => {
+        if (skippedDeepTags.has(child.localName))
+          return;
+        if (child.matches("h1, h2, h3, h4, h5, h6, [role='heading' i]")) {
+          heading = child;
+          return !1;
+        }
+        return forEachFlatChild(child, findHeading);
+      };
+      forEachFlatChild(element, findHeading);
+      const found = heading;
+      return found ? safeText(found) || normalize(found.textContent ?? "") : "";
+    }
     if (role === "code")
       return normalize(element.textContent ?? "");
     if (role === "row") {
@@ -326,7 +339,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       if (headerRow) {
         const headers = headerRow.headers;
         if (headers.length === values.length && headers.every(Boolean))
-          return isVisible(headerRow.row) && Boolean(root?.contains(headerRow.row)) ? values.join(" | ") : values.map((value, index) => `${headers[index]}: ${value}`).join(" | ");
+          return isVisible(headerRow.row) && Boolean(root && containsFlat(root, headerRow.row)) ? values.join(" | ") : values.map((value, index) => `${headers[index]}: ${value}`).join(" | ");
       }
       if (headerCells.length === cells.length)
         return values.join(" | ");
@@ -339,6 +352,64 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (role === "listitem")
       return safeText(element);
     return "";
+  }, isShadowRoot = (node) => typeof ShadowRoot < "u" && node instanceof ShadowRoot, isSlotElement = (node) => typeof HTMLSlotElement < "u" && node instanceof HTMLSlotElement, forEachFlatChild = (node, visit) => {
+    if (isSlotElement(node)) {
+      const assigned = node.assignedNodes();
+      if (assigned.length > 0) {
+        for (const item of assigned)
+          if (item instanceof Element && visit(item) === !1)
+            return !1;
+        return !0;
+      }
+    }
+    const container = node instanceof Element && node.shadowRoot ? node.shadowRoot : node;
+    for (let child = container.firstElementChild;child; child = child.nextElementSibling)
+      if (visit(child) === !1)
+        return !1;
+    return !0;
+  }, parentElementOrHost = (node) => {
+    if (!node)
+      return null;
+    if (node.parentElement)
+      return node.parentElement;
+    const rootNode = node.getRootNode?.();
+    return isShadowRoot(rootNode) ? rootNode.host : null;
+  }, flatParentElement = (node) => node ? node.assignedSlot ?? parentElementOrHost(node) : null, containsFlat = (ancestor, node) => {
+    if (!node)
+      return !1;
+    if (ancestor.contains?.(node))
+      return !0;
+    for (let current = node;current; current = flatParentElement(current))
+      if (current === ancestor)
+        return !0;
+    return !1;
+  }, closestDeep = (element, selector) => {
+    let current = element;
+    while (current) {
+      if (current.matches?.(selector))
+        return current;
+      current = flatParentElement(current);
+    }
+    return null;
+  }, skippedDeepTags = new Set(["script", "style", "noscript", "template"]), querySelectorAllDeep = (scope, selector) => {
+    if (!scope.children)
+      return Array.from(scope.querySelectorAll(selector));
+    const results = [], visit = (node) => {
+      for (let child = node.firstElementChild;child; child = child.nextElementSibling) {
+        if (skippedDeepTags.has(child.localName))
+          continue;
+        if (child.matches(selector))
+          results.push(child);
+        if (child.shadowRoot)
+          visit(child.shadowRoot);
+        if (child.firstElementChild)
+          visit(child);
+      }
+    };
+    if (scope instanceof Element && scope.shadowRoot)
+      visit(scope.shadowRoot);
+    visit(scope);
+    return results;
   };
   let autoScopedMain = !1, rootNote;
   const root = rootOrSettings instanceof Element ? rootOrSettings : (() => {
@@ -359,9 +430,215 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const fallbackRoot = document.body ?? document.documentElement;
     if (!fallbackRoot)
       return null;
-    const dialogs = Array.from(document.querySelectorAll("dialog, [role='dialog'], [role='alertdialog']")).filter(isVisible), modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true']") || Boolean(dialog.closest?.("[data-focus-lock-disabled='false']")));
+    const isInertOrAriaHidden = (element) => {
+      if (closestDeep(element, "[aria-hidden='true' i]"))
+        return !0;
+      if (styleOf(element).interactivity === "inert")
+        return !0;
+      for (let current = element;current; current = flatParentElement(current)) {
+        if (current.hasAttribute("inert"))
+          return !0;
+        if (current.matches?.(":modal"))
+          break;
+      }
+      return !1;
+    }, dialogs = querySelectorAllDeep(document, "dialog, [role='dialog' i], [role='alertdialog' i]").filter((dialog) => isVisible(dialog) && !isInertOrAriaHidden(dialog)), modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true' i]") || Boolean(closestDeep(dialog, "[data-focus-lock-disabled='false']")));
     if (modals.length === 1)
       return modals[0];
+    if (modals.length > 1) {
+      const innermostOf = (candidates) => {
+        if (candidates.length <= 1)
+          return candidates;
+        const candidateSet = new Set(candidates), hasDescendant = new Set, visited = new Set;
+        for (const dialog of candidates)
+          for (let current = flatParentElement(dialog);current && !visited.has(current); current = flatParentElement(current)) {
+            visited.add(current);
+            if (candidateSet.has(current))
+              hasDescendant.add(current);
+          }
+        const innermost = candidates.filter((dialog) => !hasDescendant.has(dialog));
+        return innermost.length > 0 ? innermost : candidates;
+      }, deepElementFromPoint = (x, y) => {
+        let tree = document, hit = null;
+        while (!0) {
+          const next = tree.elementFromPoint?.(x, y) ?? null;
+          if (!next || next === hit)
+            return hit;
+          hit = next;
+          if (!hit.shadowRoot)
+            return hit;
+          tree = hit.shadowRoot;
+        }
+      }, retargetTo = (target, rootNode) => {
+        const chain = new Set;
+        for (let r = rootNode;r; r = isShadowRoot(r) ? r.host.getRootNode() : null)
+          chain.add(r);
+        let current = target;
+        while (!0) {
+          const r = current.getRootNode();
+          if (chain.has(r) || !isShadowRoot(r))
+            return current;
+          current = r.host;
+        }
+      }, pickTopmost = (candidates) => {
+        if (candidates.length <= 1)
+          return candidates;
+        const preFiltered = candidates.length > 32;
+        let pool = preFiltered ? innermostOf(candidates) : candidates;
+        if (pool.length <= 1 || pool.length > 32 || typeof document.elementFromPoint !== "function")
+          return preFiltered ? pool : innermostOf(pool);
+        const vw = window.innerWidth || document.documentElement.clientWidth, vh = window.innerHeight || document.documentElement.clientHeight, clippedRects = new Map, centerUnoccluded = new Set, poolSet = new Set(pool), hitsAnyCandidate = (hit) => {
+          for (let current = hit;current; current = flatParentElement(current))
+            if (poolSet.has(current))
+              return !0;
+          return !1;
+        }, surviving = pool.filter((dialog) => {
+          const rect = dialog.getBoundingClientRect(), left = Math.max(0, rect.left), right = Math.min(vw, rect.right), top = Math.max(0, rect.top), bottom = Math.min(vh, rect.bottom);
+          if (right <= left || bottom <= top)
+            return !1;
+          clippedRects.set(dialog, { left, right, top, bottom });
+          const hit = deepElementFromPoint((left + right) / 2, (top + bottom) / 2);
+          if (hit !== null && containsFlat(dialog, hit)) {
+            centerUnoccluded.add(dialog);
+            return !0;
+          }
+          return !hitsAnyCandidate(hit);
+        });
+        if (surviving.length > 0)
+          pool = surviving;
+        pool = innermostOf(pool);
+        const exposedCache = new Map, isExposed = (dialog) => {
+          if (centerUnoccluded.has(dialog))
+            return !0;
+          const cached = exposedCache.get(dialog);
+          if (cached !== void 0)
+            return cached;
+          const r = clippedRects.get(dialog);
+          if (!r)
+            return !1;
+          const mx = (r.left + r.right) / 2, my = (r.top + r.bottom) / 2, qx = (r.right - r.left) / 4, qy = (r.bottom - r.top) / 4, dx = Math.min(2, qx), dy = Math.min(2, qy), exposed = [
+            [mx, r.top + dy],
+            [mx, r.bottom - dy],
+            [r.left + dx, my],
+            [r.right - dx, my],
+            [r.left + qx, r.top + qy],
+            [r.right - qx, r.top + qy],
+            [r.left + qx, r.bottom - qy],
+            [r.right - qx, r.bottom - qy]
+          ].some(([px, py]) => {
+            const hit = deepElementFromPoint(px, py);
+            return hit !== null && containsFlat(dialog, hit);
+          });
+          exposedCache.set(dialog, exposed);
+          return exposed;
+        };
+        if (pool.length > 1 && pool.length <= 16) {
+          const occluded = new Set, markOccluded = (winner, loser) => {
+            if (!isExposed(winner) && isExposed(loser))
+              return;
+            occluded.add(loser);
+          }, compareInStack = (stack, selfIdx, other, selfRoot) => {
+            const otherTarget = retargetTo(other, selfRoot);
+            let first = -1, last = -1;
+            for (let k = 0;k < stack.length; k++) {
+              const el = stack[k];
+              if (el === otherTarget || containsFlat(other, el)) {
+                if (first < 0)
+                  first = k;
+                last = k;
+              }
+            }
+            if (first < 0)
+              return 0;
+            if (last < selfIdx)
+              return 1;
+            if (first > selfIdx)
+              return -1;
+            return 0;
+          };
+          for (let i = 0;i < pool.length; i++) {
+            const a = pool[i], ra = clippedRects.get(a);
+            if (!ra)
+              continue;
+            for (let j = i + 1;j < pool.length; j++) {
+              const b = pool[j], rb = clippedRects.get(b);
+              if (!rb)
+                continue;
+              const left = Math.max(ra.left, rb.left), right = Math.min(ra.right, rb.right), top = Math.max(ra.top, rb.top), bottom = Math.min(ra.bottom, rb.bottom);
+              if (right <= left || bottom <= top)
+                continue;
+              const x = (left + right) / 2, y = (top + bottom) / 2, aRoot = a.getRootNode(), bRoot = b.getRootNode(), aStack = aRoot.elementsFromPoint?.(x, y), bStack = aRoot === bRoot ? aStack : bRoot.elementsFromPoint?.(x, y);
+              if (aStack && bStack) {
+                const aIdx = aStack.findIndex((el) => containsFlat(a, el)), bIdx = bStack.findIndex((el) => containsFlat(b, el));
+                if (aIdx < 0 || bIdx < 0)
+                  continue;
+                const topHit = deepElementFromPoint(x, y);
+                if (topHit && containsFlat(a, topHit)) {
+                  exposedCache.set(a, !0);
+                  occluded.add(b);
+                  continue;
+                }
+                if (topHit && containsFlat(b, topHit)) {
+                  exposedCache.set(b, !0);
+                  occluded.add(a);
+                  continue;
+                }
+                if (aRoot === bRoot) {
+                  if (aIdx < bIdx)
+                    markOccluded(a, b);
+                  else if (bIdx < aIdx)
+                    markOccluded(b, a);
+                  continue;
+                }
+                const cmp = compareInStack(aStack, aIdx, b, aRoot) || -compareInStack(bStack, bIdx, a, bRoot);
+                if (cmp < 0)
+                  markOccluded(a, b);
+                else if (cmp > 0)
+                  markOccluded(b, a);
+              } else {
+                const topHit = deepElementFromPoint(x, y);
+                if (topHit && containsFlat(a, topHit))
+                  occluded.add(b);
+                else if (topHit && containsFlat(b, topHit))
+                  occluded.add(a);
+              }
+            }
+          }
+          if (occluded.size > 0 && occluded.size < pool.length)
+            pool = pool.filter((dialog) => !occluded.has(dialog));
+        }
+        if (pool.length > 1) {
+          const exposed = pool.filter(isExposed);
+          if (exposed.length > 0)
+            pool = exposed;
+        }
+        if (pool.length > 1) {
+          const unoccluded = pool.filter((dialog) => centerUnoccluded.has(dialog));
+          if (unoccluded.length > 0)
+            pool = unoccluded;
+        }
+        return pool;
+      }, nearestNativeModal = (element) => {
+        for (let current = flatParentElement(element);current; current = flatParentElement(current))
+          if (current.matches?.(":modal"))
+            return current;
+        return null;
+      }, native = modals.filter((dialog) => dialog.matches(":modal"));
+      if (native.length > 0) {
+        const topNative = pickTopmost(native);
+        if (topNative.length === 1) {
+          const activeNative = topNative[0], nested = modals.filter((dialog) => !dialog.matches(":modal") && nearestNativeModal(dialog) === activeNative);
+          if (nested.length === 0)
+            return activeNative;
+          const topNested = pickTopmost(nested);
+          return topNested.length === 1 ? topNested[0] : activeNative;
+        }
+      } else {
+        const pool = pickTopmost(modals);
+        if (pool.length === 1)
+          return pool[0];
+      }
+    }
     const isOpenListboxOrMenu = (menu) => {
       if (!isVisible(menu))
         return !1;
@@ -449,40 +726,6 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (element instanceof HTMLFieldSetElement)
       details.push(`${element.elements.length} controls`);
     return details.length ? details.join(" ") : void 0;
-  }, isShadowRoot = (node) => typeof ShadowRoot < "u" && node instanceof ShadowRoot, parentElementOrHost = (node) => {
-    if (!node)
-      return null;
-    if (node.parentElement)
-      return node.parentElement;
-    const rootNode = node.getRootNode?.();
-    return isShadowRoot(rootNode) ? rootNode.host : null;
-  }, closestDeep = (element, selector) => {
-    let current = element;
-    while (current) {
-      const match = current.closest?.(selector) ?? null;
-      if (match)
-        return match;
-      const rootNode = current.getRootNode?.();
-      current = isShadowRoot(rootNode) ? rootNode.host : null;
-    }
-    return null;
-  }, querySelectorAllDeep = (scope, selector) => {
-    if (!scope.children)
-      return Array.from(scope.querySelectorAll(selector));
-    const results = [], visit = (node) => {
-      for (let child = node.firstElementChild;child; child = child.nextElementSibling) {
-        if (child.matches(selector))
-          results.push(child);
-        if (child.shadowRoot)
-          visit(child.shadowRoot);
-        if (child.firstElementChild)
-          visit(child);
-      }
-    };
-    if (scope instanceof Element && scope.shadowRoot)
-      visit(scope.shadowRoot);
-    visit(scope);
-    return results;
   }, uniqueSelectorCache = new WeakMap, isUniqueSelector = (scope, selector) => {
     let bySelector = uniqueSelectorCache.get(scope);
     if (!bySelector) {
@@ -611,41 +854,22 @@ return ((rootOrSettings, locatorSettings, naming) => {
         return candidate;
     }
     return cssPath(element);
-  }, ownHeadingLevel = (element) => {
-    if (element.getAttribute("role") === "heading") {
+  }, roleAttr = (element) => element.getAttribute("role")?.trim().toLowerCase() ?? null, ownHeadingLevel = (element) => {
+    if (roleAttr(element) === "heading") {
       const level = Number.parseInt(element.getAttribute("aria-level") ?? "", 10);
       return Number.isFinite(level) && level >= 1 ? level : 2;
     }
     const tagLevel = /^H([1-6])$/.exec(element.tagName)?.[1];
     return tagLevel ? Number(tagLevel) : void 0;
-  }, rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => ({
-    heading,
-    level: ownHeadingLevel(heading) ?? 1
-  })), headingDepthCache = new WeakMap, headingDepth = (element) => {
+  }, headingDepthCache = new WeakMap;
+  let lastHeadingLevel = 0;
+  const headingDepth = (element) => {
     const cached = headingDepthCache.get(element);
     if (cached !== void 0)
       return cached;
-    const ownLevel = ownHeadingLevel(element);
-    if (ownLevel !== void 0) {
-      const depth = ownLevel - 1;
-      headingDepthCache.set(element, depth);
-      return depth;
-    }
-    let treeTarget = element;
-    while (isShadowRoot(treeTarget.getRootNode?.()))
-      treeTarget = treeTarget.getRootNode().host;
-    let low = 0, high = rootHeadings.length - 1, best = -1;
-    while (low <= high) {
-      const mid = low + high >>> 1, { heading } = rootHeadings[mid];
-      if (heading !== treeTarget && (heading.compareDocumentPosition(treeTarget) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
-        best = mid;
-        low = mid + 1;
-      } else
-        high = mid - 1;
-    }
-    const level = best >= 0 ? rootHeadings[best].level : 0;
-    headingDepthCache.set(element, level);
-    return level;
+    const ownLevel = ownHeadingLevel(element), depth = ownLevel !== void 0 ? ownLevel - 1 : 0;
+    headingDepthCache.set(element, depth);
+    return depth;
   }, structuralTags = new Set(["fieldset", "dialog", "details", "table", "tr", "ul", "ol", "li", "pre"]), structuralRoles = new Set(["group", "radiogroup", "dialog", "alertdialog", "listbox", "menu", "tablist", "table", "row", "list", "listitem"]), interactiveTags = new Set(["button", "input", "textarea", "select", "summary"]), interactiveRoles = new Set([
     "button",
     "link",
@@ -669,7 +893,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
   }, controlSelector = ["a[href]", editableSelector, ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", "), extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"]), extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"]), isStructuralElement = (element) => {
     if (structuralTags.has(element.localName))
       return !0;
-    const role = element.getAttribute("role");
+    const role = roleAttr(element);
     return role !== null && structuralRoles.has(role);
   }, isInteractiveElement = (element) => {
     const local = element.localName;
@@ -679,7 +903,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     if (isEditingHost(element))
       return !0;
-    const role = element.getAttribute("role");
+    const role = roleAttr(element);
     if (role !== null && interactiveRoles.has(role))
       return !0;
     if (roleFor(element) === "heading") {
@@ -698,7 +922,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     if (isEditingHost(element))
       return !0;
-    const role = element.getAttribute("role");
+    const role = roleAttr(element);
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role));
   }, isLinkElement = (element) => roleFor(element) === "link", structuralKeys = new WeakMap;
   let nextStructuralKey = 1;
@@ -715,14 +939,14 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const cached = parentChainCache.get(node);
     if (cached !== void 0)
       return cached;
-    const tail = structuralChainFrom(parentElementOrHost(node)), result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail;
+    const tail = structuralChainFrom(flatParentElement(node)), result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail;
     parentChainCache.set(node, result);
     return result;
-  }, structuralParentKeys = (element) => structuralChainFrom(parentElementOrHost(element)), primaryLinks = new WeakMap, isPrimaryLink = (element) => {
+  }, structuralParentKeys = (element) => element === root ? [] : structuralChainFrom(flatParentElement(element)), primaryLinks = new WeakMap, isPrimaryLink = (element) => {
     if (element.closest?.("h1, h2, h3, h4, h5, h6, [role='heading']") || element.firstElementChild !== null && element.querySelector?.("h1, h2, h3, h4, h5, h6, [role='heading']"))
       return !0;
     const group = element.closest("article, li, tr, dt, [role='listitem'], [role='row']");
-    if (!group || !root.contains(group))
+    if (!group || !containsFlat(root, group))
       return !1;
     if (!primaryLinks.has(group)) {
       const rawLinks = Array.from(group.querySelectorAll("a[href]"));
@@ -776,7 +1000,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (!settings.compact || element === root)
       return !1;
     const parentInteractive = element.closest?.("a[href], button, [role='button'], [role='option'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox']");
-    if (parentInteractive && (root.contains?.(parentInteractive) ?? !0) && isVisible(parentInteractive))
+    if (parentInteractive && containsFlat(root, parentInteractive) && isVisible(parentInteractive))
       return !0;
     const headingText = accessibleName(element);
     if (!headingText)
@@ -788,7 +1012,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
         return !0;
     }
     const card = element.closest?.("article, [role='article']");
-    if (card && (root.contains?.(card) ?? !0)) {
+    if (card && containsFlat(root, card)) {
       const rawCardLinks = Array.from(card.querySelectorAll("a[href]"));
       if (rawCardLinks.length <= 12 && rawCardLinks.filter(isVisible).some((link) => accessibleName(link) === headingText))
         return !0;
@@ -798,7 +1022,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     if (!settings.compact || !displayName || element.localName !== "a" || !element.hasAttribute("href"))
       return !1;
     const card = element.closest?.("article, [role='article'], li, [role='listitem'], tr, [role='row']");
-    if (!card || !(root.contains?.(card) ?? !0))
+    if (!card || !containsFlat(root, card))
       return !1;
     const href = element.getAttribute("href") ?? "";
     if (!href)
@@ -942,23 +1166,37 @@ return ((rootOrSettings, locatorSettings, naming) => {
   function* iterateCandidates(scope) {
     for (const headerEl of headerCandidateSet)
       yield headerEl;
+    function* visitChildren(node) {
+      if (isSlotElement(node)) {
+        const assigned = node.assignedNodes();
+        if (assigned.length > 0) {
+          for (const item of assigned)
+            if (item instanceof Element)
+              yield* visitElement(item);
+          return;
+        }
+      }
+      const container = node instanceof Element && node.shadowRoot ? node.shadowRoot : node;
+      for (let child = container.firstElementChild;child; child = child.nextElementSibling)
+        yield* visitElement(child);
+    }
+    function* visitElement(child) {
+      const ownLevel = ownHeadingLevel(child);
+      if (ownLevel !== void 0) {
+        headingDepthCache.set(child, ownLevel - 1);
+        if (isVisible(child))
+          lastHeadingLevel = ownLevel;
+      } else
+        headingDepthCache.set(child, lastHeadingLevel);
+      if (isCandidateElement(child))
+        yield child;
+      if (collapsedNavigation.has(child))
+        return;
+      yield* visitChildren(child);
+    }
     if (isCandidateElement(scope))
       yield scope;
-    function* visit(node) {
-      for (let child = node.firstElementChild;child; child = child.nextElementSibling) {
-        if (isCandidateElement(child))
-          yield child;
-        if (collapsedNavigation.has(child))
-          continue;
-        if (child.shadowRoot)
-          yield* visit(child.shadowRoot);
-        if (child.firstElementChild)
-          yield* visit(child);
-      }
-    }
-    if (scope.shadowRoot)
-      yield* visit(scope.shadowRoot);
-    yield* visit(scope);
+    yield* visitChildren(scope);
   }
   for (const element of iterateCandidates(root)) {
     if (entries.length >= settings.maxCandidates) {
@@ -969,7 +1207,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       const navigation = closestDeep(element, "nav, [role='navigation'], aside, [role='complementary'], [data-slot='sidebar'], [data-sidebar='sidebar']");
       if (navigation && collapsedNavigation.has(navigation))
         continue;
-      if (navigation && navigation !== root && !navigation.contains?.(root) && !nonCollapsibleNavigation.has(navigation))
+      if (navigation && navigation !== root && !containsFlat(navigation, root) && !nonCollapsibleNavigation.has(navigation))
         if (!isVisible(navigation))
           nonCollapsibleNavigation.add(navigation);
         else {
@@ -1037,7 +1275,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const fallbackName = role === "group" ? "Group" : role === "dialog" || role === "alertdialog" ? "Dialog" : role === "listbox" ? "Listbox" : role === "menu" ? "Menu" : role === "table" ? "Table" : role === "list" ? "List" : role === "tablist" ? "Tab list" : isInteractive ? element.getAttribute("name") || element.getAttribute("data-testid") || element.getAttribute("data-test-id") || element.getAttribute("data-test") || role : "", name = truncate(displayName || fallbackName, isParagraph || isSafetyText || isStructural ? 180 : 120);
     if (!name)
       continue;
-    const unnamed = !displayName && (!isInteractive || fallbackName === role), details = isHeading ? `level=${headingDepth(element) + 1}` : isFrame ? frameSource(element) : detailsFor(element), primaryLink = role === "link" && isPrimaryLink(element) || headerCandidateSet.has(element), baseDepth = headingDepth(element), parentKeys = structuralParentKeys(element), overlayAncestor = element.closest?.("dialog, [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']") ?? null, inActiveOverlay = Boolean((isInteractive || role === "dialog" || role === "alertdialog" || role === "listbox" || role === "menu") && overlayAncestor && overlayAncestor.getAttribute("aria-label") !== "slider" && overlayAncestor.getAttribute("aria-roledescription") !== "carousel"), labelProxy = (() => {
+    const unnamed = !displayName && (!isInteractive || fallbackName === role), details = isHeading ? `level=${headingDepth(element) + 1}` : isFrame ? frameSource(element) : detailsFor(element), primaryLink = role === "link" && isPrimaryLink(element) || headerCandidateSet.has(element), baseDepth = headingDepth(element), parentKeys = structuralParentKeys(element), overlayAncestor = closestDeep(element, "dialog, [role='dialog' i], [role='alertdialog' i], [role='listbox' i], [role='menu' i]"), inActiveOverlay = Boolean((isInteractive || role === "dialog" || role === "alertdialog" || role === "listbox" || role === "menu") && overlayAncestor && overlayAncestor.getAttribute("aria-label") !== "slider" && overlayAncestor.getAttribute("aria-roledescription") !== "carousel"), labelProxy = (() => {
       if (!isInteractive)
         return;
       const label = visibleAssociatedLabel(element);
@@ -1093,17 +1331,40 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {
       const display = styleOf(element).display;
       return display.startsWith("inline") || display === "contents";
-    }, blocks = new Map, scopes = [root, ...root.shadowRoot ? [root.shadowRoot] : []], parentOf = (node) => node.parentElement ?? (node.parentNode instanceof ShadowRoot ? node.parentNode.host : null), flatParentOf = (node) => node.assignedSlot ?? parentOf(node), excluded = (element) => {
+    }, blocks = new Map, parentOf = (node) => node.parentElement ?? (node.parentNode instanceof ShadowRoot ? node.parentNode.host : null), flatParentOf = (node) => node.assignedSlot ?? parentOf(node), excluded = (element) => {
       if (skippedTags.has(element.localName) || coveringElements.has(element))
         return !0;
       const style = styleOf(element);
       return element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true" || style.display === "none" || style.visibility === "hidden" || style.opacity === "0";
     }, slotShown = (slot, host) => {
-      for (let element = slot;element && element !== host && element !== root; element = flatParentOf(element))
+      for (let element = slot;element; element = flatParentOf(element)) {
         if (excluded(element))
           return !1;
+        if (element === host || element === root)
+          break;
+      }
       return !0;
-    }, filter = {
+    }, scopes = [];
+    if (isSlotElement(root) && root.assignedNodes().length > 0)
+      for (const node of root.assignedNodes({ flatten: !0 })) {
+        const parent = flatParentOf(node);
+        if (isSlotElement(parent) && !slotShown(parent, root))
+          continue;
+        if (node instanceof Element) {
+          if (excluded(node))
+            continue;
+          scopes.push(node);
+          if (node.shadowRoot)
+            scopes.push(node.shadowRoot);
+        } else if (node.nodeType === Node.TEXT_NODE)
+          scopes.push(node);
+      }
+    else {
+      scopes.push(root);
+      if (root.shadowRoot)
+        scopes.push(root.shadowRoot);
+    }
+    const filter = {
       acceptNode(node) {
         const host = node.parentElement?.shadowRoot ? node.parentElement : void 0, slot = node.assignedSlot;
         if (host && (!slot || !slotShown(slot, host)))
@@ -1119,30 +1380,39 @@ return ((rootOrSettings, locatorSettings, naming) => {
         }
         return NodeFilter.FILTER_ACCEPT;
       }
+    }, recordText = (node) => {
+      const text = node.textContent ?? "";
+      if (!/[\p{L}\p{N}]/u.test(text))
+        return;
+      let block = flatParentOf(node);
+      while (block && block !== root && isInline(block))
+        block = flatParentOf(block);
+      if (!block)
+        return;
+      const parts = blocks.get(block) ?? [];
+      parts.push(text);
+      blocks.set(block, parts);
     };
     for (let index = 0;index < scopes.length; index++) {
-      const walker = document.createTreeWalker(scopes[index], NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter);
-      for (let node = walker.nextNode();node; node = walker.nextNode()) {
-        const text = node.textContent ?? "";
-        if (!/[\p{L}\p{N}]/u.test(text))
-          continue;
-        let block = flatParentOf(node);
-        while (block && block !== root && isInline(block))
-          block = flatParentOf(block);
-        if (!block)
-          continue;
-        const parts = blocks.get(block) ?? [];
-        parts.push(text);
-        blocks.set(block, parts);
+      const scope = scopes[index];
+      if (scope.nodeType === Node.TEXT_NODE) {
+        recordText(scope);
+        continue;
       }
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter);
+      for (let node = walker.nextNode();node; node = walker.nextNode())
+        recordText(node);
     }
     let count = 0;
     for (const [block, parts] of blocks) {
       const text = normalize(parts.join(" "));
       if (!text || shownNames.has(text))
         continue;
-      const rect = block.getBoundingClientRect();
-      if (rect.width < 2 || rect.height < 2)
+      let box = block;
+      while (box && styleOf(box).display === "contents")
+        box = flatParentOf(box);
+      const rect = box?.getBoundingClientRect();
+      if (!rect || rect.width < 2 || rect.height < 2)
         continue;
       count++;
     }

@@ -83,7 +83,19 @@ const captureSnapshotInBrowser = (
     if (element instanceof HTMLTableElement) return normalize(element.caption?.textContent ?? "")
     if (element instanceof HTMLDetailsElement) return normalize(element.querySelector(":scope > summary")?.textContent ?? "")
     if (role === "dialog" || role === "alertdialog" || role === "group") {
-      return normalize(element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']")?.textContent ?? "")
+      const headingSelector = "h1, h2, h3, h4, h5, h6, [role='heading' i]"
+      let heading: Element | null = null
+      const findHeading = (child: Element): boolean | void => {
+        if (skippedDeepTags.has(child.localName)) return
+        if (child.matches(headingSelector)) {
+          heading = child
+          return false
+        }
+        return forEachFlatChild(child, findHeading)
+      }
+      forEachFlatChild(element, findHeading)
+      const found = heading as Element | null
+      return found ? (safeText(found) || normalize(found.textContent ?? "")) : ""
     }
     if (role === "code") return normalize(element.textContent ?? "")
     if (role === "row") {
@@ -103,7 +115,7 @@ const captureSnapshotInBrowser = (
         if (headers.length === values.length && headers.every(Boolean)) {
           // The header row prints as its own line above, so a data row carries only its values. When it won't print
           // (hidden, or outside a `within` root), each value keeps its column name.
-          const headerShown = isVisible(headerRow.row) && Boolean(root?.contains(headerRow.row))
+          const headerShown = isVisible(headerRow.row) && Boolean(root && containsFlat(root, headerRow.row))
           return headerShown ? values.join(" | ") : values.map((value, index) => `${headers[index]}: ${value}`).join(" | ")
         }
       }
@@ -117,6 +129,68 @@ const captureSnapshotInBrowser = (
     }
     if (role === "listitem") return safeText(element)
     return ""
+  }
+  const isShadowRoot = (node: unknown): node is ShadowRoot =>
+    typeof ShadowRoot !== "undefined" && node instanceof ShadowRoot
+  const isSlotElement = (node: unknown): node is HTMLSlotElement =>
+    typeof HTMLSlotElement !== "undefined" && node instanceof HTMLSlotElement
+  const forEachFlatChild = (node: Element | ShadowRoot, visit: (child: Element) => boolean | void): boolean => {
+    if (isSlotElement(node)) {
+      const assigned = node.assignedNodes()
+      if (assigned.length > 0) {
+        for (const item of assigned) {
+          if (item instanceof Element && visit(item) === false) return false
+        }
+        return true
+      }
+    }
+    const container = node instanceof Element && node.shadowRoot ? node.shadowRoot : node
+    for (let child = container.firstElementChild; child; child = child.nextElementSibling) {
+      if (visit(child) === false) return false
+    }
+    return true
+  }
+  const parentElementOrHost = (node: Element | null): Element | null => {
+    if (!node) return null
+    if (node.parentElement) return node.parentElement
+    const rootNode = node.getRootNode?.()
+    return isShadowRoot(rootNode) ? rootNode.host : null
+  }
+  const flatParentElement = (node: Element | null): Element | null =>
+    node ? (node.assignedSlot ?? parentElementOrHost(node)) : null
+  const containsFlat = (ancestor: Element, node: Element | null): boolean => {
+    if (!node) return false
+    if (ancestor.contains?.(node)) return true
+    for (let current: Element | null = node; current; current = flatParentElement(current)) {
+      if (current === ancestor) return true
+    }
+    return false
+  }
+  const closestDeep = (element: Element, selector: string): Element | null => {
+    let current: Element | null = element
+    while (current) {
+      if (current.matches?.(selector)) return current
+      current = flatParentElement(current)
+    }
+    return null
+  }
+  const skippedDeepTags = new Set(["script", "style", "noscript", "template"])
+  const querySelectorAllDeep = (scope: Element | Document | ShadowRoot, selector: string): Element[] => {
+    if (!scope.children) {
+      return Array.from(scope.querySelectorAll(selector))
+    }
+    const results: Element[] = []
+    const visit = (node: Element | Document | ShadowRoot) => {
+      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+        if (skippedDeepTags.has(child.localName)) continue
+        if (child.matches(selector)) results.push(child)
+        if (child.shadowRoot) visit(child.shadowRoot)
+        if (child.firstElementChild) visit(child)
+      }
+    }
+    if (scope instanceof Element && scope.shadowRoot) visit(scope.shadowRoot)
+    visit(scope)
+    return results
   }
   let autoScopedMain = false
   let rootNote: string | undefined
@@ -140,9 +214,226 @@ const captureSnapshotInBrowser = (
         }
         const fallbackRoot = (document.body ?? document.documentElement) as Element | null
         if (!fallbackRoot) return null
-        const dialogs = Array.from(document.querySelectorAll("dialog, [role='dialog'], [role='alertdialog']")).filter(isVisible)
-        const modals = dialogs.filter((dialog) => dialog.matches(":modal, [aria-modal='true']") || Boolean(dialog.closest?.("[data-focus-lock-disabled='false']")))
-        if (modals.length === 1) return modals[0] as Element
+        const isInertOrAriaHidden = (element: Element): boolean => {
+          if (closestDeep(element, "[aria-hidden='true' i]")) return true
+          if ((styleOf(element) as CSSStyleDeclaration & { interactivity?: string }).interactivity === "inert") return true
+          // A native :modal dialog escapes ancestor [inert] (and shields its own subtree), unless inert itself.
+          for (let current: Element | null = element; current; current = flatParentElement(current)) {
+            if (current.hasAttribute("inert")) return true
+            if (current.matches?.(":modal")) break
+          }
+          return false
+        }
+        const dialogs = querySelectorAllDeep(document, "dialog, [role='dialog' i], [role='alertdialog' i]")
+          .filter((dialog) => isVisible(dialog) && !isInertOrAriaHidden(dialog))
+        const modals = dialogs.filter((dialog) =>
+          dialog.matches(":modal, [aria-modal='true' i]") || Boolean(closestDeep(dialog, "[data-focus-lock-disabled='false']")),
+        )
+        if (modals.length === 1) return modals[0]!
+        if (modals.length > 1) {
+          type HitTree = (Document | ShadowRoot) & {
+            elementFromPoint?: (x: number, y: number) => Element | null
+            elementsFromPoint?: (x: number, y: number) => Element[]
+          }
+          const maxModalHitTest = 32
+          const maxModalOverlap = 16
+          const innermostOf = (candidates: Element[]): Element[] => {
+            if (candidates.length <= 1) return candidates
+            const candidateSet = new Set(candidates)
+            const hasDescendant = new Set<Element>()
+            const visited = new Set<Element>()
+            for (const dialog of candidates) {
+              for (let current = flatParentElement(dialog); current && !visited.has(current); current = flatParentElement(current)) {
+                visited.add(current)
+                if (candidateSet.has(current)) hasDescendant.add(current)
+              }
+            }
+            const innermost = candidates.filter((dialog) => !hasDescendant.has(dialog))
+            return innermost.length > 0 ? innermost : candidates
+          }
+          const deepElementFromPoint = (x: number, y: number): Element | null => {
+            let tree: HitTree = document
+            let hit: Element | null = null
+            while (true) {
+              const next: Element | null = tree.elementFromPoint?.(x, y) ?? null
+              if (!next || next === hit) return hit
+              hit = next
+              if (!hit.shadowRoot) return hit
+              tree = hit.shadowRoot
+            }
+          }
+          const retargetTo = (target: Element, rootNode: Node): Element => {
+            const chain = new Set<Node>()
+            for (let r: Node | null = rootNode; r; r = isShadowRoot(r) ? r.host.getRootNode() : null) chain.add(r)
+            let current = target
+            while (true) {
+              const r = current.getRootNode()
+              if (chain.has(r) || !isShadowRoot(r)) return current
+              current = r.host
+            }
+          }
+          const pickTopmost = (candidates: Element[]): Element[] => {
+            if (candidates.length <= 1) return candidates
+            const preFiltered = candidates.length > maxModalHitTest
+            let pool = preFiltered ? innermostOf(candidates) : candidates
+            if (pool.length <= 1 || pool.length > maxModalHitTest || typeof document.elementFromPoint !== "function") {
+              return preFiltered ? pool : innermostOf(pool)
+            }
+            const vw = window.innerWidth || document.documentElement.clientWidth
+            const vh = window.innerHeight || document.documentElement.clientHeight
+            const clippedRects = new Map<Element, { left: number; right: number; top: number; bottom: number }>()
+            const centerUnoccluded = new Set<Element>()
+            const poolSet = new Set(pool)
+            const hitsAnyCandidate = (hit: Element | null): boolean => {
+              for (let current = hit; current; current = flatParentElement(current)) {
+                if (poolSet.has(current)) return true
+              }
+              return false
+            }
+            const surviving = pool.filter((dialog) => {
+              const rect = dialog.getBoundingClientRect()
+              const left = Math.max(0, rect.left)
+              const right = Math.min(vw, rect.right)
+              const top = Math.max(0, rect.top)
+              const bottom = Math.min(vh, rect.bottom)
+              if (right <= left || bottom <= top) return false
+              clippedRects.set(dialog, { left, right, top, bottom })
+              const hit = deepElementFromPoint((left + right) / 2, (top + bottom) / 2)
+              if (hit !== null && containsFlat(dialog, hit)) {
+                centerUnoccluded.add(dialog)
+                return true
+              }
+              // Keep dialogs whose center is covered only by an unrelated overlay until overlap comparison runs.
+              return !hitsAnyCandidate(hit)
+            })
+            if (surviving.length > 0) pool = surviving
+            pool = innermostOf(pool)
+            const exposedCache = new Map<Element, boolean>()
+            const isExposed = (dialog: Element): boolean => {
+              if (centerUnoccluded.has(dialog)) return true
+              const cached = exposedCache.get(dialog)
+              if (cached !== undefined) return cached
+              const r = clippedRects.get(dialog)
+              if (!r) return false
+              const mx = (r.left + r.right) / 2
+              const my = (r.top + r.bottom) / 2
+              const qx = (r.right - r.left) / 4
+              const qy = (r.bottom - r.top) / 4
+              const dx = Math.min(2, qx)
+              const dy = Math.min(2, qy)
+              const points: ReadonlyArray<readonly [number, number]> = [
+                [mx, r.top + dy], [mx, r.bottom - dy], [r.left + dx, my], [r.right - dx, my],
+                [r.left + qx, r.top + qy], [r.right - qx, r.top + qy], [r.left + qx, r.bottom - qy], [r.right - qx, r.bottom - qy],
+              ]
+              const exposed = points.some(([px, py]) => {
+                const hit = deepElementFromPoint(px, py)
+                return hit !== null && containsFlat(dialog, hit)
+              })
+              exposedCache.set(dialog, exposed)
+              return exposed
+            }
+            if (pool.length > 1 && pool.length <= maxModalOverlap) {
+              // Partially overlapping siblings can both pass their own center-point probe; compare paint order at the
+              // center of each overlapping pair's viewport-clipped intersection.
+              const occluded = new Set<Element>()
+              const markOccluded = (winner: Element, loser: Element) => {
+                // A dialog completely covered by an unrelated overlay must not eliminate an exposed sibling.
+                if (!isExposed(winner) && isExposed(loser)) return
+                occluded.add(loser)
+              }
+              const compareInStack = (stack: Element[], selfIdx: number, other: Element, selfRoot: Node): number => {
+                const otherTarget = retargetTo(other, selfRoot)
+                let first = -1
+                let last = -1
+                for (let k = 0; k < stack.length; k++) {
+                  const el = stack[k]!
+                  if (el === otherTarget || containsFlat(other, el)) {
+                    if (first < 0) first = k
+                    last = k
+                  }
+                }
+                if (first < 0) return 0
+                if (last < selfIdx) return 1
+                if (first > selfIdx) return -1
+                return 0
+              }
+              for (let i = 0; i < pool.length; i++) {
+                const a = pool[i]!
+                const ra = clippedRects.get(a)
+                if (!ra) continue
+                for (let j = i + 1; j < pool.length; j++) {
+                  const b = pool[j]!
+                  const rb = clippedRects.get(b)
+                  if (!rb) continue
+                  const left = Math.max(ra.left, rb.left)
+                  const right = Math.min(ra.right, rb.right)
+                  const top = Math.max(ra.top, rb.top)
+                  const bottom = Math.min(ra.bottom, rb.bottom)
+                  if (right <= left || bottom <= top) continue
+                  const x = (left + right) / 2
+                  const y = (top + bottom) / 2
+                  const aRoot = a.getRootNode() as HitTree
+                  const bRoot = b.getRootNode() as HitTree
+                  const aStack = aRoot.elementsFromPoint?.(x, y)
+                  const bStack = aRoot === bRoot ? aStack : bRoot.elementsFromPoint?.(x, y)
+                  if (aStack && bStack) {
+                    const aIdx = aStack.findIndex((el) => containsFlat(a, el))
+                    const bIdx = bStack.findIndex((el) => containsFlat(b, el))
+                    if (aIdx < 0 || bIdx < 0) continue
+                    const topHit = deepElementFromPoint(x, y)
+                    if (topHit && containsFlat(a, topHit)) { exposedCache.set(a, true); occluded.add(b); continue }
+                    if (topHit && containsFlat(b, topHit)) { exposedCache.set(b, true); occluded.add(a); continue }
+                    if (aRoot === bRoot) {
+                      if (aIdx < bIdx) markOccluded(a, b)
+                      else if (bIdx < aIdx) markOccluded(b, a)
+                      continue
+                    }
+                    const cmp = compareInStack(aStack, aIdx, b, aRoot) || -compareInStack(bStack, bIdx, a, bRoot)
+                    if (cmp < 0) markOccluded(a, b)
+                    else if (cmp > 0) markOccluded(b, a)
+                  } else {
+                    const topHit = deepElementFromPoint(x, y)
+                    if (topHit && containsFlat(a, topHit)) occluded.add(b)
+                    else if (topHit && containsFlat(b, topHit)) occluded.add(a)
+                  }
+                }
+              }
+              if (occluded.size > 0 && occluded.size < pool.length) {
+                pool = pool.filter((dialog) => !occluded.has(dialog))
+              }
+            }
+            if (pool.length > 1) {
+              const exposed = pool.filter(isExposed)
+              if (exposed.length > 0) pool = exposed
+            }
+            if (pool.length > 1) {
+              const unoccluded = pool.filter((dialog) => centerUnoccluded.has(dialog))
+              if (unoccluded.length > 0) pool = unoccluded
+            }
+            return pool
+          }
+          const nearestNativeModal = (element: Element): Element | null => {
+            for (let current = flatParentElement(element); current; current = flatParentElement(current)) {
+              if (current.matches?.(":modal")) return current
+            }
+            return null
+          }
+          // Native :modal dialogs sit in the top layer and block dialogs outside them, but not ARIA modals nested inside.
+          const native = modals.filter((dialog) => dialog.matches(":modal"))
+          if (native.length > 0) {
+            const topNative = pickTopmost(native)
+            if (topNative.length === 1) {
+              const activeNative = topNative[0]!
+              const nested = modals.filter((dialog) => !dialog.matches(":modal") && nearestNativeModal(dialog) === activeNative)
+              if (nested.length === 0) return activeNative
+              const topNested = pickTopmost(nested)
+              return topNested.length === 1 ? topNested[0]! : activeNative
+            }
+          } else {
+            const pool = pickTopmost(modals)
+            if (pool.length === 1) return pool[0]!
+          }
+        }
         const isOpenListboxOrMenu = (menu: Element): boolean => {
           if (!isVisible(menu)) return false
           if (menu.getAttribute("aria-label") === "slider" || menu.getAttribute("aria-roledescription") === "carousel") return false
@@ -227,40 +518,6 @@ const captureSnapshotInBrowser = (
     if (element instanceof HTMLUListElement || element instanceof HTMLOListElement) details.push(`${element.children.length} items`)
     if (element instanceof HTMLFieldSetElement) details.push(`${element.elements.length} controls`)
     return details.length ? details.join(" ") : undefined
-  }
-  const isShadowRoot = (node: unknown): node is ShadowRoot =>
-    typeof ShadowRoot !== "undefined" && node instanceof ShadowRoot
-  const parentElementOrHost = (node: Element | null): Element | null => {
-    if (!node) return null
-    if (node.parentElement) return node.parentElement
-    const rootNode = node.getRootNode?.()
-    return isShadowRoot(rootNode) ? rootNode.host : null
-  }
-  const closestDeep = (element: Element, selector: string): Element | null => {
-    let current: Element | null = element
-    while (current) {
-      const match = current.closest?.(selector) ?? null
-      if (match) return match
-      const rootNode = current.getRootNode?.()
-      current = isShadowRoot(rootNode) ? rootNode.host : null
-    }
-    return null
-  }
-  const querySelectorAllDeep = (scope: Element | Document | ShadowRoot, selector: string): Element[] => {
-    if (!scope.children) {
-      return Array.from(scope.querySelectorAll(selector))
-    }
-    const results: Element[] = []
-    const visit = (node: Element | Document | ShadowRoot) => {
-      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
-        if (child.matches(selector)) results.push(child)
-        if (child.shadowRoot) visit(child.shadowRoot)
-        if (child.firstElementChild) visit(child)
-      }
-    }
-    if (scope instanceof Element && scope.shadowRoot) visit(scope.shadowRoot)
-    visit(scope)
-    return results
   }
   const uniqueSelectorCache = new WeakMap<Document | ShadowRoot, Map<string, boolean>>()
   const isUniqueSelector = (scope: Document | ShadowRoot, selector: string): boolean => {
@@ -403,49 +660,27 @@ const captureSnapshotInBrowser = (
     }
     return cssPath(element)
   }
+  const roleAttr = (element: Element): string | null => element.getAttribute("role")?.trim().toLowerCase() ?? null
   // An element's own heading level: aria-level on a role=heading element (2 when missing, as ARIA says), else h1-h6.
   const ownHeadingLevel = (element: Element): number | undefined => {
-    if (element.getAttribute("role") === "heading") {
+    if (roleAttr(element) === "heading") {
       const level = Number.parseInt(element.getAttribute("aria-level") ?? "", 10)
       return Number.isFinite(level) && level >= 1 ? level : 2
     }
     const tagLevel = /^H([1-6])$/.exec(element.tagName)?.[1]
     return tagLevel ? Number(tagLevel) : undefined
   }
-  const rootHeadings = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading']")).map((heading) => ({
-    heading,
-    level: ownHeadingLevel(heading) ?? 1,
-  }))
+  // Populated in flat-tree pre-order by iterateCandidates so assigned and shadow headings indent following elements
+  // and inactive slot fallback headings are ignored.
   const headingDepthCache = new WeakMap<Element, number>()
+  let lastHeadingLevel = 0
   const headingDepth = (element: Element): number => {
     const cached = headingDepthCache.get(element)
     if (cached !== undefined) return cached
     const ownLevel = ownHeadingLevel(element)
-    if (ownLevel !== undefined) {
-      const depth = ownLevel - 1
-      headingDepthCache.set(element, depth)
-      return depth
-    }
-    let treeTarget = element
-    while (isShadowRoot(treeTarget.getRootNode?.())) {
-      treeTarget = (treeTarget.getRootNode() as ShadowRoot).host
-    }
-    let low = 0
-    let high = rootHeadings.length - 1
-    let best = -1
-    while (low <= high) {
-      const mid = (low + high) >>> 1
-      const { heading } = rootHeadings[mid]!
-      if (heading !== treeTarget && (heading.compareDocumentPosition(treeTarget) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
-        best = mid
-        low = mid + 1
-      } else {
-        high = mid - 1
-      }
-    }
-    const level = best >= 0 ? rootHeadings[best]!.level : 0
-    headingDepthCache.set(element, level)
-    return level
+    const depth = ownLevel !== undefined ? ownLevel - 1 : 0
+    headingDepthCache.set(element, depth)
+    return depth
   }
 
   const structuralTags = new Set(["fieldset", "dialog", "details", "table", "tr", "ul", "ol", "li", "pre"])
@@ -470,7 +705,7 @@ const captureSnapshotInBrowser = (
   const extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"])
   const isStructuralElement = (element: Element): boolean => {
     if (structuralTags.has(element.localName)) return true
-    const role = element.getAttribute("role")
+    const role = roleAttr(element)
     return role !== null && structuralRoles.has(role)
   }
   const isInteractiveElement = (element: Element): boolean => {
@@ -478,7 +713,7 @@ const captureSnapshotInBrowser = (
     if (interactiveTags.has(local)) return true
     if (local === "a" && element.hasAttribute("href")) return true
     if (isEditingHost(element)) return true
-    const role = element.getAttribute("role")
+    const role = roleAttr(element)
     if (role !== null && interactiveRoles.has(role)) return true
     if (roleFor(element) === "heading") {
       const tabIndex = element.getAttribute("tabindex")
@@ -492,7 +727,7 @@ const captureSnapshotInBrowser = (
     if (extraCandidateTags.has(local) || structuralTags.has(local) || interactiveTags.has(local)) return true
     if (local === "a" && element.hasAttribute("href")) return true
     if (isEditingHost(element)) return true
-    const role = element.getAttribute("role")
+    const role = roleAttr(element)
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role))
   }
   const isLinkElement = (element: Element): boolean => roleFor(element) === "link"
@@ -510,13 +745,13 @@ const captureSnapshotInBrowser = (
     if (!node || node === root) return []
     const cached = parentChainCache.get(node)
     if (cached !== undefined) return cached
-    const tail = structuralChainFrom(parentElementOrHost(node))
+    const tail = structuralChainFrom(flatParentElement(node))
     const result = isStructuralElement(node) ? [structuralKey(node), ...tail] : tail
     parentChainCache.set(node, result)
     return result
   }
   const structuralParentKeys = (element: Element): readonly string[] =>
-    structuralChainFrom(parentElementOrHost(element))
+    element === root ? [] : structuralChainFrom(flatParentElement(element))
   const primaryLinks = new WeakMap<Element, Element | null>()
   const isPrimaryLink = (element: Element): boolean => {
     if (
@@ -526,7 +761,7 @@ const captureSnapshotInBrowser = (
       return true
     }
     const group = element.closest("article, li, tr, dt, [role='listitem'], [role='row']")
-    if (!group || !root.contains(group)) return false
+    if (!group || !containsFlat(root, group)) return false
     if (!primaryLinks.has(group)) {
       const rawLinks = Array.from(group.querySelectorAll("a[href]"))
       if ((group.localName === "article" || group.getAttribute("role") === "article") && rawLinks.length > 12) {
@@ -592,7 +827,7 @@ const captureSnapshotInBrowser = (
   const isRedundantHeadingForLink = (element: Element): boolean => {
     if (!settings.compact || element === root) return false
     const parentInteractive = element.closest?.("a[href], button, [role='button'], [role='option'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox']")
-    if (parentInteractive && (root.contains?.(parentInteractive) ?? true) && isVisible(parentInteractive)) {
+    if (parentInteractive && containsFlat(root, parentInteractive) && isVisible(parentInteractive)) {
       return true
     }
     const headingText = accessibleName(element)
@@ -605,7 +840,7 @@ const captureSnapshotInBrowser = (
       }
     }
     const card = element.closest?.("article, [role='article']")
-    if (card && (root.contains?.(card) ?? true)) {
+    if (card && containsFlat(root, card)) {
       const rawCardLinks = Array.from(card.querySelectorAll("a[href]"))
       if (rawCardLinks.length <= 12 && rawCardLinks.filter(isVisible).some((link) => accessibleName(link) === headingText)) {
         return true
@@ -617,7 +852,7 @@ const captureSnapshotInBrowser = (
   const isDuplicateCardLink = (element: Element, displayName: string): boolean => {
     if (!settings.compact || !displayName || element.localName !== "a" || !element.hasAttribute("href")) return false
     const card = element.closest?.("article, [role='article'], li, [role='listitem'], tr, [role='row']")
-    if (!card || !(root.contains?.(card) ?? true)) return false
+    if (!card || !containsFlat(root, card)) return false
     const href = element.getAttribute("href") ?? ""
     if (!href) return false
     let seen = seenCardLinks.get(card)
@@ -763,17 +998,37 @@ const captureSnapshotInBrowser = (
 
   function* iterateCandidates(scope: Element): Generator<Element> {
     for (const headerEl of headerCandidateSet) yield headerEl
-    if (isCandidateElement(scope)) yield scope
-    function* visit(node: Element | Document | ShadowRoot): Generator<Element> {
-      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
-        if (isCandidateElement(child)) yield child
-        if (collapsedNavigation.has(child)) continue
-        if (child.shadowRoot) yield* visit(child.shadowRoot)
-        if (child.firstElementChild) yield* visit(child)
+    // Walk the flat tree so slotted light-DOM content is visited when scoped inside a shadow root or to a <slot>
+    // itself (and only once when scoped above its host), while still walking light-DOM children of closed-shadow hosts.
+    function* visitChildren(node: Element | ShadowRoot): Generator<Element> {
+      if (isSlotElement(node)) {
+        const assigned = node.assignedNodes()
+        if (assigned.length > 0) {
+          for (const item of assigned) {
+            if (item instanceof Element) yield* visitElement(item)
+          }
+          return
+        }
+      }
+      const container = node instanceof Element && node.shadowRoot ? node.shadowRoot : node
+      for (let child = container.firstElementChild; child; child = child.nextElementSibling) {
+        yield* visitElement(child)
       }
     }
-    if (scope.shadowRoot) yield* visit(scope.shadowRoot)
-    yield* visit(scope)
+    function* visitElement(child: Element): Generator<Element> {
+      const ownLevel = ownHeadingLevel(child)
+      if (ownLevel !== undefined) {
+        headingDepthCache.set(child, ownLevel - 1)
+        if (isVisible(child)) lastHeadingLevel = ownLevel
+      } else {
+        headingDepthCache.set(child, lastHeadingLevel)
+      }
+      if (isCandidateElement(child)) yield child
+      if (collapsedNavigation.has(child)) return
+      yield* visitChildren(child)
+    }
+    if (isCandidateElement(scope)) yield scope
+    yield* visitChildren(scope)
   }
 
   for (const element of iterateCandidates(root)) {
@@ -786,7 +1041,7 @@ const captureSnapshotInBrowser = (
       if (navigation && collapsedNavigation.has(navigation)) {
         continue
       }
-      if (navigation && navigation !== root && !navigation.contains?.(root) && !nonCollapsibleNavigation.has(navigation)) {
+      if (navigation && navigation !== root && !containsFlat(navigation, root) && !nonCollapsibleNavigation.has(navigation)) {
         if (!isVisible(navigation)) {
           // isVisible doesn't inherit, so an invisible landmark can still have visible positioned children:
           // skip the summary but let the current element go through normal processing.
@@ -906,7 +1161,7 @@ const captureSnapshotInBrowser = (
     const primaryLink = (role === "link" && isPrimaryLink(element)) || headerCandidateSet.has(element)
     const baseDepth = headingDepth(element)
     const parentKeys = structuralParentKeys(element)
-    const overlayAncestor = element.closest?.("dialog, [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']") ?? null
+    const overlayAncestor = closestDeep(element, "dialog, [role='dialog' i], [role='alertdialog' i], [role='listbox' i], [role='menu' i]")
     const inActiveOverlay = Boolean(
       (isInteractive || role === "dialog" || role === "alertdialog" || role === "listbox" || role === "menu") &&
       overlayAncestor &&
@@ -1009,7 +1264,6 @@ const captureSnapshotInBrowser = (
     // Candidates come from open shadow roots too, so their text counts as well. Slotted light DOM text is walked once,
     // in the light DOM, and grouped by where its slot renders it; a slot's fallback is skipped once something is
     // assigned to it, and a shadow host's light DOM children that aren't slotted aren't rendered at all.
-    const scopes: Array<Element | ShadowRoot> = [root, ...(root.shadowRoot ? [root.shadowRoot] : [])]
     // The parent across a shadow boundary is the host, and slotted content renders where its slot is.
     const parentOf = (node: Node): Element | null =>
       node.parentElement ?? (node.parentNode instanceof ShadowRoot ? node.parentNode.host : null)
@@ -1027,10 +1281,28 @@ const captureSnapshotInBrowser = (
     }
     // Slotted text is left out like the slot's shadow ancestors are.
     const slotShown = (slot: HTMLSlotElement, host: Element): boolean => {
-      for (let element: Element | null = slot; element && element !== host && element !== root; element = flatParentOf(element)) {
+      for (let element: Element | null = slot; element; element = flatParentOf(element)) {
         if (excluded(element)) return false
+        if (element === host || element === root) break
       }
       return true
+    }
+    const scopes: Array<Element | ShadowRoot | Text> = []
+    if (isSlotElement(root) && root.assignedNodes().length > 0) {
+      for (const node of root.assignedNodes({ flatten: true })) {
+        const parent = flatParentOf(node)
+        if (isSlotElement(parent) && !slotShown(parent, root)) continue
+        if (node instanceof Element) {
+          if (excluded(node)) continue
+          scopes.push(node)
+          if (node.shadowRoot) scopes.push(node.shadowRoot)
+        } else if (node.nodeType === Node.TEXT_NODE) {
+          scopes.push(node as Text)
+        }
+      }
+    } else {
+      scopes.push(root)
+      if (root.shadowRoot) scopes.push(root.shadowRoot)
     }
     const filter = {
       acceptNode(node: Node) {
@@ -1046,26 +1318,37 @@ const captureSnapshotInBrowser = (
         return NodeFilter.FILTER_ACCEPT
       },
     }
+    const recordText = (node: Node) => {
+      const text = node.textContent ?? ""
+      if (!/[\p{L}\p{N}]/u.test(text)) return
+      let block = flatParentOf(node)
+      while (block && block !== root && isInline(block)) block = flatParentOf(block)
+      if (!block) return
+      const parts = blocks.get(block) ?? []
+      parts.push(text)
+      blocks.set(block, parts)
+    }
     for (let index = 0; index < scopes.length; index++) {
-      const walker = document.createTreeWalker(scopes[index]!, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter)
+      const scope = scopes[index]!
+      if (scope.nodeType === Node.TEXT_NODE) {
+        recordText(scope)
+        continue
+      }
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter)
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const text = node.textContent ?? ""
-        if (!/[\p{L}\p{N}]/u.test(text)) continue
-        let block = flatParentOf(node)
-        while (block && block !== root && isInline(block)) block = flatParentOf(block)
-        if (!block) continue
-        const parts = blocks.get(block) ?? []
-        parts.push(text)
-        blocks.set(block, parts)
+        recordText(node)
       }
     }
     let count = 0
     for (const [block, parts] of blocks) {
       const text = normalize(parts.join(" "))
       if (!text || shownNames.has(text)) continue
-      // Visually hidden text (a 1px clipped screen reader label) isn't on screen.
-      const rect = block.getBoundingClientRect()
-      if (rect.width < 2 || rect.height < 2) continue
+      // Visually hidden text (a 1px clipped screen reader label) isn't on screen. A display:contents root (such as a
+      // default <slot>) has no box of its own, so measure its nearest flat ancestor that generates one.
+      let box: Element | null = block
+      while (box && styleOf(box).display === "contents") box = flatParentOf(box)
+      const rect = box?.getBoundingClientRect()
+      if (!rect || rect.width < 2 || rect.height < 2) continue
       count++
     }
     if (count === 0) return undefined
