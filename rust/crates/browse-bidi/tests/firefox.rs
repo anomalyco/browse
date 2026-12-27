@@ -397,6 +397,9 @@ async fn keys_scroll_waits_hover_select_and_drag() {
 <input id="q" onkeydown="if (event.key === 'Enter') document.title = 'searched ' + this.value">
 <div id="src" draggable="true" ondragstart="event.dataTransfer.setData('text/plain','moved')" style="background:#c00">drag me</div>
 <div id="dst" ondragover="event.preventDefault()" ondrop="event.preventDefault(); this.textContent = event.dataTransfer.getData('text/plain')" style="background:#0c0">drop here</div>
+<div id="row" onclick="window.rowClicked = true" ondragstart="event.dataTransfer.setData('text/plain','handled')" ondragend="this.draggable = false"><span id="grip" onmousedown="this.parentElement.draggable = true">grip</span> row</div>
+<div id="lazy" onmousedown="this.draggable = true" ondragstart="setTimeout(() => { window.armed = true }, 0)" ondragend="this.draggable = false">lazy</div>
+<div id="lazydst" ondragover="if (window.armed) event.preventDefault()" ondrop="if (window.armed) { event.preventDefault(); this.textContent = 'lazy dropped' }">lazy target</div>
 <div id="pad" style="width:200px;height:60px;background:#00c"></div>
 <div id="tip" onmouseenter="document.title='hovered'" style="width:50px;height:50px">tip</div>
 <select id="multi" multiple><option>a</option><option>b</option><option>c</option></select>
@@ -425,6 +428,17 @@ async fn keys_scroll_waits_hover_select_and_drag() {
     let dragged = h.json("drag", json!({ "from": "#src", "to": "#dst" })).await;
     assert_eq!(dragged["html5"], true, "{dragged}");
     assert_eq!(h.eval("document.getElementById('dst').textContent").await, "moved");
+    // A drag handle that makes its row draggable only on mousedown.
+    let handled = h.json("drag", json!({ "from": "#grip", "to": "#dst" })).await;
+    assert_eq!(handled["html5"], true, "{handled}");
+    assert_eq!(h.eval("document.getElementById('dst').textContent").await, "handled");
+    assert_eq!(h.eval_main("window.rowClicked === true").await, false);
+    // Like SortableJS: draggable on mousedown, and drops only count once a timer that `dragstart` set has run.
+    let lazy = h.json("drag", json!({ "from": "#lazy", "to": "#lazydst" })).await;
+    assert_eq!(lazy["html5"], true, "{lazy}");
+    assert_eq!(h.eval("document.getElementById('lazydst').textContent").await, "lazy dropped");
+    // The drags above released the button too: start over so the plain drag's own release is checked.
+    h.eval_main("window.released = false; window.moves = 0").await;
     let plain = h.json("drag", json!({ "from": "#pad", "to": "#tip" })).await;
     assert!(plain.get("html5").is_none(), "{plain}");
     assert_eq!(h.eval_main("window.released === true && window.moves > 0").await, true);

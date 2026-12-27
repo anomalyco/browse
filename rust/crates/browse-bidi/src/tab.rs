@@ -303,12 +303,21 @@ impl Shared {
 
     /// Runs a script in browse's sandbox of `frame`, answering plain JSON (no handles kept).
     pub(crate) async fn sandbox_call(&self, frame: &FrameId, function: &str, args: &[Value]) -> DriverResult<Value> {
+        self.sandbox_run(frame, function, args, false).await
+    }
+
+    /// Like `sandbox_call`, for a script that returns a promise: answers what it resolves to.
+    pub(crate) async fn sandbox_await(&self, frame: &FrameId, function: &str, args: &[Value]) -> DriverResult<Value> {
+        self.sandbox_run(frame, function, args, true).await
+    }
+
+    async fn sandbox_run(&self, frame: &FrameId, function: &str, args: &[Value], await_promise: bool) -> DriverResult<Value> {
         let (document, epoch) = self.document_of(frame)?;
         let params = json!({
             "functionDeclaration": function,
             "arguments": args.iter().map(value::local_value).collect::<Vec<_>>(),
             "target": value::target(frame, World::Isolated),
-            "awaitPromise": false,
+            "awaitPromise": await_promise,
             "resultOwnership": "none",
             "serializationOptions": { "maxDomDepth": 0, "maxObjectDepth": 2 },
         });

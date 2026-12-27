@@ -166,8 +166,14 @@ const INSERT_TEXT: &str = "function (text) { return document.execCommand(\"inser
 const DRAGGABLE: &str = "function (x, y) { let el = document.elementFromPoint(x, y); while (el && !el.draggable) el = el.parentElement; return !!el; }";
 
 /// HTML5 drag and drop with one shared `DataTransfer`: synthetic, because Firefox never ends a native drag that
-/// `input.performActions` starts.
-const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
+/// `input.performActions` starts. It yields to the page after `dragstart` and between `dragover`s, since libraries
+/// such as SortableJS only arm their drop handling in a timer that `dragstart` schedules.
+const SYNTHETIC_DRAG: &str = "async function (fx, fy, tx, ty) { const tick = () => new Promise((resolve) => setTimeout(resolve, 0)); const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; await tick(); let dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); fire(dst, \"dragover\", tx, ty); await tick(); const next = at(tx, ty) || document.body; if (next !== dst) { fire(dst, \"dragleave\", tx, ty); fire(next, \"dragenter\", tx, ty); dst = next; } const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
+
+/// Swallows the next `click` (capturing, on the window) until `RESTORE_CLICK` runs.
+const SUPPRESS_CLICK: &str = "function () { const swallow = (e) => { e.preventDefault(); e.stopImmediatePropagation(); removeEventListener(\"click\", swallow, true); }; addEventListener(\"click\", swallow, true); globalThis.__browseRestoreClick = () => removeEventListener(\"click\", swallow, true); }";
+
+const RESTORE_CLICK: &str = "function () { const restore = globalThis.__browseRestoreClick; delete globalThis.__browseRestoreClick; if (restore) restore(); }";
 
 /// The first half of a drag between two documents: `dragstart` on the source, which is kept (with its `DataTransfer`)
 /// for `DRAG_END`. Answers the status, then `effectAllowed` and the data as type/value pairs for `DRAG_DROP`.
@@ -518,35 +524,62 @@ pub(crate) async fn drag(
     let route = route(shared, from.0, from.1).await;
     let (fx, fy) = route.local(from.0, from.1);
     let (tx, ty) = route.local(to.0, to.1);
-    let draggable = shared
-        .sandbox_call(&route.context, DRAGGABLE, &[json!(fx), json!(fy)])
+    if draggable(shared, &route.context, fx, fy).await {
+        perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await?;
+        let (outcome, end) = synthetic_drag(shared, &route, (fx, fy), to).await?;
+        let (ex, ey) = end.local(to.0, to.1);
+        perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await?;
+        return drag_outcome(&outcome);
+    }
+    // Drag handles and sortable lists (SortableJS) often set `draggable` on mousedown: press first, then look again.
+    // Moving with the button held over a now-draggable element would start a native drag that Firefox never ends, so
+    // simulate it instead.
+    perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0), button_action("pointerDown", 0)])]).await?;
+    if draggable(shared, &route.context, fx, fy).await {
+        let dragged = synthetic_drag(shared, &route, (fx, fy), to).await;
+        // Pressing and releasing on the same spot would click the handle, which a real drag never does.
+        let _ = shared.sandbox_call(&route.context, SUPPRESS_CLICK, &[]).await;
+        let released = perform(shared, &route.context, vec![mouse(vec![button_action("pointerUp", 0)])]).await;
+        let _ = shared.sandbox_call(&route.context, RESTORE_CLICK, &[]).await;
+        let (outcome, end) = dragged?;
+        released?;
+        let (ex, ey) = end.local(to.0, to.1);
+        perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await?;
+        return drag_outcome(&outcome);
+    }
+    let mut actions = Vec::new();
+    for step in steps {
+        let (x, y) = route.local(step.x, step.y);
+        actions.push(move_to(x, y, step.delay_ms.max(0.0).round() as u64));
+    }
+    actions.push(move_to(tx, ty, 0));
+    actions.push(button_action("pointerUp", 0));
+    perform(shared, &route.context, vec![mouse(actions)]).await?;
+    Ok(DragOutcome::NotDraggable)
+}
+
+async fn draggable(shared: &Shared, context: &FrameId, x: f64, y: f64) -> bool {
+    shared
+        .sandbox_call(context, DRAGGABLE, &[json!(x), json!(y)])
         .await
         .map(|result| result.get("value") == Some(&Value::Bool(true)))
-        .unwrap_or(false);
-    if !draggable {
-        let mut actions = vec![move_to(fx, fy, 0), button_action("pointerDown", 0)];
-        for step in steps {
-            let (x, y) = route.local(step.x, step.y);
-            actions.push(move_to(x, y, step.delay_ms.max(0.0).round() as u64));
-        }
-        actions.push(move_to(tx, ty, 0));
-        actions.push(button_action("pointerUp", 0));
-        perform(shared, &route.context, vec![mouse(actions)]).await?;
-        return Ok(DragOutcome::NotDraggable);
-    }
-    perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await?;
+        .unwrap_or(false)
+}
+
+/// The synthetic HTML5 drag from `(fx, fy)` in `route` to page point `to`, within one document or across two. Answers
+/// the drag script's outcome and the route of the drop point.
+async fn synthetic_drag(shared: &Shared, route: &Route, (fx, fy): (f64, f64), to: (f64, f64)) -> DriverResult<(String, Route)> {
     let end = if shared.has_child_frames() { self::route(shared, to.0, to.1).await } else { route.clone() };
     let outcome = if end.context == route.context {
+        let (tx, ty) = route.local(to.0, to.1);
         let outcome = shared
-            .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
+            .sandbox_await(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
             .await?;
         outcome.get("value").and_then(Value::as_str).unwrap_or_default().to_string()
     } else {
-        cross_frame_drag(shared, &route, &end, (fx, fy), to).await?
+        cross_frame_drag(shared, route, &end, (fx, fy), to).await?
     };
-    let (ex, ey) = end.local(to.0, to.1);
-    perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await?;
-    drag_outcome(&outcome)
+    Ok((outcome, end))
 }
 
 /// A drag whose drop target is in another document than its source: each document gets its own `DataTransfer`, the
