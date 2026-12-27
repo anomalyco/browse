@@ -93,6 +93,7 @@ async fn input_tools_take_frame_with_its_lab_on() {
     h.json("click", json!({ "frame": "iframe[title=Cells]", "selector": "role=button[name=\"Run\"]" })).await;
     let inside = h.ok("eval", json!({ "frame": "iframe[title=Cells]", "expression": "[document.title, document.getElementById('code').value]" })).await;
     assert_eq!(inside, r#"["ran","print(1)"]"#);
+    drop(h);
 
     let off = harness!(false);
     let url = off.server.page("/notebook", r#"<!doctype html><iframe title="Cells" srcdoc="<input id=code>"></iframe>"#);

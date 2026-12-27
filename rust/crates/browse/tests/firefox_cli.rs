@@ -11,7 +11,7 @@ use browse_relay::firefox::{self, ProfileState};
 use browse_relay::paths::Paths;
 
 fn firefox_app() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("BROWSE_TEST_FIREFOX") {
+    if let Some(path) = std::env::var_os("BROWSE_TEST_FIREFOX") {
         return Some(PathBuf::from(path));
     }
     firefox::Discovery::system().app(firefox::AppKind::Firefox).map(|app| app.bundle.unwrap_or(app.exe))
@@ -79,6 +79,7 @@ impl Drop for Guard {
 #[test]
 fn browse_firefox_connects_reports_disconnects_and_uninstalls_a_headless_firefox() {
     let Some(app) = firefox_app() else {
+        assert!(!browse_core::testing::browser_required("BROWSE_TEST_FIREFOX"), "no Firefox found (set BROWSE_TEST_FIREFOX)");
         eprintln!("no Firefox found; skipping");
         return;
     };

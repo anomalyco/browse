@@ -15,59 +15,83 @@ use tokio::sync::oneshot;
 
 use super::*;
 
-fn chromium() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("BROWSE_TEST_CHROME") {
-        return Some(PathBuf::from(path));
-    }
-    let cache = PathBuf::from(std::env::var("HOME").ok()?).join(".cache/ms-playwright");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(cache)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("chromium-")))
-        .flat_map(|dir| [dir.join("chrome-linux64/chrome"), dir.join("chrome-linux/chrome"), dir.join("chrome-mac/Chromium.app/Contents/MacOS/Chromium")])
-        .filter(|path| path.exists())
-        .collect();
-    found.sort();
-    found.pop()
+fn chromium() -> Option<browse_core::testing::ChromiumBinary> {
+    let explicit = std::env::var_os("BROWSE_TEST_CHROME").is_some();
+    browse_core::testing::chromium_binary().filter(|binary| explicit || !binary.headless_shell)
 }
 
 struct Chromium {
-    _child: tokio::process::Child,
+    child: tokio::process::Child,
     profile: PathBuf,
     ws: String,
 }
 
 impl Drop for Chromium {
     fn drop(&mut self) {
+        let _ = self.child.start_kill();
         let _ = std::fs::remove_dir_all(&self.profile);
     }
 }
 
-async fn launch(binary: PathBuf) -> Option<Chromium> {
+async fn launch(binary: browse_core::testing::ChromiumBinary, required: bool) -> Option<Chromium> {
     let profile = std::env::temp_dir().join(format!("browse-relay-chromium-{}", browse_core::rand::random_hex(6)));
-    let mut child = tokio::process::Command::new(binary)
-        .args(["--headless", "--no-sandbox", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+    std::fs::create_dir_all(&profile).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut command = tokio::process::Command::new(&binary.path);
+    command.arg(if binary.headless_shell { "--headless" } else { "--headless=new" }).args([
+        "--no-sandbox",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+    ]);
+    #[cfg(target_os = "linux")]
+    command.arg("--disable-dev-shm-usage");
+    #[cfg(target_os = "macos")]
+    command.args(["--use-mock-keychain", "--password-store=basic"]);
+    command
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut lines = BufReader::new(child.stderr.take()?).lines();
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if required => panic!("Chromium at {} did not start: {error}", binary.path.display()),
+        Err(_) => return None,
+    };
+    let mut lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
+    let mut seen = Vec::new();
     let ws = tokio::time::timeout(Duration::from_secs(30), async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix("DevTools listening on ") {
                 return Some(url.trim().to_string());
             }
+            if seen.len() < 40 {
+                seen.push(line);
+            }
         }
         None
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten();
+    let Some(ws) = ws else {
+        assert!(
+            !required,
+            "Chromium at {} never printed a DevTools WebSocket URL; stderr:\n{}",
+            binary.path.display(),
+            seen.join("\n")
+        );
+        return None;
+    };
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    Some(Chromium { _child: child, profile, ws })
+    Some(Chromium { child, profile, ws })
 }
 
 type Pending = Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
@@ -279,11 +303,13 @@ fn assert_delivered(result: &Value, setup: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn execute_input_reaches_an_idle_background_tab_in_chromium() {
+    let required = browse_core::testing::browser_required("BROWSE_TEST_CHROME");
     let Some(binary) = chromium() else {
+        assert!(!required, "no full Chromium found (set BROWSE_TEST_CHROME)");
         eprintln!("no Chromium found; skipping");
         return;
     };
-    let Some(chromium) = launch(binary).await else {
+    let Some(chromium) = launch(binary, required).await else {
         eprintln!("Chromium didn't start; skipping");
         return;
     };

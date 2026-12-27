@@ -184,13 +184,13 @@ return { out: await page.locator("#out").textContent(), found: (await snapshot({
     assert!(matches!(output.content.get(1), Some(Content::Image { mime_type, .. }) if mime_type == "image/png"), "{}", text_of(&output));
     let saved = h.value(r###"const r = await page.screenshot({ path: "shots/a.png" }); return { path: r.path, exists: (await files.read("shots/a.png", "base64")).length > 100 }"###).await;
     assert_eq!(saved["exists"], true, "{saved}");
-    assert!(saved["path"].as_str().unwrap().ends_with("shots/a.png"));
+    assert!(std::path::Path::new(saved["path"].as_str().unwrap()).ends_with("shots/a.png"), "{saved}");
     let labelled = h.value("const r = await screenshotWithLabels(); return { n: r.labelCount, image: r.image.type }").await;
     assert!(labelled["n"].as_u64().unwrap() > 3, "{labelled}");
 
     // files and state.
     let read = h.value(r###"const p = await files.write("notes/a.txt", "hello"); state.note = await files.read(p, "utf8"); return { p, dir: files.dir, roots: files.roots.length }"###).await;
-    assert!(read["p"].as_str().unwrap().ends_with("notes/a.txt"), "{read}");
+    assert!(std::path::Path::new(read["p"].as_str().unwrap()).ends_with("notes/a.txt"), "{read}");
     assert_eq!(h.value("state.note").await, "hello");
     let (text, output) = h.run(r###"await files.write("/etc/x", "no")"###).await;
     assert!(output.is_error && text.contains("outside the file roots"), "{text}");
@@ -265,8 +265,8 @@ async fn click_delay_with_the_hold_lab_off_still_clicks() {
     let h = harness!();
     let url = h.server.page(
         "/press",
-        r###"<!doctype html><button id="b" style="width:120px;height:40px" onmousedown="window.down = performance.now()"
-onmouseup="window.held = Math.max(window.held || 0, performance.now() - window.down)" onclick="window.clicks = (window.clicks || 0) + 1">Press</button>"###,
+        r###"<!doctype html><button id="b" style="width:120px;height:40px" onmousedown="document.body.dataset.down = performance.now()"
+onmouseup="document.body.dataset.held = Math.max(Number(document.body.dataset.held) || 0, performance.now() - Number(document.body.dataset.down))" onclick="document.body.dataset.clicks = (Number(document.body.dataset.clicks) || 0) + 1">Press</button>"###,
     );
     let result = h
         .value(&format!(
@@ -276,12 +276,13 @@ await page.click("#b", {{ delay: 50 }});
 await page.locator("#b").dblclick({{ delay: 50.5 }});
 const box = await page.locator("#b").boundingBox();
 await page.mouse.click(box.x + 10, box.y + 10, {{ delay: 99999 }});
-return {{ clicks: await page.evaluate(() => window.clicks), held: await page.evaluate(() => window.held) }}
+return {{ clicks: await page.evaluate(() => Number(document.body.dataset.clicks)), held: await page.evaluate(() => Number(document.body.dataset.held)) }}
 "###
         ))
         .await;
     assert_eq!(result["clicks"], 4, "{result}");
-    assert!(result["held"].as_f64().unwrap() < 1000.0, "no long press while the lab is off: {result}");
+    let held = result["held"].as_f64().unwrap();
+    assert!((0.0..1000.0).contains(&held), "no long press while the lab is off: {result}");
 }
 
 /// `boundingBox()` of an element in an iframe is in main-frame viewport pixels, like Playwright's, so `page.mouse`

@@ -13,13 +13,10 @@ use support::{Connection, Harness, Server, TabCdp, TempDir};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn click_follows_a_page_prerendered_before_attach() {
-    if support::chrome_binary().is_none() {
+    let Some(chrome) = support::launch_with_args(&["--disable-features=Prerender2MemoryControls"]).await else {
         eprintln!("no Chromium found; skipping");
         return;
-    }
-    let chrome = support::launch_with_args(&["--disable-features=Prerender2MemoryControls"])
-        .await
-        .expect("launch Chromium");
+    };
     let server = Server::start().await;
     let done_url = server.page("/done", "<!doctype html><title>Done</title><h1>Done</h1>");
     server.page("/prerender-ready", "ok");

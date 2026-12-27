@@ -27,6 +27,7 @@ rustls = { version = "0.23", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [dev-dependencies]
+browse-core = { workspace = true, features = ["testing"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake", "connect"] }
 

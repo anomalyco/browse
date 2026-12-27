@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,15 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 pub fn firefox_binary() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("BROWSE_TEST_FIREFOX") {
-        return Some(PathBuf::from(path));
-    }
-    let mac = PathBuf::from("/Applications/Firefox.app/Contents/MacOS/firefox");
-    if mac.exists() {
-        return Some(mac);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|dir| dir.join("firefox")).find(|candidate| candidate.is_file())
+    browse_core::testing::firefox_binary()
 }
 
 fn unique() -> u64 {
@@ -51,6 +43,24 @@ impl TempDir {
         }
         TempDir(std::fs::canonicalize(&path).unwrap())
     }
+}
+
+/// `path` without the verbatim prefix `std::fs::canonicalize` gives on Windows: `\\?\C:\x` is `C:\x` and
+/// `\\?\UNC\server\share` is `\\server\share`. Other verbatim forms (`\\?\Volume{..}`) have no plain spelling.
+fn profile_arg(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let Some(text) = path.to_str() else { return path.to_path_buf() };
+        let Some(rest) = text.strip_prefix(r"\\?\") else { return path.to_path_buf() };
+        let bytes = rest.as_bytes();
+        if bytes.len() > 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && matches!(bytes[3], b'\\' | b'/') {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes.get(2), None | Some(b'\\' | b'/')) {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 impl Drop for TempDir {
@@ -94,8 +104,11 @@ pub async fn launch() -> Option<Firefox> {
 
 /// `launch` with extra prefs.js lines in the profile (as `browse firefox` writes to a real profile).
 pub async fn launch_with_prefs(extra: &str) -> Option<Firefox> {
-    let binary = firefox_binary()?;
-    let required = std::env::var("BROWSE_TEST_FIREFOX").is_ok();
+    let required = browse_core::testing::browser_required("BROWSE_TEST_FIREFOX");
+    let Some(binary) = firefox_binary() else {
+        assert!(!required, "no Firefox found (set BROWSE_TEST_FIREFOX)");
+        return None;
+    };
     let slot = SLOTS.acquire().await.unwrap();
     let profile = TempDir::new("profile");
     std::fs::write(profile.0.join("user.js"), PREFS).unwrap();
@@ -104,7 +117,7 @@ pub async fn launch_with_prefs(extra: &str) -> Option<Firefox> {
     }
     let spawned = tokio::process::Command::new(&binary)
         .args(["--headless", "--no-remote", "--profile"])
-        .arg(&profile.0)
+        .arg(profile_arg(&profile.0))
         .args(["--remote-debugging-port", "0", "about:blank"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -112,10 +125,10 @@ pub async fn launch_with_prefs(extra: &str) -> Option<Firefox> {
         .spawn();
     let mut child = match spawned {
         Ok(child) => child,
-        Err(error) if required => panic!("BROWSE_TEST_FIREFOX={} did not start: {error}", binary.display()),
+        Err(error) if required => panic!("Firefox at {} did not start: {error}", binary.display()),
         Err(_) => return None,
     };
-    let stderr = child.stderr.take()?;
+    let stderr = child.stderr.take().expect("piped stderr");
     let mut lines = BufReader::new(stderr).lines();
     let server_file = profile.0.join("WebDriverBiDiServer.json");
     let ws = tokio::time::timeout(Duration::from_secs(60), async {

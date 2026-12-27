@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 
 fn firefox_binary() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("BROWSE_TEST_FIREFOX") {
+    if let Some(path) = std::env::var_os("BROWSE_TEST_FIREFOX") {
         return Some(PathBuf::from(path));
     }
     let discovery = firefox::Discovery::system();
@@ -116,6 +116,7 @@ async fn ready(url: &str) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_relay_drives_lets_go_of_and_quits_a_headless_firefox() {
     let Some(binary) = firefox_binary() else {
+        assert!(!browse_core::testing::browser_required("BROWSE_TEST_FIREFOX"), "no Firefox found (set BROWSE_TEST_FIREFOX)");
         eprintln!("no Firefox found; skipping");
         return;
     };
