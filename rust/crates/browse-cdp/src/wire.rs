@@ -102,27 +102,62 @@ pub(crate) fn classify_protocol_error(message: String) -> DriverError {
     DriverError::Protocol(message)
 }
 
-fn is_stale_cdp_message(message: &str) -> bool {
+const MISSING_FRAME_PREFIXES: &[&str] = &[
+    "No frame with given id",
+    "No frame for given id",
+    "Frame with the given id was not found",
+];
+
+fn unwrap_cdp_message(message: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = message.trim();
     // Chrome's `chrome.debugger.sendCommand` may wrap CDP errors as `{"code":...,"message":"..."}`.
-    let unwrapped = if trimmed.starts_with('{') {
-        serde_json::from_str::<Value>(trimmed)
+    if trimmed.starts_with('{')
+        && let Some(inner) = serde_json::from_str::<Value>(trimmed)
             .ok()
             .and_then(|v| v.get("message").and_then(Value::as_str).map(|s| s.trim().to_string()))
-    } else {
-        None
-    };
-    let text = unwrapped.as_deref().unwrap_or(trimmed);
-    [
-        "Cannot find context with specified id",
-        "Execution context was destroyed",
-        "Cannot find default execution context",
-        "Inspected target navigated or closed",
-        "Could not find object with given id",
-        "No frame with given id",
-        "Frame with the given id was not found",
-        "Cannot find object with id",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
+    {
+        return std::borrow::Cow::Owned(inner);
+    }
+    std::borrow::Cow::Borrowed(trimmed)
+}
+
+/// Whether a CDP protocol error says the target frame ID no longer exists.
+pub(crate) fn is_missing_frame_cdp_message(message: &str) -> bool {
+    let text = unwrap_cdp_message(message);
+    MISSING_FRAME_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
+fn is_stale_cdp_message(message: &str) -> bool {
+    let text = unwrap_cdp_message(message);
+    MISSING_FRAME_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+        || [
+            "Cannot find context with specified id",
+            "Execution context was destroyed",
+            "Cannot find default execution context",
+            "Inspected target navigated or closed",
+            "Could not find object with given id",
+            "Cannot find object with id",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_frame_messages_are_classified_as_stale() {
+        for message in [
+            "No frame for given id found",
+            r#"{"code":-32000,"message":"No frame for given id found"}"#,
+            "No frame with given id found",
+            "Frame with the given id was not found.",
+        ] {
+            assert!(is_missing_frame_cdp_message(message), "{message}");
+            assert!(matches!(classify_protocol_error(message.into()), DriverError::Stale), "{message}");
+        }
+        assert!(!is_missing_frame_cdp_message("No dialog is showing"));
+        assert!(matches!(classify_protocol_error("No dialog is showing".into()), DriverError::Protocol(_)));
+    }
 }
