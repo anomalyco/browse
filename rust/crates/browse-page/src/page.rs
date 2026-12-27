@@ -1171,9 +1171,9 @@ impl Shared {
                 drop(state);
                 self.dialog_open.send_replace(true);
                 let auto = match policy {
+                    _ if dialog.kind == DialogKind::BeforeUnload => Some(true),
                     Some(DialogPolicy::Accept) => Some(true),
                     Some(DialogPolicy::Dismiss) => Some(false),
-                    _ if dialog.kind == DialogKind::BeforeUnload => Some(true),
                     _ => None,
                 };
                 self.state.lock().unwrap().answering_auto = auto.is_some();
@@ -1392,6 +1392,42 @@ mod tests {
             })
             .collect();
         assert_eq!(closes, vec![(true, true)]);
+    }
+
+    #[tokio::test]
+    async fn beforeunload_is_always_accepted_even_when_auto_is_dismiss() {
+        let cases = [
+            (None, DialogKind::BeforeUnload, true),
+            (Some(DialogPolicy::Accept), DialogKind::BeforeUnload, true),
+            (Some(DialogPolicy::Dismiss), DialogKind::BeforeUnload, true),
+            (Some(DialogPolicy::Dismiss), DialogKind::Alert, false),
+            (Some(DialogPolicy::Dismiss), DialogKind::Confirm, false),
+            (Some(DialogPolicy::Dismiss), DialogKind::Prompt, false),
+        ];
+        for (policy, kind, expected) in cases {
+            let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
+            let page = TabPage::attach(1, tab.clone()).await.unwrap();
+            page.set_dialog_policy(policy, None);
+            let dialog = Dialog { kind, message: "Leave?".into(), default_prompt: String::new(), url: "about:blank".into() };
+            tab.events.send(PageEvent::DialogOpened(dialog)).unwrap();
+            assert!(
+                page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| {
+                    p.events_since(0).iter().any(|e| matches!(e, TabEvent::DialogClosed { .. }))
+                })
+                .await,
+                "the dialog never closed for {policy:?} / {kind:?}"
+            );
+            let closes: Vec<(bool, bool)> = page
+                .events_since(0)
+                .iter()
+                .filter_map(|e| match e {
+                    TabEvent::DialogClosed { accepted, auto } => Some((*accepted, *auto)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(closes, vec![(expected, true)], "unexpected answer for {policy:?} / {kind:?}");
+            assert!(page.dialog().is_none());
+        }
     }
 
     /// Issue #809: a page that redirects by script while it is still loading replaces the navigation being waited
