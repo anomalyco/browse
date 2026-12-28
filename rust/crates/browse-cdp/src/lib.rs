@@ -115,9 +115,6 @@ pub(crate) struct Shared {
     /// Serializes catching up after a reattach.
     pub(crate) reattach_lock: tokio::sync::Mutex<()>,
     pub(crate) world_lock: tokio::sync::Mutex<()>,
-    /// Orders sending emulation overrides to child sessions, so a child that attaches while `emulate` runs never ends
-    /// up with the older value.
-    pub(crate) emulation_lock: tokio::sync::Mutex<()>,
     pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
     pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
 }
@@ -767,10 +764,7 @@ impl Shared {
                 } else if waiting {
                     tokio::spawn(async move {
                         shared.wait_for_network_session(&child).await;
-                        let _ = shared
-                            .cdp
-                            .send("Runtime.runIfWaitingForDebugger", json!({}), Some(&child))
-                            .await;
+                        shared.resume_if_waiting(&child, false).await;
                     });
                 }
             }
@@ -789,6 +783,7 @@ impl Shared {
                     st.drag_data = None;
                     // The new attachment starts without the tab's emulation overrides, so children don't get them either.
                     st.emulation = Default::default();
+                    self.network_domain.lock().unwrap().emulating = false;
                     let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
                     st.reattached_documents = st
                         .frames
@@ -803,7 +798,6 @@ impl Shared {
                     st.frame_refresh.reset();
                     ids
                 };
-                self.network_domain.lock().unwrap().emulating = false;
                 for id in removed {
                     self.emit(PageEvent::FrameDetached(id));
                 }
@@ -813,6 +807,7 @@ impl Shared {
                 let removed = {
                     let mut st = self.state.lock().unwrap();
                     st.ready_sessions.remove(&child);
+                    st.emulation.remove_session(&child);
                     if st.sessions.remove(&child).is_some() {
                         let ids: Vec<FrameId> = st
                             .frames
@@ -842,37 +837,6 @@ impl Shared {
     pub(crate) fn wait_for_debugger_on_start(&self) -> bool {
         let guard = self.network_domain.lock().unwrap();
         guard.capture || guard.emulating
-    }
-
-    /// Brings every attached child session in line with an emulation change the tab just took, and makes children
-    /// that attach later start paused while any override is in force.
-    async fn emulate_children(&self, change: &Emulation) {
-        let _ordered = self.emulation_lock.lock().await;
-        let capture = self.network_domain.lock().unwrap().capture;
-        let (commands, sessions, active) = {
-            let mut st = self.state.lock().unwrap();
-            let commands = st.emulation.record(change, capture);
-            (commands, st.sessions.keys().cloned().collect::<Vec<_>>(), st.emulation.active())
-        };
-        let toggled = {
-            let mut guard = self.network_domain.lock().unwrap();
-            let toggled = guard.emulating != active;
-            guard.emulating = active;
-            toggled && !guard.capture
-        };
-        if toggled {
-            let params = json!({ "autoAttach": true, "waitForDebuggerOnStart": active, "flatten": true });
-            let _ = self.cdp.send("Target.setAutoAttach", params.clone(), None).await;
-            for session in &sessions {
-                let _ = self.cdp.send("Target.setAutoAttach", params.clone(), Some(session)).await;
-            }
-        }
-        for session in &sessions {
-            for (method, params) in &commands {
-                // A child can detach at any time; the rest still get the change.
-                let _ = self.cdp.send(method, params.clone(), Some(session)).await;
-            }
-        }
     }
 
     async fn wait_for_network_session(&self, session: &str) {
@@ -908,13 +872,7 @@ impl Shared {
     ) {
         let s = Some(session.as_str());
         // Before anything else, so a paused child runs nothing with the real values.
-        {
-            let _ordered = self.emulation_lock.lock().await;
-            let overrides = self.state.lock().unwrap().emulation.commands();
-            for (method, params) in overrides {
-                let _ = self.cdp.send(method, params, s).await;
-            }
-        }
+        self.sync_child_emulation(&session).await;
         if self.cdp.send("Page.enable", json!({}), s).await.is_ok() {
             self.state.lock().unwrap().ready_sessions.insert(session.clone());
         }
@@ -965,10 +923,6 @@ impl Shared {
                 s,
             )
             .await;
-        if waiting {
-            self.wait_for_network_session(&session).await;
-            let _ = self.cdp.send("Runtime.runIfWaitingForDebugger", json!({}), s).await;
-        }
         if let Ok(tree) = tree {
             let previous_parent = {
                 let st = self.state.lock().unwrap();
@@ -982,6 +936,10 @@ impl Shared {
             for frame in frames {
                 self.emit(PageEvent::FrameAttached(frame));
             }
+        }
+        if waiting {
+            self.wait_for_network_session(&session).await;
+            self.resume_if_waiting(&session, true).await;
         }
     }
 }
@@ -1021,7 +979,6 @@ impl CdpTabDriver {
             page_init: tokio::sync::OnceCell::new(),
             reattach_lock: tokio::sync::Mutex::new(()),
             world_lock: tokio::sync::Mutex::new(()),
-            emulation_lock: tokio::sync::Mutex::new(()),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
         });
