@@ -108,10 +108,11 @@ pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
         "--force-device-scale-factor=2",
         "--window-size=800,600",
     ]);
+    command.args(browse_core::testing::CHROMIUM_EXTRA_ARGS);
     #[cfg(target_os = "linux")]
     command.arg("--disable-dev-shm-usage");
     #[cfg(target_os = "macos")]
-    command.args(["--use-mock-keychain", "--password-store=basic"]);
+    command.arg("--use-mock-keychain");
     command
         .args(extra)
         .arg(format!("--user-data-dir={}", profile.display()))
@@ -122,13 +123,20 @@ pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
         .kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) if required => panic!("Chromium at {} did not start: {error}", binary.display()),
-        Err(_) => return None,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&profile);
+            if required {
+                panic!("Chromium at {} did not start: {error}", binary.display());
+            }
+            return None;
+        }
     };
     let stderr = child.stderr.take().expect("piped stderr");
+    let mut chrome = Chrome { child, profile, _slot: slot };
     let mut lines = tokio::io::BufReader::new(stderr).lines();
     let mut seen = Vec::new();
-    let url = tokio::time::timeout(Duration::from_secs(30), async {
+    let timeout = browse_core::testing::CHROMIUM_LAUNCH_TIMEOUT;
+    let waited = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix("DevTools listening on ") {
                 return Some(url.trim().to_string());
@@ -139,20 +147,19 @@ pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
         }
         None
     })
-    .await
-    .ok()
-    .flatten();
-    let Some(url) = url else {
+    .await;
+    let timed_out = waited.is_err();
+    let Some(url) = waited.ok().flatten() else {
+        let reason = browse_core::testing::launch_failure_reason(timed_out, timeout, chrome.child.try_wait());
         assert!(
             !required,
-            "Chromium at {} never printed a DevTools WebSocket URL; stderr:\n{}",
+            "Chromium at {} never printed a DevTools WebSocket URL ({reason}); stderr:\n{}",
             binary.display(),
             seen.join("\n")
         );
         return None;
     };
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    let chrome = Chrome { child, profile, _slot: slot };
     let (socket, _) = tokio_tungstenite::connect_async(url).await.expect("devtools websocket");
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = mpsc::unbounded_channel::<String>();

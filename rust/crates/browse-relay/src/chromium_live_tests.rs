@@ -49,10 +49,11 @@ async fn launch(binary: browse_core::testing::ChromiumBinary, required: bool) ->
         "--no-default-browser-check",
         "--disable-gpu",
     ]);
+    command.args(browse_core::testing::CHROMIUM_EXTRA_ARGS);
     #[cfg(target_os = "linux")]
     command.arg("--disable-dev-shm-usage");
     #[cfg(target_os = "macos")]
-    command.args(["--use-mock-keychain", "--password-store=basic"]);
+    command.arg("--use-mock-keychain");
     command
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
@@ -67,7 +68,8 @@ async fn launch(binary: browse_core::testing::ChromiumBinary, required: bool) ->
     };
     let mut lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
     let mut seen = Vec::new();
-    let ws = tokio::time::timeout(Duration::from_secs(30), async {
+    let timeout = browse_core::testing::CHROMIUM_LAUNCH_TIMEOUT;
+    let waited = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix("DevTools listening on ") {
                 return Some(url.trim().to_string());
@@ -78,13 +80,13 @@ async fn launch(binary: browse_core::testing::ChromiumBinary, required: bool) ->
         }
         None
     })
-    .await
-    .ok()
-    .flatten();
-    let Some(ws) = ws else {
+    .await;
+    let timed_out = waited.is_err();
+    let Some(ws) = waited.ok().flatten() else {
+        let reason = browse_core::testing::launch_failure_reason(timed_out, timeout, child.try_wait());
         assert!(
             !required,
-            "Chromium at {} never printed a DevTools WebSocket URL; stderr:\n{}",
+            "Chromium at {} never printed a DevTools WebSocket URL ({reason}); stderr:\n{}",
             binary.path.display(),
             seen.join("\n")
         );

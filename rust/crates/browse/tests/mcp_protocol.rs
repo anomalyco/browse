@@ -3,13 +3,14 @@
 //! connections that see the same agent and lent tabs.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use browse_core::testing::free_port;
 use browse_relay::paths::Paths;
 use browse_relay::protocol::stable_unpacked_origin;
 use futures_util::{SinkExt, StreamExt};
@@ -19,10 +20,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const MODERN: &str = "2026-07-28";
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
@@ -877,7 +874,8 @@ fn mcp_labs_env_applies_without_starting_relay_and_on_browserless_relay() {
     assert!(!has_tool(&off, "pdf") && !has_click_prop(&off, "hold") && !has_tabs_action(&off, "restrict"));
 
     std::thread::sleep(Duration::from_millis(300));
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "tools/list and watcher must not autostart a relay");
+    let paths = Paths::rooted(home.clone());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "tools/list and watcher must not autostart a relay (port {port}, token={}, state={:?})", paths.relay_token().exists(), browse_relay::port::read_relay_state(&paths, port));
     drop((disabled, modern, all, exec, plain));
 
     // A running relay exposes its own OPENCODE_BROWSER_LABS before any browser connects.
@@ -925,7 +923,7 @@ fn mcp_labs_cold_start_delayed_settings_removal_and_surfaces() {
     assert!(!has_tabs_action(&exec.request("tools/list", json!({}))["tools"], "restrict"));
     let all_before = all.request("tools/list", json!({}))["tools"].clone();
     assert!(has_tool(&all_before, "execute") && !has_tool(&all_before, "pdf"));
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "no relay before the first tool call");
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "no relay before the first tool call (port {port}, token={}, state={:?})", paths.relay_token().exists(), browse_relay::port::read_relay_state(&paths, port));
 
     // Cold startup: the first tool call autostarts the relay and finishes before any extension connects.
     let status_call = || json!({ "name": "status", "arguments": {} });
