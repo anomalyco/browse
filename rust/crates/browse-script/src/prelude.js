@@ -414,24 +414,24 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       if (this._ref) {
         try { return await tool("eval", this._target({ expression: "(el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' }", timeout: 1000 })) } catch { return false }
       }
-      return pageOf.get(this)._query(this._selector, "(els, a, h) => els.length > 0 && h.visible(els[0])")
+      return pageOf.get(this)._query(this._selector, "(els, a, h) => els.length > 0 && h.visible(els[0])", undefined, { ifMissing: false })
     }
     async isHidden() { return !(await this.isVisible()) }
     async count() {
       if (this._ref) { try { await tool("eval", this._target({ expression: "(el) => 1", timeout: 1000 })); return 1 } catch { return 0 } }
-      return pageOf.get(this)._query(this._selector, "(els) => els.length")
+      return pageOf.get(this)._query(this._selector, "(els) => els.length", undefined, { ifMissing: 0 })
     }
     async all() {
       if (this._ref) return [this]
       const n = await this.count()
       return Array.from({ length: n }, (_, i) => this.nth(i))
     }
-    allTextContents() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.textContent ?? '')") }
-    allInnerTexts() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.innerText ?? '')") }
+    allTextContents() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.textContent ?? '')", undefined, { ifMissing: [] }) }
+    allInnerTexts() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.innerText ?? '')", undefined, { ifMissing: [] }) }
     evaluateAll(fn, arg) {
       const src = source(fn)
       if (src === null) throw new TypeError("evaluateAll needs a function")
-      return pageOf.get(this)._query(selectorOf(this), `(els, __a) => (${src})(els, __a.v)`, box(arg))
+      return pageOf.get(this)._query(selectorOf(this), `(els, __a) => (${src})(els, __a.v)`, box(arg), { timeout: this._timeout() })
     }
     async waitFor(options = {}) {
       await tool("wait_for", this._target({ state: options.state, timeout: this._timeout(options) }))
@@ -524,7 +524,9 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       if (!this._hasTab()) throw makeError(noTab)
       return clean({ ...args, tab: this._tab })
     }
-    _query(selector, fn, arg) { return hostAsync("query", { selector, function: fn, arg: arg ?? {}, tab: this._args({}).tab }) }
+    _query(selector, fn, arg, options = {}) {
+      return hostAsync("query", this._args({ selector, function: fn, arg: arg ?? {}, ifMissing: options.ifMissing, timeout: options.timeout }))
+    }
     toString() { return `Page(${this._hasTab() ? `tab ${this._tab}` : "no tab yet"})` }
 
     context() { return contextObject }

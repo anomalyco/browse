@@ -2,6 +2,8 @@
 //! exactly one element, so locators that read several run a function over all matches in browse's isolated world,
 //! with the same Playwright selector engine and frame entering the page tools use.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use browse_core::{Arg, ToolContext};
 use serde_json::Value;
@@ -30,26 +32,41 @@ const SERIALIZE: &str = r##"(value) => {
   return walk(value, 0)
 }"##;
 
-/// `{ selector, function, arg, tab? }`: calls `function(elements, arg, { visible })` and returns its JSON. Like
-/// Playwright's reads it doesn't wait: an iframe on the way that isn't on the page means no elements, not an error.
+/// `{ selector, function, arg, tab?, ifMissing?, timeout? }`: calls `function(elements, arg, { visible })` and returns
+/// its JSON. Reads that pass `ifMissing` look once and return that value without entering any frame when an iframe on
+/// the way is absent; callers without it (such as `evaluateAll`) wait for the iframe and error if it never appears.
 pub async fn run(ctx: &ToolContext, payload: &Value) -> Result<Value> {
     let selector = payload["selector"].as_str().unwrap_or_default();
     let function = payload["function"].as_str().unwrap_or("(els) => els.length");
     let arg = payload.get("arg").cloned().unwrap_or(Value::Null);
     let tab = crate::host::tab_argument(ctx, payload)?;
     let page = browse_page::state::tab(ctx, tab).await?.page(ctx).await?;
-    let (frame, rest, found) = match browse_page::target::selector_frame_now(&page, selector).await? {
-        Some((frame, rest)) => (frame, rest, true),
-        None => (page.main_frame(), String::new(), false),
+    let (frame, rest) = match payload.get("ifMissing") {
+        Some(empty) => {
+            let found = browse_page::target::selector_frame_now(&page, selector).await;
+            page.release().await;
+            match found? {
+                Some(target) => target,
+                None => return Ok(empty.clone()),
+            }
+        }
+        None => {
+            // 0 means no limit, as in Playwright: cap at 5 minutes like browse-page's timeout_arg so deadlines cannot overflow.
+            let ms = payload.get("timeout").and_then(Value::as_u64).unwrap_or(5_000);
+            let timeout = Duration::from_millis(if ms == 0 { 300_000 } else { ms.min(300_000) });
+            let found = browse_page::target::selector_frame(&page, selector, timeout).await;
+            page.release().await;
+            found?
+        }
     };
     let rest = browse_page::target::normalize_selector(if rest.trim().is_empty() { ":root" } else { rest.trim() });
     let declaration = format!(
-        "async function (selector, argJson, found) {{\nconst elements = found ? this.queryAll(selector) : [];\nconst inj = this.inj;\nconst helpers = {{ visible: (el) => inj.elementState(el, 'visible').matches }};\nconst value = await ({function})(elements, JSON.parse(argJson), helpers);\nreturn ({SERIALIZE})(value) ?? null;\n}}"
+        "async function (selector, argJson) {{\nconst elements = this.queryAll(selector);\nconst inj = this.inj;\nconst helpers = {{ visible: (el) => inj.elementState(el, 'visible').matches }};\nconst value = await ({function})(elements, JSON.parse(argJson), helpers);\nreturn ({SERIALIZE})(value) ?? null;\n}}"
     );
     page.call_helpers_fn(
         &frame,
         &declaration,
-        &[Arg::Json(Value::String(rest)), Arg::Json(Value::String(arg.to_string())), Arg::Json(Value::Bool(found))],
+        &[Arg::Json(Value::String(rest)), Arg::Json(Value::String(arg.to_string()))],
         true,
         true,
     )

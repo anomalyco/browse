@@ -134,11 +134,22 @@ return {{
 
     // Reads through an iframe that isn't on the page answer at once, as in the main page, instead of waiting and throwing.
     let absent = h
-        .value(r###"const b = page.frameLocator("#captcha").locator("button"); const start = Date.now(); const r = [await b.isVisible(), await b.isHidden(), await b.count(), (await b.all()).length, await b.allTextContents()]; return { r, fast: Date.now() - start < 2000 }"###)
+        .value(r###"const b = page.frameLocator("#captcha").locator("button"); const start = Date.now(); const r = [await b.isVisible(), await b.isHidden(), await b.count(), (await b.all()).length, await b.allTextContents(), await b.allInnerTexts()]; return { r, fast: Date.now() - start < 2000 }"###)
         .await;
-    assert_eq!(absent, json!({ "r": [false, true, 0, 0, []], "fast": true }));
+    assert_eq!(absent, json!({ "r": [false, true, 0, 0, [], []], "fast": true }));
     let inside = h.value(r###"return [await page.frameLocator("iframe[title=Pay]").locator("button").count(), await page.frameLocator("iframe[title=Pay]").locator("#nope").isVisible()]"###).await;
     assert_eq!(inside, json!([1, false]));
+
+    // evaluateAll waits for the iframe and throws when it is missing instead of running the callback in the main frame.
+    let missing_eval = h
+        .value(r###"page.setDefaultTimeout(300); let error = null; try { await page.frameLocator("#captcha").locator("button").evaluateAll((els) => { document.body.dataset.leaked = "1"; return document.title }) } catch (e) { error = e.name } finally { page.setDefaultTimeout(undefined) } const leaked = await page.evaluate(() => document.body.dataset.leaked ?? null); return { error, leaked }"###)
+        .await;
+    assert_eq!(missing_eval, json!({ "error": "TimeoutError", "leaked": null }));
+    // When the iframe is present and nothing matches, evaluateAll still runs inside that iframe with an empty list.
+    let empty_in_frame = h
+        .value(r###"return await page.frameLocator("iframe[title=Pay]").locator("#nope").evaluateAll((els) => { const b = document.querySelector("button"); return { n: els.length, btn: b ? b.textContent : null, hasSave: !!document.querySelector("#save"), title: document.title } })"###)
+        .await;
+    assert_eq!(empty_in_frame, json!({ "n": 0, "btn": "paid", "hasSave": false, "title": "" }));
 
     // Strictness and clear errors.
     let (text, output) = h.run(r###"await page.locator("li.item").click({ timeout: 2000 })"###).await;
