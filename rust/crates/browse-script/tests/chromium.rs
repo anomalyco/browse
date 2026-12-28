@@ -143,6 +143,11 @@ return {{
     // Strictness and clear errors.
     let (text, output) = h.run(r###"await page.locator("li.item").click({ timeout: 2000 })"###).await;
     assert!(output.is_error && text.contains("matches 3 elements"), "{text}");
+    // isVisible is strict too: a hidden first match must not hide a visible second one.
+    let (text, output) = h.run(r###"await page.locator("li.item").isVisible()"###).await;
+    assert!(output.is_error && text.contains("matches 3 elements"), "{text}");
+    let visible = h.value(r###"return [await page.isVisible("li.item"), await page.locator("#nope").isVisible()]"###).await;
+    assert_eq!(visible, json!([true, false]));
     let (text, output) = h.run(r###"await page.locator("#nope").click({ timeout: 500 })"###).await;
     assert!(output.is_error && text.contains("TimeoutError") || text.contains("No element"), "{text}");
     let caught = h.value(r###"try { await page.waitForSelector("#never", { timeout: 300 }) } catch (e) { return e.name }"###).await;

@@ -414,7 +414,13 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       if (this._ref) {
         try { return await tool("eval", this._target({ expression: "(el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' }", timeout: 1000 })) } catch { return false }
       }
-      return pageOf.get(this)._query(this._selector, "(els, a, h) => els.length > 0 && h.visible(els[0])")
+      // Strict like the other reads: several matches is an error, not the first match's state.
+      const state = await pageOf.get(this)._query(this._selector, "(els, a, h) => els.length > 1 ? { multiple: els.length, previews: els.slice(0, 4).map(h.preview) } : els.length > 0 && h.visible(els[0])")
+      if (state && typeof state === "object") {
+        const shown = state.previews.map((line) => `  ${line}`).join("\n")
+        throw new Error(`Selector ${JSON.stringify(this._selector)} matches ${state.multiple} elements; it must match one. Make it more specific (a role and name, an id, or \`>> nth=0\` for the first):\n${shown}`)
+      }
+      return state
     }
     async isHidden() { return !(await this.isVisible()) }
     async count() {
