@@ -22,6 +22,9 @@ pub(crate) const HIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A press with no release by then is sent on its own, so the page sees it.
 const LONE_PRESS: Duration = Duration::from_millis(1_000);
 const MAX_HOLD_MS: u128 = 10_000;
+const MIN_VARIED_HOLD_MS: u64 = 20;
+/// Pause between consecutive clicks when `hold > 0`, matching `browse-page` and well below Firefox's 500 ms threshold.
+const INTER_CLICK_MS: (u64, u64) = (70, 140);
 const MAX_FRAME_DEPTH: usize = 8;
 
 /// Where pointer input goes: a browsing context and the offset of its viewport in the page's.
@@ -115,11 +118,37 @@ fn button_action(kind: &str, button: u8) -> Value {
     json!({ "type": kind, "button": button })
 }
 
-/// `count` clicks of `button`, each held for `hold` ms, for one action sequence (so Firefox counts them up to `count`).
-fn clicks(button: u8, hold: u64, count: u32) -> impl Iterator<Item = Value> {
-    (0..count.max(1)).flat_map(move |_| {
-        [button_action("pointerDown", button), json!({ "type": "pause", "duration": hold }), button_action("pointerUp", button)]
-    })
+fn rand_range(min: u64, max: u64) -> u64 {
+    if min >= max {
+        return min;
+    }
+    let span = max - min + 1;
+    min + u64::from_le_bytes(browse_core::rand::random_bytes::<8>()) % span
+}
+
+/// `count` clicks of `button` for one action sequence (so Firefox counts them up to `count`). When `hold > 0`,
+/// inserts a jittered pause between clicks and varies each subsequent hold around `hold` (±25%, at least 20 ms);
+/// `hold == 0` stays immediate and deterministic.
+fn clicks(button: u8, hold: u64, count: u32) -> Vec<Value> {
+    let count = count.max(1) as usize;
+    let mut actions = Vec::with_capacity(if hold > 0 { count * 4 - 1 } else { count * 3 });
+    for i in 0..count {
+        let dwell = if i > 0 && hold > 0 {
+            actions.push(json!({ "type": "pause", "duration": rand_range(INTER_CLICK_MS.0, INTER_CLICK_MS.1) }));
+            let spread = hold / 4;
+            let low = hold.saturating_sub(spread).clamp(MIN_VARIED_HOLD_MS, MAX_HOLD_MS as u64);
+            let high = hold.saturating_add(spread).clamp(low, MAX_HOLD_MS as u64);
+            rand_range(low, high)
+        } else {
+            hold
+        };
+        actions.extend([
+            button_action("pointerDown", button),
+            json!({ "type": "pause", "duration": dwell }),
+            button_action("pointerUp", button),
+        ]);
+    }
+    actions
 }
 
 fn keyboard(actions: Vec<Value>) -> Value {
@@ -728,12 +757,55 @@ mod tests {
 
     #[test]
     fn a_click_count_repeats_the_click_in_one_sequence() {
-        let types = |count| clicks(0, 40, count).map(|a| a["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(types(1), ["pointerDown", "pause", "pointerUp"]);
-        assert_eq!(types(0), ["pointerDown", "pause", "pointerUp"]);
-        assert_eq!(types(3).len(), 9);
-        assert_eq!(types(3)[6..], ["pointerDown", "pause", "pointerUp"]);
-        assert!(clicks(2, 40, 2).all(|a| a["type"] == "pause" && a["duration"] == 40 || a["button"] == 2));
+        let types = |hold, count| {
+            clicks(0, hold, count).into_iter().map(|a| a["type"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        // Zero hold stays fast and deterministic with no pause between clicks.
+        assert_eq!(types(0, 1), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(0, 0), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(0, 3).len(), 9);
+        assert_eq!(types(0, 3)[6..], ["pointerDown", "pause", "pointerUp"]);
+        assert!(clicks(2, 0, 2).iter().all(|a| a["type"] == "pause" && a["duration"] == 0 || a["button"] == 2));
+
+        // A single held click keeps its exact hold and adds no trailing pause.
+        for count in [0, 1] {
+            let seq = clicks(0, 40, count);
+            assert_eq!(seq.len(), 3);
+            assert_eq!(seq[0]["type"], "pointerDown");
+            assert_eq!(seq[1]["duration"], 40);
+            assert_eq!(seq[2]["type"], "pointerUp");
+        }
+
+        // Repeated held clicks add a 70..=140 ms gap between clicks and vary subsequent holds within ±25%.
+        let expected = [
+            "pointerDown", "pause", "pointerUp", "pause",
+            "pointerDown", "pause", "pointerUp", "pause",
+            "pointerDown", "pause", "pointerUp",
+        ];
+        for _ in 0..32 {
+            let seq = clicks(2, 40, 3);
+            let actual: Vec<&str> = seq.iter().map(|a| a["type"].as_str().unwrap()).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(seq.last().unwrap()["type"], "pointerUp");
+            assert!(seq.iter().all(|a| a["type"] == "pause" || a["button"] == 2));
+            assert_eq!(seq[1]["duration"].as_u64(), Some(40));
+            for gap in [3, 7] {
+                let ms = seq[gap]["duration"].as_u64().unwrap();
+                assert!((70..=140).contains(&ms), "inter-click pause {ms} ms out of 70..=140");
+            }
+            for hold_idx in [5, 9] {
+                let ms = seq[hold_idx]["duration"].as_u64().unwrap();
+                assert!((30..=50).contains(&ms), "varied hold {ms} ms out of 30..=50");
+            }
+        }
+
+        // Short positive holds still keep subsequent holds at or above 20 ms.
+        let short = clicks(0, 10, 2);
+        assert_eq!(short.len(), 7);
+        assert_eq!(short[1]["duration"].as_u64(), Some(10));
+        assert!((70..=140).contains(&short[3]["duration"].as_u64().unwrap()));
+        assert_eq!(short[5]["duration"].as_u64(), Some(20));
+        assert_eq!(short.last().unwrap()["type"], "pointerUp");
     }
 
     #[test]
