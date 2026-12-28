@@ -811,3 +811,54 @@ async fn keys_and_focus_changes_work_in_a_background_tab() {
     assert_eq!(h.eval("document.title").await, "log: save agree change blur");
     h.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_key_activation_ignores_modifiers_and_stale_insert_text() {
+    let h = harness!(Harness::start_background());
+    let url = h.server.page(
+        "/bg-keys",
+        r#"<!doctype html><title>0</title>
+<button id=go data-ups=0 onclick="document.title = String(Number(document.title) + 1)" onkeyup="if (event.key === ' ') this.dataset.ups = String(Number(this.dataset.ups) + 1)">Go</button>"#,
+    );
+    h.json("navigate", json!({ "url": url })).await;
+    // Modified Enter/Space must not synthesize a click on a focused button.
+    h.ok("press", json!({ "selector": "#go", "key": "Control+Enter" })).await;
+    h.ok("press", json!({ "selector": "#go", "key": "Shift+Enter" })).await;
+    h.ok("press", json!({ "selector": "#go", "key": "Control+Space" })).await;
+    assert_eq!(h.eval("document.title").await, "0");
+    // Warm a second attachment on the same document (it shares the document sandbox).
+    let other = h.driver.attach(&h.target).await.unwrap();
+    let warm = browse_core::KeyEvent {
+        down: true,
+        key: "a".into(),
+        code: "KeyA".into(),
+        text: "a".into(),
+        modifiers: browse_core::Modifiers::NONE,
+        mac: false,
+    };
+    other.key(warm.clone()).await.unwrap();
+    other.key(browse_core::KeyEvent { down: false, ..warm }).await.unwrap();
+    // insert_text's keyboard fallback on a button emits a real Space keyup and must not leak a pending click into a
+    // later bare Space release on either attachment.
+    h.eval("document.getElementById('go').dataset.ups = '0'").await;
+    h.tab.insert_text("\n ").await.unwrap();
+    assert_eq!(h.eval("document.getElementById('go').dataset.ups").await, "1");
+    let bare_space_up = browse_core::KeyEvent {
+        down: false,
+        key: " ".into(),
+        code: "Space".into(),
+        text: String::new(),
+        modifiers: browse_core::Modifiers::NONE,
+        mac: false,
+    };
+    other.key(bare_space_up.clone()).await.unwrap();
+    h.tab.key(bare_space_up).await.unwrap();
+    assert_eq!(h.eval("document.title").await, "0");
+    // Unmodified Space and Enter each click once, even right after an insert_text newline.
+    h.tab.insert_text("\n").await.unwrap();
+    h.ok("press", json!({ "selector": "#go", "key": "Space" })).await;
+    assert_eq!(h.eval("document.title").await, "1");
+    h.ok("press", json!({ "selector": "#go", "key": "Enter" })).await;
+    assert_eq!(h.eval("document.title").await, "2");
+    h.finish().await;
+}

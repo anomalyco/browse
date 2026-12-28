@@ -155,6 +155,31 @@ async fn perform(shared: &Shared, context: &FrameId, actions: Vec<Value>) -> Dri
         .map_err(|error| map_perform_error(shared, context, error))
 }
 
+/// Sends keyboard `actions` while keeping `guard` held until the transport finishes the command, even if the caller
+/// drops its future. An already-queued `input.performActions` cannot be retracted, so releasing `guard` early would
+/// let a later caller arm the sandbox before the remaining key ticks land. The detached waiter holds only the reply
+/// future, `guard`, and `tx`, so a stalled command never keeps the transport alive past its last caller.
+async fn perform_keys(
+    shared: &Shared,
+    context: &FrameId,
+    actions: Vec<Value>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> DriverResult<tokio::sync::OwnedMutexGuard<()>> {
+    let reply = shared
+        .transport
+        .send_detached("input.performActions", json!({ "context": context.as_str(), "actions": actions }))
+        .map_err(|error| map_perform_error(shared, context, error))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = reply.await;
+        let _ = tx.send((result, guard));
+    });
+    let (result, guard) = rx
+        .await
+        .map_err(|_| DriverError::Protocol("keyboard input task ended unexpectedly".into()))?;
+    result.map(|_| guard).map_err(|error| map_perform_error(shared, context, error))
+}
+
 const VIEWPORT_SIZE: &str = "function () { return [innerWidth, innerHeight]; }";
 
 const HIT_TEST: &str = "function (x, y) { const w = innerWidth, h = innerHeight; const cx = Math.min(Math.max(x, 0), Math.max(w - 1, 0)), cy = Math.min(Math.max(y, 0), Math.max(h - 1, 0)); let el = document.elementFromPoint(cx, cy); while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(cx, cy); if (!inner || inner === el) break; el = inner; } if (el && (el.localName === \"iframe\" || el.localName === \"frame\") && el.contentWindow) { const r = el.getBoundingClientRect(), s = getComputedStyle(el); return [w, h, el.contentWindow, r.left + el.clientLeft + (parseFloat(s.paddingLeft) || 0), r.top + el.clientTop + (parseFloat(s.paddingTop) || 0)]; } return [w, h]; }";
@@ -507,9 +532,13 @@ pub(crate) async fn key(shared: &Arc<Shared>, event: &KeyEvent) -> DriverResult<
     let value = key_value(event)?;
     let context = focused(shared).await;
     crate::focus::watch(shared, &context).await;
+    let guard = crate::focus::lock_keys(shared, &context).await;
+    let armed = crate::focus::arm(shared, &context, event).await;
     let kind = if event.down { "keyDown" } else { "keyUp" };
-    perform(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])]).await?;
-    crate::focus::activate(shared, &context, &event.key).await;
+    let _guard = perform_keys(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])], guard).await?;
+    if let Some(token) = armed {
+        crate::focus::activate(shared, &context, &token).await;
+    }
     Ok(())
 }
 
@@ -534,7 +563,8 @@ pub(crate) async fn insert_text(shared: &Arc<Shared>, text: &str) -> DriverResul
     if actions.is_empty() {
         return Ok(());
     }
-    perform(shared, &context, vec![keyboard(actions)]).await
+    let guard = crate::focus::lock_keys(shared, &context).await;
+    perform_keys(shared, &context, vec![keyboard(actions)], guard).await.map(|_| ())
 }
 
 pub(crate) async fn drag(

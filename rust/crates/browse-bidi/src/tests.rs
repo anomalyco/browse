@@ -59,17 +59,23 @@ impl Fake {
 #[async_trait]
 impl BiDiTransport for Fake {
     async fn send(&self, method: &str, params: Value) -> Result<Value, BiDiError> {
+        self.send_detached(method, params)?.await
+    }
+
+    fn send_detached(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<crate::transport::BiDiReply, BiDiError> {
         self.sent.lock().unwrap().push((method.to_string(), params.clone()));
-        match method {
-            "session.subscribe" => return Ok(json!({ "subscription": "sub-1" })),
-            "browsingContext.getTree" => {
-                return Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }));
-            }
-            _ => {}
-        }
-        match (self.handler)(method, &params) {
-            Some(result) => result,
-            None => std::future::pending().await,
+        let reply = match method {
+            "session.subscribe" => Some(Ok(json!({ "subscription": "sub-1" }))),
+            "browsingContext.getTree" => Some(Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }))),
+            _ => (self.handler)(method, &params),
+        };
+        match reply {
+            Some(result) => Ok(Box::pin(std::future::ready(result))),
+            None => Ok(Box::pin(std::future::pending())),
         }
     }
 
