@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use browse_core::testing::free_port;
 use sha2::{Digest, Sha256};
 
 const NEXT: &str = "99.0.0";
@@ -109,10 +110,6 @@ fn release_service_with(tarball: Option<Vec<u8>>) -> (String, Arc<Mutex<Vec<Requ
         }
     });
     (url, requests)
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
