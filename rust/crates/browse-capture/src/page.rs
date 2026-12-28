@@ -41,13 +41,9 @@ pub(crate) async fn unpaused(ctx: &ToolContext, tab: TabId) -> anyhow::Result<(A
     Ok((page, driver))
 }
 
-/// Runs `work` on `page`, failing with the dialog's message as soon as one opens instead of waiting on a paused page.
+/// Runs `work` on `page`, failing with the dialog's message as soon as one pauses it instead of waiting on a paused page.
 pub(crate) async fn while_unpaused<T>(page: &TabPage, work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-    page.ensure_no_dialog().await?;
-    tokio::select! {
-        result = work => result,
-        _ = page.dialog_opened() => Err(page.ensure_no_dialog().await.err().unwrap_or_else(|| anyhow::anyhow!("The page opened a dialog; answer it with the dialog tool and try again."))),
-    }
+    page.guard_dialog(async { Ok(work.await) }).await?
 }
 
 #[cfg(test)]
@@ -78,5 +74,106 @@ mod tests {
         }
         assert!(cdp.calls("Page.captureScreenshot").is_empty());
         assert!(cdp.calls("Runtime.enable").is_empty() && cdp.calls("Network.enable").is_empty());
+    }
+
+    struct SlowDialogCdp {
+        inner: std::sync::Arc<FakeCdp>,
+        delay: Option<std::time::Duration>,
+    }
+
+    #[async_trait::async_trait]
+    impl browse_cdp::Cdp for SlowDialogCdp {
+        async fn send(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            session_id: Option<&str>,
+        ) -> Result<serde_json::Value, browse_cdp::CdpError> {
+            if method == "Page.handleJavaScriptDialog" {
+                match self.delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            browse_cdp::Cdp::send(self.inner.as_ref(), method, params, session_id).await
+        }
+
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_cdp::CdpEvent> {
+            browse_cdp::Cdp::events(self.inner.as_ref())
+        }
+    }
+
+    #[tokio::test]
+    async fn while_unpaused_ignores_auto_answered_dialog_and_aborts_on_pausing_dialog() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use browse_page::page::{DialogPolicy, TabEvent};
+
+        for policy in [Some(DialogPolicy::Accept), Some(DialogPolicy::Dismiss), None] {
+            let raw = FakeCdp::new();
+            raw.reply("Page.getFrameTree", json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } }));
+            let driver: Arc<dyn browse_core::TabDriver> = browse_cdp::CdpTabDriver::new(Arc::new(SlowDialogCdp {
+                inner: raw.clone(),
+                delay: Some(Duration::from_millis(50)),
+            }));
+            let page = browse_page::TabPage::attach(1, driver).await.unwrap();
+            page.set_dialog_policy(policy, None);
+
+            let work = async {
+                raw.emit("Page.javascriptDialogOpening", json!({ "type": "confirm", "message": "Sure?", "url": "about:blank" }), None);
+                while page.events_since(0).iter().all(|e| !matches!(e, TabEvent::Dialog(_))) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                while page.dialog().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(42)
+            };
+
+            let result = tokio::time::timeout(Duration::from_secs(5), super::while_unpaused(&page, work))
+                .await
+                .expect("while_unpaused timed out");
+            match policy {
+                Some(_) => {
+                    assert_eq!(result.unwrap(), 42);
+                    assert!(page.events_since(0).iter().any(|e| matches!(e, TabEvent::DialogClosed { auto: true, .. })));
+                }
+                None => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains("A confirm dialog is open: \"Sure?\""), "{err}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn while_unpaused_waits_only_one_grace_period_for_stuck_auto_dialog() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use browse_page::page::DialogPolicy;
+
+        let raw = FakeCdp::new();
+        raw.reply("Page.getFrameTree", json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } }));
+        let driver: Arc<dyn browse_core::TabDriver> =
+            browse_cdp::CdpTabDriver::new(Arc::new(SlowDialogCdp { inner: raw.clone(), delay: None }));
+        let page = browse_page::TabPage::attach(1, driver).await.unwrap();
+        page.set_dialog_policy(Some(DialogPolicy::Accept), None);
+
+        let started = tokio::time::Instant::now();
+        let work = async {
+            raw.emit("Page.javascriptDialogOpening", json!({ "type": "confirm", "message": "Stuck?", "url": "about:blank" }), None);
+            std::future::pending::<anyhow::Result<()>>().await
+        };
+        // One auto-dialog grace period is 2s; waiting a second time would push this past 4s.
+        let err = tokio::time::timeout(Duration::from_millis(3_500), super::while_unpaused(&page, work))
+            .await
+            .expect("while_unpaused waited longer than one auto-dialog grace period")
+            .unwrap_err()
+            .to_string();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(1_900), "returned before grace period: {elapsed:?}");
+        assert!(err.contains("A confirm dialog is open: \"Stuck?\""), "{err}");
     }
 }
