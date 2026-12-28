@@ -510,4 +510,88 @@ describe("Firefox WebExtension input blockers: fill replace, disabled/readOnly, 
       Object.assign(g, prev)
     }
   })
+
+  test("handleKey derives legacy keyCode and which from code for shifted digits and punctuation on down and up", () => {
+    const g = globalThis as Record<string, unknown>
+    const prev = { document: g.document, HTMLInputElement: g.HTMLInputElement, HTMLTextAreaElement: g.HTMLTextAreaElement, KeyboardEvent: g.KeyboardEvent }
+
+    class FakeEvent {
+      type: string
+      defaultPrevented = false
+      constructor(public eventType: string, public init?: Record<string, unknown>) {
+        this.type = eventType
+      }
+      preventDefault() {
+        this.defaultPrevented = true
+      }
+    }
+    const target = {
+      nodeType: 1,
+      tagName: "DIV",
+      events: [] as FakeEvent[],
+      dispatchEvent(ev: FakeEvent) {
+        this.events.push(ev)
+        return !ev.defaultPrevented
+      },
+    }
+    g.HTMLInputElement = class {}
+    g.HTMLTextAreaElement = class {}
+    g.KeyboardEvent = FakeEvent
+    g.document = { activeElement: target }
+
+    const cases: Array<[string, string, number]> = [
+      [")", "Digit0", 48],
+      ["!", "Digit1", 49],
+      ["@", "Digit2", 50],
+      ["#", "Digit3", 51],
+      ["$", "Digit4", 52],
+      ["%", "Digit5", 53],
+      ["^", "Digit6", 54],
+      ["&", "Digit7", 55],
+      ["*", "Digit8", 56],
+      ["(", "Digit9", 57],
+      ["~", "Backquote", 192],
+      ["_", "Minus", 173],
+      ["-", "Minus", 173],
+      ["+", "Equal", 61],
+      ["=", "Equal", 61],
+      ["{", "BracketLeft", 219],
+      ["}", "BracketRight", 221],
+      ["|", "Backslash", 220],
+      [":", "Semicolon", 59],
+      [";", "Semicolon", 59],
+      ['"', "Quote", 222],
+      ["<", "Comma", 188],
+      [">", "Period", 190],
+      ["?", "Slash", 191],
+      ["/", "Slash", 191],
+    ]
+
+    try {
+      resetInputState()
+      const unshifted = new Set(["/", "-", "=", ";"])
+      for (const [key, code, expected] of cases) {
+        target.events.length = 0
+        const modifiers = unshifted.has(key) ? 0 : 8
+        expect(handleKey({ down: true, key, code, modifiers })).toEqual({ ok: true })
+        expect(handleKey({ down: false, key, code, modifiers })).toEqual({ ok: true })
+        expect(target.events.map((e) => e.type)).toEqual(["keydown", "keyup"])
+        for (const ev of target.events) {
+          expect(ev.init).toMatchObject({ key, code, keyCode: expected, which: expected, shiftKey: modifiers === 8 })
+        }
+      }
+
+      // Without a code, legacy glyph fallback stays intact.
+      target.events.length = 0
+      handleKey({ down: true, key: "a" })
+      handleKey({ down: false, key: "a" })
+      expect(target.events.map((e) => [e.type, e.init?.keyCode, e.init?.which])).toEqual([
+        ["keydown", 65, 65],
+        ["keyup", 65, 65],
+      ])
+    } finally {
+      resetInputState()
+      Object.assign(g, prev)
+    }
+  })
 })

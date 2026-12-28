@@ -219,12 +219,15 @@ pub(crate) fn windows_vk(code: &str, key: &str) -> (i64, i64) {
         return (c as i64, 0);
     }
     if let Some(number) = code.strip_prefix('F').and_then(|n| n.parse::<i64>().ok())
-        && (1..=12).contains(&number)
+        && (1..=24).contains(&number)
     {
         return (111 + number, 0);
     }
-    let fallback = key.chars().next().map(|c| c.to_ascii_uppercase() as i64).unwrap_or(0);
-    (fallback, 0)
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii() => (c.to_ascii_uppercase() as i64, 0),
+        _ => (0, 0),
+    }
 }
 
 /// macOS editing commands Chrome needs alongside key events for shortcuts to act on text fields.
@@ -781,6 +784,19 @@ mod tests {
         let ghe = key_down("ґ", "IntlBackslash", "ґ", Modifiers::NONE);
         assert_eq!(ghe["unmodifiedText"], "ґ");
         assert_eq!(ghe["windowsVirtualKeyCode"], 226);
+    }
+
+    #[test]
+    fn unknown_multi_char_keys_return_zero_vk() {
+        assert_eq!(windows_vk("NumLock", "NumLock"), (0, 0));
+        assert_eq!(windows_vk("ScrollLock", "ScrollLock"), (0, 0));
+        assert_eq!(windows_vk("Unidentified", "Unidentified"), (0, 0));
+        assert_eq!(windows_vk("", ""), (0, 0));
+        assert_eq!(windows_vk("", "é"), (0, 0));
+        assert_eq!(windows_vk("", "a"), (65, 0));
+        assert_eq!(windows_vk("F13", "F13"), (124, 0));
+        assert_eq!(windows_vk("F24", "F24"), (135, 0));
+        assert_eq!(windows_vk("F25", "F25"), (0, 0));
     }
 
     #[derive(Clone, Copy)]
