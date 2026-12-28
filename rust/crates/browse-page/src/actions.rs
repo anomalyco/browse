@@ -23,7 +23,7 @@ const HIT_RETRIES: usize = 3;
 /// moving (a carousel behind a cookie banner) still fails in a few seconds, not after the whole action timeout.
 const MOVE_WAIT: Duration = Duration::from_secs(3);
 /// Upper bound on waiting for the browser's compositor to route pointer input into a scrolled child frame.
-const HIT_SYNC_WAIT: Duration = Duration::from_secs(3);
+const HIT_SYNC_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub struct PointerOptions {

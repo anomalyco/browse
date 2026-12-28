@@ -12,17 +12,59 @@ use browse_core::{TabDriver, TabState, Tool, ToolContext};
 use serde_json::{Value, json};
 use support::{Connection, Server, TabCdp, TempDir, text_of};
 
+/// Serialize these tests so we don't launch three software-composited 20-OOPIF Chromiums at once on small CI runners.
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const ITEM_HTML: &str = r#"<!doctype html><style>
 html, body { margin: 0; padding: 0; }
 button { display: block; width: 280px; height: 480px; }
 </style>
-<button onclick="parent.postMessage('bought item ' + location.search.slice(1), '*')">Buy</button>"#;
+<button onclick="parent.postMessage('bought item ' + location.search.slice(1), '*')">Buy</button>
+<script>
+const counts = { mousedown: 0, mouseup: 0, click: 0 };
+const id = location.search.slice(1);
+const sync = () => { document.documentElement.dataset.events = JSON.stringify(counts); };
+sync();
+for (const t of ['mousedown', 'mouseup', 'click']) {
+  addEventListener(t, () => { counts[t] += 1; sync(); parent.postMessage({ ev: t, id }, '*'); }, true);
+}
+</script>"#;
 
 const PAY_HTML: &str = r#"<!doctype html><style>
 html, body { margin: 0; padding: 0; }
 button { display: block; width: 280px; height: 280px; }
 </style>
-<button onclick="parent.postMessage('paid', '*')">Pay now</button>"#;
+<button onclick="parent.postMessage('paid', '*')">Pay now</button>
+<script>
+const counts = { mousedown: 0, mouseup: 0, click: 0 };
+const sync = () => { document.documentElement.dataset.events = JSON.stringify(counts); };
+sync();
+for (const t of ['mousedown', 'mouseup', 'click']) {
+  addEventListener(t, () => { counts[t] += 1; sync(); parent.postMessage({ ev: t, id: 'pay' }, '*'); }, true);
+}
+</script>"#;
+
+const PARENT_EVENTS_JS: &str = r#"
+const counts = { mousedown: 0, mouseup: 0, click: 0 };
+const frameCounts = {};
+const sync = () => {
+  document.documentElement.dataset.events = JSON.stringify(counts);
+  document.documentElement.dataset.frameEvents = JSON.stringify(frameCounts);
+};
+sync();
+for (const t of ['mousedown', 'mouseup', 'click']) {
+  addEventListener(t, () => { counts[t] += 1; sync(); }, true);
+}
+addEventListener('message', e => {
+  if (typeof e.data === 'string') {
+    document.title = e.data;
+  } else if (e.data && typeof e.data.ev === 'string') {
+    const k = `${e.data.id}:${e.data.ev}`;
+    frameCounts[k] = (frameCounts[k] || 0) + 1;
+    sync();
+  }
+});
+"#;
 
 const SCROLL_WORK: &str = "addEventListener('scroll', () => { const t = performance.now(); while (performance.now() - t < 30); });";
 
@@ -37,7 +79,7 @@ iframe {{ display: block; border: 0; }}
 for (let i = 1; i <= 20; i++) {{
   document.write(`<h2>Item ${{i}}</h2><iframe id=item${{i}} src="{item_url}?${{i}}" width=300 height=500></iframe>`);
 }}
-addEventListener('message', e => {{ document.title = e.data; }});
+{PARENT_EVENTS_JS}
 {extra}
 </script>"#
     )
@@ -52,7 +94,7 @@ iframe {{ display: block; border: 0; }}
 <div style="height:4000px"></div>
 <iframe id=pay src="{pay_url}" width=300 height=300></iframe>
 <script>
-addEventListener('message', e => {{ document.title = e.data; }});
+{PARENT_EVENTS_JS}
 {SCROLL_WORK}
 </script>"#
     )
@@ -107,13 +149,34 @@ impl BgTab {
         }
     }
 
-    async fn wait_title_change(&self, initial: &str) -> String {
+    async fn try_eval(&self, mut args: Value) -> String {
+        let tool = self.tools.iter().find(|t| t.spec().name == "eval").expect("no tool eval");
+        if let Some(map) = args.as_object_mut() {
+            map.entry("tab").or_insert_with(|| json!(1));
+        }
+        match tool.call(self.ctx.clone(), args).await {
+            Ok(output) if !output.is_error => text_of(&output),
+            Ok(output) => format!("<err: {}>", text_of(&output)),
+            Err(err) => format!("<err: {err}>"),
+        }
+    }
+
+    async fn wait_title_change(&self, initial: &str) -> (String, usize) {
         let initial_json = format!("\"{initial}\"");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut polls = 0usize;
         loop {
+            polls += 1;
             let title = self.ok("eval", json!({ "expression": "document.title" })).await;
-            if title != initial_json || Instant::now() >= deadline {
-                return title;
+            if title != initial_json {
+                return (title, polls);
+            }
+            if Instant::now() >= deadline {
+                // One final check after a brief sleep in case a slow eval consumed the deadline.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                polls += 1;
+                let title = self.ok("eval", json!({ "expression": "document.title" })).await;
+                return (title, polls);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -129,6 +192,7 @@ impl BgTab {
 }
 
 async fn run_case(url: &str, selector: &str, initial_title: &str, expected_title: &str, human: bool, runs: usize) {
+    let _lock = LOCK.lock().await;
     let Some(chrome) = support::launch().await else {
         eprintln!("no Chromium found; skipping");
         return;
@@ -154,11 +218,31 @@ async fn run_case(url: &str, selector: &str, initial_title: &str, expected_title
         bg.ok("click", json!({ "selector": selector })).await;
         assert!(bg.used_child_session(), "{label}: iframe did not run in a separate OOPIF CDP session");
 
-        let title = bg.wait_title_change(initial_title).await;
+        let (title, polls) = bg.wait_title_change(initial_title).await;
         let still_hidden = bg.ok("eval", json!({ "expression": "document.hidden" })).await;
+        let diag = if title != expected_json {
+            let frame_sel = selector.split(" >> ").next().unwrap_or(selector);
+            let parent = bg
+                .try_eval(json!({
+                    "expression": "({ scrollY: window.scrollY, events: document.documentElement.dataset.events ?? null, frameEvents: document.documentElement.dataset.frameEvents ?? null })"
+                }))
+                .await;
+            let child = bg
+                .try_eval(json!({
+                    "frame": frame_sel,
+                    "expression": "document.documentElement.dataset.events ?? null"
+                }))
+                .await;
+            let calls = bg.tab.calls();
+            let screenshots = calls.iter().filter(|(m, _, _)| m == "Page.captureScreenshot").count();
+            let mouse_events = calls.iter().filter(|(m, _, _)| m == "Input.dispatchMouseEvent").count();
+            format!(" (polls={polls}, screenshots={screenshots}, mouseEvents={mouse_events}, parent={parent}, {frame_sel}={child})")
+        } else {
+            String::new()
+        };
         bg.close().await;
 
-        assert_eq!(title, expected_json, "{label}: wrong click target or dropped click");
+        assert_eq!(title, expected_json, "{label}: wrong click target or dropped click{diag}");
         assert_eq!(still_hidden, "true", "{label}: click must not bring the background tab to the front");
     }
 }

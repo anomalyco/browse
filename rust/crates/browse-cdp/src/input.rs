@@ -20,9 +20,9 @@ const SLOW_DRAG_MOVE: Duration = Duration::from_millis(250);
 /// How long to wait for a compositor-flush screenshot before probing pointer routing anyway.
 const HIT_FLUSH_WAIT: Duration = Duration::from_millis(150);
 /// Minimum interval between compositor-flush screenshots, whether or not the prior flush finished.
-const HIT_FLUSH_NUDGE: Duration = Duration::from_millis(400);
+const HIT_FLUSH_NUDGE: Duration = Duration::from_millis(600);
 /// Maximum compositor-flush screenshots issued during one hit-test sync.
-const HIT_FLUSH_MAX: usize = 3;
+const HIT_FLUSH_MAX: usize = 8;
 /// How long to wait for a probe `mouseMoved` ack (hidden tabs can stall it until `BeginMainFrame`).
 const HIT_MOVE_WAIT: Duration = Duration::from_millis(40);
 /// Pause between failed routing probes before checking the target frame again.
@@ -1172,7 +1172,7 @@ mod tests {
         let moves = cdp.moves.lock().unwrap().clone();
         assert!(moves.len() >= 2, "expected retry after rejecting stray/nudge events: {moves:?}");
         assert!(moves.iter().all(|m| m["type"] == "mouseMoved" && m["modifiers"] == Modifiers::SHIFT.bits() as i64), "{moves:?}");
-        assert_eq!(cdp.screenshots.load(Ordering::SeqCst), 1, "completed screenshot must not repeat within 400 ms");
+        assert_eq!(cdp.screenshots.load(Ordering::SeqCst), 1, "completed screenshot must not repeat within 600 ms");
         assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
 
         let wrong_only = vec![json!([10.0, 10.0, 1]), json!([100.0 - HIT_NUDGE_PX, 200.0, 2])];

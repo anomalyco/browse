@@ -620,7 +620,8 @@ async fn network_and_console_capture() {
     assert!(exchanges[1]["request"]["redirectedFrom"].as_str().unwrap().ends_with("/__redirect/2"), "{stopped}");
 
     // Console capture only sees what happens after start.
-    h.json("navigate", json!({ "url": url })).await;
+    let nav = h.json("navigate", json!({ "url": url })).await;
+    assert!(nav["pending"].is_null() && nav["warning"].is_null(), "navigate to /capture did not finish: {nav}");
     h.eval_main("console.log('before start'); 1").await;
     h.json("console", json!({ "action": "start" })).await;
     h.eval_main("console.log('hello', 42); console.warn('careful'); setTimeout(() => { throw new Error('boom') }); 1").await;
