@@ -1064,9 +1064,16 @@ impl<'a> Input<'a> {
         self.wheel_timed(at, dx, dy).await.map(|_| ())
     }
 
-    /// Sends a wheel gesture, waits for every frame's ack, and reports whether any ack was slow (throttled tab).
+    /// Sends a wheel gesture, waits for every notch's ack, and reports whether any ack was slow (throttled tab).
     pub(crate) async fn wheel_timed(&mut self, at: Point, dx: f64, dy: f64) -> Result<bool> {
-        let at = self.move_to(at, 1).await?;
+        let landed = self.move_to(at, 1).await?;
+        self.wheel_timed_at(landed, dx, dy).await
+    }
+
+    /// Sends a wheel gesture at an already-landed coordinate without re-aiming or moving the pointer again,
+    /// preserving pacing and slow-ack detection.
+    pub(crate) async fn wheel_timed_at(&mut self, at: Point, dx: f64, dy: f64) -> Result<bool> {
+        self.release_abandoned().await?;
         let modifiers = self.modifiers;
         if self.human {
             let wait = if self.bounded { BOUNDED_REPLY } else { crate::scrolling::WHEEL_DRAIN_WAIT };
@@ -1080,6 +1087,9 @@ impl<'a> Input<'a> {
     }
 
     pub async fn wheel_direct(&mut self, at: Point, dx: f64, dy: f64) -> Result<()> {
+        if self.human {
+            return self.wheel(at, dx, dy).await;
+        }
         self.release_abandoned().await?;
         let modifiers = self.modifiers;
         let mv = PointerEvent::Move { x: at.x, y: at.y, modifiers };
@@ -1452,6 +1462,9 @@ mod tests {
         wheel_delay: Mutex<std::time::Duration>,
         wheel_sent: std::sync::atomic::AtomicUsize,
         wheel_acked: std::sync::atomic::AtomicUsize,
+        wheels: Mutex<Vec<(f64, f64, f64, f64)>>,
+        scroll_point: Mutex<Option<serde_json::Value>>,
+        scroll_point_calls: Mutex<Vec<serde_json::Value>>,
     }
 
     #[async_trait::async_trait]
@@ -1533,6 +1546,15 @@ mod tests {
             }
             if decl.contains("return this.checkStates(...args)") {
                 return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!("ok"))));
+            }
+            if decl.contains("return this.pageScrollPoint(...args)") {
+                if let Some(browse_core::Arg::Json(serde_json::Value::String(spec))) = args.first() {
+                    let parsed: serde_json::Value = serde_json::from_str(spec).unwrap_or(serde_json::Value::Null);
+                    self.scroll_point_calls.lock().unwrap().push(parsed);
+                }
+                if let Some(res) = self.scroll_point.lock().unwrap().clone() {
+                    return Ok(Ok(browse_core::Evaluated::Json(res)));
+                }
             }
             if decl.contains("return this.viewport(...args)") {
                 return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "width": 800.0, "height": 600.0 }))));
@@ -1620,7 +1642,8 @@ mod tests {
                 }
                 browse_core::PointerEvent::Down { .. } => { self.order.lock().unwrap().push("down"); self.flush.notify_waiters(); }
                 browse_core::PointerEvent::Up { .. } => self.order.lock().unwrap().push("up"),
-                browse_core::PointerEvent::Wheel { .. } => {
+                browse_core::PointerEvent::Wheel { x, y, delta_x, delta_y, .. } => {
+                    self.wheels.lock().unwrap().push((x, y, delta_x, delta_y));
                     self.wheel_sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let delay = *self.wheel_delay.lock().unwrap();
                     if !delay.is_zero() {
@@ -1686,6 +1709,9 @@ mod tests {
             wheel_delay: Mutex::new(std::time::Duration::ZERO),
             wheel_sent: std::sync::atomic::AtomicUsize::new(0),
             wheel_acked: std::sync::atomic::AtomicUsize::new(0),
+            wheels: Mutex::new(Vec::new()),
+            scroll_point: Mutex::new(None),
+            scroll_point_calls: Mutex::new(Vec::new()),
         });
         (TabPage::attach(1, tab.clone()).await.unwrap(), tab)
     }
@@ -1711,6 +1737,110 @@ mod tests {
         let sent = tab.wheel_sent.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst), sent);
         assert!(!fast, "immediate wheel acks should not be reported as slow");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_direct_preserves_human_glide_and_non_human_determinism() {
+        let (page, tab) = recording_page().await;
+        let mut human_input = Input::new(&page, true).await;
+        human_input.wheel_direct(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        let wheels = tab.wheels.lock().unwrap().clone();
+        assert_eq!(wheels.len(), 5, "expected five 100 px notches on human wheel_direct, got {wheels:?}");
+        assert_eq!(tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst), wheels.len());
+        assert!(wheels.iter().all(|&(_, _, dx, dy)| dx == 0.0 && dy == 100.0), "{wheels:?}");
+        assert_eq!(wheels.iter().map(|&(_, _, _, dy)| dy).sum::<f64>(), 500.0);
+        drop(human_input);
+
+        let (page, tab) = recording_page().await;
+        let mut plain_input = Input::new(&page, false).await;
+        plain_input.wheel_direct(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        assert_eq!(*tab.moves.lock().unwrap(), vec![(100.0, 100.0)]);
+        assert_eq!(*tab.wheels.lock().unwrap(), vec![(100.0, 100.0, 0.0, 500.0)]);
+        let slow = plain_input.wheel_timed(Point { x: 120.0, y: 140.0 }, 15.5, -250.0).await.unwrap();
+        assert!(!slow);
+        assert_eq!(*tab.wheels.lock().unwrap(), vec![(100.0, 100.0, 0.0, 500.0), (120.0, 140.0, 15.5, -250.0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_retry_reuses_landed_coordinate_without_reaiming() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        let target = Point { x: 250.0, y: 180.0 };
+        input.mark_aimed(target);
+        let first_slow = input.wheel_timed(target, 0.0, 300.0).await.unwrap();
+        assert!(!first_slow);
+        let landed = input.pointer().unwrap();
+        assert_eq!(landed, target);
+        let moves_after_first = tab.moves.lock().unwrap().len();
+        assert_eq!(tab.wheels.lock().unwrap().len(), 3);
+
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let retry_slow = input.wheel_timed_at(landed, 0.0, 300.0).await.unwrap();
+        assert!(retry_slow, "retry should preserve slow-ack detection");
+        assert_eq!(tab.moves.lock().unwrap().len(), moves_after_first, "retry must not move or re-aim");
+        let all_wheels = tab.wheels.lock().unwrap().clone();
+        assert_eq!(all_wheels.len(), 6, "retry should preserve discrete notch pacing");
+        assert!(
+            all_wheels.iter().all(|&(x, y, dx, dy)| x == landed.x && y == landed.y && dx == 0.0 && dy == 100.0),
+            "expected identical landed coordinates across both attempts: {all_wheels:?}"
+        );
+        assert_eq!(tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst), 6);
+
+        // When the first attempt was not pre-aimed (so `aim()` applied jitter), the retry keeps that exact pixel.
+        tab.wheels.lock().unwrap().clear();
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::ZERO;
+        let _ = input.wheel_timed(Point { x: 400.0, y: 300.0 }, 0.0, 200.0).await.unwrap();
+        let jittered = input.pointer().unwrap();
+        let moves_before_retry = tab.moves.lock().unwrap().len();
+        let _ = input.wheel_timed_at(jittered, 0.0, 200.0).await.unwrap();
+        assert_eq!(tab.moves.lock().unwrap().len(), moves_before_retry);
+        let retry_wheels = tab.wheels.lock().unwrap().clone();
+        assert_eq!(retry_wheels.len(), 4);
+        assert!(retry_wheels.iter().all(|&(x, y, _, _)| x == jittered.x && y == jittered.y), "{retry_wheels:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_scroll_point_falls_back_to_center_when_all_candidates_rejected() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+
+        // Fresh page-level scroll sends a null preferred pointer and a varied central anchor.
+        *tab.scroll_point.lock().unwrap() = Some(serde_json::json!({ "x": 420.0, "y": 310.0 }));
+        let mut anchors = std::collections::HashSet::new();
+        for _ in 0..12 {
+            let picked = crate::scrolling::page_scroll_point(&page, "top", &mut input).await.unwrap();
+            assert_eq!(picked, Point { x: 420.0, y: 310.0 });
+            let call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
+            assert_eq!(call[0]["v"], serde_json::Value::Null);
+            let fx = call[1]["v"][0].as_f64().unwrap();
+            let fy = call[1]["v"][1].as_f64().unwrap();
+            assert!((0.35..=0.65).contains(&fx) && (0.35..=0.65).contains(&fy), "anchor out of band: {call}");
+            anchors.insert(((fx * 800.0).round() as i64, (fy * 600.0).round() as i64));
+        }
+        assert!(anchors.len() >= 4, "expected varied central anchors, got {}", anchors.len());
+
+        // Move pointer to (200, 150); when pageScrollPoint accepts it, reuse it.
+        input.mark_aimed(Point { x: 200.0, y: 150.0 });
+        input.move_to(Point { x: 200.0, y: 150.0 }, 1).await.unwrap();
+        *tab.scroll_point.lock().unwrap() = Some(serde_json::json!({ "x": 200.0, "y": 150.0 }));
+        let reused = crate::scrolling::page_scroll_point(&page, "top", &mut input).await.unwrap();
+        assert_eq!(reused, Point { x: 200.0, y: 150.0 });
+        let call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(call[0]["v"], serde_json::json!({ "x": 200.0, "y": 150.0 }));
+
+        // When pageScrollPoint returns null (preferred and every grid candidate rejected), fall back to center
+        // instead of reusing the rejected pointer.
+        *tab.scroll_point.lock().unwrap() = Some(serde_json::Value::Null);
+        let fallback = crate::scrolling::page_scroll_point(&page, "top", &mut input).await.unwrap();
+        assert_eq!(fallback, Point { x: 400.0, y: 300.0 });
+        drop(input);
+
+        // With human input off, no extra arguments are sent and null still falls back to center.
+        let mut plain = Input::new(&page, false).await;
+        let plain_fallback = crate::scrolling::page_scroll_point(&page, "top", &mut plain).await.unwrap();
+        assert_eq!(plain_fallback, Point { x: 400.0, y: 300.0 });
+        let last_call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last_call, serde_json::json!([]));
     }
 
     #[tokio::test]
