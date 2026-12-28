@@ -1176,8 +1176,8 @@ impl Shared {
         {
             self.push(&mut state, TabEvent::DialogClosed { accepted, auto });
         }
-        drop(state);
         self.dialog_open.send_replace(false);
+        drop(state);
         self.bump();
     }
 
@@ -1317,8 +1317,8 @@ impl Shared {
                     .clone()
                     .unwrap_or_else(|| dialog.default_prompt.clone());
                 self.push(&mut state, TabEvent::Dialog(dialog.clone()));
-                drop(state);
                 self.dialog_open.send_replace(true);
+                drop(state);
                 let auto = match policy {
                     _ if dialog.kind == DialogKind::BeforeUnload => Some(true),
                     Some(DialogPolicy::Accept) => Some(true),
