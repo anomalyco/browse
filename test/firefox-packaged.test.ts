@@ -172,4 +172,381 @@ describe("Firefox content script packaged relay scripts", () => {
     }
     expect(state.value.disabled).toBe(true)
   })
+
+  function makeHandoffDom(options: { constructable: "ok" | "throw" | "missing" }) {
+    const createdTags: string[] = []
+    const shadows: FakeShadow[] = []
+    const observers: FakeObserver[] = []
+    const timers = new Set<number>()
+    let nextTimer = 1
+    let queries = 0
+    let perfNow = 100
+
+    class FakeStyle {
+      readonly entries = new Map<string, { value: string; priority: string }>()
+      setProperty(name: string, value: string, priority = "") {
+        this.entries.set(name, { value, priority })
+      }
+    }
+
+    class FakeNode {
+      parentNode: FakeNode | null = null
+      ownerDocument: object
+      readonly children: FakeNode[] = []
+      constructor(ownerDocument: object = doc) {
+        this.ownerDocument = ownerDocument
+      }
+      get isConnected(): boolean {
+        return (
+          (this as FakeNode) === doc.documentElement ||
+          (this as FakeNode) === iframeDocument.documentElement ||
+          (this.parentNode?.isConnected ?? false)
+        )
+      }
+      get nextSibling(): FakeNode | null {
+        if (!this.parentNode) return null
+        const idx = this.parentNode.children.indexOf(this)
+        return idx >= 0 ? (this.parentNode.children[idx + 1] ?? null) : null
+      }
+      adoptInto(nextDoc: object) {
+        if (this.ownerDocument === nextDoc) return
+        this.ownerDocument = nextDoc
+        for (const child of this.children) child.adoptInto(nextDoc)
+      }
+      appendChild(child: FakeNode) {
+        child.remove()
+        child.adoptInto(this.ownerDocument)
+        child.parentNode = this
+        this.children.push(child)
+        return child
+      }
+      append(...nodes: FakeNode[]) {
+        for (const node of nodes) this.appendChild(node)
+      }
+      remove() {
+        if (!this.parentNode) return
+        const idx = this.parentNode.children.indexOf(this)
+        if (idx >= 0) this.parentNode.children.splice(idx, 1)
+        this.parentNode = null
+      }
+    }
+
+    class FakeSheet {
+      readonly ownerDocument: object = doc
+      cssText = ""
+      replaceSync(text: string) {
+        if (options.constructable === "throw") throw new Error("NotAllowedError")
+        this.cssText = text
+      }
+    }
+
+    class FakeShadow extends FakeNode {
+      private sheets: FakeSheet[] = []
+      constructor(
+        readonly mode: string,
+        ownerDocument: object,
+      ) {
+        super(ownerDocument)
+      }
+      get adoptedStyleSheets(): FakeSheet[] {
+        return this.sheets
+      }
+      set adoptedStyleSheets(next: FakeSheet[]) {
+        for (const sheet of next) {
+          if (sheet.ownerDocument !== this.ownerDocument) throw new Error("NotAllowedError")
+        }
+        this.sheets = [...next]
+      }
+      override adoptInto(nextDoc: object) {
+        if (this.ownerDocument === nextDoc) return
+        super.adoptInto(nextDoc)
+        // Adopting a shadow host into another document clears its constructed adoptedStyleSheets.
+        this.sheets = []
+      }
+    }
+
+    class FakeElement extends FakeNode {
+      private readonly attrs = new Map<string, string>()
+      private attachedShadow: FakeShadow | null = null
+      readonly style = new FakeStyle()
+      textContent = ""
+      type = ""
+      shadowRoot: FakeShadow | null = null
+      constructor(
+        readonly tagName: string,
+        ownerDocument: object = doc,
+      ) {
+        super(ownerDocument)
+      }
+      override adoptInto(nextDoc: object) {
+        if (this.ownerDocument === nextDoc) return
+        super.adoptInto(nextDoc)
+        this.attachedShadow?.adoptInto(nextDoc)
+      }
+      setAttribute(name: string, value: string) {
+        this.attrs.set(name, value)
+      }
+      removeAttribute(name: string) {
+        this.attrs.delete(name)
+      }
+      getAttributeNames() {
+        return [...this.attrs.keys()]
+      }
+      attachShadow({ mode }: { mode: string }) {
+        const shadow = new FakeShadow(mode, this.ownerDocument)
+        this.attachedShadow = shadow
+        if (mode === "open") this.shadowRoot = shadow
+        shadows.push(shadow)
+        return shadow
+      }
+      addEventListener() {}
+    }
+
+    class FakeObserver {
+      connected = false
+      constructor(private readonly callback: () => void) {
+        observers.push(this)
+      }
+      observe() {
+        this.connected = true
+      }
+      disconnect() {
+        this.connected = false
+      }
+      takeRecords() {
+        return []
+      }
+      trigger() {
+        if (this.connected) this.callback()
+      }
+    }
+
+    const doc: {
+      documentElement: FakeElement | null
+      createElement: (tag: string) => FakeElement
+      querySelector: () => null
+      querySelectorAll: () => never[]
+    } = {
+      documentElement: null,
+      createElement(tag: string) {
+        createdTags.push(tag)
+        return new FakeElement(tag.toUpperCase(), doc)
+      },
+      querySelector() {
+        queries++
+        return null
+      },
+      querySelectorAll() {
+        queries++
+        return []
+      },
+    }
+    const documentElement = new FakeElement("HTML", doc)
+    doc.documentElement = documentElement
+    const pageDiv = new FakeElement("DIV", doc)
+    documentElement.appendChild(pageDiv)
+
+    const iframeDocument: { documentElement: FakeElement | null } = { documentElement: null }
+    const iframeDocumentElement = new FakeElement("HTML", iframeDocument)
+    iframeDocument.documentElement = iframeDocumentElement
+    const iframeBody = new FakeElement("BODY", iframeDocument)
+    iframeDocumentElement.appendChild(iframeBody)
+
+    const page: Record<string, unknown> = {
+      Date: { now: () => 1_000 },
+      performance: { now: () => perfNow },
+      MutationObserver: FakeObserver,
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout: () => {
+        const id = nextTimer++
+        timers.add(id)
+        return id
+      },
+      clearTimeout: (id: number) => timers.delete(id),
+      document: doc,
+    }
+    if (options.constructable !== "missing") page.CSSStyleSheet = FakeSheet
+    return {
+      page,
+      doc,
+      documentElement,
+      pageDiv,
+      iframeDocument,
+      iframeBody,
+      createdTags,
+      shadows,
+      observers,
+      timers,
+      setPerfNow: (value: number) => {
+        perfNow = value
+      },
+      getQueries: () => queries,
+    }
+  }
+
+  test("handoff-install uses a plain div host with :host styles in its closed shadow root and tracks it by reference", async () => {
+    const dom = makeHandoffDom({ constructable: "ok" })
+    await loadPackaged(dom.page)
+    const dispatcher = createContentDispatcher()
+
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-install", args: ["h1", "Sign in", 60_000] })).resolves.toEqual({
+      kind: "json",
+      value: true,
+    })
+    expect(dom.createdTags).not.toContain("browse-handoff")
+    expect(dom.createdTags.some((tag) => tag.includes("-"))).toBe(false)
+    expect(dom.documentElement.children).toHaveLength(2)
+
+    const host = dom.documentElement.children[1] as typeof dom.pageDiv
+    expect(host.tagName).toBe("DIV")
+    expect(host.shadowRoot).toBeNull()
+    expect(host.getAttributeNames()).toEqual([])
+    expect(host.style.entries.size).toBe(0)
+
+    const shadow = dom.shadows[0]!
+    expect(shadow.mode).toBe("closed")
+    expect(shadow.adoptedStyleSheets).toHaveLength(1)
+    const css = shadow.adoptedStyleSheets[0]!.cssText
+    expect(css.startsWith(":host {")).toBe(true)
+    expect(css.match(/!important;/g)).toHaveLength(23)
+    expect(css).toContain("all: initial !important;")
+    expect(css).toContain("z-index: 2147483647 !important;")
+    expect(css).toContain("zoom: 1 !important;")
+    expect(shadow.children.every((child) => (child as typeof dom.pageDiv).tagName !== "STYLE")).toBe(true)
+
+    // Page-added attributes on the host are stripped without writing inline host styles.
+    host.setAttribute("style", "display:none")
+    host.setAttribute("hidden", "")
+    host.setAttribute("inert", "")
+    dom.observers[0]!.trigger()
+    expect(host.getAttributeNames()).toEqual([])
+    expect(host.style.entries.size).toBe(0)
+
+    // Re-installing while connected reuses the stored host reference and moves it back to the end.
+    dom.documentElement.appendChild(dom.pageDiv)
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-install", args: ["h1", "Sign in", 60_000] })).resolves.toEqual({
+      kind: "json",
+      value: true,
+    })
+    expect(dom.documentElement.children).toEqual([dom.pageDiv, host])
+    expect(dom.shadows).toHaveLength(1)
+
+    // Re-installing after detachment replaces the disconnected host and cleans up its observer/timer.
+    host.remove()
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-install", args: ["h1", "Sign in", 60_000] })).resolves.toEqual({
+      kind: "json",
+      value: true,
+    })
+    expect(dom.observers[0]!.connected).toBe(false)
+    const replacement = dom.documentElement.children[1] as typeof dom.pageDiv
+    expect(replacement).not.toBe(host)
+    expect(replacement.tagName).toBe("DIV")
+    expect(dom.timers.size).toBe(1)
+
+    // Removing deletes only the stored host, leaving unrelated page divs alone.
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-remove", args: ["h1"] })).resolves.toEqual({
+      kind: "json",
+      value: true,
+    })
+    expect(dom.documentElement.children).toEqual([dom.pageDiv])
+    expect(dom.observers[1]!.connected).toBe(false)
+    expect(dom.timers.size).toBe(0)
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-wait", args: ["h1", 10], awaitPromise: true })).resolves.toEqual({
+      kind: "json",
+      value: null,
+    })
+    expect(dom.getQueries()).toBe(0)
+
+    // Fallback: when constructable stylesheets are missing or throw, append a <style> inside the closed shadow root.
+    for (const constructable of ["missing", "throw"] as const) {
+      const fallback = makeHandoffDom({ constructable })
+      await loadPackaged(fallback.page)
+      const fbDispatcher = createContentDispatcher()
+      await expect(fbDispatcher.dispatch("packaged", { name: "handoff-install", args: ["h2", "Approve", 60_000] })).resolves.toEqual({
+        kind: "json",
+        value: true,
+      })
+      const fbHost = fallback.documentElement.children[1] as typeof fallback.pageDiv
+      expect(fbHost.tagName).toBe("DIV")
+      expect(fbHost.getAttributeNames()).toEqual([])
+      expect(fbHost.style.entries.size).toBe(0)
+      const fbShadow = fallback.shadows[0]!
+      expect(fbShadow.adoptedStyleSheets).toHaveLength(0)
+      const styleEl = fbShadow.children[0] as typeof fallback.pageDiv
+      expect(styleEl.tagName).toBe("STYLE")
+      expect(styleEl.textContent.startsWith(":host {")).toBe(true)
+      expect(styleEl.textContent.match(/!important;/g)).toHaveLength(23)
+    }
+  })
+
+  test("handoff-install restores adoptedStyleSheets after a connected cross-document move", async () => {
+    const dom = makeHandoffDom({ constructable: "ok" })
+    const sandbox = await loadPackaged(dom.page)
+    const dispatcher = createContentDispatcher()
+
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-install", args: ["h1", "Sign in", 60_000] })).resolves.toEqual({
+      kind: "json",
+      value: true,
+    })
+    const host = dom.documentElement.children[1] as typeof dom.pageDiv
+    const shadow = dom.shadows[0]!
+    const originalSheet = shadow.adoptedStyleSheets[0]!
+    const record = (sandbox.__browseHandoffs as Record<string, { armedAt: number; ensure: (rearm?: boolean) => void }>).h1!
+
+    // Moving the host into a same-origin iframe keeps isConnected true while clearing adoptedStyleSheets.
+    dom.iframeBody.appendChild(host)
+    expect(host.isConnected).toBe(true)
+    expect(host.ownerDocument).toBe(dom.iframeDocument)
+    expect(shadow.adoptedStyleSheets).toEqual([])
+
+    // Re-installing reuses the host, moves it back into the original document first, and restores the sheet.
+    dom.setPerfNow(250)
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-install", args: ["h1", "Sign in", 60_000] })).resolves.toEqual({
+      kind: "json",
+      value: true,
+    })
+    expect(dom.shadows).toHaveLength(1)
+    expect(host.ownerDocument).toBe(dom.doc)
+    expect(dom.documentElement.children).toEqual([dom.pageDiv, host])
+    expect(shadow.adoptedStyleSheets).toEqual([originalSheet])
+    expect(shadow.adoptedStyleSheets[0]!.cssText).toContain("position: fixed !important;")
+    expect(record.armedAt).toBe(250)
+
+    // Calling ensure() via the observer after another cross-document move also restores the sheet and fixed positioning.
+    dom.iframeBody.appendChild(host)
+    expect(shadow.adoptedStyleSheets).toEqual([])
+    dom.setPerfNow(400)
+    dom.observers[0]!.trigger()
+    expect(host.ownerDocument).toBe(dom.doc)
+    expect(dom.documentElement.children).toEqual([dom.pageDiv, host])
+    expect(shadow.adoptedStyleSheets).toEqual([originalSheet])
+    expect(shadow.adoptedStyleSheets[0]!.cssText).toContain("position: fixed !important;")
+    expect(record.armedAt).toBe(400)
+
+    // A round-trip into the iframe and back leaves the host in place with an empty adoptedStyleSheets; ensure() restores and rearms.
+    dom.iframeBody.appendChild(host)
+    dom.documentElement.appendChild(host)
+    expect(host.parentNode).toBe(dom.documentElement)
+    expect(host.nextSibling).toBeNull()
+    expect(shadow.adoptedStyleSheets).toEqual([])
+    dom.setPerfNow(600)
+    record.ensure(false)
+    expect(shadow.adoptedStyleSheets).toEqual([originalSheet])
+    expect(shadow.adoptedStyleSheets[0]!.cssText).toContain("position: fixed !important;")
+    expect(record.armedAt).toBe(600)
+
+    // If documentElement is gone while the host sits in the iframe, ensure() does not throw and reinstall drops it.
+    dom.iframeBody.appendChild(host)
+    dom.doc.documentElement = null
+    expect(() => record.ensure(false)).not.toThrow()
+    expect(shadow.adoptedStyleSheets).toEqual([])
+    await expect(dispatcher.dispatch("packaged", { name: "handoff-install", args: ["h1", "Sign in", 60_000] })).resolves.toEqual({
+      kind: "json",
+      value: false,
+    })
+    expect(host.isConnected).toBe(false)
+    expect(dom.observers[0]!.connected).toBe(false)
+    expect(dom.timers.size).toBe(0)
+  })
 })
