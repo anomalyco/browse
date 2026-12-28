@@ -77,11 +77,11 @@ make_tmp_dir() {
         fail "could not create a temporary directory in $tmp_parent. Set TMPDIR to a writable directory, then try again."
 }
 
-# install_extracted <tmp_dir> <archive name>: move the unpacked binary into place. It must be a regular file, never a
-# symlink or anything else the archive could hold.
+# install_extracted <tmp_dir> <archive name>: move the unpacked binary into place. It must be a regular file under
+# real directories, never a symlink or anything else the archive could hold.
 install_extracted() {
     extracted="$1/package/bin/$installed_binary"
-    if [ -L "$extracted" ] || [ ! -f "$extracted" ]; then
+    if [ -L "$1/package" ] || [ -L "$1/package/bin" ] || [ -L "$extracted" ] || [ ! -f "$extracted" ]; then
         fail "$2 has no package/bin/$installed_binary"
     fi
     # Replace by rename, so a relay still running the old binary keeps its file.
@@ -436,7 +436,7 @@ download_npm() (
 
 # The channel's current release from the Anomaly release service (https://anoma.ly/release, anomalyco/release
 # docs/protocol.md). The manifest names the file for this target; its size and SHA-256 must match before it is used.
-download_release() (
+download_release() {
     service="${OPENCODE_BROWSER_RELEASE_SERVICE:-https://anoma.ly/release}"
     service="${service%/}"
     case "$service" in
@@ -445,11 +445,20 @@ download_release() (
     esac
     service_target_name=$(service_target "$target")
     tmp_dir=$(make_tmp_dir)
-    trap 'rm -rf "$tmp_dir"' EXIT
+    curl_pid=""
+    # Run in the installer shell and wait on curl so a signal sent to this PID stops the download and cleans tmp_dir.
+    trap 'if [ -n "$curl_pid" ]; then kill "$curl_pid" 2>/dev/null || true; wait "$curl_pid" 2>/dev/null || true; fi; rm -rf "$tmp_dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
     # The version isn't known before the manifest, so the manifest request names the tool instead.
-    curl -fsSL -A "browse/$channel/install" -o "$tmp_dir/manifest.json" "$service/browse/cli/$channel.json" ||
-        fail "no $channel release at $service/browse/cli/$channel.json"
+    curl -fsSL -A "browse/$channel/install" -o "$tmp_dir/manifest.json" "$service/browse/cli/$channel.json" &
+    curl_pid=$!
+    ret=0
+    wait "$curl_pid" || ret=$?
+    curl_pid=""
+    [ "$ret" -eq 0 ] || fail "no $channel release at $service/browse/cli/$channel.json"
     # The manifest is JSON; without whitespace, every field this needs is a plain "key":value pair (URLs, hashes and
     # versions have no spaces).
     manifest=$(tr -d ' \t\r\n' <"$tmp_dir/manifest.json")
@@ -474,7 +483,12 @@ download_release() (
     filename="${url##*/}"
 
     print_message info "\n${MUTED}Installing ${NC}browse ${MUTED}version: ${NC}$specific_version ${MUTED}($channel)${NC}"
-    curl -f -# -L -A "browse/$channel/$specific_version/cli" -o "$tmp_dir/$filename" "$url" || exit $?
+    curl -f -# -L -A "browse/$channel/$specific_version/cli" -o "$tmp_dir/$filename" "$url" &
+    curl_pid=$!
+    ret=0
+    wait "$curl_pid" || ret=$?
+    curl_pid=""
+    [ "$ret" -eq 0 ] || exit "$ret"
     actual_sha=$(sha256_file "$tmp_dir/$filename")
     if [ -z "$expected_sha" ] || [ "$expected_sha" != "$actual_sha" ]; then
         fail "checksum mismatch for $filename (expected ${expected_sha:-none}, got $actual_sha)"
@@ -487,7 +501,8 @@ download_release() (
     tar -xzf "$tmp_dir/$filename" -C "$tmp_dir"
     install_extracted "$tmp_dir" "$filename"
     rm -rf "$tmp_dir"
-)
+    trap - EXIT INT TERM HUP
+}
 
 install_from_binary() {
     print_message info "\n${MUTED}Installing ${NC}browse ${MUTED}from: ${NC}$binary_path"

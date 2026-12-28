@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 
-const installer = readFileSync(path.join(import.meta.dir, "../../install"), "utf8")
-const powershellInstaller = readFileSync(path.join(import.meta.dir, "../../install.ps1"), "utf8")
+const installer = readFileSync(path.join(import.meta.dir, "../install"), "utf8")
+const powershellInstaller = readFileSync(path.join(import.meta.dir, "../install.ps1"), "utf8")
 const version = "0.0.7"
 const packageName = "@opencode/browse-test"
 
@@ -34,6 +34,15 @@ if [ -n "\${FAKE_DIR_LOG:-}" ] && [ -n "$out" ]; then ls -ld "$(dirname "$out")"
 case "$url" in
   *registry.npmjs.org*/-/*.tgz) cp "$FAKE_TARBALL" "$out"; printf '200' ;;
   *registry.npmjs.org*) cp "$FAKE_METADATA" "$out"; printf '200' ;;
+  *example.test/release/browse/cli/stable.json) cp "$FAKE_MANIFEST" "$out" ;;
+  *example.test/release/browse/cli/*.tgz)
+    if [ -n "\${FAKE_READY:-}" ]; then
+      : >"$FAKE_READY"
+      i=0
+      while [ ! -f "$FAKE_RELEASE" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+    fi
+    cp "$FAKE_TARBALL" "$out"
+    ;;
   *) echo "fake curl: unexpected URL $url" >&2; exit 1 ;;
 esac
 `)
@@ -300,6 +309,154 @@ test.skipIf(process.platform === "win32")("a verified tarball whose binary is a 
     expect(result.stderr).toContain("has no package/bin/browse")
     expect(existsSync(path.join(env.home, ".local/bin/browse"))).toBe(false)
   } finally { rmSync(env.home, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("a verified tarball whose package/bin is a symlink installs nothing and leaves the target untouched", () => {
+  const env = setup()
+  try {
+    const external = path.join(env.work, "external-bin")
+    mkdirSync(external)
+    const target = path.join(external, "browse")
+    writeFileSync(target, "external binary")
+    chmodSync(target, 0o644)
+    const source = path.join(env.work, "symlink-bin-source")
+    mkdirSync(path.join(source, "package"), { recursive: true })
+    symlinkSync(external, path.join(source, "package/bin"))
+    const archive = path.join(env.work, "symlink-bin.tgz")
+    const tar = spawnSync("tar", ["-czf", archive, "package"], { cwd: source })
+    expect(tar.status, String(tar.stderr)).toBe(0)
+    const result = install(env, archive, metadata(env, "symlink-bin", { archive }))
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain("has no package/bin/browse")
+    expect(existsSync(path.join(env.home, ".local/bin/browse"))).toBe(false)
+    expect(existsSync(path.join(env.home, ".local/bin/browse.new"))).toBe(false)
+    expect(readFileSync(target, "utf8")).toBe("external binary")
+    expect(statSync(target).mode & 0o777).toBe(0o644)
+  } finally { rmSync(env.home, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("a verified tarball whose package directory is a symlink installs nothing and leaves the target untouched", () => {
+  const env = setup()
+  try {
+    const external = path.join(env.work, "external-pkg")
+    mkdirSync(path.join(external, "bin"), { recursive: true })
+    const target = path.join(external, "bin/browse")
+    writeFileSync(target, "external binary")
+    chmodSync(target, 0o644)
+    const source = path.join(env.work, "symlink-pkg-source")
+    mkdirSync(source, { recursive: true })
+    symlinkSync(external, path.join(source, "package"))
+    const archive = path.join(env.work, "symlink-pkg.tgz")
+    const tar = spawnSync("tar", ["-czf", archive, "package"], { cwd: source })
+    expect(tar.status, String(tar.stderr)).toBe(0)
+    const result = install(env, archive, metadata(env, "symlink-pkg", { archive }))
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain("has no package/bin/browse")
+    expect(existsSync(path.join(env.home, ".local/bin/browse"))).toBe(false)
+    expect(existsSync(path.join(env.home, ".local/bin/browse.new"))).toBe(false)
+    expect(readFileSync(target, "utf8")).toBe("external binary")
+    expect(statSync(target).mode & 0o777).toBe(0o644)
+  } finally { rmSync(env.home, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("the streamed installer accepts POSIX sh and preserves setup arguments", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "browse installer-"))
+  try {
+    const stub = path.join(home, "test binary")
+    writeFileSync(stub, `#!/bin/sh\nprintf '<%s>\\n' "$@"\n`)
+    for (const shell of ["sh", "dash", "bash", "zsh"].filter(name => Bun.which(name))) {
+      const run = spawnSync(shell, ["-s", "--", "--remote", "--binary", stub, "two words", "", "*"], {
+        env: { PATH: process.env.PATH, HOME: home }, input: installer, encoding: "utf8",
+      })
+      expect(run.status, `${shell}: ${run.stderr}`).toBe(0)
+      expect(run.stdout).toEndWith("<install>\n<--remote>\n<two words>\n<>\n<*>\n")
+      expect(existsSync(path.join(home, ".local/bin/browse"))).toBe(true)
+      expect(existsSync(path.join(home, ".browse"))).toBe(false)
+    }
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("the installer honours XDG_BIN_HOME and still never creates ~/.browse", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "browse installer-xdg-"))
+  try {
+    const stub = path.join(home, "test binary")
+    writeFileSync(stub, "#!/bin/sh\nexit 0\n")
+    const bin = path.join(home, "custom bin")
+    const run = spawnSync("sh", ["-s", "--", "--no-setup", "--binary", stub], {
+      env: { PATH: process.env.PATH, HOME: home, XDG_BIN_HOME: bin },
+      input: installer, encoding: "utf8",
+    })
+    expect(run.status, run.stderr).toBe(0)
+    expect(existsSync(path.join(bin, "browse"))).toBe(true)
+    expect(existsSync(path.join(home, ".browse"))).toBe(false)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("terminating a channel download stops installation and removes the temporary directory", async () => {
+  const env = setup()
+  const ready = path.join(env.work, "ready")
+  const release = path.join(env.work, "release")
+  try {
+    const archive = tarball(env, "channel", "#!/bin/sh\nprintf 'channel\\n'\n")
+    const bytes = readFileSync(archive)
+    const entry = {
+      url: "/release/browse/cli/browse.tgz",
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      size: bytes.length,
+    }
+    const manifest = path.join(env.work, "manifest.json")
+    writeFileSync(manifest, JSON.stringify({
+      app: "browse",
+      artifact: "cli",
+      channel: "stable",
+      release: {
+        version,
+        targets: Object.fromEntries(
+          [
+            "macos-arm64", "macos-x64", "macos-x64-baseline",
+            "linux-arm64", "linux-arm64-musl",
+            "linux-x64", "linux-x64-baseline", "linux-x64-musl", "linux-x64-baseline-musl",
+          ].map((name) => [name, entry]),
+        ),
+      },
+    }))
+    const proc = spawn("sh", ["-s", "--", "--no-setup"], {
+      env: {
+        PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
+        HOME: env.home,
+        TMPDIR: path.join(env.home, "tmp"),
+        OPENCODE_BROWSER_RELEASE_SERVICE: "https://example.test/release",
+        FAKE_MANIFEST: manifest,
+        FAKE_TARBALL: archive,
+        FAKE_READY: ready,
+        FAKE_RELEASE: release,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    let stderr = ""
+    proc.stderr.on("data", (chunk) => { stderr += String(chunk) })
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      proc.once("close", (code, signal) => resolve({ code, signal }))
+    })
+    proc.stdin.end(installer)
+
+    const deadline = Date.now() + 5000
+    while (!existsSync(ready) && proc.exitCode === null && Date.now() < deadline) {
+      await Bun.sleep(20)
+    }
+    expect(existsSync(ready), `download did not start: ${stderr}`).toBe(true)
+    expect(tempLeftovers(env)).toHaveLength(1)
+
+    expect(proc.kill("SIGTERM")).toBe(true)
+    const result = await exited
+    expect(result.code, stderr).toBe(143)
+    expect(tempLeftovers(env)).toEqual([])
+    expect(existsSync(path.join(env.home, ".local/bin/browse"))).toBe(false)
+    expect(existsSync(path.join(env.home, ".local/bin/browse.new"))).toBe(false)
+  } finally {
+    writeFileSync(release, "")
+    rmSync(env.home, { recursive: true, force: true })
+  }
 })
 
 // .NET's HttpClient (PowerShell 7) accepts only RFC 7231 product tokens and comments in a User-Agent; Windows
