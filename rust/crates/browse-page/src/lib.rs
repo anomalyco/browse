@@ -20,6 +20,7 @@ pub mod page;
 mod schemas;
 mod scripts;
 mod scrolling;
+mod select;
 mod settle;
 pub mod snapshot;
 mod stale;

@@ -463,6 +463,84 @@ pub async fn release_modifiers(input: &mut Input<'_>, held: &[crate::input::KeyD
     Ok(())
 }
 
+/// Inspects an editable field for human `fill` without calling `selectText()` first, returning its fill state and
+/// whether it currently holds content that needs `ControlOrMeta+a`. Returns `None` when the caller should fall back
+/// to the standard `fill` helper (for example, to report its exact validation error).
+async fn inspect_human_fill(page: &TabPage, element: &Element, text: &str) -> Option<(String, bool)> {
+    const DECLARATION: &str = r#"function (element, value) {
+        const target = this.inj.retarget(element, "follow-label");
+        if (!target || !target.isConnected) return { state: "error:notconnected", nonEmpty: false };
+        const tag = target.nodeName.toLowerCase();
+        if (tag === "input") {
+            const type = typeof target.type === "string" ? target.type.toLowerCase() : "";
+            if (["color", "date", "time", "datetime-local", "month", "range", "week"].includes(type)) {
+                return { state: "needsvalue", nonEmpty: false };
+            }
+            if (!["", "email", "number", "password", "search", "tel", "text", "url"].includes(type)) {
+                return null;
+            }
+            if (type === "number" && isNaN(Number(String(value).trim()))) {
+                return null;
+            }
+            const nonEmpty = (typeof target.value === "string" && target.value.length > 0) || !!(target.validity && target.validity.badInput);
+            return { state: "needsinput", nonEmpty };
+        }
+        if (tag === "textarea") {
+            return { state: "needsinput", nonEmpty: typeof target.value === "string" && target.value.length > 0 };
+        }
+        if (target.isContentEditable) {
+            return { state: "needsinput", nonEmpty: (target.textContent || "").length > 0 || target.children.length > 0 };
+        }
+        return null;
+    }"#;
+    let args = [browse_core::Arg::Ref(element.handle.clone()), browse_core::Arg::Json(json!(text))];
+    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true).await.ok()?;
+    let state = info.get("state")?.as_str()?.to_string();
+    let non_empty = info.get("nonEmpty").and_then(Value::as_bool).unwrap_or(false);
+    Some((state, non_empty))
+}
+
+/// Whether a focused editable field's selection covers its full value after `ControlOrMeta+a`.
+async fn is_all_selected(page: &TabPage, element: &Element) -> bool {
+    const DECLARATION: &str = r#"function (element) {
+        const target = this.inj.retarget(element, "follow-label");
+        if (!target || !target.isConnected) return false;
+        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+            try {
+                if (target.selectionStart === null || target.selectionEnd === null) {
+                    // email and number inputs expose null selectionStart/End per the HTML spec, so selection cannot be
+                    // verified (a keydown handler may have called preventDefault()); fall back to selectText().
+                    return false;
+                }
+                return target.selectionStart === 0 && target.selectionEnd === target.value.length;
+            } catch {
+                return false;
+            }
+        }
+        if (target.isContentEditable) {
+            const doc = target.ownerDocument;
+            const sel = doc && doc.getSelection();
+            if (!sel || sel.rangeCount !== 1 || sel.isCollapsed) return false;
+            try {
+                const range = sel.getRangeAt(0);
+                const full = doc.createRange();
+                full.selectNodeContents(target);
+                return range.compareBoundaryPoints(Range.START_TO_START, full) <= 0
+                    && range.compareBoundaryPoints(Range.END_TO_END, full) >= 0;
+            } catch {
+                return false;
+            }
+        }
+        return false;
+    }"#;
+    let args = [browse_core::Arg::Ref(element.handle.clone())];
+    page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true)
+        .await
+        .ok()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
 /// Prepare a field for replacement. CodeMirror can discard a DOM selection while its iframe lacks browser focus.
 pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Element, point: Option<Point>, kind: &str, text: &str) -> Result<Value> {
     let frame_editor = kind == "contenteditable" && element.frame != page.main_frame();
@@ -482,6 +560,36 @@ pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Eleme
     // third argument, so fail closed there.
     let mut dom_mutating = !matches!(kind, "text-input" | "number" | "textarea" | "contenteditable")
         || !page.driver().native_keyboard();
+    // With human input on native-keyboard drivers, select existing content via ControlOrMeta+a and keep
+    // `selectText()` only as a fallback when the shortcut did not select the whole field. Child-frame
+    // contenteditable editors keep the path below so virtualized editors retain their full-document selection.
+    if input.human() && !dom_mutating && !frame_editor {
+        match inspect_human_fill(page, element, text).await {
+            Some((state, _)) if state == "error:notconnected" => return Ok(json!("error:notconnected")),
+            Some((state, _)) if state == "needsvalue" => dom_mutating = true,
+            Some((state, non_empty)) if state == "needsinput" => {
+                let mut is_focused = page.call_element(element, "isFocused", vec![], false).await?.as_bool() == Some(true);
+                if !is_focused {
+                    let res = page.call_element(element, "focusForTyping", vec![], true).await?;
+                    if res.as_str() == Some("error:notconnected") {
+                        return Ok(json!("error:notconnected"));
+                    }
+                    is_focused = page.call_element(element, "isFocused", vec![], false).await?.as_bool() == Some(true);
+                }
+                if non_empty && is_focused {
+                    input.press("ControlOrMeta+a").await?;
+                    if !is_all_selected(page, element).await {
+                        let res = page.call_element(element, "selectText", vec![], true).await?;
+                        if res.as_str() == Some("error:notconnected") {
+                            return Ok(json!("error:notconnected"));
+                        }
+                    }
+                }
+                return Ok(json!("needsinput"));
+            }
+            _ => {}
+        }
+    }
     let mut filled = if dom_mutating {
         page.call_element(element, "fill", vec![v(text)], true).await
     } else {
