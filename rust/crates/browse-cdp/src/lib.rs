@@ -115,6 +115,8 @@ pub(crate) struct Shared {
     /// Serializes catching up after a reattach.
     pub(crate) reattach_lock: tokio::sync::Mutex<()>,
     pub(crate) world_lock: tokio::sync::Mutex<()>,
+    /// Serializes console capture startup and teardown so a cancelled start's disable cannot race a retry.
+    pub(crate) console_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) network_domain: Arc<Mutex<NetworkDomain>>,
     pub(crate) network_bodies: Arc<Mutex<NetworkBodyMap>>,
 }
@@ -754,6 +756,9 @@ impl Shared {
                 let kind = str_of(info, "type");
                 let target_id = FrameId::from(str_of(info, "targetId"));
                 let waiting = params["waitingForDebugger"].as_bool().unwrap_or(false);
+                if !child.is_empty() {
+                    self.network_domain.lock().unwrap().record_attached(child.clone(), kind.clone());
+                }
                 let shared = self.clone();
                 if kind == "iframe" {
                     let parent_frame = info.get("parentFrameId").and_then(Value::as_str).map(FrameId::from);
@@ -783,7 +788,7 @@ impl Shared {
                     st.drag_data = None;
                     // The new attachment starts without the tab's emulation overrides, so children don't get them either.
                     st.emulation = Default::default();
-                    self.network_domain.lock().unwrap().emulating = false;
+                    self.network_domain.lock().unwrap().reset_on_reattach();
                     let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
                     st.reattached_documents = st
                         .frames
@@ -804,6 +809,7 @@ impl Shared {
             }
             "Target.detachedFromTarget" => {
                 let child = str_of(params, "sessionId");
+                self.network_domain.lock().unwrap().record_detached(&child);
                 let removed = {
                     let mut st = self.state.lock().unwrap();
                     st.ready_sessions.remove(&child);
@@ -835,8 +841,7 @@ impl Shared {
     /// Whether new child targets start paused: network capture and emulation overrides both need to reach them before
     /// their first request or script.
     pub(crate) fn wait_for_debugger_on_start(&self) -> bool {
-        let guard = self.network_domain.lock().unwrap();
-        guard.capture || guard.emulating
+        self.network_domain.lock().unwrap().wait_for_debugger_on_start()
     }
 
     async fn wait_for_network_session(&self, session: &str) {
@@ -979,6 +984,7 @@ impl CdpTabDriver {
             page_init: tokio::sync::OnceCell::new(),
             reattach_lock: tokio::sync::Mutex::new(()),
             world_lock: tokio::sync::Mutex::new(()),
+            console_lock: Arc::new(tokio::sync::Mutex::new(())),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
         });
@@ -1350,39 +1356,10 @@ impl TabDriver for CdpTabDriver {
                     .map_err(map_cdp_error)?;
             }
             Emulation::Offline(offline) => {
-                let conditions = json!({
-                    "offline": offline,
-                    "latency": 0,
-                    "downloadThroughput": -1,
-                    "uploadThroughput": -1,
-                });
-                if offline {
-                    self.shared
-                        .cdp
-                        .send("Network.enable", json!({}), None)
-                        .await
-                        .map_err(map_cdp_error)?;
-                    self.shared
-                        .cdp
-                        .send("Network.emulateNetworkConditions", conditions, None)
-                        .await
-                        .map_err(map_cdp_error)?;
-                    self.shared.network_domain.lock().unwrap().offline = true;
-                } else {
-                    let _ = self
-                        .shared
-                        .cdp
-                        .send("Network.emulateNetworkConditions", conditions, None)
-                        .await;
-                    let should_disable = {
-                        let mut guard = self.shared.network_domain.lock().unwrap();
-                        guard.offline = false;
-                        !guard.capture
-                    };
-                    if should_disable {
-                        let _ = self.shared.cdp.send("Network.disable", json!({}), None).await;
-                    }
-                }
+                let _permit =
+                    network::set_offline(self.shared.cdp.as_ref(), &self.shared.network_domain, offline).await?;
+                self.shared.emulate_children(&change_for_children).await;
+                return Ok(());
             }
         }
         self.shared.emulate_children(&change_for_children).await;
@@ -1419,8 +1396,12 @@ impl TabDriver for CdpTabDriver {
 #[async_trait]
 impl CaptureDriver for CdpTabDriver {
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
-        let wait_for_debugger = self.shared.wait_for_debugger_on_start();
-        console::start(self.shared.cdp.clone(), wait_for_debugger).await
+        console::start(
+            self.shared.cdp.clone(),
+            self.shared.console_lock.clone(),
+            self.shared.network_domain.clone(),
+        )
+        .await
     }
 
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
