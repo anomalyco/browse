@@ -178,11 +178,13 @@ fn tab_id(value: &str) -> anyhow::Result<Value> {
 }
 
 /// A command-line value for an option with `schema`: JSON when that fits the schema, else the raw string when a
-/// string fits, else an error naming what the option takes. A value that parses to a JSON string stays raw, so
-/// `'"exact phrase"'` keeps its quotes.
+/// string fits, else an error naming what the option takes. String-only options skip JSON parsing so a quoted
+/// value like `'"exact phrase"'` keeps its quotes; untyped and multi-type options still parse JSON strings so
+/// callers can pass `'"42"'` or `'"true"'` as strings.
 fn coerce(key: &str, schema: &Value, raw: String) -> anyhow::Result<Value> {
-    if let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-        && !parsed.is_string()
+    let string_only = variants(schema).into_iter().all(|variant| types(variant) == ["string"]);
+    if !string_only
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
         && matches(schema, &parsed)
     {
         return Ok(parsed);
@@ -685,6 +687,54 @@ mod tests {
         let choice = json!({ "type": "string", "enum": ["load", "settle"] });
         assert!(coerce("waitUntil", &choice, "soon".into()).is_err());
         assert!(coerce("flag", &json!({ "type": "boolean" }), "maybe".into()).is_err());
+    }
+
+    #[test]
+    fn coercion_of_quoted_strings() {
+        let any = json!({ "description": "A JSON value." });
+        assert_eq!(coerce("arg", &any, "\"42\"".into()).unwrap(), json!("42"));
+        assert_eq!(coerce("arg", &any, "\"true\"".into()).unwrap(), json!("true"));
+        assert_eq!(coerce("arg", &any, "\"null\"".into()).unwrap(), json!("null"));
+        assert_eq!(coerce("arg", &any, "\"[1]\"".into()).unwrap(), json!("[1]"));
+        assert_eq!(coerce("arg", &any, "\"hello\"".into()).unwrap(), json!("hello"));
+        assert_eq!(coerce("arg", &any, "42".into()).unwrap(), json!(42));
+        assert_eq!(coerce("arg", &any, "hello".into()).unwrap(), json!("hello"));
+
+        let eval = named(
+            "eval",
+            json!({
+                "properties": {
+                    "expression": { "type": "string" },
+                    "arg": { "description": "A JSON value." }
+                },
+                "required": ["expression"]
+            }),
+        );
+        let parsed = parse_arguments(&eval, &["\"exact phrase\"", "--arg", "\"42\""]).unwrap();
+        assert_eq!(parsed["expression"], json!("\"exact phrase\""));
+        assert_eq!(parsed["arg"], json!("42"));
+
+        let tab = json!({ "type": ["integer", "string"] });
+        assert_eq!(coerce("tab", &tab, "123".into()).unwrap(), json!(123));
+        assert_eq!(coerce("tab", &tab, "\"123\"".into()).unwrap(), json!("123"));
+        assert_eq!(coerce("tab", &tab, "work-mail".into()).unwrap(), json!("work-mail"));
+
+        let values = json!({ "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": ["string", "integer"] } }] });
+        assert_eq!(coerce("values", &values, "\"[1]\"".into()).unwrap(), json!("[1]"));
+        assert_eq!(coerce("values", &values, "\"foo\"".into()).unwrap(), json!("foo"));
+        assert_eq!(coerce("values", &values, "foo".into()).unwrap(), json!("foo"));
+        assert_eq!(coerce("values", &values, "[\"a\"]".into()).unwrap(), json!(["a"]));
+
+        let viewport = json!({ "anyOf": [{ "type": "string", "enum": ["reset"] }, { "type": "object" }] });
+        assert_eq!(coerce("viewport", &viewport, "reset".into()).unwrap(), json!("reset"));
+        assert_eq!(coerce("viewport", &viewport, "\"reset\"".into()).unwrap(), json!("reset"));
+
+        let mixed_untyped = json!({ "anyOf": [{ "type": "string" }, {}] });
+        assert_eq!(coerce("arg", &mixed_untyped, "\"42\"".into()).unwrap(), json!("42"));
+
+        let choice = json!({ "type": "string", "enum": ["load", "settle"] });
+        assert_eq!(coerce("waitUntil", &choice, "load".into()).unwrap(), json!("load"));
+        assert!(coerce("waitUntil", &choice, "\"load\"".into()).is_err());
     }
 
     #[test]
