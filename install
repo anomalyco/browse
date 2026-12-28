@@ -68,6 +68,28 @@ field() {
     esac
 }
 
+# A fresh private working directory. mktemp picks an unguessable name and creates it with mode 700, failing instead of
+# reusing a directory that already exists, so another account on a shared machine can't predict, pre-create or write into
+# it while the verified download is unpacked.
+make_tmp_dir() {
+    tmp_parent="${TMPDIR:-/tmp}"
+    mktemp -d "${tmp_parent%/}/browse_install_XXXXXXXXXX" ||
+        fail "could not create a temporary directory in $tmp_parent. Set TMPDIR to a writable directory, then try again."
+}
+
+# install_extracted <tmp_dir> <archive name>: move the unpacked binary into place. It must be a regular file, never a
+# symlink or anything else the archive could hold.
+install_extracted() {
+    extracted="$1/package/bin/$installed_binary"
+    if [ -L "$extracted" ] || [ ! -f "$extracted" ]; then
+        fail "$2 has no package/bin/$installed_binary"
+    fi
+    # Replace by rename, so a relay still running the old binary keeps its file.
+    mv "$extracted" "$INSTALL_DIR/$installed_binary.new"
+    chmod 755 "$INSTALL_DIR/$installed_binary.new"
+    mv -f "$INSTALL_DIR/$installed_binary.new" "$INSTALL_DIR/$installed_binary"
+}
+
 requested_version=${VERSION:-}
 version_option=false
 channel=stable
@@ -265,8 +287,7 @@ else
     # A pinned version comes from npm: the release service has one current release per channel and no version lookup.
     if [ -n "$requested_version" ]; then
         specific_version=$requested_version
-        tmp_dir="${TMPDIR:-/tmp}/browse_install_$$"
-        mkdir -p "$tmp_dir"
+        tmp_dir=$(make_tmp_dir)
         # The pinned flow owns this directory until it execs `browse install` below, which a trap can't cross. Remove it
         # on every other exit, including failures inside command substitutions and failed metadata reads. tmp_dir is set
         # before the trap, so it can only ever remove this run's directory.
@@ -409,11 +430,7 @@ download_npm() (
     fi
 
     tar -xzf "$tmp_dir/$filename" -C "$tmp_dir"
-    test -f "$tmp_dir/package/bin/$installed_binary" || fail "$filename has no package/bin/$installed_binary"
-    # Replace by rename, so a relay still running the old binary keeps its file.
-    mv "$tmp_dir/package/bin/$installed_binary" "$INSTALL_DIR/$installed_binary.new"
-    chmod 755 "$INSTALL_DIR/$installed_binary.new"
-    mv -f "$INSTALL_DIR/$installed_binary.new" "$INSTALL_DIR/$installed_binary"
+    install_extracted "$tmp_dir" "$filename"
     rm -rf "$tmp_dir"
 )
 
@@ -427,8 +444,8 @@ download_release() (
         *) fail "OPENCODE_BROWSER_RELEASE_SERVICE must end in /release, not $service" ;;
     esac
     service_target_name=$(service_target "$target")
-    tmp_dir="${TMPDIR:-/tmp}/browse_install_$$"
-    mkdir -p "$tmp_dir"
+    tmp_dir=$(make_tmp_dir)
+    trap 'rm -rf "$tmp_dir"' EXIT
 
     # The version isn't known before the manifest, so the manifest request names the tool instead.
     curl -fsSL -A "browse/$channel/install" -o "$tmp_dir/manifest.json" "$service/browse/cli/$channel.json" ||
@@ -468,11 +485,7 @@ download_release() (
     fi
 
     tar -xzf "$tmp_dir/$filename" -C "$tmp_dir"
-    test -f "$tmp_dir/package/bin/$installed_binary" || fail "$filename has no package/bin/$installed_binary"
-    # Replace by rename, so a relay still running the old binary keeps its file.
-    mv "$tmp_dir/package/bin/$installed_binary" "$INSTALL_DIR/$installed_binary.new"
-    chmod 755 "$INSTALL_DIR/$installed_binary.new"
-    mv -f "$INSTALL_DIR/$installed_binary.new" "$INSTALL_DIR/$installed_binary"
+    install_extracted "$tmp_dir" "$filename"
     rm -rf "$tmp_dir"
 )
 
