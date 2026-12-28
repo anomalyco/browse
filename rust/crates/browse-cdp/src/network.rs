@@ -40,6 +40,43 @@ pub(crate) struct NetworkDomain {
     /// capture is listening on it.
     pub enabled_sessions: HashSet<String>,
     pub session_ready: watch::Sender<u64>,
+    /// Live child sessions on the current debugger attachment (`session_id -> target type`), kept across capture
+    /// stop/restart because direct CDP transports do not replay `Target.attachedToTarget` for existing children.
+    /// Offline emulation also keeps `Network` enabled on iframe sessions.
+    attached_sessions: HashMap<String, String>,
+    /// Monotonic capture id so stale listener or child-enable tasks cannot mutate a later capture.
+    generation: u64,
+    /// In-flight child `Network.enable` tasks, keyed by CDP session id, so cancel/stop aborts and disables them.
+    child_enables: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Serializes `start`, teardown, offline emulation transitions, and root `Target.setAutoAttach` syncs.
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl NetworkDomain {
+    pub(crate) fn wait_for_debugger_on_start(&self) -> bool {
+        self.capture || self.emulating
+    }
+
+    pub(crate) fn record_attached(&mut self, session: String, kind: String) {
+        self.attached_sessions.insert(session, kind);
+    }
+
+    pub(crate) fn record_detached(&mut self, session: &str) {
+        self.attached_sessions.remove(session);
+    }
+
+    pub(crate) fn attached_sessions(&self) -> Vec<(String, String)> {
+        let mut sessions: Vec<(String, String)> =
+            self.attached_sessions.iter().map(|(s, k)| (s.clone(), k.clone())).collect();
+        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        sessions
+    }
+
+    pub(crate) fn reset_on_reattach(&mut self) {
+        self.emulating = false;
+        self.offline = false;
+        self.attached_sessions.clear();
+    }
 }
 
 impl Default for NetworkDomain {
@@ -50,6 +87,10 @@ impl Default for NetworkDomain {
             emulating: false,
             enabled_sessions: HashSet::new(),
             session_ready: watch::channel(0).0,
+            attached_sessions: HashMap::new(),
+            generation: 0,
+            child_enables: HashMap::new(),
+            lifecycle: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -195,6 +236,8 @@ impl Chain {
 
 #[derive(Default)]
 struct State {
+    /// `NetworkDomain::generation` of the capture that owns this state.
+    generation: u64,
     pending: HashMap<(Option<String>, String), Pending>,
     /// CDP request id -> its redirect chain.
     chains: HashMap<String, Chain>,
@@ -500,24 +543,204 @@ fn shift_extra<T>(
     }
 }
 
+/// Sends the root `Target.setAutoAttach` using the live `wait_for_debugger_on_start` flag while holding the lifecycle
+/// lock, so callers such as `console::start` cannot overwrite a concurrent network capture's `true` with a stale
+/// `false`.
+pub(crate) async fn sync_auto_attach(cdp: &dyn Cdp, domain: &Mutex<NetworkDomain>) {
+    let lifecycle = domain.lock().unwrap().lifecycle.clone();
+    let _permit = lifecycle.lock().await;
+    let wait_for_debugger = domain.lock().unwrap().wait_for_debugger_on_start();
+    let _ = cdp
+        .send(
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
+            None,
+        )
+        .await;
+}
+
+/// Applies `Emulation::Offline` while holding the lifecycle lock so it cannot interleave with capture startup or
+/// teardown. Returns the guard so the caller can keep it across child-session propagation.
+pub(crate) async fn set_offline(
+    cdp: &dyn Cdp,
+    domain: &Mutex<NetworkDomain>,
+    offline: bool,
+) -> DriverResult<tokio::sync::OwnedMutexGuard<()>> {
+    let lifecycle = domain.lock().unwrap().lifecycle.clone();
+    let permit = lifecycle.lock_owned().await;
+    let conditions = json!({
+        "offline": offline,
+        "latency": 0,
+        "downloadThroughput": -1,
+        "uploadThroughput": -1,
+    });
+    if offline {
+        cdp.send("Network.enable", json!({}), None).await.map_err(map_cdp_error)?;
+        cdp.send("Network.emulateNetworkConditions", conditions, None).await.map_err(map_cdp_error)?;
+        domain.lock().unwrap().offline = true;
+    } else {
+        let _ = cdp.send("Network.emulateNetworkConditions", conditions, None).await;
+        let should_disable = {
+            let mut guard = domain.lock().unwrap();
+            guard.offline = false;
+            !guard.capture
+        };
+        if should_disable {
+            let _ = cdp.send("Network.disable", json!({}), None).await;
+        }
+    }
+    Ok(permit)
+}
+
+struct ReleasedCapture {
+    /// `(session_id, is_iframe)` sorted by session id.
+    children: Vec<(String, bool)>,
+    child_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn release_capture(domain: &Mutex<NetworkDomain>, epoch: u64) -> Option<ReleasedCapture> {
+    let mut guard = domain.lock().unwrap();
+    if guard.generation != epoch {
+        return None;
+    }
+    guard.capture = false;
+    guard.generation += 1;
+    let mut sessions = std::mem::take(&mut guard.enabled_sessions);
+    let mut child_tasks = Vec::with_capacity(guard.child_enables.len());
+    for (session, handle) in guard.child_enables.drain() {
+        handle.abort();
+        sessions.insert(session);
+        child_tasks.push(handle);
+    }
+    guard.session_ready.send_modify(|n| *n += 1);
+    let mut children: Vec<(String, bool)> = sessions
+        .into_iter()
+        .map(|session| {
+            let is_iframe = guard.attached_sessions.get(&session).is_some_and(|kind| kind == "iframe");
+            (session, is_iframe)
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(ReleasedCapture { children, child_tasks })
+}
+
+async fn teardown_cdp(
+    cdp: Arc<dyn Cdp>,
+    domain: Arc<Mutex<NetworkDomain>>,
+    restore_auto_attach: bool,
+    children: Vec<(String, bool)>,
+    child_tasks: Vec<tokio::task::JoinHandle<()>>,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+) {
+    for task in child_tasks {
+        let _ = task.await;
+    }
+    if restore_auto_attach {
+        let wait_for_debugger = domain.lock().unwrap().wait_for_debugger_on_start();
+        let _ = cdp
+            .send(
+                "Target.setAutoAttach",
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
+                None,
+            )
+            .await;
+    }
+    // Offline emulation only keeps `Network` enabled on the root tab and iframe child sessions; workers are always
+    // disabled when capture ends.
+    let targets = std::iter::once((None, true)).chain(children.into_iter().map(|(s, is_iframe)| (Some(s), is_iframe)));
+    for (session, offline_owned) in targets {
+        let (capture, offline) = {
+            let guard = domain.lock().unwrap();
+            (guard.capture, guard.offline)
+        };
+        if capture {
+            break;
+        }
+        if offline && offline_owned {
+            continue;
+        }
+        let _ = cdp.send("Network.disable", json!({}), session.as_deref()).await;
+    }
+}
+
+struct StartGuard {
+    cdp: Arc<dyn Cdp>,
+    domain: Arc<Mutex<NetworkDomain>>,
+    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+    abort: Option<tokio::task::AbortHandle>,
+    epoch: Option<u64>,
+    armed: bool,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(abort) = self.abort.take() {
+            abort.abort();
+        }
+        let (restore_auto_attach, children, child_tasks, should_run) = match self.epoch {
+            Some(epoch) => match release_capture(&self.domain, epoch) {
+                Some(released) => (true, released.children, released.child_tasks, true),
+                None => return,
+            },
+            None => {
+                let guard = self.domain.lock().unwrap();
+                (false, Vec::new(), Vec::new(), !guard.offline && !guard.capture)
+            }
+        };
+        if should_run
+            && let Some(permit) = self.permit.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(teardown_cdp(
+                self.cdp.clone(),
+                self.domain.clone(),
+                restore_auto_attach,
+                children,
+                child_tasks,
+                permit,
+            ));
+        }
+    }
+}
+
 pub(crate) async fn start(
     cdp: Arc<dyn Cdp>,
     domain: Arc<Mutex<NetworkDomain>>,
     bodies: Arc<Mutex<NetworkBodyMap>>,
     _opts: NetworkOptions,
 ) -> DriverResult<Subscription<NetworkEvent>> {
+    let lifecycle = domain.lock().unwrap().lifecycle.clone();
+    let permit = lifecycle.clone().lock_owned().await;
     let mut events = cdp.events();
-    cdp.send("Network.enable", enable_params(), None)
-        .await
-        .map_err(map_cdp_error)?;
-    {
+    let mut startup = StartGuard {
+        cdp: cdp.clone(),
+        domain: domain.clone(),
+        permit: Some(permit),
+        abort: None,
+        epoch: None,
+        armed: true,
+    };
+    if let Err(err) = cdp.send("Network.enable", enable_params(), None).await {
+        startup.armed = false;
+        return Err(map_cdp_error(err));
+    }
+    let epoch = {
         let mut guard = domain.lock().unwrap();
         guard.capture = true;
+        guard.generation += 1;
         guard.enabled_sessions.clear();
-    }
+        for (_, handle) in guard.child_enables.drain() {
+            handle.abort();
+        }
+        guard.generation
+    };
+    startup.epoch = Some(epoch);
 
     let (tx, rx) = mpsc::unbounded_channel::<NetworkEvent>();
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = Arc::new(Mutex::new(State { generation: epoch, ..State::default() }));
     let task_cdp = cdp.clone();
     let task_domain = domain.clone();
     let task_state = state.clone();
@@ -563,6 +786,8 @@ pub(crate) async fn start(
         let _ = task_tx.send(NetworkEvent::Closed(reason));
     });
 
+    startup.abort = Some(task.abort_handle());
+
     // Pause newly attached OOPIFs and workers until `Network.enable` runs on them, so immediate subresource fetches
     // in a fresh child target cannot race ahead of capture. `CdpTabDriver` waits on `NetworkDomain::session_ready`
     // before sending `Runtime.runIfWaitingForDebugger`.
@@ -574,25 +799,54 @@ pub(crate) async fn start(
         )
         .await;
 
-    let cleanup = Box::new(move || {
-        Box::pin(async move {
-            let (should_disable, wait_for_debugger) = {
-                let mut guard = domain.lock().unwrap();
-                guard.capture = false;
-                guard.enabled_sessions.clear();
-                guard.session_ready.send_modify(|n| *n += 1);
-                (!guard.offline, guard.emulating)
-            };
-            let _ = cdp
-                .send(
-                    "Target.setAutoAttach",
-                    json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
-                    None,
-                )
-                .await;
-            if should_disable {
-                let _ = cdp.send("Network.disable", json!({}), None).await;
+    // Re-enable children that were already attached before this capture started (direct CDP transports do not replay
+    // `Target.attachedToTarget` for them), and wait for any child enable the listener already started from a replay
+    // before `Target.setAutoAttach` returned. Track them in `child_enables` so cancelling here aborts and disables them.
+    let (existing, mut ready) = {
+        let mut guard = domain.lock().unwrap();
+        let mut sessions: Vec<String> = guard
+            .attached_sessions
+            .keys()
+            .filter(|s| !guard.enabled_sessions.contains(*s))
+            .cloned()
+            .collect();
+        sessions.sort();
+        for session in &sessions {
+            if !guard.child_enables.contains_key(session) {
+                spawn_child_enable(&mut guard, &cdp, &domain, session.clone(), None);
             }
+        }
+        (sessions, guard.session_ready.subscribe())
+    };
+    if !existing.is_empty() {
+        loop {
+            {
+                let guard = domain.lock().unwrap();
+                if !guard.capture
+                    || guard.generation != epoch
+                    || existing.iter().all(|s| !guard.child_enables.contains_key(s))
+                {
+                    break;
+                }
+            }
+            if ready.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let cleanup = Box::new(move || {
+        let permit = lifecycle.clone().try_lock_owned().ok();
+        let Some(released) = release_capture(&domain, epoch) else {
+            drop(permit);
+            return Box::pin(async {}) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+        };
+        Box::pin(async move {
+            let permit = match permit {
+                Some(permit) => permit,
+                None => lifecycle.lock_owned().await,
+            };
+            teardown_cdp(cdp, domain, true, released.children, released.child_tasks, permit).await;
         }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
     });
 
@@ -605,6 +859,7 @@ pub(crate) async fn start(
             flush_finishing(&mut st, &flush_tx, &event_id, true);
         }
     };
+    startup.armed = false;
     Ok(Subscription::new(rx, Some(task.abort_handle()), Some(cleanup)).with_flush(flush))
 }
 
@@ -976,33 +1231,79 @@ fn handle_event(
                         let _ = tx.send(ev);
                     }
                 }
-                let cdp = cdp.clone();
-                let domain = domain.clone();
-                let state = state.clone();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let _ = cdp.send("Network.enable", enable_params(), Some(&session)).await;
-                    {
-                        let mut guard = domain.lock().unwrap();
-                        if guard.capture {
-                            guard.enabled_sessions.insert(session);
-                            guard.session_ready.send_modify(|n| *n += 1);
-                        }
-                    }
-                    tokio::time::sleep(CHILD_DOCUMENT_GRACE).await;
+                let kind = params.pointer("/targetInfo/type").and_then(Value::as_str).unwrap_or("").to_string();
+                let epoch = state.lock().unwrap().generation;
+                let mut guard = domain.lock().unwrap();
+                if !guard.capture || guard.generation != epoch {
+                    return;
+                }
+                guard.record_attached(session.clone(), kind);
+                if guard.enabled_sessions.contains(&session) || guard.child_enables.contains_key(&session) {
                     if let Some(target_id) = target {
-                        complete_child_documents(&state, &tx, &target_id);
+                        let state = state.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(CHILD_DOCUMENT_GRACE).await;
+                            complete_child_documents(&state, &tx, &target_id);
+                        });
                     }
-                });
+                    return;
+                }
+                let complete = target.map(|target_id| (state.clone(), tx.clone(), target_id));
+                spawn_child_enable(&mut guard, cdp, domain, session, complete);
             }
         }
         "Target.detachedFromTarget" => {
             if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
-                state.lock().unwrap().children.retain(|_, child| child != session);
-                domain.lock().unwrap().enabled_sessions.remove(session);
+                let epoch = {
+                    let mut st = state.lock().unwrap();
+                    st.children.retain(|_, child| child != session);
+                    st.generation
+                };
+                let mut guard = domain.lock().unwrap();
+                if guard.generation == epoch {
+                    guard.record_detached(session);
+                    guard.enabled_sessions.remove(session);
+                    if let Some(handle) = guard.child_enables.remove(session) {
+                        handle.abort();
+                        guard.session_ready.send_modify(|n| *n += 1);
+                    }
+                }
             }
         }
         _ => {}
+    }
+}
+
+fn spawn_child_enable(
+    guard: &mut NetworkDomain,
+    cdp: &Arc<dyn Cdp>,
+    domain: &Arc<Mutex<NetworkDomain>>,
+    session: String,
+    complete: Option<(Arc<Mutex<State>>, mpsc::UnboundedSender<NetworkEvent>, String)>,
+) {
+    let epoch = guard.generation;
+    let cdp = cdp.clone();
+    let task_domain = domain.clone();
+    let task_session = session.clone();
+    let handle = tokio::spawn(async move {
+        let _ = cdp.send("Network.enable", enable_params(), Some(&task_session)).await;
+        {
+            let mut guard = task_domain.lock().unwrap();
+            if !guard.capture || guard.generation != epoch {
+                return;
+            }
+            guard.child_enables.remove(&task_session);
+            guard.enabled_sessions.insert(task_session);
+            guard.session_ready.send_modify(|n| *n += 1);
+        }
+        if let Some((state, tx, target_id)) = complete {
+            tokio::time::sleep(CHILD_DOCUMENT_GRACE).await;
+            complete_child_documents(&state, &tx, &target_id);
+        }
+    });
+    if let Some(prev) = guard.child_enables.insert(session, handle) {
+        prev.abort();
     }
 }
 
@@ -1609,5 +1910,664 @@ mod tests {
                 ("Set-Cookie".to_string(), "theme=dark; Path=/".to_string()),
             ]
         );
+    }
+
+    struct Gate {
+        method: String,
+        session: Option<String>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+
+    struct GateCdp {
+        events: broadcast::Sender<CdpEvent>,
+        sent: Mutex<Vec<(String, Value, Option<String>)>>,
+        gates: Mutex<Vec<Arc<Gate>>>,
+    }
+
+    impl GateCdp {
+        fn new() -> Arc<Self> {
+            let (events, _) = broadcast::channel(16);
+            Arc::new(Self { events, sent: Mutex::new(Vec::new()), gates: Mutex::new(Vec::new()) })
+        }
+
+        fn gate(&self, method: &str, session: Option<&str>) -> Arc<Gate> {
+            let gate = Arc::new(Gate {
+                method: method.to_string(),
+                session: session.map(str::to_string),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                cancelled: std::sync::atomic::AtomicBool::new(false),
+            });
+            self.gates.lock().unwrap().push(gate.clone());
+            gate
+        }
+
+        fn methods(&self) -> Vec<String> {
+            self.sent.lock().unwrap().iter().map(|(m, _, _)| m.clone()).collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Cdp for GateCdp {
+        async fn send(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Value, crate::CdpError> {
+            self.sent.lock().unwrap().push((method.to_string(), params, session_id.map(str::to_string)));
+            let gate = {
+                let mut gates = self.gates.lock().unwrap();
+                gates
+                    .iter()
+                    .position(|g| g.method == method && g.session.as_deref() == session_id)
+                    .map(|idx| gates.remove(idx))
+            };
+            if let Some(gate) = gate {
+                struct CancelFlag<'a>(&'a std::sync::atomic::AtomicBool, bool);
+                impl Drop for CancelFlag<'_> {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }
+                let mut flag = CancelFlag(&gate.cancelled, true);
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                flag.1 = false;
+            }
+            Ok(json!({}))
+        }
+
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_start_during_auto_attach_cleans_up_and_allows_restart() {
+        for (offline, emulating) in [(false, false), (true, true)] {
+            let cdp = GateCdp::new();
+            let attach = cdp.gate("Target.setAutoAttach", None);
+            let domain = Arc::new(Mutex::new(NetworkDomain { offline, emulating, ..NetworkDomain::default() }));
+            let bodies = Arc::new(Mutex::new(NetworkBodyMap::default()));
+            let ready_before = *domain.lock().unwrap().session_ready.borrow();
+
+            let mut fut = Box::pin(start(cdp.clone(), domain.clone(), bodies.clone(), NetworkOptions { bodies: None }));
+            tokio::select! {
+                _ = &mut fut => panic!("start resolved while Target.setAutoAttach was held"),
+                _ = attach.entered.notified() => {}
+            }
+            assert!(domain.lock().unwrap().capture);
+            assert_eq!(cdp.events.receiver_count(), 1);
+
+            drop(fut);
+            {
+                let guard = domain.lock().unwrap();
+                assert!(!guard.capture, "capture must be cleared synchronously on cancel");
+                assert!(guard.enabled_sessions.is_empty());
+                assert!(guard.attached_sessions.is_empty());
+                assert!(*guard.session_ready.borrow() > ready_before);
+            }
+
+            let expected_calls = if offline { 3 } else { 4 };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while cdp.sent.lock().unwrap().len() < expected_calls || cdp.events.receiver_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cleanup did not finish");
+            tokio::task::yield_now().await;
+
+            let sent = cdp.sent.lock().unwrap().clone();
+            assert_eq!(sent.len(), expected_calls, "{sent:?}");
+            assert_eq!(sent[0].0, "Network.enable");
+            assert_eq!(sent[1].0, "Target.setAutoAttach");
+            assert_eq!(sent[1].1["waitForDebuggerOnStart"], json!(true));
+            assert_eq!(sent[2].0, "Target.setAutoAttach");
+            assert_eq!(sent[2].1["waitForDebuggerOnStart"], json!(emulating));
+            if !offline {
+                assert_eq!(sent[3].0, "Network.disable");
+            }
+
+            let sub = start(cdp.clone(), domain.clone(), bodies, NetworkOptions { bodies: None }).await.unwrap();
+            assert!(domain.lock().unwrap().capture);
+            sub.stop().await;
+            assert!(!domain.lock().unwrap().capture);
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_waits_for_cancelled_start_teardown_and_rereads_offline() {
+        let cdp = GateCdp::new();
+        let start_attach = cdp.gate("Target.setAutoAttach", None);
+        let teardown_attach = cdp.gate("Target.setAutoAttach", None);
+        let domain = Arc::new(Mutex::new(NetworkDomain::default()));
+        let bodies = Arc::new(Mutex::new(NetworkBodyMap::default()));
+
+        let mut fut = Box::pin(start(cdp.clone(), domain.clone(), bodies.clone(), NetworkOptions { bodies: None }));
+        tokio::select! {
+            _ = &mut fut => panic!("start resolved while Target.setAutoAttach was held"),
+            _ = start_attach.entered.notified() => {}
+        }
+        drop(fut);
+        assert!(!domain.lock().unwrap().capture);
+
+        let retry = tokio::spawn(start(cdp.clone(), domain.clone(), bodies.clone(), NetworkOptions { bodies: None }));
+        tokio::time::timeout(Duration::from_secs(2), teardown_attach.entered.notified())
+            .await
+            .expect("teardown did not enter Target.setAutoAttach");
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!retry.is_finished(), "restart must wait for cancelled teardown");
+        assert_eq!(cdp.sent.lock().unwrap().len(), 3);
+
+        teardown_attach.release.notify_one();
+        let sub = tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .expect("restart did not finish after teardown")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cdp.methods(),
+            vec![
+                "Network.enable",
+                "Target.setAutoAttach",
+                "Target.setAutoAttach",
+                "Network.disable",
+                "Network.enable",
+                "Target.setAutoAttach",
+            ]
+        );
+        assert!(domain.lock().unwrap().capture);
+        sub.stop().await;
+
+        // Going offline while teardown's Target.setAutoAttach is in flight must suppress root Network.disable.
+        let cdp = GateCdp::new();
+        let start_attach = cdp.gate("Target.setAutoAttach", None);
+        let teardown_attach = cdp.gate("Target.setAutoAttach", None);
+        let domain = Arc::new(Mutex::new(NetworkDomain::default()));
+        let bodies = Arc::new(Mutex::new(NetworkBodyMap::default()));
+
+        let mut fut = Box::pin(start(cdp.clone(), domain.clone(), bodies.clone(), NetworkOptions { bodies: None }));
+        tokio::select! {
+            _ = &mut fut => panic!("start resolved while Target.setAutoAttach was held"),
+            _ = start_attach.entered.notified() => {}
+        }
+        drop(fut);
+        tokio::time::timeout(Duration::from_secs(2), teardown_attach.entered.notified())
+            .await
+            .expect("teardown did not enter Target.setAutoAttach");
+        domain.lock().unwrap().offline = true;
+        teardown_attach.release.notify_one();
+
+        let lifecycle = domain.lock().unwrap().lifecycle.clone();
+        let _done = tokio::time::timeout(Duration::from_secs(2), lifecycle.lock_owned())
+            .await
+            .expect("teardown did not finish");
+        assert!(cdp.sent.lock().unwrap().iter().all(|(m, _, _)| m != "Network.disable"));
+    }
+
+    async fn drop_start_with_gated_child(kind: &str, offline: bool) -> Vec<(String, Option<String>)> {
+        use std::sync::atomic::Ordering;
+
+        let cdp = GateCdp::new();
+        let attach = cdp.gate("Target.setAutoAttach", None);
+        let child_enable = cdp.gate("Network.enable", Some("child-1"));
+        let domain = Arc::new(Mutex::new(NetworkDomain { offline, ..NetworkDomain::default() }));
+        let bodies = Arc::new(Mutex::new(NetworkBodyMap::default()));
+
+        let mut fut = Box::pin(start(cdp.clone(), domain.clone(), bodies, NetworkOptions { bodies: None }));
+        tokio::select! {
+            _ = &mut fut => panic!("start resolved while Target.setAutoAttach was held"),
+            _ = attach.entered.notified() => {}
+        }
+        let _ = cdp.events.send(CdpEvent {
+            method: "Target.attachedToTarget".into(),
+            params: json!({ "sessionId": "child-1", "targetInfo": { "targetId": "t1", "type": kind } }),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), child_enable.entered.notified())
+            .await
+            .expect("child Network.enable did not start");
+
+        drop(fut);
+        {
+            let guard = domain.lock().unwrap();
+            assert!(!guard.capture);
+            assert!(guard.enabled_sessions.is_empty());
+            assert_eq!(guard.attached_sessions.get("child-1").map(String::as_str), Some(kind));
+            assert!(guard.child_enables.is_empty());
+        }
+
+        let lifecycle = domain.lock().unwrap().lifecycle.clone();
+        let _done = tokio::time::timeout(Duration::from_secs(2), lifecycle.lock_owned())
+            .await
+            .expect("teardown did not finish");
+        assert!(child_enable.cancelled.load(Ordering::SeqCst), "child Network.enable must be aborted");
+        child_enable.release.notify_one();
+        tokio::task::yield_now().await;
+        assert!(domain.lock().unwrap().enabled_sessions.is_empty());
+
+        cdp.sent.lock().unwrap().iter().map(|(m, _, s)| (m.clone(), s.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn dropping_start_aborts_and_disables_gated_worker_enable() {
+        for kind in ["worker", "service_worker"] {
+            for offline in [false, true] {
+                let calls = drop_start_with_gated_child(kind, offline).await;
+                let mut expected: Vec<(String, Option<String>)> = vec![
+                    ("Network.enable".into(), None),
+                    ("Target.setAutoAttach".into(), None),
+                    ("Network.enable".into(), Some("child-1".into())),
+                    ("Target.setAutoAttach".into(), None),
+                ];
+                if !offline {
+                    expected.push(("Network.disable".into(), None));
+                }
+                expected.push(("Network.disable".into(), Some("child-1".into())));
+                assert_eq!(calls, expected, "kind={kind} offline={offline}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_start_aborts_gated_iframe_enable_and_keeps_it_while_offline() {
+        for offline in [false, true] {
+            let calls = drop_start_with_gated_child("iframe", offline).await;
+            let mut expected: Vec<(String, Option<String>)> = vec![
+                ("Network.enable".into(), None),
+                ("Target.setAutoAttach".into(), None),
+                ("Network.enable".into(), Some("child-1".into())),
+                ("Target.setAutoAttach".into(), None),
+            ];
+            if !offline {
+                expected.push(("Network.disable".into(), None));
+                expected.push(("Network.disable".into(), Some("child-1".into())));
+            }
+            assert_eq!(calls, expected, "offline={offline}");
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_stop_disables_workers_but_keeps_root_and_iframe() {
+        let cdp = GateCdp::new();
+        let domain = Arc::new(Mutex::new(NetworkDomain { offline: true, emulating: true, ..NetworkDomain::default() }));
+        let bodies = Arc::new(Mutex::new(NetworkBodyMap::default()));
+        let sub = start(cdp.clone(), domain.clone(), bodies, NetworkOptions { bodies: None }).await.unwrap();
+
+        for (session, kind) in [("iframe-1", "iframe"), ("worker-1", "worker"), ("sw-1", "service_worker")] {
+            let _ = cdp.events.send(CdpEvent {
+                method: "Target.attachedToTarget".into(),
+                params: json!({ "sessionId": session, "targetInfo": { "targetId": session, "type": kind } }),
+                session_id: None,
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while domain.lock().unwrap().enabled_sessions.len() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("child sessions did not finish enabling");
+
+        sub.stop().await;
+        let disabled: Vec<Option<String>> = cdp
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "Network.disable")
+            .map(|(_, _, s)| s.clone())
+            .collect();
+        assert_eq!(disabled, vec![Some("sw-1".into()), Some("worker-1".into())]);
+    }
+
+    #[tokio::test]
+    async fn offline_emulation_serializes_with_network_capture_lifecycle() {
+        use browse_core::{CaptureDriver, Emulation, TabDriver};
+
+        use crate::CdpTabDriver;
+
+        // 1. `Offline(true)` waits until a cancelled `network()` teardown finishes `Network.disable`.
+        let cdp = GateCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        let start_attach = cdp.gate("Target.setAutoAttach", None);
+        let teardown_attach = cdp.gate("Target.setAutoAttach", None);
+
+        let mut fut = Box::pin(driver.network(NetworkOptions { bodies: None }));
+        tokio::select! {
+            _ = &mut fut => panic!("network start resolved while Target.setAutoAttach was held"),
+            _ = start_attach.entered.notified() => {}
+        }
+        drop(fut);
+        tokio::time::timeout(Duration::from_secs(2), teardown_attach.entered.notified())
+            .await
+            .expect("teardown did not enter Target.setAutoAttach");
+
+        let offline_task = tokio::spawn({
+            let driver = driver.clone();
+            async move { driver.emulate(Emulation::Offline(true)).await }
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!offline_task.is_finished(), "Offline(true) must wait for cancelled teardown");
+        assert_eq!(cdp.sent.lock().unwrap().len(), 3);
+
+        teardown_attach.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), offline_task)
+            .await
+            .expect("Offline(true) did not finish after teardown")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cdp.methods(),
+            vec![
+                "Network.enable",
+                "Target.setAutoAttach",
+                "Target.setAutoAttach",
+                "Network.disable",
+                "Network.enable",
+                "Network.emulateNetworkConditions",
+                "Target.setAutoAttach",
+            ]
+        );
+        assert_eq!(cdp.sent.lock().unwrap()[6].1["waitForDebuggerOnStart"], json!(true));
+
+        // 2. Stopping an active capture cannot send `Network.disable` between `Offline(true)`'s `Network.enable` and
+        //    `Network.emulateNetworkConditions`, and skips `Network.disable` once `Offline(true)` completes.
+        let cdp = GateCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        let sub = driver.network(NetworkOptions { bodies: None }).await.unwrap();
+
+        let offline_enable = cdp.gate("Network.enable", None);
+        let offline_task = tokio::spawn({
+            let driver = driver.clone();
+            async move { driver.emulate(Emulation::Offline(true)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), offline_enable.entered.notified())
+            .await
+            .expect("Offline(true) did not enter Network.enable");
+
+        let stop_task = tokio::spawn(async move { sub.stop().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while driver.shared.network_domain.lock().unwrap().capture {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stop did not release capture state");
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!stop_task.is_finished(), "teardown must wait for Offline(true) transition");
+        assert_eq!(cdp.sent.lock().unwrap().len(), 3);
+
+        offline_enable.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), offline_task)
+            .await
+            .expect("Offline(true) did not finish")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stop_task)
+            .await
+            .expect("stop did not finish after Offline(true)")
+            .unwrap();
+        assert_eq!(
+            cdp.methods(),
+            vec![
+                "Network.enable",
+                "Target.setAutoAttach",
+                "Network.enable",
+                "Network.emulateNetworkConditions",
+                "Target.setAutoAttach",
+                "Target.setAutoAttach",
+            ]
+        );
+        assert!(cdp.sent.lock().unwrap().iter().all(|(m, _, _)| m != "Network.disable"));
+
+        // 3. `Offline(false)` finishes its `Network.disable` before a queued `network()` start enables again.
+        let online_cond = cdp.gate("Network.emulateNetworkConditions", None);
+        let online_task = tokio::spawn({
+            let driver = driver.clone();
+            async move { driver.emulate(Emulation::Offline(false)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), online_cond.entered.notified())
+            .await
+            .expect("Offline(false) did not enter Network.emulateNetworkConditions");
+
+        let restart_task = tokio::spawn({
+            let driver = driver.clone();
+            async move { driver.network(NetworkOptions { bodies: None }).await }
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!restart_task.is_finished(), "network start must wait for Offline(false) transition");
+        assert_eq!(cdp.sent.lock().unwrap().len(), 7);
+
+        online_cond.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), online_task)
+            .await
+            .expect("Offline(false) did not finish")
+            .unwrap()
+            .unwrap();
+        let restart_sub = tokio::time::timeout(Duration::from_secs(2), restart_task)
+            .await
+            .expect("network start did not finish after Offline(false)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cdp.methods()[6..].to_vec(),
+            vec![
+                "Network.emulateNetworkConditions",
+                "Network.disable",
+                "Target.setAutoAttach",
+                "Network.enable",
+                "Target.setAutoAttach",
+            ]
+        );
+        assert_eq!(cdp.sent.lock().unwrap()[10].1["waitForDebuggerOnStart"], json!(true));
+        restart_sub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn restart_reenables_live_child_without_replayed_attach_event() {
+        use browse_core::CaptureDriver;
+
+        use crate::CdpTabDriver;
+
+        let cdp = GateCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        let sub_a = driver.network(NetworkOptions { bodies: None }).await.unwrap();
+
+        for session in ["worker-1", "worker-2"] {
+            let _ = cdp.events.send(CdpEvent {
+                method: "Target.attachedToTarget".into(),
+                params: json!({ "sessionId": session, "targetInfo": { "targetId": session, "type": "worker" } }),
+                session_id: None,
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while driver.shared.network_domain.lock().unwrap().enabled_sessions.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("workers did not finish enabling");
+
+        sub_a.stop().await;
+        let disabled_a: Vec<Option<String>> = cdp
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "Network.disable")
+            .map(|(_, _, s)| s.clone())
+            .collect();
+        assert_eq!(disabled_a, vec![None, Some("worker-1".into()), Some("worker-2".into())]);
+
+        // Detach worker-2 while capture is stopped; worker-1 stays alive with no replayed attach event.
+        let _ = cdp.events.send(CdpEvent {
+            method: "Target.detachedFromTarget".into(),
+            params: json!({ "sessionId": "worker-2" }),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while driver.shared.network_domain.lock().unwrap().attached_sessions.contains_key("worker-2") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached worker-2 was not removed");
+
+        let before_restart = cdp.sent.lock().unwrap().len();
+        let sub_b = driver.network(NetworkOptions { bodies: None }).await.unwrap();
+        let enabled_b: Vec<Option<String>> = cdp.sent.lock().unwrap()[before_restart..]
+            .iter()
+            .filter(|(m, _, _)| m == "Network.enable")
+            .map(|(_, _, s)| s.clone())
+            .collect();
+        assert_eq!(enabled_b, vec![None, Some("worker-1".into())]);
+        assert!(driver.shared.network_domain.lock().unwrap().enabled_sessions.contains("worker-1"));
+
+        sub_b.stop().await;
+        let disabled_b: Vec<Option<String>> = cdp.sent.lock().unwrap()[before_restart..]
+            .iter()
+            .filter(|(m, _, _)| m == "Network.disable")
+            .map(|(_, _, s)| s.clone())
+            .collect();
+        assert_eq!(disabled_b, vec![None, Some("worker-1".into())]);
+    }
+
+    #[tokio::test]
+    async fn reattach_clears_offline_ownership_for_cancelled_startup() {
+        use browse_core::{CaptureDriver, Emulation, TabDriver};
+
+        use crate::CdpTabDriver;
+
+        let cdp = GateCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        driver.emulate(Emulation::Offline(true)).await.unwrap();
+        let _ = cdp.events.send(CdpEvent {
+            method: "Target.attachedToTarget".into(),
+            params: json!({ "sessionId": "old-worker", "targetInfo": { "targetId": "old-worker", "type": "worker" } }),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !driver.shared.network_domain.lock().unwrap().attached_sessions.contains_key("old-worker") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old-worker was not recorded");
+        assert!(driver.shared.network_domain.lock().unwrap().offline);
+
+        let _ = cdp.events.send(CdpEvent {
+            method: crate::wire::DEBUGGER_REATTACHED.into(),
+            params: json!({}),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let guard = driver.shared.network_domain.lock().unwrap();
+                    if !guard.offline && !guard.emulating && guard.attached_sessions.is_empty() {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reattach did not reset network domain state");
+
+        let before = cdp.sent.lock().unwrap().len();
+        let attach = cdp.gate("Target.setAutoAttach", None);
+        let iframe_enable = cdp.gate("Network.enable", Some("iframe-1"));
+        let mut fut = Box::pin(driver.network(NetworkOptions { bodies: None }));
+        tokio::select! {
+            _ = &mut fut => panic!("network start resolved while Target.setAutoAttach was held"),
+            _ = attach.entered.notified() => {}
+        }
+        let _ = cdp.events.send(CdpEvent {
+            method: "Target.attachedToTarget".into(),
+            params: json!({ "sessionId": "iframe-1", "targetInfo": { "targetId": "iframe-1", "type": "iframe" } }),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), iframe_enable.entered.notified())
+            .await
+            .expect("iframe Network.enable did not start");
+
+        drop(fut);
+        let lifecycle = driver.shared.network_domain.lock().unwrap().lifecycle.clone();
+        let _done = tokio::time::timeout(Duration::from_secs(2), lifecycle.lock_owned())
+            .await
+            .expect("teardown did not finish");
+
+        let sent = cdp.sent.lock().unwrap()[before..].to_vec();
+        let disabled: Vec<Option<String>> = sent
+            .iter()
+            .filter(|(m, _, _)| m == "Network.disable")
+            .map(|(_, _, s)| s.clone())
+            .collect();
+        assert_eq!(disabled, vec![None, Some("iframe-1".into())]);
+        assert!(sent.iter().all(|(_, _, s)| s.as_deref() != Some("old-worker")));
+        let last_root_wait = sent
+            .iter()
+            .rev()
+            .find(|(m, _, s)| m == "Target.setAutoAttach" && s.is_none())
+            .and_then(|(_, p, _)| p["waitForDebuggerOnStart"].as_bool());
+        assert_eq!(last_root_wait, Some(false));
+    }
+
+    #[tokio::test]
+    async fn start_waits_for_in_flight_replayed_worker_enable() {
+        let cdp = GateCdp::new();
+        let domain = Arc::new(Mutex::new(NetworkDomain::default()));
+        domain.lock().unwrap().record_attached("worker-1".into(), "worker".into());
+        let bodies = Arc::new(Mutex::new(NetworkBodyMap::default()));
+
+        let attach = cdp.gate("Target.setAutoAttach", None);
+        let worker_enable = cdp.gate("Network.enable", Some("worker-1"));
+        let starting = tokio::spawn(start(cdp.clone(), domain.clone(), bodies, NetworkOptions { bodies: None }));
+
+        tokio::time::timeout(Duration::from_secs(2), attach.entered.notified())
+            .await
+            .expect("start did not enter Target.setAutoAttach");
+        let _ = cdp.events.send(CdpEvent {
+            method: "Target.attachedToTarget".into(),
+            params: json!({ "sessionId": "worker-1", "targetInfo": { "targetId": "w1", "type": "worker" } }),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), worker_enable.entered.notified())
+            .await
+            .expect("replayed worker Network.enable did not start");
+
+        attach.release.notify_one();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!starting.is_finished(), "start must wait for in-flight worker Network.enable");
+        assert!(!domain.lock().unwrap().enabled_sessions.contains("worker-1"));
+
+        worker_enable.release.notify_one();
+        let sub = tokio::time::timeout(Duration::from_secs(2), starting)
+            .await
+            .expect("start did not finish after worker Network.enable")
+            .unwrap()
+            .unwrap();
+        assert!(domain.lock().unwrap().enabled_sessions.contains("worker-1"));
+        let worker_enables = cdp
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, s)| m == "Network.enable" && s.as_deref() == Some("worker-1"))
+            .count();
+        assert_eq!(worker_enables, 1, "replayed worker must not be enabled twice");
+        sub.stop().await;
     }
 }
