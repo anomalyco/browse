@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
@@ -30,6 +30,7 @@ while [ $# -gt 0 ]; do
     *) url=$1; shift ;;
   esac
 done
+if [ -n "\${FAKE_DIR_LOG:-}" ] && [ -n "$out" ]; then ls -ld "$(dirname "$out")" >>"$FAKE_DIR_LOG"; fi
 case "$url" in
   *registry.npmjs.org*/-/*.tgz) cp "$FAKE_TARBALL" "$out"; printf '200' ;;
   *registry.npmjs.org*) cp "$FAKE_METADATA" "$out"; printf '200' ;;
@@ -257,6 +258,44 @@ test.skipIf(process.platform === "win32")("a verified tarball without the binary
   try {
     const archive = tarballWithoutBinary(env, "empty")
     const result = install(env, archive, metadata(env, "empty", { archive }))
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain("has no package/bin/browse")
+    expect(existsSync(path.join(env.home, ".local/bin/browse"))).toBe(false)
+  } finally { rmSync(env.home, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("downloads go to a private directory the installer creates fresh", () => {
+  const env = setup()
+  try {
+    const archive = tarball(env, "private", "#!/bin/sh\nprintf 'good\\n'\n")
+    const log = path.join(env.work, "dirs.log")
+    const result = runInstaller(env, ["--version", version, "--no-setup"], {
+      FAKE_TARBALL: archive,
+      FAKE_METADATA: metadata(env, "private", { archive }),
+      FAKE_DIR_LOG: log,
+    })
+    expect(result.status, result.stderr).toBe(0)
+    const lines = readFileSync(log, "utf8").trim().split("\n")
+    expect(lines.length).toBeGreaterThan(0)
+    for (const line of lines) {
+      expect(line).toStartWith("drwx------")
+      // Not named after the installer's process id, which another account could guess and create first.
+      expect(line).toMatch(/browse_install_[A-Za-z0-9]{10}$/)
+    }
+  } finally { rmSync(env.home, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("a verified tarball whose binary is a symlink installs nothing", () => {
+  const env = setup()
+  try {
+    const source = path.join(env.work, "symlink-source")
+    mkdirSync(path.join(source, "package/bin"), { recursive: true })
+    writeFileSync(path.join(env.work, "elsewhere"), "not browse")
+    symlinkSync(path.join(env.work, "elsewhere"), path.join(source, "package/bin/browse"))
+    const archive = path.join(env.work, "symlink.tgz")
+    const tar = spawnSync("tar", ["-czf", archive, "package"], { cwd: source })
+    expect(tar.status, String(tar.stderr)).toBe(0)
+    const result = install(env, archive, metadata(env, "symlink", { archive }))
     expect(result.status).not.toBe(0)
     expect(result.stderr).toContain("has no package/bin/browse")
     expect(existsSync(path.join(env.home, ".local/bin/browse"))).toBe(false)
