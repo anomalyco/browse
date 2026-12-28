@@ -45,6 +45,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "focusForTyping",
   "frameInfo",
   "frameOffset",
+  "frameSelector",
   "hasText",
   "hitTest",
   "iframeInfo",
@@ -74,6 +75,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "renderAria",
   "scrollChain",
   "scrollIntoView",
+  "scrollIntoViewNearest",
   "scrollState",
   "scrollTo",
   "selectOptions",
@@ -303,7 +305,7 @@ export function createContentDispatcher() {
     }
     const value = {
       multiple: el.multiple,
-      disabled: el.disabled,
+      disabled: el.matches(":disabled"),
       selectedIndex: el.selectedIndex,
       options: Array.from(el.options).map((option, index) => ({
         index,

@@ -787,13 +787,17 @@ async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Valu
     // Options that load late get a short wait; a select whose options are all there fails fast with them listed.
     let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(500));
     loop {
-        // selectOptions only checks the option, so a select disabled by its own attribute would still change.
-        if select_disabled(c, element).await {
-            if std::time::Instant::now() < deadline {
+        // Check enabled via checkStates (in ffext-helpers-v1) before mutating, so older Firefox add-ons whose
+        // selectOptions lacks the :disabled guard never change or clear a disabled select (e.g. values: []).
+        match c.page.call_element(element, "checkStates", vec![v(["enabled"])], true).await?.as_str() {
+            Some("ok") => {}
+            Some("enabled") if std::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
-            bail!("The select is disabled");
+            Some("enabled") => bail!("The select is disabled"),
+            Some("notconnected") => bail!("The select was removed from the page"),
+            other => bail!("Could not verify whether the select is enabled ({other:?})"),
         }
         let result = c.page.call_element(element, "selectOptions", vec![v(options)], true).await?;
         match result.as_str() {
@@ -822,18 +826,6 @@ async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Valu
     }
 }
 
-/// Whether the `<select>` (or the one a label points at) is disabled, by its own attribute or a disabled fieldset.
-/// False when it cannot be read, so selectOptions reports what is wrong.
-async fn select_disabled(c: &Ctx, element: &crate::page::Element) -> bool {
-    const DECLARATION: &str = r#"function (element) {
-        const label = element instanceof HTMLLabelElement ? element : element.closest && element.closest("label");
-        const select = element instanceof HTMLSelectElement ? element : label && label.control;
-        return select instanceof HTMLSelectElement && select.matches(":disabled");
-    }"#;
-    let args = [DriverArg::Ref(element.handle.clone())];
-    c.page.call_helpers_fn(&element.frame, DECLARATION, &args, true, false).await.ok().and_then(|v| v.as_bool()).unwrap_or(false)
-}
-
 /// Reads a `<select>`: whether it is a single select, its current index, and each option's value and state. None
 /// when the element is not a select or cannot be read, so the caller sets the option directly instead.
 async fn select_state(c: &Ctx, element: &crate::page::Element) -> Option<Value> {
@@ -841,7 +833,7 @@ async fn select_state(c: &Ctx, element: &crate::page::Element) -> Option<Value> 
         if (!(element instanceof HTMLSelectElement)) return null;
         return {
             multiple: element.multiple,
-            disabled: element.disabled,
+            disabled: element.matches(":disabled"),
             selectedIndex: element.selectedIndex,
             options: Array.from(element.options).map((option, index) => ({
                 index,
@@ -935,6 +927,10 @@ async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::El
     let current_index = state["selectedIndex"].as_i64().unwrap_or(-1);
     let delta = target_index as i64 - current_index;
     if delta == 0 {
+        // Older Firefox add-ons report element.disabled in selectState, missing a disabled ancestor fieldset.
+        if c.page.call_element(element, "checkStates", vec![v(["enabled"])], true).await?.as_str() != Some("ok") {
+            return Ok(None);
+        }
         return Ok(Some(json!([target["value"].clone()])));
     }
     if let Some(ch) = unique_typeahead_char(entries, target_index) {
@@ -2986,5 +2982,121 @@ mod tests {
         assert!(err.contains("may already have handled it"), "{err}");
         let lower = err.to_ascii_lowercase();
         assert!(!lower.contains("retry") && !lower.contains("try again"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn select_guards_disabled_before_calling_legacy_select_options() {
+        // Simulates a v0.5.1/v0.5.2 Firefox add-on (ffext-helpers-v1): checkStates is present and follows labels /
+        // disabled fieldsets, while selectOptions has no :disabled guard and selectState only reads element.disabled.
+        struct LegacySelectDriver {
+            inner: ProtectedFlowDriver,
+            state: &'static str,
+            select_calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl browse_core::CaptureDriver for LegacySelectDriver {
+            async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> { self.inner.console().await }
+            async fn network(&self, o: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> { self.inner.network(o).await }
+            async fn body(&self, r: &browse_core::RequestId, k: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> { self.inner.body(r, k).await }
+        }
+        #[async_trait]
+        impl TabDriver for LegacySelectDriver {
+            fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.inner.events() }
+            async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> { self.inner.frames().await }
+            async fn navigate(&self, u: &str, r: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { self.inner.navigate(u, r).await }
+            async fn reload(&self, i: bool) -> browse_core::DriverResult<()> { self.inner.reload(i).await }
+            async fn traverse_history(&self, d: i32) -> browse_core::DriverResult<bool> { self.inner.traverse_history(d).await }
+            async fn evaluate(&self, r: &browse_core::Realm, e: &str, o: browse_core::CallOptions) -> browse_core::Eval { self.inner.evaluate(r, e, o).await }
+            async fn call(&self, r: &browse_core::Receiver, decl: &str, a: &[browse_core::Arg], o: browse_core::CallOptions) -> browse_core::Eval {
+                let op = if decl.starts_with("function (spec,") {
+                    decl.split("this.").nth(1).and_then(|s| s.split('(').next()).unwrap_or("call")
+                } else {
+                    "call"
+                };
+                match op {
+                    "checkStates" => Ok(Ok(browse_core::Evaluated::Json(json!(self.state)))),
+                    "selectOptions" => {
+                        self.select_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(Ok(browse_core::Evaluated::Json(json!([]))))
+                    }
+                    _ if decl.contains("selectedIndex: element.selectedIndex") => Ok(Ok(browse_core::Evaluated::Json(json!({
+                        "multiple": false,
+                        "disabled": false,
+                        "selectedIndex": 0,
+                        "options": [{ "index": 0, "value": "free", "label": "Free", "disabled": false, "hidden": false }],
+                    })))),
+                    _ => self.inner.call(r, decl, a, o).await,
+                }
+            }
+            async fn release(&self, r: Vec<browse_core::RemoteRef>) { self.inner.release(r).await }
+            async fn adopt(&self, r: &browse_core::RemoteRef, w: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.adopt(r, w).await }
+            async fn frame_element(&self, f: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.frame_element(f).await }
+            async fn content_frame(&self, r: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> { self.inner.content_frame(r).await }
+            async fn set_files(&self, r: &browse_core::RemoteRef, p: &[std::path::PathBuf]) -> browse_core::DriverResult<()> { self.inner.set_files(r, p).await }
+            async fn pointer(&self, e: browse_core::PointerEvent) -> browse_core::DriverResult<()> { self.inner.pointer(e).await }
+            async fn key(&self, e: browse_core::KeyEvent) -> browse_core::DriverResult<()> { self.inner.key(e).await }
+            async fn insert_text(&self, t: &str) -> browse_core::DriverResult<()> { self.inner.insert_text(t).await }
+            async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DragDelivery { self.inner.drag(a, b, s, m).await }
+            async fn answer_dialog(&self, a: bool, t: Option<&str>) -> browse_core::DriverResult<()> { self.inner.answer_dialog(a, t).await }
+            async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { self.inner.viewport().await }
+            async fn screenshot(&self, s: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { self.inner.screenshot(s).await }
+            fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+        }
+
+        let make = |state| {
+            let driver = Arc::new(LegacySelectDriver {
+                inner: ProtectedFlowDriver {
+                    events: tokio::sync::broadcast::channel(16).0,
+                    log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                    protected_nav: false,
+                    redirect_mismatch: false,
+                    popup: std::sync::atomic::AtomicBool::new(false),
+                    popup_on_pointer: None,
+                    cut_off: Default::default(),
+                    fail_locate: false,
+                    key_mode: None,
+                    drag_mode: None,
+                    second_kind: None,
+                    fill_needsvalue: false,
+                },
+                state,
+                select_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let ctx = ToolContext {
+                browser: Arc::new(TrackingEvictBrowser { driver: driver.clone(), state: Arc::new(TabState::default()) }),
+                file_roots: Vec::new(),
+            };
+            (driver, ctx)
+        };
+        let element = crate::page::Element {
+            frame: "main".into(),
+            handle: browse_core::RemoteRef::new(
+                browse_core::FrameId::from("main"),
+                browse_core::World::Isolated,
+                browse_core::DocumentId(1),
+                "el",
+            ),
+        };
+
+        // Clearing a disabled select (values: []) must fail before calling the unguarded legacy selectOptions.
+        let (disabled, ctx) = make("enabled");
+        let c = open_tab(&ctx, 1).await.unwrap();
+        let err = select_options(&c, &element, &[], Duration::ZERO).await.unwrap_err().to_string();
+        assert_eq!(err, "The select is disabled");
+        assert_eq!(disabled.select_calls.load(Ordering::SeqCst), 0);
+
+        // Selecting the already-selected option with human input must not trust legacy selectState's disabled: false.
+        let mut input = Input::new(&c.page, true).await;
+        let by_key = select_by_key(&c, &mut input, &element, &[json!({ "valueOrLabel": "free" })]).await.unwrap();
+        assert_eq!(by_key, None);
+
+        // An enabled select still reaches selectOptions on the legacy add-on.
+        let (enabled, ctx) = make("ok");
+        let c = open_tab(&ctx, 1).await.unwrap();
+        assert_eq!(select_options(&c, &element, &[], Duration::ZERO).await.unwrap(), json!([]));
+        assert_eq!(enabled.select_calls.load(Ordering::SeqCst), 1);
     }
 }

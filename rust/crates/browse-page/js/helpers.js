@@ -887,6 +887,14 @@
       return result.matches
     },
     selectOptions(element, options) {
+      const select = this.inj.retarget(element, "follow-label")
+      if (!select || !select.isConnected) return "error:notconnected"
+      // InjectedScript.selectOptions only checks the matched option, so a disabled select (or one inside a disabled
+      // fieldset) would still change. Throw instead of returning a new status string: v0.5.1/v0.5.2 callers treat
+      // unknown strings as success, while a thrown error fails closed on every driver version.
+      if (select instanceof HTMLSelectElement && select.matches(":disabled")) {
+        throw new Error("The select is disabled")
+      }
       return this.inj.selectOptions(element, options)
     },
     fileInput(element) {
