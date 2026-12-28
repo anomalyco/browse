@@ -69,6 +69,36 @@ pub struct Header {
     pub value: String,
 }
 
+/// Where `+` may decode as a space when matching known secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlusMode {
+    /// Plain text, JSON strings, and non-URL headers: `+` stays literal.
+    Literal,
+    /// URLs and URL-valued headers: `+` may encode a space only after `?` or `#`.
+    QueryOrFragment,
+    /// `application/x-www-form-urlencoded` bodies: `+` may encode a space anywhere.
+    Form,
+}
+
+impl PlusMode {
+    fn start(self, text: &str) -> Option<usize> {
+        let base = match self {
+            Self::Literal => return None,
+            Self::QueryOrFragment => text.find(['?', '#'])? + 1,
+            Self::Form => 0,
+        };
+        text[base..].contains('+').then_some(base)
+    }
+}
+
+/// Whether an HTTP header carries a URL or request-target.
+pub fn is_url_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ":path" | "location" | "referer" | "referrer" | "content-location" | "origin"
+    )
+}
+
 pub fn is_secret_name(name: &str) -> bool {
     SECRET_NAME.is_match(name) || name_words(name).iter().any(|word| is_secret_word(word))
 }
@@ -81,26 +111,37 @@ fn is_one_time_field(name: &str) -> bool {
     is_explicit_one_time_field(name) || (CODE_FIELD.is_match(name) && !NON_CREDENTIAL_CODE_FIELD.is_match(name))
 }
 
-/// Lowercase words of a name, split at separators and camelCase humps (`authToken` → auth, token; `APIKey` → api, key).
+/// Lowercase words of a name, split at separators, lower-to-upper camelCase humps, and letter/digit boundaries
+/// (`authToken` → auth, token; `session2` → session, 2). Acronym-to-lowercase runs stay joined (`TOTPcode` →
+/// totpcode, `AUTHORity` → authority) so `is_secret_word` and `is_otp_word` never see a truncated prefix like `autho`,
+/// except after an explicit uppercase `OTP` before a PascalCase word (`SMSOTPConfirmationCode` → smsotp, confirmation,
+/// code) or before `Session` (`POSSessionId` → pos, session, id).
 fn name_words(name: &str) -> Vec<String> {
-    let chars: Vec<char> = name.chars().collect();
     let mut words = Vec::new();
     let mut current = String::new();
-    for (index, &c) in chars.iter().enumerate() {
+    let mut previous: Option<char> = None;
+    let mut chars = name.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
         if !c.is_alphanumeric() {
             if !current.is_empty() {
                 words.push(std::mem::take(&mut current));
             }
+            previous = None;
             continue;
         }
-        if c.is_uppercase() && !current.is_empty() {
-            let previous = chars[index - 1];
-            let next_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
-            if previous.is_lowercase() || previous.is_ascii_digit() || (previous.is_uppercase() && next_lower) {
+        if let Some(prev) = previous {
+            let digit_boundary = c.is_ascii_digit() != prev.is_ascii_digit();
+            let camel_boundary = c.is_uppercase() && prev.is_lowercase();
+            let acronym_boundary = c.is_uppercase()
+                && prev.is_uppercase()
+                && chars.peek().is_some_and(|(_, next)| next.is_lowercase())
+                && (current.ends_with("otp") || name[index..].starts_with("Session"));
+            if digit_boundary || camel_boundary || acronym_boundary {
                 words.push(std::mem::take(&mut current));
             }
         }
         current.extend(c.to_lowercase());
+        previous = Some(c);
     }
     if !current.is_empty() {
         words.push(current);
@@ -108,26 +149,61 @@ fn name_words(name: &str) -> Vec<String> {
     words
 }
 
-/// `otp`, `otpCode`, `totp`, `hotp`, `smsotp`; not `spotPrice` (split into spot, price) or `hotpink`.
+/// Known `...ot` words that can precede a benign `p...` word without naming an OTP.
+const BENIGN_OT_HEADS: &[&str] = &[
+    "foot", "pot", "root", "boot", "shot", "spot", "not", "dot", "slot", "plot", "riot", "rot", "soot", "maggot",
+    "pivot", "pilot", "depot", "hot", "screenshot", "snapshot",
+];
+
+/// Known benign `p...` words that can follow a `...ot` word without naming an OTP.
+const BENIGN_P_TAILS: &[&str] = &[
+    "print", "path", "pad", "pace", "pick", "plate", "pie", "pourri", "proof", "pink", "pot", "press", "plug", "patch",
+    "price", "paid", "present", "provided", "permitted", "possible", "public", "put", "plot", "product", "point",
+    "pos", "project", "page", "port", "prefix", "param", "profile", "parent", "policy", "pool", "preview", "progress",
+    "prompt", "proxy",
+];
+
+/// Fail-closed OTP word match: any `otp` substring matches unless it straddles a known benign `...ot` + `p...` pair
+/// (such as `footprint`, `rootpath`, `spotprice`, `hotpink`, `hotpot`, or `hotplate`).
 fn is_otp_word(word: &str) -> bool {
-    word.starts_with("otp") || word.ends_with("otp")
+    word.match_indices("otp").any(|(index, _)| {
+        let ot_head = &word[..index + 2];
+        let p_tail = &word[index + 2..];
+        // Match heads exactly so prefixes like `userot` (user+otp) or `smshot` (sms+hotp) never match `rot`/`shot`,
+        // while allowing unambiguous whole-word compounds (such as `carbonfootprint` or `webrootpath`).
+        let benign_pair = matches!((ot_head, p_tail), ("root", "pid" | "pref" | "prefs"))
+            || (ot_head == "not" && p_tail.starts_with("purif"));
+        let benign_compound = [
+            ("foot", "print"), ("foot", "path"), ("root", "path"), ("boot", "path"),
+            ("screenshot", "path"), ("snapshot", "path"), ("spot", "price"),
+            ("pot", "pourri"), ("hot", "pink"), ("hot", "plate"),
+        ]
+        .iter()
+        .any(|&(head, tail)| ot_head.ends_with(head) && p_tail.starts_with(tail));
+        let benign = benign_pair
+            || benign_compound
+            || (BENIGN_OT_HEADS.contains(&ot_head) && BENIGN_P_TAILS.iter().any(|&tail| p_tail.starts_with(tail)));
+        !benign
+    })
 }
 
 /// One word of a name (see `name_words`) that names a credential.
 fn is_secret_word(word: &str) -> bool {
-    let prefix = word.strip_prefix("o").unwrap_or(word);
-    // `author`, `authors` and `authority` name people and hosts; `authorization` and `authorize` are credentials.
-    let auth = word.ends_with("auth")
-        || prefix.starts_with("auth")
-            && (!prefix.starts_with("author") || prefix.starts_with("authoriz") || prefix.starts_with("authoris"));
-    // `session`, `sessionid`, `jsessionid`, `usersession`; not `sessions` (a list, such as talks), `obsession` or
-    // `possession`.
-    let session = word.find("session").is_some_and(|index| {
+    // `author*` (except `authoriz*`/`authoris*`) and `authentic*` (except `authenticat*`) are ordinary words;
+    // compounds like `preauthkey`, `xoauth`, `reauthcode`, and `proxyauthorization` are credentials.
+    let auth = word.match_indices("auth").any(|(index, _)| {
+        let tail = &word[index..];
+        let is_author = tail.starts_with("author") && !tail.starts_with("authoriz") && !tail.starts_with("authoris");
+        let is_authentic = tail.starts_with("authentic") && !tail.starts_with("authenticat");
+        !is_author && !is_authentic
+    });
+    // `session`, `sessionid`, `jsessionid`, `sessionticket`, `iossession`, `jobsession`; not `sessions` (a list, such
+    // as talks), `sessionless`, `obsession*`, or `*possession*`.
+    let session = word.match_indices("session").any(|(index, _)| {
         let before = &word[..index];
         let after = &word[index + "session".len()..];
-        !before.ends_with("ob")
-            && !before.ends_with("os")
-            && matches!(after, "" | "id" | "key" | "token" | "secret" | "cookie" | "hash")
+        !matches!(before, "ob" | "overob" | "selfob" | "pos" | "dispos" | "repos" | "prepos" | "selfpos" | "nonpos" | "copos")
+            && !matches!(after, "s" | "less")
     });
     let secret = word.contains("secret") && !word.contains("secretar");
     auth || session || secret || is_otp_word(word)
@@ -142,6 +218,11 @@ pub struct SecretRedactor {
     // Passwords and explicit OTPs (at any length), generic `code` values (from `MINIMUM_CODE_SUBSTRING_LENGTH`), and
     // explicit redaction-only values are replaced below the ordinary substring floor.
     always: HashSet<String>,
+    // Raw decoded bytes for non-UTF-8 percent-encoded secrets, mirroring the three sets above so `%E9` / `%e9` still
+    // match without collapsing distinct invalid bytes to U+FFFD.
+    known_bytes: HashSet<Vec<u8>>,
+    named_bytes: HashSet<Vec<u8>>,
+    always_bytes: HashSet<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -238,39 +319,99 @@ impl SecretRedactor {
     }
 
     pub fn redact_known_substrings(&self, text: &str, minimum: usize) -> String {
-        self.redact_known(text, |value| value.chars().count() >= minimum || self.always.contains(value))
+        self.redact_known_in(text, minimum, PlusMode::Literal)
+    }
+
+    pub fn redact_known_in(&self, text: &str, minimum: usize, plus: PlusMode) -> String {
+        self.redact_known(
+            text,
+            plus,
+            |value| value.chars().count() >= minimum || self.always.contains(value),
+            |bytes| bytes.len() >= minimum || self.always_bytes.contains(bytes),
+        )
     }
 
     /// The body-string pass. Values from a secret-named URL query or fragment field are credentials by name, so they
     /// are replaced at the ordinary floor even where body strings use a higher one.
     pub fn redact_known_body_substrings(&self, text: &str, minimum: usize) -> String {
-        self.redact_known(text, |value| {
-            value.chars().count() >= minimum
-                || value.chars().count() >= MINIMUM_KNOWN_SUBSTRING_LENGTH && self.named_fields.contains(value)
-                || self.always.contains(value)
-        })
+        self.redact_known_body_in(text, minimum, PlusMode::Literal)
     }
 
-    fn redact_known(&self, text: &str, include: impl Fn(&str) -> bool) -> String {
-        let mut entries: Vec<String> = Vec::new();
-        for value in &self.known {
-            if !include(value) {
-                continue;
-            }
-            entries.push(value.clone());
-            let encoded = encode_uri_component(value);
-            if encoded != *value {
-                entries.push(encoded);
+    pub fn redact_known_body_in(&self, text: &str, minimum: usize, plus: PlusMode) -> String {
+        self.redact_known(
+            text,
+            plus,
+            |value| {
+                value.chars().count() >= minimum
+                    || (value.chars().count() >= MINIMUM_KNOWN_SUBSTRING_LENGTH && self.named_fields.contains(value))
+                    || self.always.contains(value)
+            },
+            |bytes| {
+                bytes.len() >= minimum
+                    || (bytes.len() >= MINIMUM_KNOWN_SUBSTRING_LENGTH && self.named_bytes.contains(bytes))
+                    || self.always_bytes.contains(bytes)
+            },
+        )
+    }
+
+    fn redact_known(
+        &self,
+        text: &str,
+        plus: PlusMode,
+        include_str: impl Fn(&str) -> bool,
+        include_bytes: impl Fn(&[u8]) -> bool,
+    ) -> String {
+        if text.is_empty() || (self.known.is_empty() && self.known_bytes.is_empty()) {
+            return text.to_string();
+        }
+        let str_needles: Vec<&str> = self.known.iter().map(String::as_str).filter(|value| include_str(value)).collect();
+        let mut byte_needles: Vec<&[u8]> =
+            self.known_bytes.iter().map(Vec::as_slice).filter(|bytes| include_bytes(bytes)).collect();
+        if str_needles.is_empty() && byte_needles.is_empty() {
+            return text.to_string();
+        }
+
+        let has_percent = text.contains('%');
+        // In percent-encoded URL and form contexts, skip raw matches that split a valid `%HH` escape; the decoded pass
+        // below still matches the decoded byte (e.g. `%32` for `2`) without turning `%2F` into `%[redacted]F`.
+        let guard_escapes = has_percent && plus != PlusMode::Literal;
+        let bytes = text.as_bytes();
+        let mut matches: Vec<(usize, usize)> = Vec::new();
+        for &needle in &str_needles {
+            if guard_escapes {
+                for_each_subslice(bytes, needle.as_bytes(), |start| {
+                    let end = start + needle.len();
+                    if inside_percent_escape(bytes, start) || inside_percent_escape(bytes, end) {
+                        return false;
+                    }
+                    matches.push((start, end));
+                    true
+                });
+            } else {
+                for (start, _) in text.match_indices(needle) {
+                    matches.push((start, start + needle.len()));
+                }
             }
         }
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.len()));
-        let mut output = text.to_string();
-        for entry in entries {
-            if output.contains(&entry) {
-                output = output.replace(&entry, REDACTED);
+        let plus_base = plus.start(text);
+        if has_percent || plus_base.is_some() {
+            byte_needles.extend(str_needles.iter().copied().map(str::as_bytes));
+            byte_needles.sort_by_key(|entry| std::cmp::Reverse(entry.len()));
+            if has_percent {
+                let (decoded, spans) = decode_with_spans(text, 0, false);
+                collect_decoded_matches(text, &decoded, &spans, &byte_needles, &mut matches);
+            }
+            // In URL query/fragment and form contexts, `+` may encode a space (`%2B` stays `+`).
+            if let Some(base) = plus_base {
+                let space_needles: Vec<&[u8]> =
+                    byte_needles.iter().copied().filter(|needle| needle.contains(&b' ')).collect();
+                if !space_needles.is_empty() {
+                    let (decoded, spans) = decode_with_spans(&text[base..], base, true);
+                    collect_decoded_matches(text, &decoded, &spans, &space_needles, &mut matches);
+                }
             }
         }
-        output
+        replace_spans(text, matches)
     }
 
     /// Redacts a JSON number that equals a known value at the ordinary floor (or any always-redacted value). Booleans
@@ -317,6 +458,28 @@ impl SecretRedactor {
         self.scrub(value, field)
     }
 
+    /// Scrubs a percent-decoded query, fragment, or form field value, also retaining raw bytes when not valid UTF-8.
+    fn scrub_decoded(&mut self, raw_bytes: Vec<u8>, field: &str, from_url: bool) -> String {
+        let value = match String::from_utf8(raw_bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                let bytes = error.into_bytes();
+                let lossy = String::from_utf8_lossy(&bytes).into_owned();
+                if from_url {
+                    self.named_bytes.insert(bytes.clone());
+                }
+                if is_explicit_one_time_field(field)
+                    || (is_one_time_field(field) && bytes.len() >= MINIMUM_CODE_SUBSTRING_LENGTH)
+                {
+                    self.always_bytes.insert(bytes.clone());
+                }
+                self.known_bytes.insert(bytes);
+                lossy
+            }
+        };
+        if from_url { self.scrub_url_field(&value, field) } else { self.scrub(&value, field) }
+    }
+
     fn protect_path(&mut self, path: &str) -> String {
         path.split('/')
             .map(|segment| {
@@ -345,11 +508,11 @@ impl SecretRedactor {
             .map(|part| {
                 let Some((raw_name, raw_value)) = part.split_once('=') else { return part.to_string() };
                 let name = percent_decode(raw_name, true).unwrap_or_default();
-                let value = percent_decode(raw_value, true).unwrap_or_default();
-                if value.is_empty() || !is_secret_name(&name) {
+                let raw_bytes = percent_decode_bytes(raw_value, true).unwrap_or_default();
+                if raw_bytes.is_empty() || !is_secret_name(&name) {
                     return part.to_string();
                 }
-                let value = if from_url { self.scrub_url_field(&value, &name) } else { self.scrub(&value, &name) };
+                let value = self.scrub_decoded(raw_bytes, &name, from_url);
                 format!("{raw_name}={value}")
             })
             .collect::<Vec<_>>()
@@ -362,12 +525,13 @@ impl SecretRedactor {
             .split('&')
             .map(|part| {
                 let Some(separator) = part.find('=').filter(|index| *index >= 1) else { return part.to_string() };
-                let Some((name, value)) = parse_form(part).into_iter().next() else { return part.to_string() };
+                let Some((name, _)) = parse_form(part).into_iter().next() else { return part.to_string() };
+                let raw_bytes = percent_decode_bytes(&part[separator + 1..], true).unwrap_or_default();
                 let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-');
-                if !plain || !is_secret_name(&name) || value.is_empty() {
+                if !plain || !is_secret_name(&name) || raw_bytes.is_empty() {
                     return part.to_string();
                 }
-                format!("{}{}", &part[..separator + 1], self.scrub_url_field(&value, &name))
+                format!("{}{}", &part[..separator + 1], self.scrub_decoded(raw_bytes, &name, true))
             })
             .collect::<Vec<_>>()
             .join("&")
@@ -378,7 +542,7 @@ impl SecretRedactor {
             return String::new();
         }
         let lower = name.to_ascii_lowercase();
-        if lower == ":path" {
+        if is_url_header(&lower) {
             return self.protect_url(value);
         }
         if NON_SECRET_HEADERS.contains(&lower.as_str()) {
@@ -407,9 +571,6 @@ impl SecretRedactor {
             };
             return if set { value.split('\n').map(&mut protect_line).collect::<Vec<_>>().join("\n") } else { protect_line(value) };
         }
-        if lower == "location" || lower == "referer" || lower == "referrer" {
-            return self.protect_url(value);
-        }
         if (lower == "authorization" || lower == "proxy-authorization")
             && let Some(index) = value.find(char::is_whitespace).filter(|index| *index > 0) {
                 let scheme = &value[..index];
@@ -419,7 +580,8 @@ impl SecretRedactor {
                 }
             }
         if SECRET_HEADERS.contains(&lower.as_str()) || is_secret_name(&lower) {
-            return self.scrub(value, "");
+            let field = if is_explicit_one_time_field(&lower) { lower.as_str() } else { "" };
+            return self.scrub(value, field);
         }
         value.to_string()
     }
@@ -736,8 +898,7 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-/// decodeURIComponent (strict: None on a malformed escape or invalid UTF-8), or form decoding with `plus`.
-fn percent_decode(text: &str, plus: bool) -> Option<String> {
+fn percent_decode_bytes(text: &str, plus: bool) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -760,7 +921,157 @@ fn percent_decode(text: &str, plus: bool) -> Option<String> {
         }
         index += 1;
     }
+    Some(out)
+}
+
+/// decodeURIComponent (strict: None on a malformed escape or invalid UTF-8), or form decoding with `plus`.
+fn percent_decode(text: &str, plus: bool) -> Option<String> {
+    let out = percent_decode_bytes(text, plus)?;
     if plus { Some(String::from_utf8_lossy(&out).into_owned()) } else { String::from_utf8(out).ok() }
+}
+
+/// Whether byte offset `pos` falls strictly inside a valid `%HH` escape in `bytes`.
+fn inside_percent_escape(bytes: &[u8], pos: usize) -> bool {
+    let is_escape = |index: usize| {
+        matches!(bytes.get(index..), Some([b'%', h, l, ..]) if h.is_ascii_hexdigit() && l.is_ascii_hexdigit())
+    };
+    (pos >= 1 && is_escape(pos - 1)) || (pos >= 2 && is_escape(pos - 2))
+}
+
+/// Percent-decodes `text` into raw bytes alongside each byte's `(start, end)` span in the caller's string (shifted by
+/// `base`). Malformed `%` escapes are kept as a literal `%` byte.
+fn decode_with_spans(text: &str, base: usize, plus: bool) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut spans = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some((high, low)) =
+                bytes.get(index + 1).and_then(|h| hex(*h)).zip(bytes.get(index + 2).and_then(|l| hex(*l)))
+        {
+            decoded.push(high * 16 + low);
+            spans.push((base + index, base + index + 3));
+            index += 3;
+            continue;
+        }
+        let byte = if plus && bytes[index] == b'+' { b' ' } else { bytes[index] };
+        decoded.push(byte);
+        spans.push((base + index, base + index + 1));
+        index += 1;
+    }
+    (decoded, spans)
+}
+
+/// Calls `on_match` with the start of each occurrence of `needle` in `haystack` in worst-case
+/// `O(haystack.len() + needle.len())` time (Knuth–Morris–Pratt). Returning `true` consumes the match (non-overlapping);
+/// returning `false` continues from the longest proper prefix-suffix.
+fn for_each_subslice(haystack: &[u8], needle: &[u8], mut on_match: impl FnMut(usize) -> bool) {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return;
+    }
+    let Some(first) = haystack[..=haystack.len() - needle.len()].iter().position(|&b| b == needle[0]) else {
+        return;
+    };
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    for i in 1..needle.len() {
+        while len > 0 && needle[i] != needle[len] {
+            len = lps[len - 1];
+        }
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+        }
+    }
+    let mut matched = 0usize;
+    for (i, &byte) in haystack[first..].iter().enumerate() {
+        while matched > 0 && byte != needle[matched] {
+            matched = lps[matched - 1];
+        }
+        if byte == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                let pos = first + i + 1 - needle.len();
+                matched = if on_match(pos) { 0 } else { lps[matched - 1] };
+            }
+        }
+    }
+}
+
+fn collect_decoded_matches(
+    text: &str,
+    decoded: &[u8],
+    spans: &[(usize, usize)],
+    needles: &[&[u8]],
+    out: &mut Vec<(usize, usize)>,
+) {
+    for &needle in needles {
+        for_each_subslice(decoded, needle, |pos| {
+            let raw_start = spans[pos].0;
+            let raw_end = spans[pos + needle.len() - 1].1;
+            if text.is_char_boundary(raw_start) && text.is_char_boundary(raw_end) {
+                out.push((raw_start, raw_end));
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Replaces matched raw byte spans with `REDACTED`, ignoring matches wholly inside an existing marker (while expanding
+/// partial overlaps to keep markers intact) and merging overlaps so every unmatched byte stays verbatim as sent.
+fn replace_spans(text: &str, mut matches: Vec<(usize, usize)>) -> String {
+    if matches.is_empty() {
+        return text.to_string();
+    }
+    let redacted: Vec<(usize, usize)> =
+        text.match_indices(REDACTED).map(|(start, _)| (start, start + REDACTED.len())).collect();
+    if !redacted.is_empty() {
+        matches = matches
+            .into_iter()
+            .filter_map(|(mut start, mut end)| {
+                let idx = redacted.partition_point(|&(_, re)| re <= start);
+                if let Some(&(rs, re)) = redacted.get(idx) {
+                    if rs <= start && end <= re {
+                        return None;
+                    }
+                    if rs < start {
+                        start = rs;
+                    }
+                }
+                let end_idx = redacted.partition_point(|&(rs, _)| rs < end);
+                if let Some(&(_, re)) = end_idx.checked_sub(1).and_then(|i| redacted.get(i))
+                    && re > end
+                {
+                    end = re;
+                }
+                Some((start, end))
+            })
+            .collect();
+        if matches.is_empty() {
+            return text.to_string();
+        }
+    }
+    matches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut current = matches[0];
+    for &(start, end) in &matches[1..] {
+        if start < current.1 {
+            current.1 = current.1.max(end);
+        } else {
+            output.push_str(&text[cursor..current.0]);
+            output.push_str(REDACTED);
+            cursor = current.1;
+            current = (start, end);
+        }
+    }
+    output.push_str(&text[cursor..current.0]);
+    output.push_str(REDACTED);
+    output.push_str(&text[current.1..]);
+    output
 }
 
 /// URLSearchParams parsing: `&`-separated pairs, `+` as space, percent-decoding, empty pairs skipped.
@@ -773,18 +1084,6 @@ pub(crate) fn parse_form(text: &str) -> Vec<(String, String)> {
             (percent_decode(name, true).unwrap_or_default(), percent_decode(value, true).unwrap_or_default())
         })
         .collect()
-}
-
-pub(crate) fn encode_uri_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1040,5 +1339,281 @@ mod tests {
         let synthetic = concat!("sk-", "proj-qexurvazpkyf-wojibntgdlhm-4829");
         assert_eq!(redactor.protect_url(&format!("https://x.test/v1/{synthetic}")), "https://x.test/v1/[redacted]");
         assert_eq!(redactor.redact_known_body_substrings(&format!("echo {synthetic}"), 16), "echo [redacted]");
+    }
+
+    #[test]
+    fn compound_and_numbered_credential_names_are_secret() {
+        for name in [
+            // OTP compounds, acronym+lowercase spellings, and numbered names
+            "otpcode", "OTPcode", "totpcode", "TOTPcode", "TOTPCODE", "totppin", "totpkey", "hotpcode", "HOTPcode",
+            "smsotpcode", "SMSOTPcode", "SMSOTPCode", "emailotpcode", "totp1", "totp2", "smsotp1", "TOTPcode2",
+            "userTOTPcode", "X-TOTPVerificationCode", "x-totpverificationcode", "smsotpverificationcode",
+            "hotpverificationcode", "smsotpcodeinput", "smsotpverifycode", "smsotpsecretkey", "smsotptokenvalue",
+            "smsotppasscode", "smsotpcodesecret", "OTPAuthor", "TOTPAuthor", "SMSOTPConfirmationCode",
+            "HOTPConfirmationCode", "EMAILOTPApproval", "hotpid", "hotpref", "hotpuri", "smshotpid", "userotpid", "loginotpid", "appotpid", "prootpid", "X-SMSOTPConfirmationCode", "x-smsotpconfirmationcode",
+            "emailotpvalidation", "userotpentry", "hotppin", "hotpauth", "hotpparam",
+            // Auth compounds and numbered names
+            "preauthkey", "xoauth2", "xauthkey", "XAUTHkey", "XAUTHKEY", "XAuthKey", "AUTHkey", "reauthcode", "preauthcode",
+            "proxyauthorization", "userauthkey", "appauthkey", "basicauth2", "oauth2", "OAuthToken", "HTTPAuth",
+            "AUTHAuthor", "USERAuth", "WWW-Authenticate", "reauthenticate",
+            // Session and secret compounds, numbered names, and os/ob-ending prefixes
+            "session1", "session2", "sessionid2", "SESSIONid", "SESSIONid2", "jsessionid2", "JSESSIONid", "sessionids",
+            "sessionticket", "sessioncode", "sessionsig", "sessionjwt", "sessiondata", "sessionstate", "sessionvalue",
+            "sessionhandle", "sessionuuid", "sessionnonce", "iossession", "IOSSession", "iossessionid", "macossession",
+            "MACOSSession", "ossession", "jobsession", "JOBSession", "jobsessionid", "blobsession", "HTTPSession",
+            "USERIDSession", "POSSessionId", "OBSessionId", "IDToken", "SECRETkey",
+        ] {
+            assert!(is_secret_name(name), "expected secret: {name}");
+        }
+        for name in [
+            "otpcode", "OTPcode", "totpcode", "TOTPcode", "TOTPCODE", "totppin", "totpkey", "hotpcode", "HOTPcode",
+            "hotppin", "hotpauth", "smsotpcode", "SMSOTPcode", "emailotpcode", "totp1", "totp2", "smsotp1", "TOTPcode2",
+            "X-TOTPVerificationCode", "x-totpverificationcode", "smsotpverificationcode", "hotpverificationcode",
+            "smsotpcodesecret", "SMSOTPConfirmationCode", "X-SMSOTPConfirmationCode", "x-smsotpconfirmationcode",
+            "emailotpvalidation", "userotpentry", "HOTPConfirmationCode", "EMAILOTPApproval",
+        ] {
+            assert!(is_explicit_one_time_field(name), "expected explicit one-time field: {name}");
+        }
+        for name in [
+            // Benign OTP-like words (including acronym-prefixed camelCase)
+            "footprint", "FOOTPrint", "hotspot", "notepad", "bootpath", "BOOTPath", "rootpath", "ROOTPath",
+            "spotprice", "spotPrice", "SPOTPrice", "output", "notpaid", "NOTPaid", "hotpink", "HOTPink", "hotpot",
+            "HOTPot", "hotplate", "HOTPlate", "hotpress", "hotplug", "hotpath", "potpie", "potpourri",
+            "screenshotPath", "screenshotpath", "rootpid", "rootpref", "notpurified", "carbonfootprint", "memoryfootprint", "webrootpath",
+            // Benign auth-like words
+            "author", "authors", "authored", "authoring", "authority", "AUTHORity", "AUTHOrity", "authorities",
+            "authentic", "AUTHentic", "AUTHENTic", "authenticity", "coauthor", "unauthored", "author2", "HTTPAuthor",
+            "APIAuthor",
+            // Benign session/secret-like words and numbered non-secrets
+            "sessions", "SESSIONs", "URLSessions", "sessionless", "obsession", "obsessions", "obsessional", "OBSESSIONal",
+            "possession", "possessions", "POSSESSIONs", "dispossession", "repossession", "prepossession", "selfpossession",
+            "SECRETary", "SECRETAry", "XMLHttpRequest", "sha256", "base64",
+        ] {
+            assert!(!is_secret_name(name), "expected benign: {name}");
+        }
+
+        let mut redactor = SecretRedactor::new();
+        let headers = redactor.protect_headers(&[
+            header("X-Preauthkey", "tskey-1234567890"),
+            header("XAUTHKEY", "k-9876543210"),
+            header("X-TOTPCode", "519304"),
+            header("X-Error-Code", "E1001"),
+            header("X-Author", "Jane Doe"),
+        ]);
+        assert_eq!(headers[0].value, "[redacted]");
+        assert_eq!(headers[1].value, "[redacted]");
+        assert_eq!(headers[2].value, "[redacted]");
+        assert_eq!(headers[3].value, "[redacted]");
+        assert_eq!(headers[4].value, "Jane Doe");
+        assert_eq!(
+            redactor.redact_known_substrings("https://x.test/cb?note=519304&err=E1001", MINIMUM_KNOWN_SUBSTRING_LENGTH),
+            "https://x.test/cb?note=[redacted]&err=E1001"
+        );
+        assert_eq!(redactor.redact_known_body_substrings("echo 519304", 16), "echo [redacted]");
+        for (name, code) in [
+            ("X-TOTPVerificationCode", "482910"),
+            ("x-totpverificationcode", "482910"),
+            ("X-SMSOTPConfirmationCode", "839201"),
+            ("x-smsotpconfirmationcode", "839201"),
+        ] {
+            let mut otp_redactor = SecretRedactor::new();
+            let otp_headers = otp_redactor.protect_headers(&[header(name, code), header("X-Note", &format!("echo={code}"))]);
+            assert_eq!(otp_headers[0].value, "[redacted]", "{name}");
+            assert_eq!(
+                otp_redactor.redact_known_substrings(&otp_headers[1].value, MINIMUM_KNOWN_SUBSTRING_LENGTH),
+                "echo=[redacted]",
+                "{name}"
+            );
+            assert_eq!(
+                otp_redactor.redact_known_in(
+                    &format!("https://x.test/cb?note={code}"),
+                    MINIMUM_KNOWN_SUBSTRING_LENGTH,
+                    PlusMode::QueryOrFragment,
+                ),
+                "https://x.test/cb?note=[redacted]",
+                "{name}"
+            );
+            assert_eq!(otp_redactor.redact_known_body_substrings(&format!("echo {code}"), 16), "echo [redacted]", "{name}");
+        }
+        let mut pascal_otp = SecretRedactor::new();
+        let protected_json = pascal_otp
+            .protect_body(r#"{"SMSOTPConfirmationCode":"839201","echo":"839201"}"#, Some("application/json"))
+            .unwrap();
+        assert_eq!(protected_json, r#"{"SMSOTPConfirmationCode":"[redacted]","echo":"839201"}"#);
+        assert_eq!(pascal_otp.redact_known_body_substrings("echo 839201", 16), "echo [redacted]");
+        assert_eq!(
+            pascal_otp.redact_known_in(
+                "https://x.test/cb?note=839201",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+                PlusMode::QueryOrFragment,
+            ),
+            "https://x.test/cb?note=[redacted]"
+        );
+        let protected_form = pascal_otp
+            .protect_body("SMSOTPConfirmationCode=740192&echo=740192", Some("application/x-www-form-urlencoded"))
+            .unwrap();
+        assert_eq!(
+            pascal_otp.redact_known_body_in(&protected_form, 16, PlusMode::Form),
+            "SMSOTPConfirmationCode=[redacted]&echo=[redacted]"
+        );
+        assert_eq!(
+            redactor.protect_url("/verify?TOTPcode=617283&OTPcode=123456&SESSIONid=s3cr3t"),
+            "/verify?TOTPcode=[redacted]&OTPcode=[redacted]&SESSIONid=[redacted]"
+        );
+
+        let json = r#"{"totpcode":"482910","iossessionid":"ios-99887766","jobsession":"job-11223344","POSSessionId":"pos-55667788","OBSessionId":"ob-33445566","author":"Jane","obsession":"rust","OBSESSIONal":"no","possession":"book","POSSESSIONs":"two","footprint":"small"}"#;
+        assert_eq!(
+            redactor.protect_body(json, Some("application/json")).unwrap(),
+            r#"{"totpcode":"[redacted]","iossessionid":"[redacted]","jobsession":"[redacted]","POSSessionId":"[redacted]","OBSessionId":"[redacted]","author":"Jane","obsession":"rust","OBSESSIONal":"no","possession":"book","POSSESSIONs":"two","footprint":"small"}"#
+        );
+        assert_eq!(redactor.redact_text("echo 482910"), "echo [redacted]");
+        assert_eq!(
+            redactor.protect_body("xoauth2=tok12345&session2=s3cr3t&author=jane", Some("application/x-www-form-urlencoded")).unwrap(),
+            "xoauth2=[redacted]&session2=[redacted]&author=jane"
+        );
+        let multipart = "--b\r\nContent-Disposition: form-data; name=\"smsotp1\"\r\n\r\n7319\r\n--b\r\nContent-Disposition: form-data; name=\"authentic\"\r\n\r\nyes\r\n--b--\r\n";
+        assert_eq!(
+            redactor.protect_body(multipart, Some("multipart/form-data; boundary=b")).unwrap(),
+            multipart.replace("7319", "[redacted]")
+        );
+    }
+
+    #[test]
+    fn encoded_and_non_utf8_known_secrets_are_redacted_without_rewriting_other_params() {
+        // Exact repro: compound/numbered names + lowercase percent-encoded secret echoed in a sibling param.
+        let mut redactor = SecretRedactor::new();
+        let protected = redactor.protect_url(
+            "/echo?otpcode=99887766&session2=s3cr3tval12345&token=abc%2fdef%2bghi%3d12&note=abc%2fdef%2bghi%3d12",
+        );
+        assert_eq!(
+            redactor.redact_known_in(&protected, MINIMUM_KNOWN_SUBSTRING_LENGTH, PlusMode::QueryOrFragment),
+            "/echo?otpcode=[redacted]&session2=[redacted]&token=[redacted]&note=[redacted]"
+        );
+
+        // Mixed/partial percent-encoding and literal `+` vs `%2B`, while unrelated raw query spelling stays intact.
+        redactor.protect_headers(&[header("Authorization", "Bearer abc/def/ghi=12")]);
+        assert_eq!(
+            redactor.redact_known_in(
+                "https://x.test/b?q=caf%E9&flag&t=10:00&next=abc%2Fdef/ghi=12&alt=abc%2Fdef+ghi%3d12&pct=100%&bad=%ZZ",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+                PlusMode::QueryOrFragment,
+            ),
+            "https://x.test/b?q=caf%E9&flag&t=10:00&next=[redacted]&alt=[redacted]&pct=100%&bad=%ZZ"
+        );
+
+        // `+` as space follows explicit caller context, never rewriting URL paths (even with `=`) or literal text.
+        let mut spaced = SecretRedactor::new();
+        spaced.protect_body("password=my+secret+pass&note=two+words", Some("application/x-www-form-urlencoded"));
+        assert_eq!(
+            spaced.redact_known_in(
+                "https://x.test/my+secret+pass?note=my+secret+pass&mix=my+secret%20pass&keep=two+words",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+                PlusMode::QueryOrFragment,
+            ),
+            "https://x.test/my+secret+pass?note=[redacted]&mix=[redacted]&keep=two+words"
+        );
+        assert_eq!(
+            spaced.redact_known_in(
+                "https://x.test/v=1/my+secret+pass?keep=1&note=my+secret+pass",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+                PlusMode::QueryOrFragment,
+            ),
+            "https://x.test/v=1/my+secret+pass?keep=1&note=[redacted]"
+        );
+        assert_eq!(
+            spaced.redact_known_in("/v=1/my+secret+pass?keep=1", MINIMUM_KNOWN_SUBSTRING_LENGTH, PlusMode::QueryOrFragment),
+            "/v=1/my+secret+pass?keep=1"
+        );
+        assert_eq!(
+            spaced.redact_known_in(
+                "v=1/my+secret+pass?keep=1&q=my+secret+pass",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+                PlusMode::QueryOrFragment,
+            ),
+            "v=1/my+secret+pass?keep=1&q=[redacted]"
+        );
+        assert_eq!(
+            spaced.redact_known_in("a=b/my+secret+pass", MINIMUM_KNOWN_SUBSTRING_LENGTH, PlusMode::QueryOrFragment),
+            "a=b/my+secret+pass"
+        );
+        assert_eq!(
+            spaced.redact_known_in(
+                "v=1/my+secret+pass#q=my+secret+pass",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+                PlusMode::QueryOrFragment,
+            ),
+            "v=1/my+secret+pass#q=[redacted]"
+        );
+        assert_eq!(
+            spaced.redact_known_in("note=my+secret+pass&keep=two+words", MINIMUM_KNOWN_SUBSTRING_LENGTH, PlusMode::Form),
+            "note=[redacted]&keep=two+words"
+        );
+        assert_eq!(
+            spaced.redact_known_substrings("note=my+secret+pass&keep=two+words", MINIMUM_KNOWN_SUBSTRING_LENGTH),
+            "note=my+secret+pass&keep=two+words"
+        );
+        assert_eq!(spaced.redact_known_body_substrings("note=my+secret+pass", 16), "note=my+secret+pass");
+
+        // Raw matches in form/URL contexts must not split valid %HH escapes, while decoded matches still mask them.
+        let mut split_otp = SecretRedactor::new();
+        let form = split_otp
+            .protect_body("otp1=2&returnTo=%2Fhome&echo=%32&raw=2&bad=%2G", Some("application/x-www-form-urlencoded"))
+            .unwrap();
+        assert_eq!(
+            split_otp.redact_known_body_in(&form, 16, PlusMode::Form),
+            "otp1=[redacted]&returnTo=%2Fhome&echo=[redacted]&raw=[redacted]&bad=%[redacted]G"
+        );
+        let mut overlap = SecretRedactor::new();
+        overlap.protect_body(r#"{"password":"2%202"}"#, Some("application/json"));
+        assert_eq!(overlap.redact_known_body_in("x=%a2%202%202", 16, PlusMode::Form), "x=%a2%20[redacted]");
+
+        // Non-UTF-8 percent-encoded secrets match across hex case (including in JSON body strings for URL fields)
+        // without colliding with other invalid bytes, and short values stay below the substring floor.
+        let mut raw = SecretRedactor::new();
+        let first = raw.protect_url("https://x.test/a?token=abc%E9defghij&short_token=a%E9b#sig=xyz%C31234567");
+        assert_eq!(first, "https://x.test/a?token=[redacted]&short_token=[redacted]#sig=[redacted]");
+        assert_eq!(
+            raw.redact_known_substrings(
+                "https://x.test/b?q=caf%E9&next=abc%e9defghij&other=abc%FFdefghij&s=a%E9b&f=xyz%c31234567",
+                MINIMUM_KNOWN_SUBSTRING_LENGTH,
+            ),
+            "https://x.test/b?q=caf%E9&next=[redacted]&other=abc%FFdefghij&s=a%E9b&f=[redacted]"
+        );
+        assert_eq!(
+            raw.redact_known_body_substrings("redirect https://x.test/b?next=abc%E9defghij", 16),
+            "redirect https://x.test/b?next=[redacted]"
+        );
+
+        // Already-redacted markers are never split by short explicit secrets, larger secrets containing or overlapping a
+        // marker are still redacted in full, and multi-byte UTF-8 chars are never split.
+        let mut edge = SecretRedactor::new();
+        edge.protect_body(r#"{"password":"ed"}"#, Some("application/json"));
+        let wrapped = edge
+            .protect_body(r#"{"password":"abc[redacted]xyz","echo":"abc[redacted]xyz"}"#, Some("application/json"))
+            .unwrap();
+        assert_eq!(
+            edge.redact_known_substrings(&wrapped, MINIMUM_KNOWN_SUBSTRING_LENGTH),
+            r#"{"password":"[redacted]","echo":"[redacted]"}"#
+        );
+        edge.protect_body(r#"{"password":"pre[red"}"#, Some("application/json"));
+        edge.protect_body(r#"{"password":"ted]post"}"#, Some("application/json"));
+        assert_eq!(edge.redact_known_substrings("pre[redacted] [redacted]post", MINIMUM_KNOWN_SUBSTRING_LENGTH), "[redacted] [redacted]");
+        edge.protect_url("https://x.test/a?token=%A9defghijk");
+        assert_eq!(
+            edge.redact_known_substrings("token=[redacted]&x=ed&u=édefghijk&v=%a9defghijk", MINIMUM_KNOWN_SUBSTRING_LENGTH),
+            "token=[redacted]&x=[redacted]&u=édefghijk&v=[redacted]"
+        );
+
+        // Decoded byte search stays linear on long repeated prefixes.
+        let mut repeated = SecretRedactor::new();
+        let long_secret = format!("{}b", "a".repeat(200_000));
+        repeated.protect_headers(&[header("X-Token", &long_secret)]);
+        let miss = format!("{}%20", "a".repeat(400_000));
+        assert_eq!(repeated.redact_known_body_substrings(&miss, 16), miss);
+        let hit = format!("{}%62", "a".repeat(250_000));
+        assert_eq!(
+            repeated.redact_known_body_substrings(&hit, 16),
+            format!("{}[redacted]", "a".repeat(50_000))
+        );
     }
 }
