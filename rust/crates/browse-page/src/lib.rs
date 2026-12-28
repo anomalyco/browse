@@ -28,7 +28,7 @@ mod tools;
 mod upload;
 mod webmcp;
 
-pub use outline::{MISS_HEADING, in_script, split as split_page_outline};
+pub use outline::{MISS_HEADING, in_script, split as split_page_outline, with_script_tool};
 pub use page::{Element, TabPage};
 pub use scripts::{helpers as helpers_source, install_injected as install_injected_source, parse_install_injected_frame_seq};
 pub use tools::tools;

@@ -39,7 +39,84 @@ pub fn parse_handoff_cursor(raw: &str) -> Option<(&str, u64)> {
 const CANCELLED: &str = "The call was cancelled by its client.";
 /// How long a cancel that arrived before its call is remembered.
 const CANCELLED_KEY_TTL: Duration = Duration::from_secs(60);
+/// How long after the last call ends before the tab's status returns to `attached` (and a lent tab drops focus).
 const IDLE_AFTER_CALL: Duration = Duration::from_millis(1500);
+/// How long an idle agent-owned tab holds focus emulation before releasing it, so normal pauses between calls do not
+/// repeatedly toggle `visibilityState` and `hasFocus()`.
+const RELAY_FOCUS_IDLE: Duration = Duration::from_secs(30);
+
+/// Outcome of an in-flight `Emulation.setFocusEmulationEnabled(true)` and its initiating command's enqueue barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusEnable {
+    /// The leader is enabling focus emulation or has not yet enqueued the command that triggered it.
+    Pending,
+    /// Focus emulation succeeded and the leader's initiating command has been enqueued (or abandoned).
+    Enabled,
+    /// The leader was cancelled, failed, or stood down without enabling focus; waiters should re-check and retry.
+    Retry,
+}
+
+/// Whether the leader's `Emulation.setFocusEmulationEnabled(true)` may have reached Chromium without committing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusDispatch {
+    /// Not yet queued (or definitively rejected without taking effect).
+    PreDispatch,
+    /// Queued to the extension and not yet committed; dropping must reconcile Chromium back to `enabled: false`.
+    Dispatched,
+    /// Committed into `ext.attach` as `focused = true`.
+    Committed,
+}
+
+/// Whether an error from `Emulation.setFocusEmulationEnabled(true)` leaves it possible that Chromium applied it.
+fn focus_enable_may_have_applied(err: &crate::link::RpcError) -> bool {
+    use crate::link::RpcError;
+    use browse_core::WireError;
+    matches!(
+        err,
+        RpcError::Timeout { .. }
+            | RpcError::Closed { interrupted: true, .. }
+            | RpcError::Wire {
+                kind: WireError::Timeout { .. }
+                    | WireError::Detached { interrupted: true, .. }
+                    | WireError::ProtectedUi { interrupted: true, .. }
+                    | WireError::Unattachable { interrupted: true },
+                ..
+            }
+    )
+}
+
+/// Releases concurrent `focus_for_call` waiters when dropped, once the leader has enqueued its initiating command.
+pub(crate) struct FocusOrderGuard<'a> {
+    relay: &'a Relay,
+    tab: i64,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    epoch: u64,
+    done: tokio::sync::watch::Sender<FocusEnable>,
+    rx: tokio::sync::watch::Receiver<FocusEnable>,
+    outcome: FocusEnable,
+    dispatch: FocusDispatch,
+}
+
+impl Drop for FocusOrderGuard<'_> {
+    fn drop(&mut self) {
+        let disable = {
+            let mut st = self.relay.st();
+            if let Some(ext) = st.tabs.get_mut(&self.tab).and_then(|t| t.extension_mut())
+                && Arc::ptr_eq(&ext.focus_lock, &self.lock)
+                && ext.focus_enabling.as_ref().is_some_and(|cur| cur.same_channel(&self.rx))
+            {
+                ext.focus_enabling = None;
+            }
+            self.dispatch == FocusDispatch::Dispatched
+                && st.tabs.get(&self.tab).is_some_and(|t| t.attachment_epoch == self.epoch)
+                && Relay::focus_desired(&st, self.tab, &self.lock) == Some(false)
+        };
+        self.done.send_replace(self.outcome);
+        if disable {
+            self.relay.spawn_focus_disable_fenced(self.tab, self.lock.clone(), self.epoch);
+        }
+    }
+}
 
 /// The page status, badge and group the extension should show. An agent tab is grouped by its `group` label (the
 /// extension's Grouping setting decides whether that is a group of its own, the shared agent group or none); a lent
@@ -289,16 +366,27 @@ impl Relay {
             st.calls.stopped.insert(id, CANCELLED.into());
             abort.abort();
         }
-        st.calls.running.insert(id, crate::registry::RunningCall { abort, pid, key, tabs: std::collections::HashSet::new(), holds_chosen });
+        st.calls.running.insert(
+            id,
+            crate::registry::RunningCall {
+                abort,
+                pid,
+                key,
+                tabs: std::collections::HashSet::new(),
+                interactive_tabs: std::collections::HashSet::new(),
+                holds_chosen,
+            },
+        );
         if let Some(pid) = pid {
             st.calls.clients.insert(pid);
         }
     }
 
-    /// The call ended: returns the tabs it used. A tab with nothing left running goes idle shortly (focus released,
-    /// the extension shows it attached again), unless another call starts in it first.
+    /// The call ended: returns the tabs it used. A tab with nothing left running returns to `attached` shortly unless
+    /// another call starts in it first; lent tabs drop focus then, while agent-owned tabs hold focus until
+    /// `RELAY_FOCUS_IDLE` (or handoff/detach) to avoid toggling visibility between turns.
     pub fn call_finished(self: &Arc<Self>, id: u64) -> Vec<i64> {
-        let (tabs, idle): (Vec<i64>, Vec<(i64, u64)>) = {
+        let (tabs, idle) = {
             let mut st = self.st();
             st.calls.stopped.remove(&id);
             st.calls.chosen.remove(&id);
@@ -309,11 +397,13 @@ impl Relay {
             let quiet: Vec<i64> = tabs.iter().copied().filter(|tab| !st.tab_busy(*tab)).collect();
             let mut idle = Vec::new();
             for tab in quiet {
+                let next_idle = st.next_epoch();
                 if let Some(entry) = st.tabs.get_mut(&tab) {
                     entry.touch();
+                    let attachment_epoch = entry.attachment_epoch;
                     if let Some(ext) = entry.extension_mut() {
-                        ext.idle_epoch += 1;
-                        idle.push((tab, ext.idle_epoch));
+                        ext.idle_epoch = next_idle;
+                        idle.push((tab, attachment_epoch, next_idle, ext.focus_lock.clone()));
                     }
                 }
             }
@@ -323,14 +413,53 @@ impl Relay {
             let relay = self.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(IDLE_AFTER_CALL).await;
-                for (tab, epoch) in idle {
-                    let still = {
-                        let st = relay.st();
-                        st.tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.idle_epoch == epoch) && !st.tab_busy(tab)
+                let mut hold_focus = Vec::new();
+                for (tab, attachment_epoch, idle_epoch, focus_lock) in idle {
+                    let (matched, release_lock, hold) = {
+                        let mut st = relay.st();
+                        let info = if st.tab_busy(tab) {
+                            None
+                        } else {
+                            st.tabs.get(&tab).and_then(|t| {
+                                if t.attachment_epoch != attachment_epoch {
+                                    return None;
+                                }
+                                let ext = t.extension().filter(|e| e.idle_epoch == idle_epoch && Arc::ptr_eq(&e.focus_lock, &focus_lock))?;
+                                Some((t.owner, t.options.keep_visible, ext.attach.is_focused() || ext.focus_enabling.is_some()))
+                            })
+                        };
+                        match info {
+                            Some((Owner::User, _, _)) => (true, Self::clear_focus(&mut st, tab, false), false),
+                            Some((_, keep_visible, focused)) => (true, None, focused && !keep_visible),
+                            None => (false, None, false),
+                        }
                     };
-                    if still {
-                        relay.release_focus(tab, false);
+                    if let Some(lock) = release_lock {
+                        relay.spawn_focus_sync(tab, lock, false);
+                    }
+                    if hold {
+                        hold_focus.push((tab, attachment_epoch, idle_epoch, focus_lock));
+                    }
+                    if matched {
                         relay.refresh_presentation(tab, false);
+                    }
+                }
+                if hold_focus.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(RELAY_FOCUS_IDLE.saturating_sub(IDLE_AFTER_CALL)).await;
+                for (tab, attachment_epoch, idle_epoch, focus_lock) in hold_focus {
+                    let release_lock = {
+                        let mut st = relay.st();
+                        let still = !st.tab_busy(tab)
+                            && st.tabs.get(&tab).is_some_and(|t| {
+                                t.attachment_epoch == attachment_epoch
+                                    && t.extension().is_some_and(|e| e.idle_epoch == idle_epoch && Arc::ptr_eq(&e.focus_lock, &focus_lock))
+                            });
+                        if still { Self::clear_focus(&mut st, tab, false) } else { None }
+                    };
+                    if let Some(lock) = release_lock {
+                        relay.spawn_focus_sync(tab, lock, false);
                     }
                 }
             });
@@ -366,34 +495,112 @@ impl Relay {
 
     /// Whether `tab` should currently hold `Emulation.setFocusEmulationEnabled(true)` on this `focus_lock` instance.
     fn focus_desired(st: &State, tab: i64, lock: &Arc<tokio::sync::Mutex<()>>) -> Option<bool> {
-        let ext = st.tabs.get(&tab)?.extension()?;
+        let entry = st.tabs.get(&tab)?;
+        let ext = entry.extension()?;
         if !Arc::ptr_eq(&ext.focus_lock, lock) || !ext.attach.is_attached() {
             return None;
         }
-        Some(ext.attach.is_focused() && !st.tabs.has_handoff(tab))
+        Some(!entry.options.read_only && ext.attach.is_focused() && !st.tabs.has_handoff(tab))
+    }
+
+    /// Whether `rx` is still the active in-flight focus enable for this tab attachment.
+    fn focus_enable_active(
+        st: &State,
+        tab: i64,
+        lock: &Arc<tokio::sync::Mutex<()>>,
+        epoch: u64,
+        rx: &tokio::sync::watch::Receiver<FocusEnable>,
+    ) -> bool {
+        if st.tabs.has_handoff(tab) {
+            return false;
+        }
+        let Some(entry) = st.tabs.get(&tab) else { return false };
+        if entry.options.read_only || entry.attachment_epoch != epoch {
+            return false;
+        }
+        let Some(ext) = entry.extension() else { return false };
+        Arc::ptr_eq(&ext.focus_lock, lock)
+            && ext.attach.is_attached()
+            && ext.focus_enabling.as_ref().is_some_and(|cur| cur.same_channel(rx))
     }
 
     /// Drops focus emulation under an existing lock and returns the tab's focus lock if Chromium needs `enabled: false`.
-    fn clear_focus(st: &mut State, tab: i64, all: bool) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    pub(crate) fn clear_focus(st: &mut State, tab: i64, all: bool) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        if all {
+            for call in st.calls.running.values_mut() {
+                call.interactive_tabs.remove(&tab);
+            }
+        }
         match st.tabs.get_mut(&tab) {
             Some(t) if all || !(t.options.keep_visible && t.owner == Owner::Relay) => {
-                let ext = t.extension_mut().filter(|e| e.attach.is_focused())?;
-                ext.apply_attach(crate::relay::AttachEvent::SetFocused(false));
+                let ext = t.extension_mut()?;
+                let was_focused = ext.attach.is_focused();
+                let was_enabling = ext.focus_enabling.take().is_some();
+                if !was_focused && !was_enabling {
+                    return None;
+                }
+                if was_focused {
+                    ext.apply_attach(crate::relay::AttachEvent::SetFocused(false));
+                }
                 let lock = ext.attach.is_attached().then(|| ext.focus_lock.clone());
-                t.touch();
+                if was_focused {
+                    t.touch();
+                }
                 lock
             }
             _ => None,
         }
     }
 
-    fn spawn_focus_sync(&self, tab: i64, lock: Arc<tokio::sync::Mutex<()>>, enabled: bool) {
+    pub(crate) fn spawn_focus_sync(&self, tab: i64, lock: Arc<tokio::sync::Mutex<()>>, enabled: bool) {
         let relay = self.me();
         tokio::spawn(async move {
             let _guard = lock.lock().await;
-            if Self::focus_desired(&relay.st(), tab, &lock) == Some(enabled) {
+            let target = {
+                let st = relay.st();
+                (Self::focus_desired(&st, tab, &lock) == Some(enabled))
+                    .then(|| st.browser_tab(tab).zip(st.tabs.get(&tab).map(|t| t.attachment_epoch)))
+                    .flatten()
+            };
+            if let Some(((link, local), epoch)) = target {
                 let _ = relay
-                    .debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": enabled }), Some(Duration::from_secs(5)))
+                    .debugger_on_inner(
+                        &link, tab, local, Some(epoch), None, "Emulation.setFocusEmulationEnabled",
+                        json!({ "enabled": enabled }), Some(Duration::from_secs(5)), None, enabled,
+                    )
+                    .await;
+            }
+        });
+    }
+
+    /// Reconciles Chromium back to `enabled: false` after an uncommitted `setFocusEmulationEnabled(true)` may have
+    /// been applied (cancel, timeout, or superseded reply), serialized on `focus_lock` and fenced to `epoch`.
+    fn spawn_focus_disable_fenced(&self, tab: i64, lock: Arc<tokio::sync::Mutex<()>>, epoch: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let relay = self.me();
+        handle.spawn(async move {
+            let _guard = lock.lock().await;
+            let target = {
+                let st = relay.st();
+                let same_epoch = st.tabs.get(&tab).is_some_and(|t| t.attachment_epoch == epoch);
+                if same_epoch && Self::focus_desired(&st, tab, &lock) == Some(false) {
+                    st.browser_tab(tab)
+                } else {
+                    None
+                }
+            };
+            if let Some((link, local)) = target {
+                let _ = relay
+                    .debugger_on_fenced(
+                        &link,
+                        tab,
+                        local,
+                        Some(epoch),
+                        None,
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({ "enabled": false }),
+                        Some(Duration::from_secs(5)),
+                    )
                     .await;
             }
         });
@@ -402,25 +609,103 @@ impl Relay {
     /// While a call works in a tab, the page sees it focused, so background tabs aren't throttled.
     /// Chromium reports `document.visibilityState === "visible"`, `document.hidden === false`, and
     /// `document.hasFocus() === true` together while unthrottling `requestAnimationFrame` without stealing focus.
-    pub async fn focus_for_call(&self, tab: i64) {
-        let lock = {
-            let mut st = self.st();
-            let busy = st.tab_busy(tab);
-            let waiting = st.tabs.has_handoff(tab);
-            match st.tabs.get_mut(&tab).and_then(|t| t.extension_mut()) {
-                Some(ext) if busy && !waiting && ext.attach.is_attached() && !ext.attach.is_focused() => {
-                    ext.apply_attach(crate::relay::AttachEvent::SetFocused(true));
-                    Some(ext.focus_lock.clone())
+    /// Concurrent callers arriving while `setFocusEmulationEnabled(true)` is in flight wait until the returned guard is
+    /// dropped (right after the initiating command is enqueued, before its reply) so a follow-up command (such as
+    /// `mousePressed`) cannot overtake the command that triggered focus (such as `mouseMoved`).
+    pub(crate) async fn focus_for_call(&self, tab: i64) -> Option<FocusOrderGuard<'_>> {
+        enum Step {
+            Ready,
+            Enable {
+                lock: Arc<tokio::sync::Mutex<()>>,
+                epoch: u64,
+                done: tokio::sync::watch::Sender<FocusEnable>,
+                rx: tokio::sync::watch::Receiver<FocusEnable>,
+            },
+            Wait(tokio::sync::watch::Receiver<FocusEnable>),
+        }
+        loop {
+            let step = {
+                let mut st = self.st();
+                let busy = st.tab_busy(tab);
+                let waiting = st.tabs.has_handoff(tab);
+                match st.tabs.get_mut(&tab).filter(|t| !t.options.read_only) {
+                    Some(entry) => {
+                        let epoch = entry.attachment_epoch;
+                        match entry.extension_mut() {
+                            Some(ext) if busy && !waiting && ext.attach.is_attached() => {
+                                if let Some(rx) = ext.focus_enabling.clone() {
+                                    Step::Wait(rx)
+                                } else if !ext.attach.is_focused() {
+                                    let (done, rx) = tokio::sync::watch::channel(FocusEnable::Pending);
+                                    ext.focus_enabling = Some(rx.clone());
+                                    Step::Enable { lock: ext.focus_lock.clone(), epoch, done, rx }
+                                } else {
+                                    Step::Ready
+                                }
+                            }
+                            _ => Step::Ready,
+                        }
+                    }
+                    None => Step::Ready,
                 }
-                _ => None,
-            }
-        };
-        if let Some(lock) = lock {
-            let _guard = lock.lock().await;
-            if Self::focus_desired(&self.st(), tab, &lock) == Some(true) {
-                let _ = self
-                    .debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(Duration::from_secs(3)))
-                    .await;
+            };
+            match step {
+                Step::Ready => return None,
+                Step::Wait(mut rx) => match rx.wait_for(|state| *state != FocusEnable::Pending).await.map(|state| *state) {
+                    Ok(FocusEnable::Retry) => continue,
+                    _ => return None,
+                },
+                Step::Enable { lock, epoch, done, rx } => {
+                    let mut guard = FocusOrderGuard {
+                        relay: self,
+                        tab,
+                        lock: lock.clone(),
+                        epoch,
+                        done,
+                        rx: rx.clone(),
+                        outcome: FocusEnable::Retry,
+                        dispatch: FocusDispatch::PreDispatch,
+                    };
+                    let _lock_guard = lock.lock().await;
+                    let target = {
+                        let st = self.st();
+                        (st.tab_busy(tab) && Self::focus_enable_active(&st, tab, &lock, epoch, &rx))
+                            .then(|| st.browser_tab(tab))
+                            .flatten()
+                    };
+                    let (link, local) = target?;
+                    guard.dispatch = FocusDispatch::Dispatched;
+                    let result = self
+                        .debugger_on_inner(
+                            &link, tab, local, Some(epoch), None, "Emulation.setFocusEmulationEnabled",
+                            json!({ "enabled": true }), Some(Duration::from_secs(3)), None, true,
+                        )
+                        .await;
+                    match result {
+                        Ok(_) => {
+                            let committed = {
+                                let mut st = self.st();
+                                if Self::focus_enable_active(&st, tab, &lock, epoch, &rx)
+                                    && let Some(ext) = st.tabs.get_mut(&tab).and_then(|t| t.extension_mut())
+                                {
+                                    ext.apply_attach(crate::relay::AttachEvent::SetFocused(true));
+                                    ext.attach.is_focused()
+                                } else {
+                                    false
+                                }
+                            };
+                            if committed {
+                                guard.outcome = FocusEnable::Enabled;
+                                guard.dispatch = FocusDispatch::Committed;
+                            }
+                        }
+                        Err(err) if !focus_enable_may_have_applied(&err) => {
+                            guard.dispatch = FocusDispatch::PreDispatch;
+                        }
+                        Err(_) => {}
+                    }
+                    return Some(guard);
+                }
             }
         }
     }

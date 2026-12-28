@@ -74,6 +74,9 @@ pub struct ExtensionTab {
     /// Serializes `Emulation.setFocusEmulationEnabled` commands for this tab so a queued navigation re-assertion
     /// cannot land after `release_focus` or a handoff disables focus emulation.
     pub focus_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Completion signal while `Emulation.setFocusEmulationEnabled(true)` is in flight so concurrent senders wait for
+    /// it instead of overtaking the command that triggered focus.
+    pub(crate) focus_enabling: Option<tokio::sync::watch::Receiver<crate::presentation::FocusEnable>>,
     /// Child frames showing a restricted/extension document (`frame_id -> sanitized ext_id`); their events are hidden
     /// from tools without blocking the tab unless Chrome itself refuses a command.
     pub passive_frames: HashMap<String, Option<String>>,
@@ -98,6 +101,7 @@ impl ExtensionTab {
             suppressed: HashSet::new(),
             attach: AttachState::default(),
             focus_lock: Arc::new(tokio::sync::Mutex::new(())),
+            focus_enabling: None,
             passive_frames: HashMap::new(),
             reattach_lock: Arc::new(tokio::sync::Mutex::new(())),
             child_frames: HashSet::new(),
@@ -1125,10 +1129,20 @@ impl Relay {
 
     /// A CDP command for a tab (or one of its child sessions) through chrome.debugger.
     pub async fn debugger(&self, tab: i64, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
+        self.debugger_ordered(tab, session, method, params, timeout, None, false).await
+    }
+
+    /// Like [`Self::debugger`], dropping `on_enqueue` once the frame is queued and before awaiting its reply,
+    /// and optionally refusing to enqueue while a handoff is active under the same `State` lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn debugger_ordered(
+        &self, tab: i64, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>,
+        on_enqueue: Option<crate::presentation::FocusOrderGuard<'_>>, block_in_handoff: bool,
+    ) -> Result<Value, RpcError> {
         let Some((link, local)) = self.extension_target(tab)? else {
             return Err(RpcError::remote(format!("Tab {tab} is not a CDP extension tab")));
         };
-        self.debugger_on(&link, tab, local, session, method, params, timeout).await
+        self.debugger_on_inner(&link, tab, local, None, session, method, params, timeout, on_enqueue, block_in_handoff).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1142,13 +1156,24 @@ impl Relay {
     pub(crate) async fn debugger_on_fenced(
         &self, link: &Arc<Link>, tab: i64, local: i64, expected_epoch: Option<u64>, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>,
     ) -> Result<Value, RpcError> {
+        self.debugger_on_inner(link, tab, local, expected_epoch, session, method, params, timeout, None, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn debugger_on_inner(
+        &self, link: &Arc<Link>, tab: i64, local: i64, expected_epoch: Option<u64>, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>,
+        on_enqueue: Option<crate::presentation::FocusOrderGuard<'_>>, block_in_handoff: bool,
+    ) -> Result<Value, RpcError> {
         let top_level_navigate = method == "Page.navigate" && session.is_none() && params.get("frameId").is_none();
         let mut wire = json!({ "tabId": local, "method": method, "params": if params.is_null() { json!({}) } else { params } });
         if let Some(session) = session { wire["sessionId"] = session.into(); }
-        // Validate the link/epoch fence and enqueue under one `State` lock so a concurrent replacement cannot slip in.
+        // Validate the link/epoch/handoff fence and enqueue under one `State` lock so a concurrent change cannot slip in.
         let (sent_epoch, call) = {
             let st = self.st();
             if !st.is_current_link(link) { return Err(RpcError::NotConnected(NOT_CONNECTED.into())); }
+            if block_in_handoff && st.tabs.has_handoff(tab) {
+                return Err(RpcError::remote(format!("browse blocked {method}: a handoff is waiting on the user in this tab")));
+            }
             let epoch = match expected_epoch {
                 Some(epoch) if !crate::observe::same_extension_attachment(&st, link, tab, local, epoch) => {
                     return Err(RpcError::Closed { message: format!("Tab {tab} attachment changed before {method}"), cause: crate::link::CloseCause::TargetClosed, interrupted: false });
@@ -1158,6 +1183,7 @@ impl Relay {
             };
             (epoch, link.enqueue("debugger.sendCommand", wire, None)?)
         };
+        drop(on_enqueue);
         let same_attachment = |st: &State| match expected_epoch {
             Some(epoch) => crate::observe::same_extension_attachment(st, link, tab, local, epoch),
             None => st.is_current_link(link) && st.local_tab_for(link, tab).is_none_or(|cur| cur == local) && st.tabs.get(&tab).map(|t| t.attachment_epoch) == sent_epoch,

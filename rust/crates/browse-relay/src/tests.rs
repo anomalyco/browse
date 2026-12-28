@@ -28,6 +28,8 @@ mod drivers_tests;
 #[path = "execute_tests.rs"] mod execute_tests;
 #[path = "ffext_tests.rs"]
 mod ffext_tests;
+#[path = "focus_tests.rs"]
+mod focus_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[path = "link_tests.rs"]
@@ -173,6 +175,12 @@ struct TargetAnswers {
     target_prefix: Option<String>,
     /// What `Page.getFrameTree` answers for the tab (`{}` when not set).
     frame_trees: HashMap<i64, Value>,
+    /// Holds the next `Emulation.setFocusEmulationEnabled(true)` reply for the tab without blocking other commands.
+    hold_focus_enable: HashMap<i64, Arc<Notify>>,
+    /// Fails the next `Emulation.setFocusEmulationEnabled(true)` call for the tab with this error.
+    fail_focus_enable: HashMap<i64, String>,
+    /// Holds the next `mouseMoved` reply for the tab without blocking other commands.
+    hold_mouse_move: HashMap<i64, Arc<Notify>>,
 }
 
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
@@ -270,6 +278,30 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         json!({})
                     }
                     "Page.getFrameTree" => urls.lock().unwrap().frame_trees.get(&params["tabId"].as_i64().unwrap_or(0)).cloned().unwrap_or_else(|| json!({})),
+                    "Emulation.setFocusEmulationEnabled" if params["params"]["enabled"] == true => {
+                        let tab = params["tabId"].as_i64().unwrap_or(0);
+                        let (hold, fail) = {
+                            let mut u = urls.lock().unwrap();
+                            (u.hold_focus_enable.remove(&tab), u.fail_focus_enable.remove(&tab))
+                        };
+                        let reply = if let Some(error) = fail { json!({ "id": id, "error": error }) } else { json!({ "id": id, "result": {} }) };
+                        if let Some(hold) = hold {
+                            let replies = replies.clone();
+                            tokio::spawn(async move { hold.notified().await; let _ = replies.send(reply); });
+                        } else {
+                            let _ = replies.send(reply);
+                        }
+                        continue;
+                    }
+                    "Input.dispatchMouseEvent" if params["params"]["type"] == "mouseMoved" => {
+                        let tab = params["tabId"].as_i64().unwrap_or(0);
+                        if let Some(hold) = urls.lock().unwrap().hold_mouse_move.remove(&tab) {
+                            let replies = replies.clone();
+                            tokio::spawn(async move { hold.notified().await; let _ = replies.send(json!({ "id": id, "result": {} })); });
+                            continue;
+                        }
+                        json!({})
+                    }
                     "Runtime.evaluate" => json!({ "result": { "type": "number", "value": 42 } }),
                     "Network.getCookies" => json!({ "cookies": [{ "domain": "example.com" }, { "domain": "bank.com" }] }),
                     "Big.method" => json!({ "result": { "type": "string", "value": "x".repeat(params["params"]["bytes"].as_u64().unwrap_or(0) as usize) } }),

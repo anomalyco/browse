@@ -23,6 +23,7 @@ impl Relay {
         let source = params.get("sessionId").and_then(Value::as_str).map(str::to_string);
         let mut follow_up: Vec<(Option<String>, &'static str, Value)> = Vec::new();
         let mut reassert_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
+        let mut release_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
         let mut committed: Option<String> = None;
         let mut crashed = false;
         let mut recovered = false;
@@ -52,8 +53,9 @@ impl Relay {
             let mut synthetic: Vec<CdpEvent> = Vec::new();
             if root && method.starts_with("Page.") {
                 (forward, synthetic) = observe_protected_frame(tab, meta.main_frame.as_deref(), meta.target_id, ext, &method, &event_params);
+                let track_main_frame = narrowed || (target.is_some() && ext.attach.is_focused() && !waiting);
                 look_up_frame = unannounced_frame(meta.main_frame.as_deref(), meta.target_id, ext, &method, &event_params)
-                    && narrowed
+                    && track_main_frame
                     && !std::mem::replace(&mut ext.frame_lookup, true);
             }
             match method.as_str() {
@@ -160,7 +162,21 @@ impl Relay {
                         ext.frame_lookup = false;
                     }
                 }
+                // Advancing `attachment_epoch` invalidates pending idle-release timers: drop held focus on the
+                // reloaded renderer (or re-assert it for a `keepVisible` agent tab, which has no idle timer).
+                release_focus = Self::clear_focus(&mut st, tab, false);
+                if release_focus.is_none()
+                    && let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut)
+                {
+                    ext.focus_enabling = None;
+                    if ext.attach.is_focused() && !waiting {
+                        reassert_focus = Some(ext.focus_lock.clone());
+                    }
+                }
             }
+        }
+        if let Some(lock) = release_focus {
+            self.spawn_focus_sync(tab, lock, false);
         }
         if let Some(lock) = reassert_focus {
             self.reassert_focus(tab, lock);
@@ -241,11 +257,13 @@ impl Relay {
         tokio::spawn(async move {
             let tree = relay.debugger_on_fenced(&link, tab, local, Some(epoch), None, "Page.getFrameTree", json!({}), Some(Duration::from_secs(5))).await;
             let navigating = navigate_calls(&relay.inflight);
+            let mut reassert_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
             let refused = {
                 let mut st = relay.st();
                 if !same_extension_attachment(&st, &link, tab, local, epoch) {
                     return;
                 }
+                let waiting = st.tabs.has_handoff(tab);
                 let judge = {
                     let Some((ext, meta)) = st.tabs.get_mut(&tab).and_then(Tab::extension_and_meta_mut) else { return };
                     ext.frame_lookup = false;
@@ -266,6 +284,9 @@ impl Relay {
                                     *meta.nav_seq += 1;
                                     *meta.url = url.to_string();
                                 }
+                                if ext.attach.is_focused() && !waiting {
+                                    reassert_focus = Some(ext.focus_lock.clone());
+                                }
                                 Some(url.to_string())
                             } else {
                                 always.map(|_| url.to_string())
@@ -278,6 +299,9 @@ impl Relay {
                     .filter(|url| real_url(url))
                     .and_then(|url| Self::check_committed_url_locked(&mut st, &navigating, tab, &url).map(|popup| (url, popup)))
             };
+            if let Some(lock) = reassert_focus {
+                relay.reassert_focus(tab, lock);
+            }
             if let Some((url, popup)) = refused {
                 relay.spawn_allowlist_remediation(tab, &url, popup, Some((link, local, epoch)));
             }

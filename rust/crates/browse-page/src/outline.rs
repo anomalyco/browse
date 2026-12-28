@@ -31,13 +31,18 @@ pub const MAX_CHARS: usize = 3_000;
 pub const MISS_HEADING: &str = "\n\nThe page now (use these refs; no need to call snapshot):\n";
 
 tokio::task_local! {
-    static IN_SCRIPT: ();
+    static IN_SCRIPT: String;
 }
 
 /// Runs a tool call made by an `execute` script: its results carry no `page` (the script reads what it needs), only
-/// a target error gets the outline, for the script's own error.
-pub async fn in_script<F: Future>(call: F) -> F::Output {
-    IN_SCRIPT.scope((), call).await
+/// a target error gets the outline, for the script's own error. Also exposes the running sub-tool name to the host.
+pub async fn in_script<F: Future>(tool: &str, call: F) -> F::Output {
+    IN_SCRIPT.scope(tool.to_string(), call).await
+}
+
+/// Calls `f` with the name of the sub-tool an `execute` script is currently running on this task, if any.
+pub fn with_script_tool<R>(f: impl FnOnce(&str) -> R) -> Option<R> {
+    IN_SCRIPT.try_with(|name| f(name)).ok()
 }
 
 fn running_in_script() -> bool {

@@ -85,11 +85,23 @@ async fn execute_input_after_a_wait_in_the_scripts_own_tab_stays_focused() {
     let code = format!("page = await context.newPage({{}}); {CLICK_WAIT_CLICK}");
     execute(&relay, json!({ "code": code })).await;
     assert_focused_input(&seen, 930, 0);
-    eventually_within("the tab to go idle", Duration::from_secs(5), || !relay.st().tab_busy(930) && !relay.st().tabs[&930].is_focused()).await;
+    eventually_within("the tab to go idle", Duration::from_secs(5), || {
+        !relay.st().tab_busy(930)
+            && seen
+                .commands("pageStatus.set")
+                .iter()
+                .rev()
+                .find(|c| c["params"]["tabId"] == 930)
+                .is_some_and(|c| c["params"]["status"]["state"] == "attached")
+    })
+    .await;
+    assert!(relay.st().tabs[&930].is_focused(), "agent-owned tab holds focus emulation across short pauses");
+    relay.release_focus(930, false);
+    assert!(!relay.st().tabs[&930].is_focused());
 }
 
 /// #693: `execute` with `tab` on a tab another call just used, and on one idle for longer than the idle delay, keeps
-/// it busy and focused from the start, so an idle timer from the earlier call can't turn focus off mid-script.
+/// it busy and focused for its input, so an idle timer from the earlier call can't turn focus off mid-script.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execute_input_after_a_wait_in_an_open_tab_stays_focused() {
     let (h, seen, _events) = connected_with_execute("profile-execute-open", 940).await;
@@ -97,7 +109,9 @@ async fn execute_input_after_a_wait_in_an_open_tab_stays_focused() {
     for (tab, idle) in [(940, Duration::ZERO), (941, Duration::from_millis(2200))] {
         let opened = tool(&relay, "tabs", json!({ "action": "new" })).await;
         assert_eq!(text(&serde_json::to_value(&opened).unwrap())["tab"], tab);
+        let before_eval = seen.cdp("Emulation.setFocusEmulationEnabled").len();
         tool(&relay, "eval", json!({ "tab": tab, "expression": "1" })).await;
+        assert_eq!(seen.cdp("Emulation.setFocusEmulationEnabled").len(), before_eval, "eval must not toggle focus emulation");
         tokio::time::sleep(idle).await;
         let from = seen.0.lock().unwrap().len();
         let code = "await page.waitForTimeout(2000); await page.mouse.click(5, 5); await page.keyboard.press(\"a\"); return \"done\"";
