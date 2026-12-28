@@ -381,8 +381,8 @@ reuses its row for another item (a list that shifts the remaining items up after
 its row, instead of acting on another item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
 leaves the refs of the earlier snapshot of the page working. A selector that matches nothing on the page but does
 inside an iframe fails naming that iframe and how to reach into it. An `eval` in its default isolated world that fails
-on a global the page defined (`turnstile is not defined`, or reading a property of it) says so and suggests
-`world: "main"`.
+on a missing global (`turnstile is not defined`, or reading a property of it) suggests retrying with
+`world: "main"` if it is a page global, without probing the main world.
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>
