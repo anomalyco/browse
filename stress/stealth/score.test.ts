@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { formatScorecardMarkdown, scoreProbe } from "./score.ts"
+import { classifyDecoyError, evaluateDecoyReport, formatScorecardMarkdown, scoreProbe } from "./score.ts"
 
 function cleanReport(browserKind: "chromium" | "firefox" = "chromium") {
   return {
@@ -171,4 +171,156 @@ test("mainWorldEvaluateStack check passes clean stacks and fails on sourceURL/au
   const leaked: any = cleanReport("chromium")
   leaked.mainWorldEvaluateStack = ["at <anonymous>:1:1", "at pptr:evaluate;__puppeteer_evaluation_script__:1:1"]
   assert.equal(scoreProbe(leaked).checks.find((c) => c.id === "runtime.main-world-stack")?.status, "fail")
+})
+
+test("foreign-frame-eviction stays backwards-compatible and reports skipped/isolated iframe decoy states", () => {
+  const legacy = scoreProbe(cleanReport("chromium")).checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")
+  assert.equal(legacy?.status, "pass")
+  assert.equal(legacy?.detail, "no decoy DOM nodes evicted")
+  assert.deepEqual(legacy?.value, { total: 0, passwordManagerDecoys: 0, extensionIframes: 0 })
+
+  const skippedReport: any = cleanReport("chromium")
+  skippedReport.artifacts.decoyIframeIncluded = false
+  const skipped = scoreProbe(skippedReport).checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")
+  assert.equal(skipped?.status, "pass")
+  assert.match(skipped?.detail ?? "", /skipped; isolated behind \?decoy=1/)
+  assert.equal((skipped?.value as any).iframeDecoy, "skipped")
+
+  const blockedReport: any = structuredClone(skippedReport)
+  blockedReport.decoyIframeCheck = { status: "blocked", error: "Cannot access a chrome-extension:// URL of different extension" }
+  const blocked = scoreProbe(blockedReport).checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")
+  assert.equal(blocked?.status, "pass")
+  assert.match(blocked?.detail ?? "", /blocked by browser debugger/)
+  assert.equal((blocked?.value as any).iframeDecoy, "blocked")
+
+  const keptReport: any = structuredClone(skippedReport)
+  keptReport.decoyIframeCheck = { status: "kept", evictedDecoys: [] }
+  const kept = scoreProbe(keptReport).checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")
+  assert.equal(kept?.status, "pass")
+  assert.match(kept?.detail ?? "", /extension iframe kept/)
+  assert.equal((kept?.value as any).iframeDecoy, "kept")
+
+  const evictedReport: any = structuredClone(skippedReport)
+  evictedReport.decoyIframeCheck = { status: "evicted", evictedDecoys: [{ tag: "iframe", id: "decoy-ext-frame", t: 42 }] }
+  const evictedCard = scoreProbe(evictedReport)
+  const evicted = evictedCard.checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")
+  assert.equal(evicted?.status, "warn")
+  assert.equal(evictedCard.hardFailed.length, 0)
+  assert.match(evicted?.detail ?? "", /isolated \?decoy=1 tab/)
+  assert.deepEqual(evicted?.value, { total: 1, passwordManagerDecoys: 0, extensionIframes: 1, iframeDecoy: "evicted" })
+
+  const pmEvictedReport: any = structuredClone(skippedReport)
+  pmEvictedReport.decoyIframeCheck = { status: "kept", evictedDecoys: [{ tag: "div", id: "bitwarden-decoy", t: 55 }] }
+  const pmCard = scoreProbe(pmEvictedReport)
+  assert.equal(pmCard.checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")?.status, "fail")
+  assert.deepEqual(pmCard.hardFailed, ["flags.dom.foreign-frame-eviction"])
+
+  const errorReport: any = structuredClone(skippedReport)
+  errorReport.decoyIframeCheck = { status: "error", error: "tab timed out" }
+  const errored = scoreProbe(errorReport).checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")
+  assert.equal(errored?.status, "pass")
+  assert.match(errored?.detail ?? "", /tab timed out/)
+  assert.equal((errored?.value as any).iframeDecoy, "error")
+})
+
+test("unexpectedAttributes warns in flags.dom.unexpected-nodes", () => {
+  const report: any = cleanReport("chromium")
+  report.artifacts.unexpectedAttributes = [{ tag: "html", attr: "data-injected" }]
+  const check = scoreProbe(report).checks.find((c) => c.id === "flags.dom.unexpected-nodes")
+  assert.equal(check?.status, "warn")
+  assert.deepEqual(check?.value, { handoff: 0, unexpected: 0, unexpectedAttributes: 1 })
+  assert.match(check?.detail ?? "", /1 unexpected attribute mutation/)
+})
+
+test("classifyDecoyError matches real relay protected-UI messages before truncation and rejects unrelated errors", () => {
+  const relayProtectedUi =
+    "Another extension's popup (extension aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; a password manager or passkey prompt, maybe) is covering the page in tab 7 (http://127.0.0.1:9999/?decoy=1), and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape (without a ref or selector) to dismiss an unwanted autofill popup: when that Escape dismisses a popup, the page doesn't receive it. The tab is still yours."
+  assert.equal(classifyDecoyError(new Error(relayProtectedUi)), "blocked")
+  assert.equal(
+    classifyDecoyError("Chrome blocks browse from the tab while it's open."),
+    "blocked",
+  )
+  assert.equal(
+    classifyDecoyError(new Error("The click was sent, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back")),
+    "blocked",
+  )
+  assert.equal(
+    classifyDecoyError(new Error("Detached while handling command. (Cannot access a chrome-extension:// URL of different extension)")),
+    "blocked",
+  )
+
+  // Message placed well past both oneLine's 300-char cap and 800 chars must still classify as blocked.
+  const longPrefix = "x".repeat(900)
+  assert.equal(
+    classifyDecoyError(new Error(`execute failed: ${longPrefix}\nCannot access a chrome-extension:// URL of different extension`)),
+    "blocked",
+  )
+  assert.equal(
+    classifyDecoyError(new Error(`execute failed: ${longPrefix}\n${relayProtectedUi}`)),
+    "blocked",
+  )
+
+  // Unrelated errors (including generic "cannot access", "cannot attach", "debugger", or bare extension URLs).
+  for (const unrelated of [
+    "Cannot access 'foo' before initialization",
+    "Cannot access contents of the page",
+    "Cannot attach to this target",
+    "Another debugger is already attached to the tab with id: 7.",
+    "Failed to load chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/probe.html",
+    "execute failed: Timeout 10000ms exceeded",
+    "Tab 7 is stuck on a Chrome error page",
+  ]) {
+    assert.equal(classifyDecoyError(new Error(unrelated)), "error", unrelated)
+  }
+})
+
+test("evaluateDecoyReport requires a successful, complete report before returning kept or evicted", () => {
+  assert.deepEqual(
+    evaluateDecoyReport({ decoyIframeIncluded: true, evictedDecoys: [], present: true }),
+    { status: "kept", evictedDecoys: [] },
+  )
+  assert.deepEqual(
+    evaluateDecoyReport({ decoyIframeIncluded: true, evictedDecoys: [], present: false }),
+    { status: "evicted", evictedDecoys: [] },
+  )
+  const evicted = [{ tag: "iframe", id: "decoy-ext-frame", t: 12 }]
+  assert.deepEqual(
+    evaluateDecoyReport({ decoyIframeIncluded: true, evictedDecoys: evicted, present: true }),
+    { status: "evicted", evictedDecoys: evicted },
+  )
+
+  // Failed probe reports (including when other fields look present).
+  const failed = evaluateDecoyReport({ error: "TypeError: boom\n  at finish", decoyIframeIncluded: true, evictedDecoys: [], present: true })
+  assert.equal(failed.status, "error")
+  assert.match(failed.error ?? "", /TypeError: boom/)
+  assert.equal(evaluateDecoyReport({ error: "" }).status, "error")
+
+  // Incomplete or malformed reports.
+  for (const incomplete of [
+    null,
+    undefined,
+    {},
+    { decoyIframeIncluded: false, evictedDecoys: [], present: false },
+    { evictedDecoys: [], present: true },
+    { decoyIframeIncluded: true, present: true },
+    { decoyIframeIncluded: true, evictedDecoys: "nope", present: true },
+    { decoyIframeIncluded: true, evictedDecoys: null, present: false },
+    { decoyIframeIncluded: true, evictedDecoys: [] },
+  ]) {
+    const res = evaluateDecoyReport(incomplete as any)
+    assert.equal(res.status, "error", JSON.stringify(incomplete))
+    assert.equal(res.evictedDecoys, undefined)
+  }
+})
+
+test("foreign-frame-eviction surfaces decoy tab closeError without discarding the check outcome", () => {
+  const report: any = cleanReport("chromium")
+  report.artifacts.decoyIframeIncluded = false
+  report.decoyIframeCheck = { status: "kept", evictedDecoys: [], closeError: "missing_tab: tab 99" }
+  const card = scoreProbe(report)
+  const check = card.checks.find((c) => c.id === "flags.dom.foreign-frame-eviction")
+  assert.equal(card.score, 100)
+  assert.equal(check?.status, "pass")
+  assert.match(check?.detail ?? "", /extension iframe kept/)
+  assert.match(check?.detail ?? "", /decoy tab close failed: missing_tab: tab 99/)
 })

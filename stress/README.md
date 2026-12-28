@@ -154,6 +154,7 @@ is completely local on `127.0.0.1` and safe to run anytime).
 
 ```sh
 node stress/stealth/run.ts --probe-only                           # local probe + 0-100 scorecard (no public sites)
+node stress/stealth/run.ts --probe-only --with-decoy              # also check the extension-iframe decoy in a separate tab (informational)
 node stress/stealth/run.ts --probe-only --browsers chrome,firefox # compare Chrome and Firefox side by side
 node stress/stealth/run.ts --probe-only --strict --min-score 85 --baseline baseline.json
 node stress/stealth/run.ts --sites sannysoft,rebrowser,brotector  # specific public detector sites
