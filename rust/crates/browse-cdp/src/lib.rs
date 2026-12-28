@@ -1200,7 +1200,11 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn drag(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DragDelivery {
-        self.dispatch_drag(from, to, steps, modifiers).await
+        self.dispatch_drag(from, to, steps, modifiers, false).await
+    }
+
+    async fn drag_from_current(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DragDelivery {
+        self.dispatch_drag(from, to, steps, modifiers, true).await
     }
 
     async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()> {

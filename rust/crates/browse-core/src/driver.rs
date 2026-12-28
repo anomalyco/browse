@@ -1120,6 +1120,11 @@ pub trait TabDriver: Send + Sync {
         steps: &[PointerStep],
         modifiers: Modifiers,
     ) -> DragDelivery;
+    /// Like [`Self::drag`], when the caller just confirmed pointer arrival at `from` (for example via
+    /// [`Self::sync_hit_test`]), so drivers may skip the redundant initial `Move` to `from`.
+    async fn drag_from_current(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DragDelivery {
+        self.drag(from, to, steps, modifiers).await
+    }
     async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
     /// Whether the driver reports native `alert`/`confirm`/`prompt` dialogs. One that doesn't (the Firefox
     /// WebExtension) can't see a dialog that blocks the page, so its calls into that page just time out.
@@ -1324,6 +1329,13 @@ guarded_tab_driver! {
                 return DragDelivery::NotSent(err);
             }
             self.inner.drag(from, to, steps, modifiers).await
+        }
+
+        async fn drag_from_current(&self, from: (f64, f64), to: (f64, f64), steps: &[PointerStep], modifiers: Modifiers) -> DragDelivery {
+            if let Err(err) = self.check_write("drag") {
+                return DragDelivery::NotSent(err);
+            }
+            self.inner.drag_from_current(from, to, steps, modifiers).await
         }
 
         async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {

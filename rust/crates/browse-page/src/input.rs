@@ -47,17 +47,18 @@ pub struct Input<'a> {
     released: bool,
     /// Monotonic count of side-effecting dispatches (accepted or cut off mid-flight) on this `Input`.
     dispatches: u64,
-    /// Child-frame target that `actions::reach` just scrolled and hit-tested, awaiting compositor routing verification
-    /// and post-probe hit-test revalidation before the next pointer action targeting `point`.
+    /// Element target that `actions::reach` just hit-tested at `point` (non-forced), awaiting compositor routing
+    /// verification when `timeout` is set and post-move hit-test revalidation after probing or a human drag approach.
     target_frame: Option<ExpectedFrame>,
 }
 
-struct ExpectedFrame {
+pub(crate) struct ExpectedFrame {
     element: Element,
     name: String,
     point: Point,
     local: Point,
-    timeout: std::time::Duration,
+    /// Present when `actions::reach` scrolled a child frame and compositor routing must be synced before pressing.
+    timeout: Option<std::time::Duration>,
 }
 
 /// Scoped input step tracking phase-local dispatches without clearing cumulative `Input` delivery state.
@@ -612,59 +613,92 @@ impl<'a> Input<'a> {
     /// frame-local client CSS pixels), so the next pointer action targeting `point` verifies compositor routing and
     /// revalidates the element and ancestor iframe hit tests before pressing.
     pub(crate) fn expect_frame(&mut self, element: Element, name: String, point: Point, local: Point, timeout: std::time::Duration) {
-        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout });
+        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: Some(timeout) });
+    }
+
+    /// Records a non-forced element that `actions::reach` hit-tested at `point` without scrolling a child frame, so a
+    /// human drag can revalidate it after approaching `point` before pressing.
+    pub(crate) fn expect_hit_target(&mut self, element: Element, name: String, point: Point, local: Point) {
+        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: None });
+    }
+
+    /// Removes and returns the pending element expectation so an unrelated pointer move cannot consume or trigger it.
+    pub(crate) fn take_expected_target(&mut self) -> Option<ExpectedFrame> {
+        self.target_frame.take()
+    }
+
+    /// Restores a pending element expectation previously removed with [`Self::take_expected_target`].
+    pub(crate) fn restore_expected_target(&mut self, target: Option<ExpectedFrame>) {
+        self.target_frame = target;
+    }
+
+    async fn revalidate_target(&self, target: &ExpectedFrame, expected_local: Point, landed: Point) -> Result<()> {
+        tokio::task::yield_now().await;
+        if self.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        // Moving or probing dispatches `mouseMoved`, so re-check that no enclosing iframe shifted and that neither a
+        // local nor an ancestor overlay now covers (or replaced) the target.
+        let (rechecked, chain) = self.page.offset_to_page(&target.element, expected_local).await?;
+        let aligned = (rechecked.x - landed.x).abs() <= 2.0 && (rechecked.y - landed.y).abs() <= 2.0;
+        if !aligned {
+            return Err(crate::target::miss(format!(
+                "Can't reach {}: its iframe moved while waiting for pointer routing at ({:.0}, {:.0}), so nothing was clicked. Retry, or pass force: true to send the input anyway.",
+                target.name, landed.x, landed.y
+            )));
+        }
+        if let Some(cover) = crate::actions::hit_test(self.page, &target.element, expected_local, &chain).await? {
+            return Err(crate::actions::covered_error(&target.name, &cover, landed, false));
+        }
+        if self.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        Ok(())
     }
 
     /// Verifies compositor hit-test routing when the immediately preceding `reach` scrolled a child frame at
     /// `requested`, then revalidates the target element and its enclosing iframes after probing. Returns `true` when
     /// the driver moved the pointer to `landed` and confirmed arrival.
     async fn sync_target_frame(&mut self, requested: Point, landed: Point) -> Result<bool> {
+        self.sync_target_frame_inner(requested, landed, false).await
+    }
+
+    async fn sync_target_frame_inner(&mut self, requested: Point, landed: Point, revalidate_unsynced: bool) -> Result<bool> {
         let Some(target) = self.target_frame.take() else {
             return Ok(false);
         };
         if (target.point.x - requested.x).hypot(target.point.y - requested.y) >= 0.5 {
             return Ok(false);
         }
+        let expected_local = Point {
+            x: target.local.x + (landed.x - requested.x),
+            y: target.local.y + (landed.y - requested.y),
+        };
+        let Some(timeout) = target.timeout else {
+            if revalidate_unsynced {
+                self.revalidate_target(&target, expected_local, landed).await?;
+            }
+            return Ok(false);
+        };
         self.release_abandoned().await?;
         if self.page.blocking_dialog().is_some() {
             return Err(Interrupted.into());
         }
         let driver = self.driver.clone();
         let frame_id = FrameId::from(target.element.frame.as_str());
-        let expected_local = Point {
-            x: target.local.x + (landed.x - requested.x),
-            y: target.local.y + (landed.y - requested.y),
-        };
         let modifiers = self.modifiers;
         let synced = tokio::select! {
             biased;
             _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
-            result = driver.sync_hit_test(&frame_id, (landed.x, landed.y), (expected_local.x, expected_local.y), modifiers, target.timeout) => result,
+            result = driver.sync_hit_test(&frame_id, (landed.x, landed.y), (expected_local.x, expected_local.y), modifiers, timeout) => result,
         };
         match synced {
             Ok(moved) => {
                 if moved {
                     self.state.pointer = Some(landed);
-                    tokio::task::yield_now().await;
-                    if self.page.blocking_dialog().is_some() {
-                        return Err(Interrupted.into());
-                    }
-                    // Probing can span a compositor flush and dispatches `mouseMoved`, so re-check that the iframe
-                    // has not shifted and that neither a local nor an ancestor overlay now covers the target.
-                    let (rechecked, chain) = self.page.offset_to_page(&target.element, expected_local).await?;
-                    let aligned = (rechecked.x - landed.x).abs() <= 2.0 && (rechecked.y - landed.y).abs() <= 2.0;
-                    if !aligned {
-                        return Err(crate::target::miss(format!(
-                            "Can't reach {}: its iframe moved while waiting for pointer routing at ({:.0}, {:.0}), so nothing was clicked. Retry, or pass force: true to send the input anyway.",
-                            target.name, landed.x, landed.y
-                        )));
-                    }
-                    if let Some(cover) = crate::actions::hit_test(self.page, &target.element, expected_local, &chain).await? {
-                        return Err(crate::actions::covered_error(&target.name, &cover, landed, false));
-                    }
-                    if self.page.blocking_dialog().is_some() {
-                        return Err(Interrupted.into());
-                    }
+                }
+                if moved || revalidate_unsynced {
+                    self.revalidate_target(&target, expected_local, landed).await?;
                 }
                 Ok(moved)
             }
@@ -678,6 +712,30 @@ impl<'a> Input<'a> {
         }
     }
 
+    /// Walks a human-paced trajectory toward `target`, stopping short of its rounded pixel (including after viewport
+    /// clamping) so the caller's final arrival `Move` is not suppressed as a duplicate. Returns `true` if any `Move`
+    /// was dispatched.
+    async fn approach(&mut self, target: Point) -> Result<bool> {
+        let bounds = self.viewport().await;
+        let from = self.state.start_point(target, bounds);
+        let modifiers = self.modifiers;
+        let rounded = Point { x: target.x.round(), y: target.y.round() };
+        let mut path: Vec<(Point, f64)> = human::trajectory(from, target)
+            .into_iter()
+            .map(|(point, delay)| (human::clamp_point(point, bounds), delay))
+            .collect();
+        while path.last().is_some_and(|(p, _)| p.x == rounded.x && p.y == rounded.y) {
+            path.pop();
+        }
+        let moved = !path.is_empty();
+        for (p, delay) in path {
+            let event = PointerEvent::Move { x: p.x, y: p.y, modifiers };
+            self.pace(delay, move |d| async move { d.pointer(event).await }).await?;
+        }
+        self.state.arrived();
+        Ok(moved)
+    }
+
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
         self.release_abandoned().await?;
         let target = if self.human {
@@ -687,16 +745,9 @@ impl<'a> Input<'a> {
         };
         let modifiers = self.modifiers;
         if self.human {
-            let bounds = self.viewport().await;
-            let from = self.state.start_point(target, bounds);
-            for (point, delay) in human::trajectory(from, target) {
-                let p = human::clamp_point(point, bounds);
-                let event = PointerEvent::Move { x: p.x, y: p.y, modifiers };
-                self.pace(delay, move |d| async move { d.pointer(event).await }).await?;
-            }
-            self.state.arrived();
+            self.approach(target).await?;
         } else if steps > 1 {
-            let sync_armed = self.target_frame.as_ref().is_some_and(|t| (t.point.x - to.x).hypot(t.point.y - to.y) < 0.5);
+            let sync_armed = self.target_frame.as_ref().is_some_and(|t| t.timeout.is_some() && (t.point.x - to.x).hypot(t.point.y - to.y) < 0.5);
             let from = self.state.pointer.unwrap_or(target);
             for i in 1..steps {
                 let t = i as f64 / steps as f64;
@@ -1210,7 +1261,14 @@ impl<'a> Input<'a> {
     /// Performs a drag from `from` to `to`, delegating HTML5 drag interception to the driver.
     pub async fn drag(&mut self, from: Point, to: Point, steps: usize) -> Result<DragOutcome> {
         self.release_abandoned().await?;
-        let _ = self.sync_target_frame(from, from).await?;
+        let approached = if self.human {
+            // Approach short of `from` without calling `move_to`'s final `Move` or re-aiming, so `sync_target_frame`
+            // (for an OOPIF) or `driver.drag` issues the single arrival move to the already-located `from`.
+            self.approach(from).await?
+        } else {
+            false
+        };
+        let synced = self.sync_target_frame_inner(from, from, approached).await?;
         let path: Vec<PointerStep> = if self.human {
             let bounds = self.viewport().await;
             human::trajectory(from, to)
@@ -1244,7 +1302,11 @@ impl<'a> Input<'a> {
         let armed = std::sync::atomic::AtomicBool::new(false);
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
         cancel_guard.state.drag_start = Some(from);
-        let mut raw_drag_fut = driver.drag((from.x, from.y), (to.x, to.y), &path, modifiers);
+        let mut raw_drag_fut = if synced {
+            driver.drag_from_current((from.x, from.y), (to.x, to.y), &path, modifiers)
+        } else {
+            driver.drag((from.x, from.y), (to.x, to.y), &path, modifiers)
+        };
         let drag_fut = std::pin::pin!(std::future::poll_fn(|cx| {
             // Arm before polling drag so cancellation mid-flight forces a reconciling Up.
             armed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1375,10 +1437,13 @@ mod tests {
         key_behaviors: Mutex<std::collections::VecDeque<KeyBehavior>>,
         inserts: Mutex<Vec<String>>,
         order: Mutex<Vec<&'static str>>,
+        moves: Mutex<Vec<(f64, f64)>>,
+        moves_before_sync: Mutex<Vec<usize>>,
         flush: tokio::sync::Notify,
         flushes_on_down: bool,
         move_behavior: MoveBehavior,
         drag_result: Mutex<Option<DragDelivery>>,
+        drag_arrived: Mutex<Vec<bool>>,
         sync_result: Mutex<Option<browse_core::DriverResult<bool>>>,
         sync_calls: Mutex<Vec<((f64, f64), Modifiers)>>,
         frame_offset: Mutex<(f64, f64)>,
@@ -1446,7 +1511,54 @@ mod tests {
             }
             Err(DriverError::Unsupported("evaluate"))
         }
-        async fn call(&self, receiver: &browse_core::Receiver, decl: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+        async fn call(&self, receiver: &browse_core::Receiver, decl: &str, args: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+            let token = match args.get(1) {
+                Some(browse_core::Arg::Ref(r)) => r.token(),
+                _ => "",
+            };
+            if decl.contains("return this.query(...args)") {
+                let spec = match args.first() {
+                    Some(browse_core::Arg::Json(serde_json::Value::String(s))) => s.as_str(),
+                    _ => "",
+                };
+                let id = if spec.contains("#src") { Some("src") } else if spec.contains("#dst") { Some("dst") } else { None };
+                if let Some(id) = id {
+                    return Ok(Ok(browse_core::Evaluated::Node(browse_core::RemoteRef::new(
+                        FrameId::from("top"),
+                        browse_core::World::Isolated,
+                        browse_core::DocumentId(1),
+                        id,
+                    ))));
+                }
+            }
+            if decl.contains("return this.checkStates(...args)") {
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!("ok"))));
+            }
+            if decl.contains("return this.viewport(...args)") {
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "width": 800.0, "height": 600.0 }))));
+            }
+            if decl.contains("return this.scrollIntoView(...args)") {
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::Value::Bool(false))));
+            }
+            if decl.contains("return this.rect(...args)") {
+                let rect = match token {
+                    "src" => serde_json::json!({ "x": 80.0, "y": 80.0, "width": 40.0, "height": 40.0 }),
+                    "dst" if self.wheel_sent.load(std::sync::atomic::Ordering::SeqCst) == 0 => {
+                        serde_json::json!({ "x": 200.0, "y": 1200.0, "width": 40.0, "height": 40.0 })
+                    }
+                    "dst" => serde_json::json!({ "x": 200.0, "y": 300.0, "width": 40.0, "height": 40.0 }),
+                    _ => return Err(DriverError::Unsupported("call")),
+                };
+                return Ok(Ok(browse_core::Evaluated::Json(rect)));
+            }
+            if decl.contains("return this.clickPoint(...args)") {
+                let pt = match token {
+                    "src" => serde_json::json!({ "x": 100.0, "y": 100.0, "width": 40.0, "height": 40.0, "inViewport": true }),
+                    "dst" => serde_json::json!({ "x": 220.0, "y": 320.0, "width": 40.0, "height": 40.0, "inViewport": true }),
+                    _ => return Err(DriverError::Unsupported("call")),
+                };
+                return Ok(Ok(browse_core::Evaluated::Json(pt)));
+            }
             if decl.contains("return this.frameOffset(...args)") {
                 let (x, y) = *self.frame_offset.lock().unwrap();
                 return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "x": x, "y": y, "scaleX": 1.0, "scaleY": 1.0 }))));
@@ -1488,12 +1600,15 @@ mod tests {
         }
         fn flushes_move_on_down(&self) -> bool { self.flushes_on_down }
         async fn sync_hit_test(&self, _: &FrameId, _: (f64, f64), local: (f64, f64), modifiers: Modifiers, _: std::time::Duration) -> browse_core::DriverResult<bool> {
+            let count = self.moves.lock().unwrap().len();
+            self.moves_before_sync.lock().unwrap().push(count);
             self.sync_calls.lock().unwrap().push((local, modifiers));
             self.sync_result.lock().unwrap().take().unwrap_or(Ok(false))
         }
         async fn pointer(&self, event: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
             match event {
-                browse_core::PointerEvent::Move { .. } => {
+                browse_core::PointerEvent::Move { x, y, .. } => {
+                    self.moves.lock().unwrap().push((x, y));
                     self.order.lock().unwrap().push("move-sent");
                     match self.move_behavior {
                         MoveBehavior::Immediate => {}
@@ -1535,6 +1650,11 @@ mod tests {
             Ok(())
         }
         async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> DragDelivery {
+            self.drag_arrived.lock().unwrap().push(false);
+            self.drag_result.lock().unwrap().take().unwrap_or(DragDelivery::Acked(browse_core::DragOutcome::NotDraggable))
+        }
+        async fn drag_from_current(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> DragDelivery {
+            self.drag_arrived.lock().unwrap().push(true);
             self.drag_result.lock().unwrap().take().unwrap_or(DragDelivery::Acked(browse_core::DragOutcome::NotDraggable))
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
@@ -1555,8 +1675,10 @@ mod tests {
         let tab = Arc::new(RecordingTab {
             events: broadcast::channel(16).0, keys: Mutex::new(Vec::new()), key_times: Mutex::new(Vec::new()),
             key_behaviors: Mutex::new(std::collections::VecDeque::new()),
-            inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()), flush: tokio::sync::Notify::new(),
-            flushes_on_down, move_behavior, drag_result: Mutex::new(None),
+            inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()), moves_before_sync: Mutex::new(Vec::new()),
+            flush: tokio::sync::Notify::new(),
+            flushes_on_down, move_behavior, drag_result: Mutex::new(None), drag_arrived: Mutex::new(Vec::new()),
             sync_result: Mutex::new(None), sync_calls: Mutex::new(Vec::new()),
             frame_offset: Mutex::new((50.0, 100.0)),
             hit_results: Mutex::new(std::collections::VecDeque::new()),
@@ -2905,5 +3027,138 @@ mod tests {
             assert!(!input.pressed());
             assert!(!tab.order.lock().unwrap().contains(&"down"));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_drag_approaches_before_sync_without_duplicate_arrival() {
+        let (from, local, to) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 }, Point { x: 260.0, y: 340.0 });
+        let wait = std::time::Duration::from_millis(250);
+
+        let (page, tab) = recording_page().await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(true));
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+        input.drag(from, to, 1).await.unwrap();
+        let moves = tab.moves.lock().unwrap().clone();
+        assert!(!moves.is_empty(), "expected human approach moves before OOPIF sync");
+        assert_eq!(*tab.moves_before_sync.lock().unwrap(), vec![moves.len()]);
+        assert_ne!(moves.last(), Some(&(from.x, from.y)), "approach must stop short of from: {moves:?}");
+        assert_eq!(*tab.sync_calls.lock().unwrap(), vec![((100.0, 200.0), Modifiers::NONE)]);
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![true], "synced drag must skip driver's initial move to from");
+
+        // Same-process iframe / non-OOPIF driver: sync returns false, so driver.drag issues the arrival move to from.
+        let (page, tab) = recording_page().await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(false));
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+        input.drag(from, to, 1).await.unwrap();
+        let moves = tab.moves.lock().unwrap().clone();
+        assert!(!moves.is_empty() && moves.last() != Some(&(from.x, from.y)));
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![false]);
+
+        // Unarmed (point or forced) drag: approach stops short of from and driver.drag sends the arrival move.
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.drag(from, to, 1).await.unwrap();
+        let moves = tab.moves.lock().unwrap().clone();
+        assert!(!moves.is_empty(), "expected human approach moves before drag");
+        assert_ne!(moves.last(), Some(&(from.x, from.y)), "driver.drag sends the final move to from: {moves:?}");
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_drag_revalidates_origin_after_approach() {
+        let (from, local, to) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 }, Point { x: 260.0, y: 340.0 });
+        let wait = std::time::Duration::from_millis(250);
+        let top_element = || Element {
+            frame: "top".into(),
+            handle: browse_core::RemoteRef::new(FrameId::from("top"), browse_core::World::Isolated, browse_core::DocumentId(1), "card"),
+        };
+
+        // Main-frame element covered by a hover menu or detached during approach is rejected before dragging.
+        for (hit, needle) in [("<div>hover menu</div>", "hover menu"), ("notconnected", "document changed")] {
+            let (page, tab) = recording_page().await;
+            *tab.hit_results.lock().unwrap() = vec![hit].into();
+            let mut input = Input::new(&page, true).await;
+            input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+            input.expect_hit_target(top_element(), "Card".into(), from, from);
+            let err = input.drag(from, to, 1).await.unwrap_err();
+            assert!(err.to_string().contains(needle), "expected {needle:?} in {err}");
+            assert!(tab.drag_arrived.lock().unwrap().is_empty(), "must not start drag after failed revalidation");
+            assert!(tab.sync_calls.lock().unwrap().is_empty(), "unscrolled target must not call sync_hit_test");
+        }
+
+        // Unscrolled child frame shifted during approach is rejected before dragging.
+        let (page, tab) = recording_page().await;
+        *tab.frame_offset.lock().unwrap() = (50.0, 140.0);
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_hit_target(sub_element(), "Card".into(), from, local);
+        let err = input.drag(from, to, 1).await.unwrap_err();
+        assert!(err.to_string().contains("iframe moved"), "{err}");
+        assert!(tab.drag_arrived.lock().unwrap().is_empty());
+
+        // Scrolled same-process / non-OOPIF frame (sync returns false) still revalidates after approach.
+        let (page, tab) = recording_page().await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(false));
+        *tab.hit_results.lock().unwrap() = vec!["<div>menu</div>"].into();
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+        let err = input.drag(from, to, 1).await.unwrap_err();
+        assert!(err.to_string().contains("menu"), "{err}");
+        assert!(tab.drag_arrived.lock().unwrap().is_empty());
+
+        // Non-human drag skips approach and therefore does not issue an extra hit-test.
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.expect_hit_target(top_element(), "Card".into(), from, from);
+        input.drag(from, to, 1).await.unwrap();
+        assert!(tab.hit_calls.lock().unwrap().is_empty());
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drag_ends_preserves_source_expectation_across_destination_scroll() {
+        let (page, tab) = recording_page().await;
+        let ctx = browse_core::ToolContext {
+            browser: Arc::new(browse_core::testing::SingleTabBrowser::new(tab.clone())),
+            file_roots: vec![],
+        };
+        let tab_state = crate::state::tab(&ctx, 1).await.unwrap();
+        // Initial source hit-test passes; post-approach revalidation during drag sees a cover over the fixed source.
+        *tab.hit_results.lock().unwrap() = vec!["done", "<div>hover menu</div>"].into();
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 400.0, y: 300.0 });
+        let from_spec = crate::target::Spec::Selector("#src".into());
+        let to_spec = crate::target::Spec::Selector("#dst".into());
+        let options = crate::actions::PointerOptions {
+            timeout: std::time::Duration::from_secs(2),
+            force: false,
+            position: None,
+            hit_test: true,
+            enabled: false,
+        };
+
+        let (from, to) = crate::actions::drag_ends(
+            &page,
+            &tab_state,
+            &mut input,
+            (Some(&from_spec), None),
+            (Some(&to_spec), None),
+            options,
+        )
+        .await
+        .unwrap();
+        assert!(tab.wheel_sent.load(std::sync::atomic::Ordering::SeqCst) > 0, "expected destination lookup to scroll");
+        assert!(input.target_frame.is_some(), "source expectation must survive destination wheel scroll");
+
+        let err = input.drag(from.at, to.at, 1).await.unwrap_err();
+        assert!(err.to_string().contains("hover menu"), "expected cover rejection, got {err}");
+        assert_eq!(tab.hit_calls.lock().unwrap().len(), 2, "expected initial hit-test and post-approach revalidation");
+        assert!(tab.drag_arrived.lock().unwrap().is_empty(), "must not press when source is covered during approach");
     }
 }

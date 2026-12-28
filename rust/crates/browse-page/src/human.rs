@@ -153,6 +153,12 @@ pub fn trajectory(from: Point, to: Point) -> Vec<(Point, f64)> {
             out.push((rounded, d));
         }
     }
+    // Drop trailing samples that already round to `to` so the caller's final arrival `mouseMoved` is not
+    // suppressed by Blink as a duplicate integer-pixel move.
+    let target = Point { x: to.x.round(), y: to.y.round() };
+    while out.last().is_some_and(|(p, _)| p.x == target.x && p.y == target.y) {
+        out.pop();
+    }
     out
 }
 
@@ -310,6 +316,25 @@ mod tests {
         let path = trajectory(Point { x: 3.4, y: 7.2 }, Point { x: 480.6, y: 320.9 });
         assert!(!path.is_empty());
         assert!(path.iter().all(|(p, _)| p.x.fract() == 0.0 && p.y.fract() == 0.0), "{path:?}");
+    }
+
+    #[test]
+    fn trajectory_drops_trailing_rounded_duplicates_of_target() {
+        let cases = [
+            (Point { x: 10.0, y: 10.0 }, Point { x: 12.0, y: 10.0 }),
+            (Point { x: 10.0, y: 10.0 }, Point { x: 35.0, y: 20.0 }),
+            (Point { x: 10.0, y: 10.0 }, Point { x: 400.0, y: 300.0 }),
+            (Point { x: 3.4, y: 7.2 }, Point { x: 480.4, y: 320.6 }),
+        ];
+        for (from, to) in cases {
+            let target = Point { x: to.x.round(), y: to.y.round() };
+            for _ in 0..50 {
+                let path = trajectory(from, to);
+                if let Some((last, _)) = path.last() {
+                    assert_ne!(*last, target, "trailing sample duplicates rounded target for {from:?} -> {to:?}");
+                }
+            }
+        }
     }
 
     #[test]
