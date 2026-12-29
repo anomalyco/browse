@@ -42,6 +42,7 @@ use browse_core::{
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
+use crate::emulation::ChildKind;
 use crate::network::{NetworkBodyMap, NetworkDomain};
 use crate::file_chooser::{PendingFileChooser, file_chooser_frame, file_chooser_session_gone};
 use crate::wire::map_cdp_error;
@@ -196,6 +197,7 @@ impl Shared {
         // A reattach counts as handled only once every step of catching up succeeded: a caller canceled partway (a
         // snapshot's deadline) or failed leaves it for the next, and other callers wait on the lock instead of going
         // ahead of an unfinished catch-up.
+        let mut restored_gen = None;
         if self.pending_reattach().is_some() {
             let _guard = self.reattach_lock.lock().await;
             while let Some(generation) = self.pending_reattach() {
@@ -203,8 +205,15 @@ impl Shared {
                     // A reattach that came while catching up is handled on the next iteration.
                     let mut st = self.state.lock().unwrap();
                     st.recovered_generation = st.recovered_generation.max(generation);
+                    restored_gen = Some(generation);
                 }
             }
+        }
+        // Retry any root emulation field whose restore failed during an earlier catch-up for this generation.
+        if let Some(generation) = self.pending_emulation_restore()
+            && restored_gen != Some(generation)
+        {
+            self.restore_root_emulation(cdp, generation).await;
         }
         Ok(())
     }
@@ -222,6 +231,7 @@ impl Shared {
         if !frames::reconcile_for_reattach(self, cdp, generation).await? {
             return Ok(false);
         }
+        self.restore_root_emulation(cdp, generation).await;
         let params = json!({ "autoAttach": true, "waitForDebuggerOnStart": self.wait_for_debugger_on_start(), "flatten": true });
         cdp.send("Target.setAutoAttach", params, None).await.map_err(map_cdp_error)?;
         Ok(true)
@@ -760,17 +770,31 @@ impl Shared {
                     self.network_domain.lock().unwrap().record_attached(child.clone(), kind.clone());
                 }
                 let shared = self.clone();
-                if kind == "iframe" {
-                    let parent_frame = info.get("parentFrameId").and_then(Value::as_str).map(FrameId::from);
-                    self.state.lock().unwrap().sessions.insert(child.clone(), target_id.clone());
-                    tokio::spawn(async move {
-                        shared.attach_child(child, target_id, parent_frame, waiting).await;
-                    });
-                } else if waiting {
-                    tokio::spawn(async move {
-                        shared.wait_for_network_session(&child).await;
-                        shared.resume_if_waiting(&child, false).await;
-                    });
+                match ChildKind::parse(&kind) {
+                    Some(ChildKind::Iframe) => {
+                        let parent_frame = info.get("parentFrameId").and_then(Value::as_str).map(FrameId::from);
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.sessions.insert(child.clone(), target_id.clone());
+                            st.emulation.register_session(child.clone(), ChildKind::Iframe);
+                        }
+                        tokio::spawn(async move {
+                            shared.attach_child(child, target_id, parent_frame, waiting).await;
+                        });
+                    }
+                    Some(kind @ (ChildKind::DedicatedWorker | ChildKind::SharedOrServiceWorker)) if !child.is_empty() => {
+                        self.state.lock().unwrap().emulation.register_session(child.clone(), kind);
+                        tokio::spawn(async move {
+                            shared.attach_worker(child, kind, waiting).await;
+                        });
+                    }
+                    _ if waiting => {
+                        tokio::spawn(async move {
+                            shared.wait_for_network_session(&child).await;
+                            shared.resume_if_waiting(&child, None).await;
+                        });
+                    }
+                    _ => {}
                 }
             }
             crate::wire::DEBUGGER_REATTACHED if session.is_none() => {
@@ -786,9 +810,15 @@ impl Shared {
                     st.buttons = 0;
                     st.file_chooser = None;
                     st.drag_data = None;
-                    // The new attachment starts without the tab's emulation overrides, so children don't get them either.
-                    st.emulation = Default::default();
-                    self.network_domain.lock().unwrap().reset_on_reattach();
+                    // Keep desired overrides for lazy restore in `ensure_page_enabled`; only old sessions died. Do not
+                    // send CDP commands here because the relay emits `DEBUGGER_REATTACHED` before `debugger.attach`.
+                    st.emulation.reset_sessions_on_reattach();
+                    let emulating = st.emulation.active();
+                    {
+                        let mut network = self.network_domain.lock().unwrap();
+                        network.reset_on_reattach();
+                        network.emulating = emulating;
+                    }
                     let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
                     st.reattached_documents = st
                         .frames
@@ -844,7 +874,7 @@ impl Shared {
         self.network_domain.lock().unwrap().wait_for_debugger_on_start()
     }
 
-    async fn wait_for_network_session(&self, session: &str) {
+    pub(crate) async fn wait_for_network_session(&self, session: &str) {
         let mut rx = {
             let guard = self.network_domain.lock().unwrap();
             if !guard.capture || guard.enabled_sessions.contains(session) {
@@ -944,7 +974,7 @@ impl Shared {
         }
         if waiting {
             self.wait_for_network_session(&session).await;
-            self.resume_if_waiting(&session, true).await;
+            self.resume_if_waiting(&session, Some(ChildKind::Iframe)).await;
         }
     }
 }
@@ -1266,108 +1296,7 @@ impl TabDriver for CdpTabDriver {
     }
 
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {
-        let change_for_children = change.clone();
-        match change {
-            Emulation::Viewport(None) => {
-                self.shared
-                    .cdp
-                    .send("Emulation.clearDeviceMetricsOverride", json!({}), None)
-                    .await
-                    .map_err(map_cdp_error)?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                self.shared
-                    .cdp
-                    .send("Emulation.clearDeviceMetricsOverride", json!({}), None)
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            Emulation::Viewport(Some(v)) => {
-                self.shared
-                    .cdp
-                    .send(
-                        "Emulation.setDeviceMetricsOverride",
-                        json!({
-                            "width": v.width,
-                            "height": v.height,
-                            "deviceScaleFactor": v.device_scale_factor,
-                            "mobile": v.mobile,
-                        }),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            Emulation::Media(override_) => {
-                let features: Vec<Value> = override_
-                    .features
-                    .iter()
-                    .map(|f| json!({ "name": f.name, "value": f.value }))
-                    .collect();
-                self.shared
-                    .cdp
-                    .send(
-                        "Emulation.setEmulatedMedia",
-                        json!({ "media": override_.media, "features": features }),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            Emulation::UserAgent(agent) => {
-                self.shared
-                    .cdp
-                    .send(
-                        "Emulation.setUserAgentOverride",
-                        crate::ua::user_agent_override_params(agent.as_deref()),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            Emulation::Geolocation(None) => {
-                self.shared
-                    .cdp
-                    .send("Emulation.clearGeolocationOverride", json!({}), None)
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            Emulation::Geolocation(Some(geo)) => {
-                self.shared
-                    .cdp
-                    .send(
-                        "Emulation.setGeolocationOverride",
-                        json!({
-                            "latitude": geo.latitude,
-                            "longitude": geo.longitude,
-                            "accuracy": geo.accuracy,
-                        }),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            Emulation::Touch(max_points) => {
-                let enabled = max_points.is_some();
-                let points = max_points.unwrap_or(1);
-                self.shared
-                    .cdp
-                    .send(
-                        "Emulation.setTouchEmulationEnabled",
-                        json!({ "enabled": enabled, "maxTouchPoints": points }),
-                        None,
-                    )
-                    .await
-                    .map_err(map_cdp_error)?;
-            }
-            Emulation::Offline(offline) => {
-                let _permit =
-                    network::set_offline(self.shared.cdp.as_ref(), &self.shared.network_domain, offline).await?;
-                self.shared.emulate_children(&change_for_children).await;
-                return Ok(());
-            }
-        }
-        self.shared.emulate_children(&change_for_children).await;
-        Ok(())
+        self.shared.emulate(change).await
     }
 
     async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()> {
@@ -1763,6 +1692,9 @@ mod tests {
     impl Cdp for SessionCdp {
         async fn send(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value, CdpError> {
             self.sent.lock().unwrap().push((method.to_string(), session.map(str::to_string), params));
+            if method == "Page.getFrameTree" && session.is_none() {
+                return Ok(json!({ "frameTree": { "frame": { "id": "main", "loaderId": "loader-main", "url": "https://example.com/" } } }));
+            }
             Ok(json!({}))
         }
         fn events(&self) -> broadcast::Receiver<CdpEvent> {
@@ -1850,15 +1782,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reattach_drops_the_overrides_children_would_get() {
+    async fn a_reattach_restores_overrides_for_root_and_new_children() {
         let cdp = Arc::new(SessionCdp { events: broadcast::channel(16).0, sent: Mutex::new(Vec::new()) });
         let driver = CdpTabDriver::new(cdp.clone());
         driver.emulate(Emulation::UserAgent(Some("TestAgent/1.0".into()))).await.unwrap();
+        let before = cdp.sent.lock().unwrap().len();
         cdp.events.send(CdpEvent { method: DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None }).unwrap();
-        cdp.until(|_| !driver.shared.wait_for_debugger_on_start()).await;
+        cdp.until(|_| driver.shared.state.lock().unwrap().reattach_generation == 1).await;
+        assert_eq!(cdp.sent.lock().unwrap().len(), before);
+        driver.shared.ensure_page_enabled(cdp.as_ref()).await.unwrap();
+        assert!(
+            cdp.sent.lock().unwrap()[before..]
+                .iter()
+                .any(|(m, s, _)| s.is_none() && m == "Emulation.setUserAgentOverride")
+        );
+        assert!(driver.shared.wait_for_debugger_on_start());
         cdp.attach_iframe("after", false);
         cdp.until(|c| c.sent_to("after").iter().any(|m| m == "Target.setAutoAttach")).await;
-        assert!(!cdp.sent_to("after").iter().any(|m| m == "Emulation.setUserAgentOverride"));
+        assert!(cdp.sent_to("after").iter().any(|m| m == "Emulation.setUserAgentOverride"));
     }
 
     struct PrerenderCdp {
