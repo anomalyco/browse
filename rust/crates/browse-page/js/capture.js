@@ -1,4 +1,4 @@
-// Generated from cli/src/snapshot/browser-capture.ts by js/generate.sh. Do not edit.
+// Generated from rust/crates/browse-page/js/src/browser-capture.ts by js/generate.sh. Do not edit.
 function capture(rootOrSettings,locatorSettings
 ) {
 const __name = (target) => target

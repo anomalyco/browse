@@ -4,8 +4,7 @@ import {
   pairingSessionKey,
   sessionProof,
   wrapToken,
-} from "../../cli/src/relay/browser-pairing.ts"
-import type {} from "../../cli/src/version.ts"
+} from "../pairing-relay-stub.ts"
 import { pairingProof, randomNonce } from "../../src/background/pairing"
 import { installChrome, settle } from "../chrome-stub"
 
