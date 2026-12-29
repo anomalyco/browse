@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,9 +69,36 @@ impl Drop for TempDir {
     }
 }
 
+const STDERR_TAIL_LINES: usize = 40;
+const STDERR_LINE_LIMIT: usize = 512;
+
+fn push_stderr(tail: &Mutex<VecDeque<String>>, mut line: String) {
+    if line.len() > STDERR_LINE_LIMIT
+        && let Some((end, _)) = line.char_indices().nth(STDERR_LINE_LIMIT)
+    {
+        line.truncate(end);
+        line.push_str("...");
+        line.shrink_to_fit();
+    }
+    let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+    if tail.len() == STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+}
+
+fn format_stderr(tail: &Mutex<VecDeque<String>>) -> String {
+    let tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+    if tail.is_empty() {
+        return "<empty>".to_string();
+    }
+    tail.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+}
+
 pub struct Firefox {
     child: tokio::process::Child,
     pub ws: String,
+    stderr: Arc<Mutex<VecDeque<String>>>,
     _profile: TempDir,
     _slot: tokio::sync::SemaphorePermit<'static>,
 }
@@ -130,14 +157,17 @@ pub async fn launch_with_prefs(extra: &str) -> Option<Firefox> {
     };
     let stderr = child.stderr.take().expect("piped stderr");
     let mut lines = BufReader::new(stderr).lines();
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
     let server_file = profile.0.join("WebDriverBiDiServer.json");
     let ws = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             tokio::select! {
                 line = lines.next_line() => match line {
                     Ok(Some(line)) => {
-                        if let Some(url) = line.split("WebDriver BiDi listening on ").nth(1) {
-                            return Some(url.trim().to_string());
+                        let url = line.split("WebDriver BiDi listening on ").nth(1).map(|u| u.trim().to_string());
+                        push_stderr(&stderr_tail, line);
+                        if let Some(url) = url {
+                            return Some(url);
                         }
                     }
                     _ => return None,
@@ -157,11 +187,23 @@ pub async fn launch_with_prefs(extra: &str) -> Option<Firefox> {
     .ok()
     .flatten();
     let Some(ws) = ws else {
-        assert!(!required, "Firefox at {} never opened its WebDriver BiDi port", binary.display());
+        if required {
+            let status = child.try_wait();
+            let stderr = format_stderr(&stderr_tail);
+            panic!(
+                "Firefox at {} never opened its WebDriver BiDi port (status: {status:?})\nstderr tail:\n{stderr}",
+                binary.display(),
+            );
+        }
         return None;
     };
-    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    Some(Firefox { child, ws, _profile: profile, _slot: slot })
+    let drain_tail = stderr_tail.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            push_stderr(&drain_tail, line);
+        }
+    });
+    Some(Firefox { child, ws, stderr: stderr_tail, _profile: profile, _slot: slot })
 }
 
 
@@ -202,10 +244,28 @@ impl Harness {
         Self::start_tab(firefox, human, connected_locally, true).await
     }
 
-    async fn start_tab(firefox: Firefox, human: bool, connected_locally: bool, keep_visible: bool) -> Option<Harness> {
-        let driver = BiDiBrowserDriver::connect(&firefox.ws).await.expect("a WebDriver BiDi session");
-        let target = driver.open(None, &TabOptions { keep_visible, ..TabOptions::default() }).await.unwrap();
-        let tab = driver.attach(&target).await.unwrap();
+    async fn start_tab(mut firefox: Firefox, human: bool, connected_locally: bool, keep_visible: bool) -> Option<Harness> {
+        let driver = BiDiBrowserDriver::connect(&firefox.ws).await.unwrap_or_else(|error| {
+            let status = firefox.child.try_wait();
+            let stderr = format_stderr(&firefox.stderr);
+            panic!(
+                "failed to connect to WebDriver BiDi at {}: {error:?} (status: {status:?})\nstderr tail:\n{stderr}",
+                firefox.ws,
+            );
+        });
+        let target = driver
+            .open(None, &TabOptions { keep_visible, ..TabOptions::default() })
+            .await
+            .unwrap_or_else(|error| {
+                let status = firefox.child.try_wait();
+                let stderr = format_stderr(&firefox.stderr);
+                panic!("failed to open tab: {error:?} (status: {status:?})\nstderr tail:\n{stderr}");
+            });
+        let tab = driver.attach(&target).await.unwrap_or_else(|error| {
+            let status = firefox.child.try_wait();
+            let stderr = format_stderr(&firefox.stderr);
+            panic!("failed to attach to target {target:?}: {error:?} (status: {status:?})\nstderr tail:\n{stderr}");
+        });
         let state = Arc::new(TabState::default());
         let busy: Arc<Mutex<HashMap<String, bool>>> = Arc::default();
         let files = TempDir::new("files");
