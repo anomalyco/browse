@@ -36,7 +36,7 @@ type ProtocolSpec = {
 type LabEntry = {
   readonly id: string
   readonly key: string
-  readonly scope: "relay" | "handshake"
+  readonly scope: "relay" | "handshake" | "extension"
   readonly label: string
   readonly description: string
 }
@@ -146,7 +146,7 @@ export function parseFeatures(raw: unknown): FeaturesSpec {
     const key = asSafeKey(entry.key, "storage key")
     addUnique(labIds, id, "lab id")
     addUnique(keys, key, "storage key")
-    if (entry.scope !== "relay" && entry.scope !== "handshake")
+    if (entry.scope !== "relay" && entry.scope !== "handshake" && entry.scope !== "extension")
       throw new Error(`features.json: lab ${id} has invalid scope ${JSON.stringify(entry.scope)}`)
     if (entry.scope === "relay") relayLabIds.add(id)
     return {

@@ -4,6 +4,7 @@
 // connection.
 import { AGENT_DIAGNOSTICS, STATUS_PORT, type FromStatusPage, type ToStatusPage } from "../shared/protocol"
 import { createAgentRelay } from "./agent-relay"
+import { SetupPromptMenu } from "./setup-prompt-menu"
 import { TabCleanup } from "./tab-cleanup"
 
 // Neutral by default; amber while an agent runs, blue while it waits for the user.
@@ -21,6 +22,8 @@ chrome.action.onClicked.addListener((tab) => {
   if (status === "unpaired" || status === "untrusted" || status === "incompatible") return void openOnboarding()
   if (tab.id !== undefined) agents.attachTab(tab.id)
 })
+
+SetupPromptMenu.start()
 
 declare const __OPENCODE_BROWSER_TEST_HOOKS__: boolean
 // Test builds only (OPENCODE_BROWSER_TEST_HOOKS=1 when building): the stress harness clicks the toolbar button through

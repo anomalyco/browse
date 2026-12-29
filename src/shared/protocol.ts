@@ -261,6 +261,14 @@ export const handoffNotifications = enumSetting("handoffNotifications")
 
 /** browse Labs: name this browser after its profile ("Chrome – Work") when no name is set. Sent in the hello. */
 export const LABS_PROFILE_NAMES_KEY = labs.find((lab): lab is Extract<Lab, { id: "profileNames" }> => lab.id === "profileNames")!.key
+/** browse Labs: the toolbar menu item that copies the agent setup prompt. Only the extension uses it. */
+export const LABS_COPY_PROMPT_KEY = labs.find((lab): lab is Extract<Lab, { id: "copyPrompt" }> => lab.id === "copyPrompt")!.key
+/** What that menu item needs, asked for when the user turns it on (the manifest's optional_permissions). */
+export const SETUP_PROMPT_PERMISSIONS: { permissions: ("contextMenus" | "offscreen" | "clipboardWrite")[] } = {
+  permissions: ["contextMenus", "offscreen", "clipboardWrite"],
+}
+/** The worker's message to copy-prompt.html, answered with `{ copied }`. */
+export const COPY_SETUP_PROMPT = "opencode-browser.copy-setup-prompt"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 

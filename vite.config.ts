@@ -30,6 +30,7 @@ export default defineConfig(({ mode }) => ({
       input: {
         welcome: fileURLToPath(new URL("./welcome.html", import.meta.url)),
         onboarding: fileURLToPath(new URL("./onboarding.html", import.meta.url)),
+        "copy-prompt": fileURLToPath(new URL("./copy-prompt.html", import.meta.url)),
         settings: fileURLToPath(new URL("./settings.html", import.meta.url)),
         background: fileURLToPath(new URL("./src/background/index.ts", import.meta.url)),
       },

@@ -22,7 +22,9 @@ import {
   HANDOFF_NOTIFICATIONS_KEY,
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
+  LABS_COPY_PROMPT_KEY,
   MUTE_TABS_KEY,
+  SETUP_PROMPT_PERMISSIONS,
   agentGroupCollapse,
   agentGrouping,
   agentWindowPlacement,
@@ -361,13 +363,19 @@ function Section(props: { title: string; children: JSX.Element }) {
 function LabRow(props: { lab: Lab; fixedBy?: string }) {
   const [value, setValue] = createStored(props.lab.key, labToggle)
   const fixed = () => props.fixedBy !== undefined
+  const change = async (on: boolean) => {
+    // Asked first thing, while the click still counts as the user's; without the permissions it stays off.
+    if (on && props.lab.key === LABS_COPY_PROMPT_KEY && !(await chrome.permissions.request(SETUP_PROMPT_PERMISSIONS).catch(() => false)))
+      return void showToast({ title: "Not turned on", description: "browse needs that permission to copy the prompt." })
+    setValue(on ? "on" : "off")
+  }
   return (
     <Row label={props.lab.label} description={props.lab.description} fixedBy={props.fixedBy}>
       <Switch
         hideLabel
         disabled={fixed()}
         checked={fixed() || value() === "on"}
-        onChange={(on) => setValue(on ? "on" : "off")}
+        onChange={(on) => void change(on)}
       >
         {props.lab.label}
       </Switch>

@@ -37,6 +37,11 @@
     "scripting",
     "notifications"
   ],
+  "optional_permissions": [
+    "clipboardWrite",
+    "contextMenus",
+    "offscreen"
+  ],
   "host_permissions": [
     "<all_urls>"
   ]
