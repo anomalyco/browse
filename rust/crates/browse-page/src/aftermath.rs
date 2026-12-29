@@ -23,12 +23,41 @@ fn generation(page: &TabPage) -> Option<u64> {
     page.frame(&page.main_frame()).map(|f| f.generation)
 }
 
+/// Records HTTP status, server redirects (added to any client-side `redirects` already in `out`), and an error-page
+/// warning from a main-frame `frameInfo` result.
+fn record_navigation_info(out: &mut Map<String, Value>, info: &Value, url: &str) {
+    let had_status = out.contains_key("status");
+    if let Some(status) = info["status"].as_u64() {
+        out.entry("status").or_insert_with(|| json!(status));
+    }
+    // Server redirects the navigation timing entry saw (same-origin ones) plus client-side ones.
+    // Skip when `status` was already recorded so a fallback `read_title` cannot double-count server redirects.
+    if !had_status {
+        let server_redirects = info["redirects"].as_u64().unwrap_or(0);
+        if server_redirects > 0 {
+            let existing = out.get("redirects").and_then(Value::as_u64).unwrap_or(0);
+            out.insert("redirects".into(), json!(existing.saturating_add(server_redirects)));
+        }
+    }
+    if info["errorPage"].as_bool() == Some(true) && !out.contains_key("status") {
+        let error = info["netError"].as_str().unwrap_or("a network error");
+        out.entry("warning").or_insert_with(|| {
+            json!(format!("The browser could not load {url} ({error}) and shows its error page instead."))
+        });
+    }
+}
+
 /// Reads the main frame's title after a completed navigation, recording protected-UI observation failures as warnings.
+/// When `out` already marks `navigated: true`, also fills missing navigation metadata from the same `frameInfo` call.
 pub(crate) async fn read_title(page: &TabPage, out: &mut Map<String, Value>) {
     let main = page.main_frame();
     match tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
         Ok(Ok(info)) => {
             out.insert("title".into(), info["title"].clone());
+            if out.get("navigated") == Some(&Value::Bool(true)) {
+                let url = out.get("url").and_then(Value::as_str).map_or_else(|| page.main_url(), |u| u.to_owned());
+                record_navigation_info(out, &info, &url);
+            }
         }
         Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => {
             out.insert("warning".into(), json!(crate::navigation::observation_warning(&error)));
@@ -193,18 +222,7 @@ async fn describe_aftermath(
                 if let Some(title) = info["title"].as_str() {
                     out.insert("title".into(), json!(title));
                 }
-                if let Some(status) = info["status"].as_u64() {
-                    out.insert("status".into(), json!(status));
-                }
-                // Server redirects the navigation timing entry saw (same-origin ones) plus client-side ones.
-                let redirects = navigations.len() - 1 + info["redirects"].as_u64().unwrap_or(0) as usize;
-                if redirects > 0 {
-                    out.insert("redirects".into(), json!(redirects));
-                }
-                if info["errorPage"].as_bool() == Some(true) && info["status"].as_u64().is_none() {
-                    let error = info["netError"].as_str().unwrap_or("a network error");
-                    out.insert("warning".into(), json!(format!("The browser could not load {url} ({error}) and shows its error page instead.")));
-                }
+                record_navigation_info(&mut out, &info, &url);
             }
             Err(error) if crate::navigation::is_protected_ui_error(&error) => {
                 protected_ui = true;
@@ -341,6 +359,7 @@ mod tests {
     enum Mode {
         Ready(&'static str),
         StaleOnce,
+        FailOnce,
         ErrorPage(Option<u16>),
         ProtectedUi,
         Fail,
@@ -451,6 +470,10 @@ mod tests {
                 Mode::Ready(state) => json!({"title": "Submitted", "readyState": state}),
                 Mode::StaleOnce if self.first_probe.swap(false, Ordering::SeqCst) => return Err(DriverError::Stale),
                 Mode::StaleOnce => json!({"title": "Submitted", "status": 200, "redirects": 1}),
+                Mode::FailOnce if self.first_probe.swap(false, Ordering::SeqCst) => {
+                    return Err(DriverError::Unsupported("frameInfo"));
+                }
+                Mode::FailOnce => json!({"title": "Broken", "status": 200, "redirects": 1}),
                 Mode::ErrorPage(status) => json!({
                     "readyState": "loading", "errorPage": true, "status": status, "netError": "net::ERR_CONNECTION_REFUSED",
                 }),
@@ -816,5 +839,68 @@ mod tests {
         assert_eq!(out["navigated"], true);
         assert!(!out.contains_key("pending"), "{out:?}");
         assert!(!out.contains_key("warning"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn read_title_fills_navigation_metadata_only_when_navigated() {
+        // (1) First frameInfo in describe fails; fallback read_title populates title, status, and redirects.
+        let (ctx, tab, page, before) = setup(Mode::FailOnce).await;
+        navigate(&tab, &page).await;
+        let mut out = describe(&ctx, &page, &before, OPTIONS).await;
+        assert_eq!(out["navigated"], true);
+        assert!(!out.contains_key("title"), "{out:?}");
+        assert!(!out.contains_key("status"), "{out:?}");
+        assert!(!out.contains_key("redirects"), "{out:?}");
+        read_title(&page, &mut out).await;
+        assert_eq!(out["title"], "Broken");
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["redirects"], 1);
+
+        // (2) Without navigated: true (read-only open, rescue_goto, no-op history), only title is added.
+        for navigated in [None, Some(false)] {
+            let mut other = Map::new();
+            other.insert("url".into(), json!(SHOP));
+            if let Some(flag) = navigated {
+                other.insert("navigated".into(), json!(flag));
+            }
+            read_title(&page, &mut other).await;
+            assert_eq!(other["title"], "Broken");
+            assert!(!other.contains_key("status"), "{other:?}");
+            assert!(!other.contains_key("redirects"), "{other:?}");
+        }
+
+        // (3) Client-side redirects combine with server redirects once without double-counting on repeat calls.
+        let (ctx, tab, page, before) = setup(Mode::FailOnce).await;
+        navigate(&tab, &page).await;
+        tab.start(PRODUCT);
+        tab.commit(3, PRODUCT);
+        assert!(page.wait_until(WAIT, WAIT, |p| generation(p) == Some(3)).await);
+        let mut out = describe(&ctx, &page, &before, OPTIONS).await;
+        assert_eq!(out["redirects"], 1);
+        assert!(!out.contains_key("status"), "{out:?}");
+        read_title(&page, &mut out).await;
+        assert_eq!(out["title"], "Broken");
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["redirects"], 2);
+        read_title(&page, &mut out).await;
+        assert_eq!(out["redirects"], 2);
+
+        // An error page without an HTTP status records a warning, without overwriting an existing one.
+        let (_ctx, tab, page, _before) = setup(Mode::ErrorPage(None)).await;
+        navigate(&tab, &page).await;
+        let mut err_out = Map::new();
+        err_out.insert("navigated".into(), json!(true));
+        err_out.insert("url".into(), json!(SHOP));
+        read_title(&page, &mut err_out).await;
+        assert!(!err_out.contains_key("status"), "{err_out:?}");
+        assert_eq!(
+            err_out["warning"],
+            format!("The browser could not load {SHOP} (net::ERR_CONNECTION_REFUSED) and shows its error page instead."),
+        );
+        let mut kept = Map::new();
+        kept.insert("navigated".into(), json!(true));
+        kept.insert("warning".into(), json!("existing"));
+        read_title(&page, &mut kept).await;
+        assert_eq!(kept["warning"], "existing");
     }
 }
