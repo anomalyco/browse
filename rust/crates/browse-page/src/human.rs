@@ -339,6 +339,14 @@ impl InputState {
         }
         self.last_key_at = Some(Instant::now());
     }
+
+    /// Awaits the pending inter-key delay and clears prior key timestamps so the next [`Self::before_key`]
+    /// dispatches without sleeping a second time.
+    pub(crate) async fn wait_key_gap(&mut self) {
+        self.before_key().await;
+        self.last_key_at = None;
+        self.last_key_up_at = None;
+    }
 }
 
 #[cfg(test)]

@@ -632,6 +632,18 @@ impl<'a> Input<'a> {
         self.target_frame = target;
     }
 
+    /// Moves a pending element expectation for `element` to a newly hit-tested point on the same element, keeping its
+    /// label and any child-frame compositor-sync timeout armed.
+    pub(crate) fn retarget_expected_point(&mut self, element: &Element, point: Point, local: Point) {
+        if let Some(target) = self.target_frame.as_mut()
+            && target.element.frame == element.frame
+            && target.element.handle == element.handle
+        {
+            target.point = point;
+            target.local = local;
+        }
+    }
+
     async fn revalidate_target(&self, target: &ExpectedFrame, expected_local: Point, landed: Point) -> Result<()> {
         tokio::task::yield_now().await;
         if self.page.blocking_dialog().is_some() {
@@ -1097,6 +1109,14 @@ impl<'a> Input<'a> {
         self.state.pointer = Some(at);
         let wh = PointerEvent::Wheel { x: at.x, y: at.y, delta_x: dx, delta_y: dy, modifiers };
         self.dispatch(move |d| async move { d.pointer(wh).await }).await
+    }
+
+    /// Awaits and consumes the pending human inter-key delay so callers can revalidate focus and document state
+    /// right before dispatching the next key without sleeping a second time.
+    pub(crate) async fn wait_key_gap(&mut self) {
+        if self.human {
+            self.state.wait_key_gap().await;
+        }
     }
 
     pub async fn key_down(&mut self, key: &KeyDef) -> Result<()> {

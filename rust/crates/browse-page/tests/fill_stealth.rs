@@ -66,7 +66,7 @@ async fn human_fill_types_short_text_inputs_and_skips_non_text_and_fallbacks() {
     h.ok("fill", json!({ "selector": "#search", "value": "rust" })).await;
     h.ok("fill", json!({ "selector": "#num", "value": "12.5" })).await;
 
-    // Short single-line textareas are clicked and typed; value-set inputs (date, color, range) are set directly.
+    // Short single-line textareas are clicked and typed; date and range use real keys/clicks, color is set directly.
     h.ok("fill", json!({ "selector": "#notes", "value": "hello" })).await;
     h.ok("fill", json!({ "selector": "#date", "value": "2026-12-23" })).await;
     h.ok("fill", json!({ "selector": "#color", "value": "#ff0000" })).await;
@@ -122,11 +122,16 @@ async fn human_fill_types_short_text_inputs_and_skips_non_text_and_fallbacks() {
     assert_eq!(report["notes"]["keys"], 5, "textarea typed char-by-char: {report}");
     assert_eq!(report["notes"]["clicks"], 1, "textarea clicked to focus: {report}");
 
-    for (id, expected) in [("date", "2026-12-23"), ("color", "#ff0000"), ("range", "75")] {
-        assert_eq!(report[id]["value"], expected, "{id}: {report}");
-        assert_eq!(report[id]["keys"], 0, "{id} must not be typed key-by-key: {report}");
-        assert_eq!(report[id]["clicks"], 0, "{id} must not be clicked: {report}");
-    }
+    assert_eq!(report["color"]["value"], "#ff0000", "color: {report}");
+    assert_eq!(report["color"]["keys"], 0, "color must not be typed key-by-key: {report}");
+    assert_eq!(report["color"]["clicks"], 0, "color must not be clicked: {report}");
+
+    assert_eq!(report["date"]["value"], "2026-12-23", "date: {report}");
+    assert!(report["date"]["keys"].as_u64().unwrap() >= 8, "date typed via spinbutton keys: {report}");
+    assert_eq!(report["date"]["clicks"], 0, "date is focused without clicking its picker: {report}");
+
+    assert_eq!(report["range"]["value"], "75", "range: {report}");
+    assert_eq!(report["range"]["clicks"], 1, "range clicked on its track: {report}");
 
     // Mixed ASCII/non-ASCII replaces via Ctrl/Meta+a (2 keydowns) and types mapped ASCII keys (6), inserting only ä/ö.
     h.ok("eval", json!({ "expression": "document.getElementById('plain').dataset.keys = '0'" })).await;
