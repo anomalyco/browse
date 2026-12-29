@@ -46,6 +46,12 @@ impl Route {
     fn local(&self, x: f64, y: f64) -> (f64, f64) {
         (clamp(x - self.dx, self.width), clamp(y - self.dy, self.height))
     }
+
+    /// Page coordinates relative to this context's viewport, unclamped for synthetic events whose point may lie
+    /// outside the frame (such as cross-frame `dragend`).
+    fn local_unclamped(&self, x: f64, y: f64) -> (f64, f64) {
+        (x - self.dx, y - self.dy)
+    }
 }
 
 fn clamp(value: f64, extent: f64) -> f64 {
@@ -221,17 +227,17 @@ const DRAGGABLE: &str = "function (x, y) { let el = document.elementFromPoint(x,
 
 /// HTML5 drag and drop with one shared `DataTransfer`: synthetic, because Firefox never ends a native drag that
 /// `input.performActions` starts.
-const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
+const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: type !== \"dragend\", composed: true, view: v, clientX: x, clientY: y, screenX: Math.round(ox + x), screenY: Math.round(oy + y), dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
 
 /// The first half of a drag between two documents: `dragstart` on the source, which is kept (with its `DataTransfer`)
 /// for `DRAG_END`. Answers the status, then `effectAllowed` and the data as type/value pairs for `DRAG_DROP`.
-const DRAG_START: &str = "function (fx, fy) { let src = document.elementFromPoint(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return [\"not-draggable\"]; const dt = new DataTransfer(); if (!src.dispatchEvent(new DragEvent(\"dragstart\", { bubbles: true, cancelable: true, composed: true, clientX: fx, clientY: fy, dataTransfer: dt }))) return [\"cancelled\"]; globalThis.__browseDrag = { src, dt }; const out = [\"started\", dt.effectAllowed]; for (const type of dt.types) if (type !== \"Files\") out.push(type, dt.getData(type)); return out; }";
+const DRAG_START: &str = "function (fx, fy) { let src = document.elementFromPoint(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return [\"not-draggable\"]; const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; const dt = new DataTransfer(); if (!src.dispatchEvent(new DragEvent(\"dragstart\", { bubbles: true, cancelable: true, composed: true, view: v, clientX: fx, clientY: fy, screenX: Math.round(ox + fx), screenY: Math.round(oy + fy), dataTransfer: dt }))) return [\"cancelled\"]; globalThis.__browseDrag = { src, dt }; const out = [\"started\", dt.effectAllowed]; for (const type of dt.types) if (type !== \"Files\") out.push(type, dt.getData(type)); return out; }";
 
 /// The drop in the target document, with a `DataTransfer` carrying the source's data.
-const DRAG_DROP: &str = "function (tx, ty, effect, data) { const dt = new DataTransfer(); for (let i = 0; i + 1 < data.length; i += 2) dt.setData(data[i], data[i + 1]); try { dt.effectAllowed = effect; } catch {} const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: tx, clientY: ty, dataTransfer: dt })); const dst = document.elementFromPoint(tx, ty) || document.body; fire(dst, \"dragenter\"); const accepted = !fire(dst, \"dragover\"); if (accepted) fire(dst, \"drop\"); return accepted ? \"dropped\" : \"rejected\"; }";
+const DRAG_DROP: &str = "function (tx, ty, effect, data) { const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; const dt = new DataTransfer(); for (let i = 0; i + 1 < data.length; i += 2) dt.setData(data[i], data[i + 1]); try { dt.effectAllowed = effect; } catch {} const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, view: v, clientX: tx, clientY: ty, screenX: Math.round(ox + tx), screenY: Math.round(oy + ty), dataTransfer: dt })); const dst = document.elementFromPoint(tx, ty) || document.body; fire(dst, \"dragenter\"); const accepted = !fire(dst, \"dragover\"); if (accepted) fire(dst, \"drop\"); return accepted ? \"dropped\" : \"rejected\"; }";
 
 /// `dragend` on the source `DRAG_START` kept.
-const DRAG_END: &str = "function (x, y) { const drag = globalThis.__browseDrag; delete globalThis.__browseDrag; if (drag) drag.src.dispatchEvent(new DragEvent(\"dragend\", { bubbles: true, cancelable: false, composed: true, clientX: x, clientY: y, dataTransfer: drag.dt })); }";
+const DRAG_END: &str = "function (x, y) { const drag = globalThis.__browseDrag; delete globalThis.__browseDrag; if (!drag) return; const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; drag.src.dispatchEvent(new DragEvent(\"dragend\", { bubbles: true, cancelable: false, composed: true, view: v, clientX: x, clientY: y, screenX: Math.round(ox + x), screenY: Math.round(oy + y), dataTransfer: drag.dt })); }";
 
 /// Cached top-frame viewport dimensions, read once via a lightweight eval (no `elementFromPoint`/`getComputedStyle`).
 async fn top_viewport(shared: &Shared, refresh: bool) -> Option<(f64, f64)> {
@@ -686,7 +692,8 @@ async fn cross_frame_drag(shared: &Shared, from: &Route, to: &Route, (fx, fy): (
     let (effect, data) = rest.split_first().map(|(effect, data)| (effect.clone(), data.to_vec())).unwrap_or_default();
     let (tx, ty) = to.local(page_to.0, page_to.1);
     let dropped = shared.sandbox_call(&to.context, DRAG_DROP, &[json!(tx), json!(ty), json!(effect), json!(data)]).await;
-    let (sx, sy) = from.local(page_to.0, page_to.1);
+    // Synthetic `dragend` does not need WebDriver pointer bounds; keep drops outside the source frame unclamped.
+    let (sx, sy) = from.local_unclamped(page_to.0, page_to.1);
     let ended = shared.sandbox_call(&from.context, DRAG_END, &[json!(sx), json!(sy)]).await;
     // `dragstart` already ran on the source, so any failure in drop or dragend is uncertain.
     let dropped = dropped.map_err(|err| DragDelivery::Uncertain { err, button_may_be_held: false })?;
@@ -747,12 +754,47 @@ mod tests {
     }
 
     #[test]
+    fn fallback_drag_scripts_set_spec_event_fields() {
+        assert!(SYNTHETIC_DRAG.contains("cancelable: type !== \"dragend\""));
+        assert!(!SYNTHETIC_DRAG.contains("cancelable: true"));
+        assert!(DRAG_START.contains("cancelable: true"));
+        assert!(DRAG_DROP.contains("cancelable: true"));
+        assert!(DRAG_END.contains("cancelable: false"));
+
+        for (name, script) in [
+            ("SYNTHETIC_DRAG", SYNTHETIC_DRAG),
+            ("DRAG_START", DRAG_START),
+            ("DRAG_DROP", DRAG_DROP),
+            ("DRAG_END", DRAG_END),
+        ] {
+            for needle in [
+                "document.defaultView",
+                "view: v",
+                "mozInnerScreenX",
+                "mozInnerScreenY",
+                "screenX: Math.round(ox + ",
+                "screenY: Math.round(oy + ",
+            ] {
+                assert!(script.contains(needle), "{name} missing {needle}");
+            }
+        }
+    }
+
+    #[test]
     fn routes_keep_points_in_the_viewport() {
         let route = Route { context: FrameId::from("c"), dx: 100.0, dy: 50.0, width: 300.0, height: 150.0 };
         assert_eq!(route.local(150.0, 60.0), (50.0, 10.0));
         assert_eq!(route.local(10.0, 10.0), (0.0, 0.0));
         assert_eq!(route.local(1000.0, 1000.0), (299.0, 149.0));
         assert_eq!(Route::top(&FrameId::from("t")).local(5000.0, -3.0), (5000.0, 0.0));
+    }
+
+    #[test]
+    fn routes_leave_cross_frame_drag_end_points_unclamped() {
+        let route = Route { context: FrameId::from("c"), dx: 100.0, dy: 200.0, width: 300.0, height: 150.0 };
+        assert_eq!(route.local_unclamped(120.0, 50.0), (20.0, -150.0));
+        assert_eq!(route.local_unclamped(25.0, 50.0), (-75.0, -150.0));
+        assert_eq!(route.local_unclamped(500.0, 400.0), (400.0, 200.0));
     }
 
     #[test]
