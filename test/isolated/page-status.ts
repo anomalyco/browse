@@ -266,7 +266,36 @@ function popoverAt(rect: Element["rect"]) {
   return popover
 }
 const button = () => card().getElementById("continue")!
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+const realSetTimeout = globalThis.setTimeout
+const realClearTimeout = globalThis.clearTimeout
+const settle = () => new Promise((resolve) => realSetTimeout(resolve, 0))
+
+type PendingTimer = { id: number; delay: number; callback: () => void }
+async function withFakeTimeouts(run: (timers: Map<number, PendingTimer>) => Promise<void>) {
+  const timers = new Map<number, PendingTimer>()
+  let nextId = 1
+  globalThis.setTimeout = ((callback: () => void, delay = 0) => {
+    const id = nextId++
+    timers.set(id, { id, delay, callback })
+    return id
+  }) as unknown as typeof setTimeout
+  globalThis.clearTimeout = ((id?: number) => {
+    if (id !== undefined) timers.delete(id)
+  }) as unknown as typeof clearTimeout
+  try {
+    await run(timers)
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  }
+}
+function fireNextTimer(timers: Map<number, PendingTimer>) {
+  const timer = timers.values().next().value
+  expect(timer).toBeDefined()
+  timers.delete(timer!.id)
+  timer!.callback()
+  return timer!
+}
 
 beforeEach(() => {
   tell({ action: "page-status.clear" })
@@ -325,6 +354,200 @@ describe("handoff card", () => {
     document.dispatchEvent({ type: "toggle", target: new HTMLDialogElement("DIALOG"), newState: "open" })
     expect(host()).toBe(element)
     expect(element.getAttributeNames()).toEqual(["popover"])
+  })
+
+  test("throttles rapid hidePopover reopen loops to ten per second and retries once the budget renews", async () => {
+    await withFakeTimeouts(async (timers) => {
+      waitFor()
+      const element = host()!
+      const initialShown = element.shown
+
+      // Open toggles do not spend the reopen budget.
+      for (let i = 0; i < 20; i++) element.dispatchEvent({ type: "toggle", newState: "open" })
+      await settle()
+      expect(element.shown).toBe(initialShown)
+
+      // Multiple closed toggles in the same turn coalesce into a single reopen.
+      element.hidePopover()
+      for (let i = 0; i < 15; i++) element.dispatchEvent({ type: "toggle", newState: "closed" })
+      await settle()
+      expect(element.popoverOpen).toBe(true)
+      expect(element.shown).toBe(initialShown + 1)
+
+      // A page that closes the popover on every open toggle stops reopening after 10 total reopens in the second.
+      let fighting = true
+      element.addEventListener("toggle", (event) => {
+        if (fighting && event.newState === "open" && element.popoverOpen) element.hidePopover()
+      })
+      element.hidePopover()
+      await settle()
+      expect(element.shown).toBe(initialShown + 10)
+      expect(element.popoverOpen).toBe(false)
+      expect(timers.size).toBe(1)
+      expect(timers.values().next().value!.delay).toBe(1_000)
+
+      // An early timer firing before the second rolls over reschedules instead of dropping the reopen.
+      fighting = false
+      now += 400
+      fireNextTimer(timers)
+      await settle()
+      expect(element.popoverOpen).toBe(false)
+      expect(element.shown).toBe(initialShown + 10)
+      expect(timers.size).toBe(1)
+      expect(timers.values().next().value!.delay).toBe(600)
+
+      // Once the next second starts, the scheduled retry reopens the card without another closed toggle.
+      now += 600
+      fireNextTimer(timers)
+      await settle()
+      expect(element.popoverOpen).toBe(true)
+      expect(element.shown).toBe(initialShown + 11)
+      expect(timers.size).toBe(0)
+    })
+  })
+
+  test("cancels a pending reopen retry when waiting ends or the host is replaced", async () => {
+    const exhaust = async (element: Element) => {
+      element.addEventListener("toggle", (event) => {
+        if (event.newState === "open" && element.popoverOpen) element.hidePopover()
+      })
+      element.hidePopover()
+      await settle()
+    }
+
+    await withFakeTimeouts(async (timers) => {
+      waitFor()
+      const first = host()!
+      await exhaust(first)
+      const firstShown = first.shown
+      expect(first.popoverOpen).toBe(false)
+      expect(timers.size).toBe(1)
+      const staleAfterRunning = timers.values().next().value!.callback
+
+      tell({ action: "page-status.set", status: { state: "running", owner: "session" } })
+      expect(timers.size).toBe(0)
+      now += 1_000
+      staleAfterRunning()
+      await settle()
+      expect(host()).toBeUndefined()
+      expect(first.popoverOpen).toBe(false)
+      expect(first.shown).toBe(firstShown)
+
+      // Clearing and creating a new host cancels the old retry, and a stale callback ignores the replacement host.
+      waitFor()
+      const second = host()!
+      await exhaust(second)
+      const secondShown = second.shown
+      expect(timers.size).toBe(1)
+      const staleAfterClear = timers.values().next().value!.callback
+
+      tell({ action: "page-status.clear" })
+      expect(timers.size).toBe(0)
+      now += 1_000
+      waitFor()
+      const replacement = host()!
+      expect(replacement).not.toBe(second)
+      const replacementShown = replacement.shown
+      replacement.popoverOpen = false
+      staleAfterClear()
+      await settle()
+      expect(second.popoverOpen).toBe(false)
+      expect(second.shown).toBe(secondShown)
+      expect(replacement.popoverOpen).toBe(false)
+      expect(replacement.shown).toBe(replacementShown)
+    })
+  })
+
+  test("bounds observer-driven reopens when a page hides the popover and mutates host attributes", async () => {
+    await withFakeTimeouts(async (timers) => {
+      waitFor()
+      const element = host()!
+      const observer = MutationObserver.last!
+      const initialShown = element.shown
+
+      // Repairing an attribute on an already-open host does not reopen or spend the shared budget.
+      element.setAttribute("style", "display:none")
+      observer.emit([{ addedNodes: [], target: element, attributeName: "style" }])
+      await settle()
+      expect(element.getAttributeNames()).toEqual(["popover"])
+      expect(element.shown).toBe(initialShown)
+
+      // Simulate a page hiding the popover and mutating an attribute on every open, with the observer
+      // firing before the browser's queued closed toggle event runs.
+      let fighting = true
+      let pokes = 0
+      const hideAndMutate = () => {
+        element.popoverOpen = false
+        element.setAttribute("data-poke", String(++pokes))
+        observer.emit([{ addedNodes: [], target: element, attributeName: "data-poke" }])
+      }
+      element.addEventListener("toggle", (event) => {
+        if (fighting && event.newState === "open" && element.popoverOpen) hideAndMutate()
+      })
+      hideAndMutate()
+      await settle()
+      expect(element.shown).toBe(initialShown + 10)
+      expect(element.popoverOpen).toBe(false)
+      expect(element.getAttributeNames()).toEqual(["popover"])
+      expect(timers.size).toBe(1)
+
+      // Further attribute mutations while over budget are still repaired without reopening or duplicating the timer.
+      element.setAttribute("hidden", "")
+      observer.emit([{ addedNodes: [], target: element, attributeName: "hidden" }])
+      await settle()
+      expect(element.getAttributeNames()).toEqual(["popover"])
+      expect(element.shown).toBe(initialShown + 10)
+      expect(timers.size).toBe(1)
+
+      // Once the page stops fighting and the budget renews, the card returns to the top layer.
+      fighting = false
+      now += timers.values().next().value!.delay
+      fireNextTimer(timers)
+      await settle()
+      expect(element.popoverOpen).toBe(true)
+      expect(element.shown).toBe(initialShown + 11)
+      expect(timers.size).toBe(0)
+    })
+  })
+
+  test("repairs host and edge immediately in a mixed batch with a covering dialog when over budget", async () => {
+    await withFakeTimeouts(async (timers) => {
+      waitFor()
+      const element = host()!
+      const outline = edge()!
+      const observer = MutationObserver.last!
+      const initialShown = element.shown
+
+      // Spend all 10 reopens in this second while leaving the host open.
+      for (let i = 0; i < 10; i++) {
+        element.hidePopover()
+        await settle()
+      }
+      expect(element.popoverOpen).toBe(true)
+      expect(element.shown).toBe(initialShown + 10)
+      expect(timers.size).toBe(0)
+
+      // In one observer batch, the page marks the open host inert, restyles the edge, and opens a covering dialog.
+      element.setAttribute("inert", "")
+      outline.setAttribute("style", "display:none")
+      const dialog = new HTMLDialogElement("DIALOG")
+      dialog.open = true
+      dialog.modal = true
+      observer.emit([
+        { addedNodes: [], target: dialog, attributeName: "open" },
+        { addedNodes: [], target: element, attributeName: "inert" },
+        { addedNodes: [], target: outline, attributeName: "style" },
+      ])
+      expect(element.getAttributeNames()).toEqual(["popover"])
+      expect(outline.getAttributeNames()).toEqual([])
+      expect(element.popoverOpen).toBe(true)
+      expect(element.shown).toBe(initialShown + 10)
+      expect(element.hidden).toBe(10)
+      await settle()
+      expect(element.shown).toBe(initialShown + 10)
+      expect(element.hidden).toBe(10)
+      expect(timers.size).toBe(0)
+    })
   })
 })
 

@@ -90,10 +90,12 @@ function render() {
   if (showing && document.documentElement) {
     observer ??= new MutationObserver((records) => {
       if (!alive() || !current || !waiting()) return
+      const needsRepair = records.some((record) => record.target === host || record.target === edge || !host?.isConnected || !edge?.isConnected)
+      if (needsRepair) repair()
       // A dialog the page opens (showModal sets `open`) goes into the top layer above the card.
       if (records.some((record) => record.attributeName === "open" && record.target !== host && opened(record.target) && covers(record.target)))
         retop()
-      else if (records.some((record) => record.target === host || record.target === edge || !host?.isConnected || !edge?.isConnected)) raise()
+      else if (needsRepair && host && !isPopoverOpen(host)) scheduleReopen()
     })
     observer.observe(document.documentElement, { childList: true, subtree: true, attributeFilter: ["open"] })
     if (host) observer.observe(host, { attributes: true })
@@ -164,18 +166,73 @@ function onTopLayer(event: Event) {
   retop()
 }
 
-/** Re-tops at most this often per second, so a page that keeps re-opening its own element can't loop with the card. */
+/** Re-tops or reopens at most this often per second, so a page can't loop with the card. */
 const RETOPS_PER_SECOND = 10
 let retops = { second: 0, count: 0 }
+let reopenQueued: HTMLElement | undefined
+let reopenTimer: ReturnType<typeof setTimeout> | undefined
+
+function allowRetop() {
+  const second = Math.floor(performance.now() / 1000)
+  if (retops.second !== second) retops = { second, count: 0 }
+  return ++retops.count <= RETOPS_PER_SECOND
+}
+
+function isPopoverOpen(element: HTMLElement) {
+  try {
+    return element.matches(":popover-open")
+  } catch {
+    return false
+  }
+}
+
+function cancelReopen() {
+  reopenQueued = undefined
+  if (reopenTimer === undefined) return
+  clearTimeout(reopenTimer)
+  reopenTimer = undefined
+}
+
+function scheduleReopenRetry(target: HTMLElement) {
+  if (reopenTimer !== undefined) return
+  const delay = Math.max(1, Math.ceil((retops.second + 1) * 1000 - performance.now()))
+  reopenTimer = setTimeout(() => {
+    reopenTimer = undefined
+    tryReopen(target)
+  }, delay)
+}
+
+function tryReopen(target: HTMLElement) {
+  if (!alive() || !waiting() || host !== target || isPopoverOpen(target)) return
+  if (allowRetop()) raise()
+  else scheduleReopenRetry(target)
+}
+
+/** Reopens the popover after the page closes it, coalesced and rate-limited with retop(). */
+function scheduleReopen() {
+  if (!alive() || !waiting() || !host || reopenQueued === host) return
+  const target = host
+  reopenQueued = target
+  queueMicrotask(() => {
+    if (reopenQueued !== target) return
+    reopenQueued = undefined
+    tryReopen(target)
+  })
+}
 
 /** Moves the card to the top of the top layer: closing and opening a popover puts it last. */
 function retop() {
-  if (!host?.isConnected) return raise()
-  const second = Math.floor(performance.now() / 1000)
-  if (retops.second !== second) retops = { second, count: 0 }
-  if (++retops.count > RETOPS_PER_SECOND) return
+  if (!host?.isConnected) {
+    repair()
+    if (host && !isPopoverOpen(host)) tryReopen(host)
+    return
+  }
+  if (!allowRetop()) {
+    if (!isPopoverOpen(host)) scheduleReopenRetry(host)
+    return
+  }
   try {
-    if (host.matches(":popover-open")) host.hidePopover()
+    if (isPopoverOpen(host)) host.hidePopover()
   } catch {
     // Not open; raise() opens it.
   }
@@ -188,8 +245,8 @@ function pageOrigin() {
   return origin && origin !== "null" ? origin : location.protocol === "file:" ? location.href : "This page"
 }
 
-/** Puts the host back in the document and the top layer, without attributes a page may have set on it. */
-function raise() {
+/** Puts the host and edge back in the document, without attributes a page may have set on them. */
+function repair() {
   if (!host || !document.documentElement) return
   for (const name of host.getAttributeNames()) if (name !== "popover") host.removeAttribute(name)
   if (host.getAttribute("popover") !== "manual") host.setAttribute("popover", "manual")
@@ -198,8 +255,17 @@ function raise() {
     for (const name of edge.getAttributeNames()) edge.removeAttribute(name)
     if (!edge.isConnected) document.documentElement.append(edge)
   }
+}
+
+/** Puts the host back in the document and the top layer, without attributes a page may have set on it. */
+function raise() {
+  repair()
+  if (!host || !document.documentElement) return
   try {
-    if (!host.matches(":popover-open")) host.showPopover()
+    if (!host.matches(":popover-open")) {
+      cancelReopen()
+      host.showPopover()
+    }
   } catch {
     // Another top-layer element (a modal dialog) can refuse it; the host still shows above the page.
   }
@@ -440,14 +506,16 @@ function create() {
       render()
     })
   })
-  // The page can close the popover (hidePopover); open it again while the handoff waits.
-  host.addEventListener("toggle", () => {
-    if (alive() && waiting()) queueMicrotask(raise)
+  // The page can close the popover (hidePopover); open it again while the handoff waits, rate-limited with retop().
+  const element = host
+  element.addEventListener("toggle", (event) => {
+    if (host === element && (event as ToggleEvent).newState === "closed") scheduleReopen()
   })
   return root
 }
 
 function removeHost() {
+  cancelReopen()
   host?.remove()
   edge?.remove()
   edge = undefined

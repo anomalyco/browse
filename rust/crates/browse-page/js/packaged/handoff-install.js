@@ -4,18 +4,33 @@
   const results = g.__browseHandoffResults || (g.__browseHandoffResults = {});
   if (results[id]) return true;
   const existing = all[id];
-  if (existing && existing.host.isConnected) { existing.ensure(); return true; }
+  if (existing && existing.host.isConnected && document.documentElement) { existing.ensure(); return true; }
   if (existing) existing.remove(null);
   if (Date.now() >= deadline || !document.documentElement) return false;
   const imp = (el, props) => { for (const key of Object.keys(props)) el.style.setProperty(key, props[key], 'important'); };
-  const hostStyle = {
-    all: 'initial', display: 'block', position: 'fixed', right: '16px', bottom: '16px', left: 'auto', top: 'auto',
-    width: '340px', 'max-width': 'calc(100vw - 32px)', margin: '0', padding: '0', border: '0',
-    'z-index': '2147483647', opacity: '1', transform: 'none', filter: 'none', visibility: 'visible',
-    'pointer-events': 'auto', 'clip-path': 'none', mask: 'none', contain: 'none', isolation: 'isolate', zoom: '1',
-  };
-  const host = document.createElement('browse-handoff');
+  const hostCss = ':host { all: initial !important; display: block !important; position: fixed !important;'
+    + ' right: 16px !important; bottom: 16px !important; left: auto !important; top: auto !important;'
+    + ' width: 340px !important; max-width: calc(100vw - 32px) !important; margin: 0 !important;'
+    + ' padding: 0 !important; border: 0 !important; z-index: 2147483647 !important; opacity: 1 !important;'
+    + ' transform: none !important; filter: none !important; visibility: visible !important;'
+    + ' pointer-events: auto !important; clip-path: none !important; mask: none !important;'
+    + ' contain: none !important; isolation: isolate !important; zoom: 1 !important; }';
+  const host = document.createElement('div');
   const root = host.attachShadow({ mode: 'closed' });
+  let sheet = null;
+  if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in root) {
+    try {
+      const candidate = new CSSStyleSheet();
+      candidate.replaceSync(hostCss);
+      root.adoptedStyleSheets = [candidate];
+      sheet = candidate;
+    } catch (e) {}
+  }
+  if (!sheet) {
+    const style = document.createElement('style');
+    style.textContent = hostCss;
+    root.append(style);
+  }
   const card = document.createElement('div');
   imp(card, {
     display: 'block', 'box-sizing': 'border-box', padding: '14px 16px', background: '#ffffff', color: '#111827',
@@ -49,11 +64,20 @@
   const s = { id, host, armedAt: performance.now(), waiters: [] };
   const observer = new MutationObserver(() => s.ensure(true));
   const watch = () => observer.observe(host, { attributes: true });
-  s.restyle = () => { observer.disconnect(); imp(host, hostStyle); observer.takeRecords(); watch(); };
+  s.restyle = () => {
+    observer.disconnect();
+    for (const name of host.getAttributeNames()) host.removeAttribute(name);
+    observer.takeRecords();
+    watch();
+  };
   s.ensure = (rearm) => {
     s.restyle();
     const el = document.documentElement;
     if (el && (host.parentNode !== el || host.nextSibling !== null)) { el.appendChild(host); rearm = true; }
+    if (sheet && host.ownerDocument === document && !root.adoptedStyleSheets.includes(sheet)) {
+      root.adoptedStyleSheets = [sheet];
+      rearm = true;
+    }
     if (rearm) s.armedAt = performance.now();
   };
   s.remove = (result) => {
