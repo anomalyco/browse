@@ -36,6 +36,7 @@ const READ_ONLY_ALLOWED: &[&str] = &[
     "Page.createIsolatedWorld",
     "Page.setLifecycleEventsEnabled",
     "Runtime.callFunctionOn",
+    "Runtime.discardConsoleEntries",
     "Runtime.evaluate",
     "Runtime.getProperties",
     "Runtime.releaseObject",
@@ -314,6 +315,7 @@ mod tests {
         let urls = || vec!["https://app.example.com/x".to_string()];
         assert!(guard("Browser.close", &json!({}), false, &urls).is_some());
         assert!(guard("Input.dispatchMouseEvent", &json!({}), true, &urls).is_some());
+        assert!(guard("Runtime.discardConsoleEntries", &json!({}), true, &urls).is_none());
         assert!(guard("Runtime.evaluate", &json!({}), true, &urls).is_none());
         assert!(guard("Runtime.terminateExecution", &json!({}), true, &urls).is_none());
         assert!(guard("Page.enable", &json!({}), true, &urls).is_none());
