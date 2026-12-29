@@ -328,17 +328,19 @@ async fn execute_input_reaches_an_idle_background_tab_in_chromium() {
     let code = format!("await page.goto({url:?});\nawait page.waitForTimeout(2500);\n{CHECK}");
     assert_delivered(&run(&relay, json!({ "code": code, "timeoutMs": 40000 })).await, "the script's own tab");
 
-    // A tab an earlier call just worked in (focused, the page's notes cleared), used right after: execute waits
-    // before its first command, past the moment the earlier call's tab would go idle.
-    let opened = tool(&relay, "tabs", json!({ "action": "new", "url": url })).await;
+    // A tab an earlier interactive call just worked in (focused, the page's notes cleared), used right after: execute
+    // waits before its first command, past the moment the earlier call's status goes idle.
+    let opened = tool(&relay, "tabs", json!({ "action": "new" })).await;
     let tab = text(&serde_json::to_value(&opened).unwrap())["tab"].as_i64().unwrap();
+    let navigated = tool(&relay, "navigate", json!({ "tab": tab, "url": url })).await;
+    assert!(!navigated.is_error, "{}", tool_text(&navigated));
     let reset = r#"document.documentElement.dataset.hid = "false"; document.documentElement.dataset.log = """#;
     let output = tool(&relay, "eval", json!({ "tab": tab, "expression": reset })).await;
     assert!(!output.is_error, "{}", tool_text(&output));
     let code = format!("await page.waitForTimeout(2500);\n{CHECK}");
     assert_delivered(&run(&relay, json!({ "code": code, "tab": tab, "timeoutMs": 40000 })).await, "an open tab used right away");
 
-    // The same tab after more than 2 s idle (hidden again): the script's first command brings focus back for good.
+    // The same tab after more than 2 s idle: an agent-owned tab keeps focus emulation across short pauses.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let code = format!("{RESET}\nawait page.waitForTimeout(2500);\n{CHECK}");
     assert_delivered(&run(&relay, json!({ "code": code, "tab": tab, "timeoutMs": 40000 })).await, "an open tab after 2 s idle");

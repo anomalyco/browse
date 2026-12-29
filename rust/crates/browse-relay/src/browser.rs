@@ -319,6 +319,7 @@ impl Relay {
     /// tab's.
     pub fn note_call_tab(self: &Arc<Self>, tab: i64) {
         let Ok(id) = crate::serve::CALL.try_with(|id| *id) else { return };
+        let interactive = Self::active_tool_is_interactive();
         let fresh = {
             let mut st = self.st();
             let was = st.tab_busy(tab);
@@ -326,13 +327,45 @@ impl Relay {
                 entry.touch();
             }
             match st.calls.running.get_mut(&id) {
-                Some(call) => call.tabs.insert(tab) && !was,
+                Some(call) => {
+                    if interactive {
+                        call.interactive_tabs.insert(tab);
+                    }
+                    call.tabs.insert(tab) && !was
+                }
                 None => false,
             }
         };
         if fresh {
             self.refresh_presentation(tab, false);
         }
+    }
+
+    /// Marks `tab` as interactively driven by the running call (for example when `execute` invokes an interactive
+    /// sub-tool through `ToolContext::check_input`, before its first CDP command).
+    pub(crate) fn note_interactive_tab(&self, tab: i64) {
+        let Ok(id) = crate::serve::CALL.try_with(|id| *id) else { return };
+        if let Some(call) = self.st().calls.running.get_mut(&id) {
+            call.interactive_tabs.insert(tab);
+        }
+    }
+
+    /// Whether the tool currently running on this task (preferring an `execute` sub-tool over `execute`) is interactive.
+    fn active_tool_is_interactive() -> bool {
+        browse_page::with_script_tool(crate::cdp::is_interactive_tool)
+            .unwrap_or_else(|| crate::serve::TOOL.try_with(|name| crate::cdp::is_interactive_tool(name)).unwrap_or(false))
+    }
+
+    /// Whether the active call is performing an interactive action on `tab`.
+    pub(crate) fn call_is_interactive(&self, tab: i64) -> bool {
+        if Self::active_tool_is_interactive() {
+            return true;
+        }
+        let st = self.st();
+        if let Ok(id) = crate::serve::CALL.try_with(|id| *id) {
+            return st.calls.running.get(&id).is_some_and(|call| call.interactive_tabs.contains(&tab));
+        }
+        st.calls.running.values().any(|call| call.interactive_tabs.contains(&tab))
     }
 
     /// Normalizes the options an agent opens a tab with: the allowlist parsed, the group label cleaned.
@@ -925,7 +958,11 @@ impl Browser for RelayBrowser {
         if self.0.st().tabs.is_away(tab) {
             self.0.await_tab(tab).await;
         }
-        check_tab_input(&self.0.st(), tab, action)
+        check_tab_input(&self.0.st(), tab, action)?;
+        if crate::cdp::is_interactive_tool(action) {
+            self.0.note_interactive_tab(tab);
+        }
+        Ok(())
     }
 
     /// A numeric tab id, or a caller-chosen id like `work-mail`.

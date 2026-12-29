@@ -140,6 +140,28 @@ fn is_autofill_detach(error: &RpcError) -> bool {
     matches!(error, RpcError::Wire { kind: WireError::Detached { .. } | WireError::NotAttached, .. })
 }
 
+/// Whether a root CDP command interacts with the page and needs focus emulation so Chromium does not throttle it.
+/// Inspection-only commands (`Runtime.*`, `DOM.get*`, `Accessibility.*`, `Page.captureScreenshot`, `Page.printToPDF`,
+/// etc.) leave focus and `visibilityState` unchanged, including inside read-only `execute` scripts.
+fn needs_focus_emulation(method: &str) -> bool {
+    method.starts_with("Input.")
+        || matches!(
+            method,
+            "Page.navigate" | "Page.navigateToHistoryEntry" | "Page.reload" | "DOM.setFileInputFiles"
+        )
+}
+
+/// Whether a tool drives the page interactively and should acquire focus emulation on its first root CDP command
+/// (before selector resolution and actionability checks) rather than waiting for `Input.*`.
+/// Inspection-only tools and `execute` itself return `false`; inside `execute`, `browse_page::in_script` exposes the
+/// active sub-tool name (and input tools also mark their tab via `Browser::check_input`).
+pub(crate) fn is_interactive_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "navigate" | "click" | "fill" | "type" | "press" | "select" | "hover" | "drag" | "scroll" | "upload"
+    )
+}
+
 /// Whether a completed CDP command delivered substantive user input (not a hover move or key/button release),
 /// so an autofill popup evicted earlier is no longer treated as reopening in a loop.
 fn is_substantive_input(method: &str, params: &Value) -> bool {
@@ -311,11 +333,19 @@ impl TabCdp {
     /// Sends a CDP command, failing fast when the tab is already blocked and otherwise probing
     /// `Target.getTargetInfo` every `PASSIVE_LIVENESS_INTERVAL` while a passive extension frame is present.
     /// A healthy slow command (whose probe answers `Ok`) is never cancelled or penalized.
-    async fn send_with_liveness(&self, session_id: Option<&str>, method: &str, params: Value, protected: bool) -> Result<Value, RpcError> {
+    async fn send_with_liveness(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        protected: bool,
+        focus_guard: Option<crate::presentation::FocusOrderGuard<'_>>,
+        block_in_handoff: bool,
+    ) -> Result<Value, RpcError> {
         if protected {
-            return self.relay.debugger(self.tab, session_id, method, params, Some(PROTECTED_UI_TIMEOUT)).await;
+            return self.relay.debugger_ordered(self.tab, session_id, method, params, Some(PROTECTED_UI_TIMEOUT), focus_guard, block_in_handoff).await;
         }
-        let call = self.relay.debugger(self.tab, session_id, method, params, None);
+        let call = self.relay.debugger_ordered(self.tab, session_id, method, params, None, focus_guard, block_in_handoff);
         tokio::pin!(call);
         loop {
             tokio::select! {
@@ -433,14 +463,21 @@ impl Cdp for TabCdp {
                 return Err(CdpError::Detached(format!("{method} {INTERRUPTED_COMMAND}")));
             }
         }
-        if session_id.is_none() {
-            self.relay.focus_for_call(self.tab).await;
-        }
+        let focus_guard = if session_id.is_none()
+            && !options.read_only
+            && method != "Emulation.setFocusEmulationEnabled"
+            && (needs_focus_emulation(method) || self.relay.call_is_interactive(self.tab))
+        {
+            self.relay.focus_for_call(self.tab).await
+        } else {
+            None
+        };
         let params = if method == "Emulation.setFocusEmulationEnabled" && session_id.is_none() {
             json!({ "enabled": self.relay.st().tabs.get(&self.tab).is_some_and(|t| t.is_focused()) })
         } else {
             params
         };
+        let block_in_handoff = !crate::guardrails::allowed_during_handoff(method, &params);
         let auto_attach = method == "Target.setAutoAttach" && session_id.is_none() && params["autoAttach"] == true;
         let substantive_input = is_substantive_input(method, &params);
         // A tab another extension's popup blocks may never answer: fail fast so the caller hears why.
@@ -451,7 +488,7 @@ impl Cdp for TabCdp {
             .get(&self.tab)
             .and_then(|entry| entry.extension().map(|e| (e.attach.is_protected_ui(), entry.attachment_epoch)))
             .unwrap_or((false, 0));
-        let result = match self.send_with_liveness(session_id, method, params.clone(), protected).await {
+        let result = match self.send_with_liveness(session_id, method, params.clone(), protected, focus_guard, block_in_handoff).await {
             Ok(result) => result,
             Err(error)
                 if (matches!(error, RpcError::Wire { kind: WireError::ProtectedUi { .. }, .. }) || is_autofill_detach(&error))
@@ -465,7 +502,7 @@ impl Cdp for TabCdp {
                     return Err(if interrupted { preserve_interrupted(evict_err) } else { evict_err });
                 }
                 if session_id.is_none() && (refused_before_exec || is_replayable_cdp(method)) {
-                    self.relay.debugger(self.tab, None, method, params, None).await.map_err(cdp_error)?
+                    self.relay.debugger_ordered(self.tab, None, method, params, None, None, block_in_handoff).await.map_err(cdp_error)?
                 } else {
                     return Err(CdpError::Interrupted { message: format!("{method} {INTERRUPTED_COMMAND}"), reattached: true });
                 }
@@ -646,5 +683,70 @@ mod tests {
             cdp_error(RpcError::Closed { message: "boom".into(), cause: CloseCause::TargetCrashed, interrupted: false }),
             CdpError::TargetClosed
         ));
+    }
+
+    #[test]
+    fn only_interactive_cdp_methods_request_focus_emulation() {
+        for method in [
+            "Input.dispatchMouseEvent",
+            "Input.dispatchKeyEvent",
+            "Input.dispatchTouchEvent",
+            "Input.dispatchDragEvent",
+            "Input.insertText",
+            "Input.imeSetComposition",
+            "Page.navigate",
+            "Page.navigateToHistoryEntry",
+            "Page.reload",
+            "DOM.setFileInputFiles",
+        ] {
+            assert!(needs_focus_emulation(method), "{method} should request focus emulation");
+        }
+        for method in [
+            "Runtime.evaluate",
+            "Runtime.callFunctionOn",
+            "Page.createIsolatedWorld",
+            "Page.captureScreenshot",
+            "Page.printToPDF",
+            "Page.getFrameTree",
+            "Page.getLayoutMetrics",
+            "Accessibility.getFullAXTree",
+            "DOM.getDocument",
+            "DOM.getBoxModel",
+            "Network.getCookies",
+            "Target.setAutoAttach",
+            "Emulation.setFocusEmulationEnabled",
+        ] {
+            assert!(!needs_focus_emulation(method), "{method} should not request focus emulation");
+        }
+    }
+
+    #[test]
+    fn only_interactive_tools_request_eager_focus_emulation() {
+        for name in ["navigate", "click", "fill", "type", "press", "select", "hover", "drag", "scroll", "upload"] {
+            assert!(is_interactive_tool(name), "{name} should be interactive");
+        }
+        for name in [
+            "snapshot",
+            "eval",
+            "screenshot",
+            "screenshot_diff",
+            "pdf",
+            "console",
+            "network",
+            "recording",
+            "wait_for",
+            "tabs",
+            "status",
+            "settings",
+            "emulate",
+            "webmcp",
+            "dialog",
+            "handoff",
+            "demonstrate",
+            "execute",
+            "page",
+        ] {
+            assert!(!is_interactive_tool(name), "{name} should not be interactive");
+        }
     }
 }
