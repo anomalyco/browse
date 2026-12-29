@@ -17,8 +17,9 @@ use browse_core::{BrowserDriver, Content, TabDriver, TabOptions, TabState, Targe
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-/// At most this many Firefox instances run at once.
-static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+/// At most this many Firefox instances run at once (two on Windows, where three concurrent
+/// multi-process instances contend on 4-vCPU runners and stall past 10 s timeouts).
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(if cfg!(windows) { 2 } else { 3 });
 
 pub fn firefox_binary() -> Option<PathBuf> {
     browse_core::testing::firefox_binary()
@@ -99,13 +100,20 @@ pub struct Firefox {
     child: tokio::process::Child,
     pub ws: String,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    stderr_printed: bool,
     _profile: TempDir,
     _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Drop for Firefox {
     fn drop(&mut self) {
+        let panic_status = (std::thread::panicking() && !self.stderr_printed).then(|| self.child.try_wait());
         let _ = self.child.start_kill();
+        if let Some(status) = panic_status {
+            use std::io::Write as _;
+            let stderr = format_stderr(&self.stderr);
+            let _ = writeln!(std::io::stderr().lock(), "Firefox ({}) status on panic: {status:?}\nstderr tail:\n{stderr}", self.ws);
+        }
     }
 }
 
@@ -121,6 +129,11 @@ impl Firefox {
     /// Waits for Firefox to exit by itself; whether it did within `limit`.
     pub async fn exited_within(&mut self, limit: Duration) -> bool {
         tokio::time::timeout(limit, self.child.wait()).await.is_ok()
+    }
+
+    /// Kills Firefox and waits for it to exit before its profile and slot are dropped.
+    pub async fn stop(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.kill()).await;
     }
 }
 
@@ -203,7 +216,7 @@ pub async fn launch_with_prefs(extra: &str) -> Option<Firefox> {
             push_stderr(&drain_tail, line);
         }
     });
-    Some(Firefox { child, ws, stderr: stderr_tail, _profile: profile, _slot: slot })
+    Some(Firefox { child, ws, stderr: stderr_tail, stderr_printed: false, _profile: profile, _slot: slot })
 }
 
 
@@ -246,6 +259,7 @@ impl Harness {
 
     async fn start_tab(mut firefox: Firefox, human: bool, connected_locally: bool, keep_visible: bool) -> Option<Harness> {
         let driver = BiDiBrowserDriver::connect(&firefox.ws).await.unwrap_or_else(|error| {
+            firefox.stderr_printed = true;
             let status = firefox.child.try_wait();
             let stderr = format_stderr(&firefox.stderr);
             panic!(
@@ -257,11 +271,13 @@ impl Harness {
             .open(None, &TabOptions { keep_visible, ..TabOptions::default() })
             .await
             .unwrap_or_else(|error| {
+                firefox.stderr_printed = true;
                 let status = firefox.child.try_wait();
                 let stderr = format_stderr(&firefox.stderr);
                 panic!("failed to open tab: {error:?} (status: {status:?})\nstderr tail:\n{stderr}");
             });
         let tab = driver.attach(&target).await.unwrap_or_else(|error| {
+            firefox.stderr_printed = true;
             let status = firefox.child.try_wait();
             let stderr = format_stderr(&firefox.stderr);
             panic!("failed to attach to target {target:?}: {error:?} (status: {status:?})\nstderr tail:\n{stderr}");
@@ -281,9 +297,10 @@ impl Harness {
         Some(Harness { server, files, ctx, tools, tab, target, state, busy, driver, firefox })
     }
 
-    /// Ends the BiDi session cleanly before Firefox goes away.
-    pub async fn finish(self) {
+    /// Ends the BiDi session cleanly and reaps Firefox before releasing its slot.
+    pub async fn finish(mut self) {
         self.driver.shutdown().await;
+        self.firefox.stop().await;
     }
 
     /// Calls a tool in tab 1 (`"tab": null` leaves it out).
