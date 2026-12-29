@@ -353,6 +353,11 @@ pub trait Browser: Send + Sync {
     async fn human_input(&self, _tab: TabId) -> bool {
         true
     }
+    /// Optional per-(profile, site) seed used to keep human-paced input timing consistent within a site without
+    /// sharing one timing profile across sites.
+    async fn motor_seed(&self, _tab: TabId, _url: Option<&str>) -> Option<[u8; 32]> {
+        None
+    }
     async fn connected_locally(&self, _tab: TabId) -> bool {
         false
     }

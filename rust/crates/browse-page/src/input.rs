@@ -226,9 +226,14 @@ const MOVE_ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(15);
 /// drops onto anything inside the page.
 const CANCEL_RELEASE: Point = Point { x: -1.0, y: -1.0 };
 
+impl Drop for Input<'_> {
+    fn drop(&mut self) { self.state.clear_target_widths(); }
+}
+
 impl<'a> Input<'a> {
     pub async fn new(page: &'a Arc<TabPage>, human: bool) -> Input<'a> {
-        let state = page.input.lock().await;
+        let mut state = page.input.lock().await;
+        state.clear_target_widths();
         let mac = page
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
@@ -556,7 +561,7 @@ impl<'a> Input<'a> {
         }
     }
 
-    async fn pace<F, Fut>(&self, gap_ms: f64, send: F) -> Result<()>
+    async fn pace<F, Fut>(&self, gap_ms: Option<f64>, send: F) -> Result<()>
     where
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), DriverError>> + Send + 'static,
@@ -564,13 +569,17 @@ impl<'a> Input<'a> {
         if self.page.blocking_dialog().is_some() {
             return Err(Interrupted.into());
         }
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let driver = self.driver.clone();
         // Await the event in place so timed-out calls don't outlive the step as detached tasks.
-        let gap = std::time::Duration::from_micros((gap_ms * 1000.0) as u64);
-        let _ = tokio::time::timeout(gap, send(driver)).await;
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        human::sleep_ms(gap_ms - elapsed).await;
+        let limit = gap_ms.map_or(MOVE_ACK_WAIT, |ms| std::time::Duration::from_micros((ms.max(0.0) * 1000.0) as u64));
+        let _ = tokio::time::timeout(limit, send(driver)).await;
+        if gap_ms.is_some() {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+        }
         Ok(())
     }
 
@@ -609,6 +618,8 @@ impl<'a> Input<'a> {
         self.state.mark_aimed(point);
     }
 
+    pub(crate) fn clear_target_widths(&mut self) { self.state.clear_target_widths(); }
+
     /// Records the child-frame `element` that `actions::reach` scrolled and hit-tested at `point` (`local` in
     /// frame-local client CSS pixels), so the next pointer action targeting `point` verifies compositor routing and
     /// revalidates the element and ancestor iframe hit tests before pressing.
@@ -634,7 +645,8 @@ impl<'a> Input<'a> {
 
     /// Moves a pending element expectation for `element` to a newly hit-tested point on the same element, keeping its
     /// label and any child-frame compositor-sync timeout armed.
-    pub(crate) fn retarget_expected_point(&mut self, element: &Element, point: Point, local: Point) {
+    pub(crate) fn retarget_expected_point(&mut self, element: &Element, from: Point, point: Point, local: Point) {
+        self.state.retarget_target_width(from, point);
         if let Some(target) = self.target_frame.as_mut()
             && target.element.frame == element.frame
             && target.element.handle == element.handle
@@ -730,22 +742,27 @@ impl<'a> Input<'a> {
     async fn approach(&mut self, target: Point) -> Result<bool> {
         let bounds = self.viewport().await;
         let from = self.state.start_point(target, bounds);
-        let modifiers = self.modifiers;
-        let rounded = Point { x: target.x.round(), y: target.y.round() };
-        let mut path: Vec<(Point, f64)> = human::trajectory(from, target)
-            .into_iter()
-            .map(|(point, delay)| (human::clamp_point(point, bounds), delay))
-            .collect();
-        while path.last().is_some_and(|(p, _)| p.x == rounded.x && p.y == rounded.y) {
-            path.pop();
-        }
+        let path = self.state.trajectory(from, target, bounds);
         let moved = !path.is_empty();
-        for (p, delay) in path {
-            let event = PointerEvent::Move { x: p.x, y: p.y, modifiers };
-            self.pace(delay, move |d| async move { d.pointer(event).await }).await?;
-        }
+        self.walk_path(&path).await?;
         self.state.arrived();
         Ok(moved)
+    }
+
+    /// Waits each step's pre-delay before dispatching its `Move`, overlapping its bounded ack with the next step's delay.
+    async fn walk_path(&self, path: &[(Point, f64)]) -> Result<()> {
+        let Some(&(_, first_delay)) = path.first() else { return Ok(()) };
+        if self.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        human::sleep_ms(first_delay).await;
+        let modifiers = self.modifiers;
+        for (i, &(p, _)) in path.iter().enumerate() {
+            let event = PointerEvent::Move { x: p.x, y: p.y, modifiers };
+            let next_delay = path.get(i + 1).map(|&(_, d)| d);
+            self.pace(next_delay, move |d| async move { d.pointer(event).await }).await?;
+        }
+        Ok(())
     }
 
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
@@ -1290,29 +1307,32 @@ impl<'a> Input<'a> {
 
     /// Performs a drag from `from` to `to`, delegating HTML5 drag interception to the driver.
     pub async fn drag(&mut self, from: Point, to: Point, steps: usize) -> Result<DragOutcome> {
-        self.release_abandoned().await?;
-        let settled = if self.human {
+        struct ClearWidths<'b, 'a>(&'b mut Input<'a>);
+        impl Drop for ClearWidths<'_, '_> {
+            fn drop(&mut self) { self.0.state.clear_target_widths(); }
+        }
+        let this = ClearWidths(self);
+        this.0.release_abandoned().await?;
+        let settled = if this.0.human {
             // Approach short of `from` without calling `move_to`'s final `Move` or re-aiming, so `sync_target_frame`
             // (for an OOPIF) or `driver.drag` issues the single arrival move to the already-located `from`.
-            self.approach(from).await?;
+            this.0.approach(from).await?;
             // Settle before revalidating so a hover menu opening during the pause cannot receive the press.
-            self.state.before_press().await;
-            if self.page.blocking_dialog().is_some() {
+            this.0.state.before_press().await;
+            if this.0.page.blocking_dialog().is_some() {
                 return Err(Interrupted.into());
             }
             true
         } else {
             false
         };
-        let synced = self.sync_target_frame_inner(from, from, settled).await?;
-        let path: Vec<PointerStep> = if self.human {
-            let bounds = self.viewport().await;
-            human::trajectory(from, to)
+        let synced = this.0.sync_target_frame_inner(from, from, settled).await?;
+        let path: Vec<PointerStep> = if this.0.human {
+            let bounds = this.0.viewport().await;
+            this.0.state
+                .trajectory(from, to, bounds)
                 .into_iter()
-                .map(|(p, delay_ms)| {
-                    let p = human::clamp_point(p, bounds);
-                    PointerStep { x: p.x, y: p.y, delay_ms }
-                })
+                .map(|(p, delay_ms)| PointerStep { x: p.x, y: p.y, delay_ms })
                 .collect()
         } else if steps > 1 {
             (1..steps)
@@ -1328,6 +1348,7 @@ impl<'a> Input<'a> {
         } else {
             Vec::new()
         };
+        drop(this);
         if self.page.blocking_dialog().is_some() {
             return Err(Interrupted.into());
         }
@@ -1392,6 +1413,7 @@ impl<'a> Input<'a> {
 
     pub async fn reset(&mut self) {
         self.target_frame = None;
+        self.state.clear_target_widths();
         for name in ["Shift", "Control", "Alt", "Meta"] {
             let flag = modifier_flag(name);
             if self.modifiers.contains(flag) && !self.state.abandoned_modifiers.iter().any(|m| modifier_flag(&m.key) == flag) {
@@ -1474,6 +1496,7 @@ mod tests {
         inserts: Mutex<Vec<String>>,
         order: Mutex<Vec<&'static str>>,
         moves: Mutex<Vec<(f64, f64)>>,
+        move_times: Mutex<Vec<tokio::time::Instant>>,
         moves_before_sync: Mutex<Vec<usize>>,
         flush: tokio::sync::Notify,
         flushes_on_down: bool,
@@ -1709,6 +1732,7 @@ mod tests {
             match event {
                 browse_core::PointerEvent::Move { x, y, .. } => {
                     self.moves.lock().unwrap().push((x, y));
+                    self.move_times.lock().unwrap().push(tokio::time::Instant::now());
                     self.order.lock().unwrap().push("move-sent");
                     match self.move_behavior {
                         MoveBehavior::Immediate => {}
@@ -1777,7 +1801,7 @@ mod tests {
             events: broadcast::channel(16).0, keys: Mutex::new(Vec::new()), key_times: Mutex::new(Vec::new()),
             key_behaviors: Mutex::new(std::collections::VecDeque::new()),
             inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()),
-            moves: Mutex::new(Vec::new()), moves_before_sync: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()), move_times: Mutex::new(Vec::new()), moves_before_sync: Mutex::new(Vec::new()),
             flush: tokio::sync::Notify::new(),
             flushes_on_down, move_behavior, drag_result: Mutex::new(None), drag_arrived: Mutex::new(Vec::new()),
             sync_result: Mutex::new(None), sync_calls: Mutex::new(Vec::new()),
@@ -3511,5 +3535,149 @@ mod tests {
         assert!(err.to_string().contains("hover menu"), "expected cover rejection, got {err}");
         assert_eq!(tab.hit_calls.lock().unwrap().len(), 2, "expected initial hit-test and post-approach revalidation");
         assert!(tab.drag_arrived.lock().unwrap().is_empty(), "must not press when source is covered during approach");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn walk_path_waits_delay_before_each_move_and_overlaps_ack() {
+        let path = [
+            (Point { x: 10.0, y: 10.0 }, 10.0),
+            // Duplicate-pixel dwell folded into the next step's pre-delay must pause on (10, 10), not (11, 10).
+            (Point { x: 11.0, y: 10.0 }, 35.0),
+            (Point { x: 12.0, y: 10.0 }, 10.0),
+        ];
+
+        let (page, tab) = recording_page().await;
+        let input = Input::new(&page, true).await;
+        let start = tokio::time::Instant::now();
+        input.walk_path(&path).await.unwrap();
+        let times: Vec<u128> = tab.move_times.lock().unwrap().iter().map(|t| t.duration_since(start).as_millis()).collect();
+        assert_eq!(times, vec![10, 45, 55]);
+        assert_eq!(start.elapsed().as_millis(), 55);
+
+        let (page, tab) = recording_page_with(false, MoveBehavior::DelayOk(std::time::Duration::from_millis(5))).await;
+        let input = Input::new(&page, true).await;
+        let start = tokio::time::Instant::now();
+        input.walk_path(&path).await.unwrap();
+        let times: Vec<u128> = tab.move_times.lock().unwrap().iter().map(|t| t.duration_since(start).as_millis()).collect();
+        assert_eq!(times, vec![10, 45, 55]);
+        assert_eq!(start.elapsed().as_millis(), 60);
+
+        let (page, tab) = recording_page_with(false, MoveBehavior::FlushOnDown).await;
+        let input = Input::new(&page, true).await;
+        let start = tokio::time::Instant::now();
+        input.walk_path(&path).await.unwrap();
+        let times: Vec<u128> = tab.move_times.lock().unwrap().iter().map(|t| t.duration_since(start).as_millis()).collect();
+        assert_eq!(times, vec![10, 45, 55]);
+        assert_eq!(start.elapsed().as_millis(), 55 + MOVE_ACK_WAIT.as_millis());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retarget_expected_point_remaps_slider_target_width() {
+        let (page, _tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        let slider = Element {
+            frame: "top".into(),
+            handle: browse_core::RemoteRef::new(FrameId::from("top"), browse_core::World::Isolated, browse_core::DocumentId(1), "slider"),
+        };
+        // 116x20 slider at (10, 20): center is (68, 30), effective width is min(116, 20) = 20 px.
+        let center = Point { x: 68.0, y: 30.0 };
+        let track = Point { x: 18.0, y: 30.0 };
+
+        // Main-frame slider with no pending `target_frame` expectation.
+        let aimed = input.aim_in_box(center, 116.0, 20.0);
+        input.mark_aimed(aimed);
+        assert_ne!(aimed, track);
+        input.retarget_expected_point(&slider, aimed, track, track);
+        input.mark_aimed(track);
+        assert_eq!(input.state.take_target_width(aimed), None, "old aimed point width must not remain");
+        assert_eq!(input.state.take_target_width(track), Some(20.0), "track point must keep 20 px width, not fall back to 40 px");
+
+        // Iframe slider with an armed `expect_frame` expectation (offset by (50, 100)).
+        let sub = sub_element();
+        let local_aimed = input.aim_in_box(center, 116.0, 20.0);
+        let page_aimed = Point { x: local_aimed.x + 50.0, y: local_aimed.y + 100.0 };
+        let page_track = Point { x: track.x + 50.0, y: track.y + 100.0 };
+        input.mark_aimed(page_aimed);
+        input.expect_frame(sub.clone(), "Slider".into(), page_aimed, local_aimed, std::time::Duration::from_millis(250));
+        input.retarget_expected_point(&sub, page_aimed, page_track, track);
+        input.mark_aimed(page_track);
+        assert_eq!(input.target_frame.as_ref().map(|t| (t.point, t.local)), Some((page_track, track)));
+        assert_eq!(input.state.take_target_width(page_aimed), None, "old iframe aimed point width must not remain");
+        assert_eq!(input.state.take_target_width(page_track), Some(20.0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconsumed_target_widths_do_not_leak_across_actions() {
+        let (page, tab) = recording_page().await;
+        let from = Point { x: 400.0, y: 300.0 };
+        let to = Point { x: 600.0, y: 300.0 };
+
+        // (a) A drag cancelled during `approach` clears unconsumed widths for both the same and next `Input`.
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        let _ = input.aim_in_box(from, 16.0, 16.0);
+        input.mark_aimed(from);
+        let _ = input.aim_in_box(to, 24.0, 24.0);
+        input.mark_aimed(to);
+        {
+            let mut drag = std::pin::pin!(input.drag(from, to, 1));
+            tokio::select! {
+                biased;
+                res = &mut drag => panic!("drag finished before cancel during approach: {res:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+            }
+        }
+        assert_eq!(input.state.take_target_width(from), None);
+        assert_eq!(input.state.take_target_width(to), None);
+
+        // Dropping an `Input` with an unconsumed (and still-pending) box aim clears it on drop.
+        let aimed_to = input.aim_in_box(to, 24.0, 24.0);
+        drop(input);
+        {
+            let mut st = page.input.lock().await;
+            st.mark_aimed(to);
+            assert_eq!(st.take_target_width(aimed_to), None);
+            assert_eq!(st.take_target_width(to), None);
+        }
+
+        // `Input::new` also clears any stale width and `pending_box_aim` left in `InputState`.
+        {
+            let mut st = page.input.lock().await;
+            let _ = st.aim_in_box(to, 14.0, 14.0);
+            st.mark_aimed(to);
+        }
+        let mut next = Input::new(&page, true).await;
+        let _ = next.aim_in_box(to, 80.0, 80.0);
+        next.mark_aimed(to);
+        assert_eq!(next.state.take_target_width(to), Some(80.0));
+        assert_eq!(next.state.take_target_width(to), None);
+
+        // (b) An unconsumed width from a keyboard-only fill is cleared before the next action at the same pixel,
+        // both across `ensure_reachable` on the same `Input` and across a new `Input`.
+        let same = Point { x: 220.0, y: 180.0 };
+        let _ = next.aim_in_box(same, 18.0, 18.0);
+        next.mark_aimed(same);
+        next.type_text("hi", 0.0).await.unwrap();
+        let ctx = browse_core::ToolContext {
+            browser: Arc::new(browse_core::testing::SingleTabBrowser::new(tab)),
+            file_roots: vec![],
+        };
+        let tab_state = crate::state::tab(&ctx, 1).await.unwrap();
+        let spec = crate::target::Spec::Selector("#src".into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let _ = crate::actions::ensure_reachable(&page, &tab_state, &mut next, &spec, deadline, true).await.unwrap();
+        let _ = next.aim_in_box(same, 64.0, 64.0);
+        next.mark_aimed(same);
+        assert_eq!(next.state.take_target_width(same), Some(64.0));
+        assert_eq!(next.state.take_target_width(same), None);
+
+        // A drag's (from, to) pair, including identical-pixel endpoints, still preserves both widths in FIFO order.
+        let _ = next.aim_in_box(same, 12.0, 12.0);
+        next.mark_aimed(same);
+        let _ = next.aim_in_box(same, 90.0, 90.0);
+        next.mark_aimed(same);
+        assert_eq!(next.state.take_target_width(same), Some(12.0));
+        assert_eq!(next.state.take_target_width(same), Some(90.0));
+        assert_eq!(next.state.take_target_width(same), None);
     }
 }

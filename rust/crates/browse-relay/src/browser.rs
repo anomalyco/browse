@@ -935,6 +935,21 @@ impl Browser for RelayBrowser {
         }
     }
 
+    async fn motor_seed(&self, tab: TabId, url: Option<&str>) -> Option<[u8; 32]> {
+        let (profile_key, recorded_url) = {
+            let st = self.0.st();
+            if let Some(entry) = st.tabs.get(&tab) {
+                (entry.link_key().to_string(), url.is_none().then(|| entry.url.clone()))
+            } else {
+                let (link, _) = st.browser_tab(tab)?;
+                (link.key.clone(), None)
+            }
+        };
+        let site = crate::motor_seed::site_key(url.or(recorded_url.as_deref())?)?;
+        let install_seed = self.0.install_motor_seed();
+        Some(crate::motor_seed::derive_motor_seed(&install_seed, &profile_key, &site))
+    }
+
     async fn lab_enabled(&self, tab: TabId, lab: &str) -> bool {
         let link = self.0.st().browser_tab(tab).map(|(link, _)| link);
         link.is_some_and(|link| link.lab_enabled(lab))

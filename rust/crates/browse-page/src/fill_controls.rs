@@ -200,13 +200,14 @@ async fn fill_range(page: &TabPage, input: &mut Input<'_>, element: &Element, po
     if !steps_from_base.is_finite() || (steps_from_base - steps_from_base.round()).abs() > 1e-6 {
         return Ok(None);
     }
-    if point.is_none() || info.max <= info.min || !info.rect.is_visible() { return Ok(None); }
+    let Some(from) = point else { return Ok(None); };
+    if info.max <= info.min || !info.rect.is_visible() { return Ok(None); }
 
     let local = info.track_point(target);
     let Ok((page_point, chain)) = page.offset_to_page(element, local).await else { return Ok(None); };
     if !is_point_on_target(page, element, local, &chain).await { return Ok(None); }
 
-    input.retarget_expected_point(element, page_point, local);
+    input.retarget_expected_point(element, from, page_point, local);
     input.mark_aimed(page_point);
     input.click(page_point, "left", 1).await?;
     if left_page(page, element) { return Ok(Some(json!("done"))); }

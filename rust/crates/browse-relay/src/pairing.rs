@@ -33,7 +33,7 @@ const MAX_PENDING_CODES: usize = 5;
 /// (and parallel tests in separate temp directories) from serializing behind each other's disk flushes.
 static PAIRING_WRITES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn pairing_write_lock_for(dir: &Path) -> Arc<Mutex<()>> {
+pub(crate) fn pairing_write_lock_for(dir: &Path) -> Arc<Mutex<()>> {
     PAIRING_WRITES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -48,7 +48,7 @@ fn pairing_write_lock(paths: &Paths) -> Arc<Mutex<()>> {
 }
 
 /// Exclusive cross-process OS advisory file lock guard (releases via `File::unlock` on drop).
-struct FileLockGuard(std::fs::File);
+pub(crate) struct FileLockGuard(std::fs::File);
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
@@ -56,7 +56,7 @@ impl Drop for FileLockGuard {
     }
 }
 
-fn acquire_file_lock(lock_path: &Path) -> std::io::Result<FileLockGuard> {
+pub(crate) fn acquire_file_lock(lock_path: &Path) -> std::io::Result<FileLockGuard> {
     if let Some(parent) = lock_path.parent()
         && !parent.exists()
     {

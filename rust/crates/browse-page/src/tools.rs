@@ -179,10 +179,17 @@ async fn open_tab(ctx: &ToolContext, tab: i64) -> Result<Ctx> {
 }
 
 pub(crate) async fn human_enabled(ctx: &ToolContext, page: &TabPage) -> bool {
-    match crate::human::override_from_env() {
+    let enabled = match crate::human::override_from_env() {
         Some(value) => value,
         None => ctx.browser.human_input(page.tab()).await,
+    };
+    if enabled {
+        let url = page.main_url();
+        let url = (!url.is_empty()).then_some(url.as_str());
+        let seed = ctx.browser.motor_seed(page.tab(), url).await;
+        page.input.lock().await.set_motor_seed(seed);
     }
+    enabled
 }
 
 pub(crate) fn json_output(value: Value) -> ToolOutput {
@@ -560,6 +567,7 @@ async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout:
 }
 
 async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, fill_state: &mut FillState) -> Result<Value> {
+    input.clear_target_widths();
     let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&field.spec, &resolved.label);
     let kind = c.page.call_element(&resolved.element, "kind", vec![], false).await?;

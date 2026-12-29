@@ -830,6 +830,7 @@ pub struct Relay {
     pub(crate) ffext_transports: Mutex<HashMap<u64, Weak<browse_ffext::FfExtTransport>>>,
     /// Per-profile async lock serializing Firefox WebExtension replacement and revocation.
     pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) motor_seed: std::sync::OnceLock<[u8; 32]>,
     /// Wakes long-polling `GET /events/handoff` readers to inspect the ordered ring buffer.
     pub handoff_events_notify: Notify,
 }
@@ -934,6 +935,7 @@ impl Relay {
             firefox_busy: Mutex::new(Vec::new()),
             ffext_transports: Mutex::new(HashMap::new()),
             ffext_profile_locks: Mutex::new(HashMap::new()),
+            motor_seed: std::sync::OnceLock::new(),
             handoff_events_notify: Notify::new(),
         }))
     }

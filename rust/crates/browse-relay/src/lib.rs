@@ -29,6 +29,7 @@ mod handoff_card;
 mod handshake;
 mod host;
 mod link;
+mod motor_seed;
 mod observe;
 mod presentation;
 mod relay;

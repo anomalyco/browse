@@ -9,6 +9,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::motor::{self, MotorProfile, Rng};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub x: f64,
@@ -43,6 +45,15 @@ pub struct InputState {
     pressed_at: Option<Instant>,
     last_key_at: Option<Instant>,
     last_key_up_at: Option<Instant>,
+    motor: MotorProfile,
+    motor_seed: Option<[u8; 32]>,
+    session_seed: u64,
+    /// Last two `(aimed_point, effective_width)` pairs (oldest first) so resolving both ends of a drag keeps each
+    /// endpoint's width instead of letting `to` overwrite `from`.
+    target_widths: [Option<(Point, f64)>; 2],
+    /// True immediately after `aim_in_box` recorded `target_widths[1]` in frame-local coordinates, so the matching
+    /// `mark_aimed` can remap it to page coordinates (or a hit-test fallback center).
+    pending_box_aim: bool,
 }
 
 /// OPENCODE_BROWSER_HUMAN_INPUT, when set, wins over the extension's setting (0/false/off/no: off).
@@ -87,79 +98,13 @@ fn noise(scale: f64) -> f64 {
     (unit() + unit() + unit() - 1.5) * scale
 }
 
-/// Minimum-jerk position profile: slow start, fast middle, slow arrival.
-fn minimum_jerk(t: f64) -> f64 {
-    t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
-}
-
-fn bezier(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
-    let u = 1.0 - t;
-    Point {
-        x: u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x,
-        y: u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y,
-    }
-}
-
 /// Points (with the delay before each, in ms) for one human-looking movement from `from` to `to`, excluding `to`.
 ///
 /// Points land on whole CSS pixels: a mouse reports integer coordinates, and a fixed decimal lattice would give
 /// every event a telltale `.1`-`.9` fraction that no real pointer produces.
 pub fn trajectory(from: Point, to: Point) -> Vec<(Point, f64)> {
-    let dx = to.x - from.x;
-    let dy = to.y - from.y;
-    let distance = dx.hypot(dy);
-    if distance < 2.0 {
-        return Vec::new();
-    }
-    let duration = ((70.0 + 90.0 * (distance / 40.0 + 1.0).log2()) * random(0.85, 1.2)).min(700.0);
-    let normal = Point { x: -dy / distance, y: dx / distance };
-    let bow = if unit() < 0.5 { -1.0 } else { 1.0 } * random(0.04, 0.18) * distance;
-    let c1 = Point { x: from.x + dx * random(0.2, 0.35) + normal.x * bow, y: from.y + dy * random(0.2, 0.35) + normal.y * bow };
-    let c2 = Point { x: from.x + dx * random(0.65, 0.8) + normal.x * bow * 0.6, y: from.y + dy * random(0.65, 0.8) + normal.y * bow * 0.6 };
-    let overshoot = distance > 250.0 && unit() < 0.25;
-    let end = if overshoot {
-        Point { x: to.x + (dx / distance) * random(4.0, 12.0), y: to.y + (dy / distance) * random(4.0, 12.0) }
-    } else {
-        to
-    };
-    let mut points = Vec::new();
-    let mut elapsed = 0.0;
-    while elapsed < duration {
-        let step = random(8.0, 17.0);
-        elapsed = (elapsed + step).min(duration);
-        let s = minimum_jerk(elapsed / duration);
-        let p = bezier(from, c1, c2, end, s);
-        let tremor = (1.0 - s) * 0.9;
-        points.push((Point { x: p.x + noise(tremor), y: p.y + noise(tremor) }, step));
-    }
-    if overshoot {
-        let back = random(4.0, 7.0).round().max(3.0) as usize;
-        for i in 1..=back {
-            let s = minimum_jerk(i as f64 / back as f64);
-            points.push((Point { x: end.x + (to.x - end.x) * s, y: end.y + (to.y - end.y) * s }, random(10.0, 18.0)));
-        }
-    }
-    // The caller's own event lands exactly on the target.
-    points.pop();
-    let mut out: Vec<(Point, f64)> = Vec::with_capacity(points.len());
-    for (p, d) in points {
-        let rounded = Point { x: p.x.round(), y: p.y.round() };
-        if let Some(last) = out.last_mut()
-            && last.0.x == rounded.x
-            && last.0.y == rounded.y
-        {
-            last.1 += d;
-        } else {
-            out.push((rounded, d));
-        }
-    }
-    // Drop trailing samples that already round to `to` so the caller's final arrival `mouseMoved` is not
-    // suppressed by Blink as a duplicate integer-pixel move.
-    let target = Point { x: to.x.round(), y: to.y.round() };
-    while out.last().is_some_and(|(p, _)| p.x == target.x && p.y == target.y) {
-        out.pop();
-    }
-    out
+    let mut rng = Rng::new(next_u64());
+    motor::trajectory_with(from, to, None, None, &MotorProfile::default(), &mut rng)
 }
 
 /// Keeps a pointer position on screen: never negative, inside the viewport when it's known.
@@ -256,9 +201,78 @@ pub fn key_interval_ms() -> f64 {
 }
 
 impl InputState {
+    /// Updates the tab's per-site motor profile when the site seed changes, resetting to the neutral default
+    /// when cleared so one site's profile does not carry over to non-host pages.
+    pub fn set_motor_seed(&mut self, seed: Option<[u8; 32]>) {
+        if self.motor_seed == seed {
+            return;
+        }
+        self.motor_seed = seed;
+        self.motor = match seed {
+            Some(bytes) => {
+                if self.session_seed == 0 {
+                    self.session_seed = next_u64() | 1;
+                }
+                MotorProfile::from_seed(bytes).with_session_drift(self.session_seed)
+            }
+            None => MotorProfile::default(),
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn motor_profile(&self) -> MotorProfile {
+        self.motor
+    }
+
+    fn same_target_point(a: Point, b: Point) -> bool {
+        (a.x - b.x).hypot(a.y - b.y) < 0.5 || (a.x.round() == b.x.round() && a.y.round() == b.y.round())
+    }
+
+    /// Consumes the oldest recorded target width matching `to`, leaving other aimed endpoints intact.
+    pub(crate) fn take_target_width(&mut self, to: Point) -> Option<f64> {
+        self.pending_box_aim = false;
+        for slot in &mut self.target_widths {
+            if let Some((p, width)) = *slot
+                && Self::same_target_point(p, to)
+            {
+                *slot = None;
+                return Some(width);
+            }
+        }
+        None
+    }
+
+    /// Remaps the newest recorded target width matching `from` to `to` when retargeting a single element,
+    /// discarding earlier rejected aim attempts so they cannot shadow `to`.
+    pub(crate) fn retarget_target_width(&mut self, from: Point, to: Point) {
+        self.pending_box_aim = false;
+        let width = self
+            .target_widths
+            .iter()
+            .rev()
+            .flatten()
+            .find(|(p, _)| Self::same_target_point(*p, from))
+            .map(|(_, width)| *width);
+        self.target_widths = [width.map(|w| (to, w)), None];
+    }
+
+    pub(crate) fn clear_target_widths(&mut self) {
+        self.target_widths = [None, None];
+        self.pending_box_aim = false;
+    }
+
+    /// Samples a whole-pixel trajectory using this tab's motor profile and any target width recorded by
+    /// [`Self::aim_in_box`] for `to`, clamping to `bounds` before deduplicating.
+    pub fn trajectory(&mut self, from: Point, to: Point, bounds: Option<(f64, f64)>) -> Vec<(Point, f64)> {
+        let width = self.take_target_width(to);
+        let mut rng = Rng::new(next_u64());
+        motor::trajectory_with(from, to, width, bounds, &self.motor, &mut rng)
+    }
+
     /// A target point with a person's small offset from the exact center, cleared after a click completes so
     /// repeated clicks on the same coordinate do not land on the identical pixel forever.
     pub fn aim(&mut self, target: Point) -> Point {
+        self.pending_box_aim = false;
         let reuse = self.aim.map(|aim| (aim.x - target.x).hypot(aim.y - target.y) < 1.0).unwrap_or(false);
         if !reuse {
             self.aim = Some(Aim { x: target.x, y: target.y, dx: noise(2.2), dy: noise(1.6) });
@@ -278,13 +292,27 @@ impl InputState {
             let hi = (center + half).floor();
             if lo <= hi { (center + delta).round().clamp(lo, hi) } else { center.round() }
         };
-        Point { x: clamp_int(target.x, dx, width), y: clamp_int(target.y, dy, height) }
+        let aimed = Point { x: clamp_int(target.x, dx, width), y: clamp_int(target.y, dy, height) };
+        let effective = width.min(height);
+        if effective.is_finite() && effective > 0.0 {
+            self.target_widths = [self.target_widths[1], Some((aimed, effective))];
+            self.pending_box_aim = true;
+        } else {
+            self.pending_box_aim = false;
+        }
+        aimed
     }
 
     /// Marks `point` as already aimed (and hit-tested) by `actions::locate`, so the immediately following
     /// `move_to` does not apply a second jitter offset.
     pub fn mark_aimed(&mut self, point: Point) {
         self.pre_aimed = Some(point);
+        if self.pending_box_aim {
+            self.pending_box_aim = false;
+            if let Some((_, width)) = self.target_widths[1] {
+                self.target_widths[1] = Some((point, width));
+            }
+        }
     }
 
     /// Consumes a pre-aimed point when `target` matches it.
@@ -293,6 +321,7 @@ impl InputState {
         if (marked.x - target.x).hypot(marked.y - target.y) < 0.5 {
             Some(Point { x: target.x.round(), y: target.y.round() })
         } else {
+            self.pending_box_aim = false;
             None
         }
     }
@@ -312,12 +341,14 @@ impl InputState {
         self.pressed_at = Some(Instant::now());
     }
 
-    /// A press is held 60-140 ms.
+    /// A press is held 60-140 ms, scaled by the active motor profile (clamped to 45-170 ms).
     pub async fn before_release(&mut self) {
         if self.pressed_at.is_some() {
-            sleep_ms(random(60.0, 140.0) - since_ms(self.pressed_at)).await;
+            let hold = (random(60.0, 140.0) * self.motor.click_hold_scale).clamp(45.0, 170.0);
+            sleep_ms(hold - since_ms(self.pressed_at)).await;
             self.pressed_at = None;
             self.aim = None;
+            self.clear_target_widths();
         }
     }
 
@@ -543,5 +574,68 @@ mod tests {
                 assert!((p.y - center.y).abs() <= 1.0, "tiny box y out of [center-1, center+1]: {p:?} vs {center:?}");
             }
         }
+    }
+
+    #[test]
+    fn target_widths_stay_paired_with_each_aimed_point() {
+        let mut state = InputState::default();
+
+        // Raw coordinate `from` + element `to`: approaching `from` must not consume `to`'s width.
+        let coord_from = Point { x: 40.0, y: 40.0 };
+        let to_pt = state.aim_in_box(Point { x: 300.0, y: 200.0 }, 120.0, 24.0);
+        state.mark_aimed(to_pt);
+        let _ = state.trajectory(Point { x: 10.0, y: 10.0 }, coord_from, None);
+        assert_eq!(state.take_target_width(to_pt), Some(24.0));
+        assert_eq!(state.take_target_width(to_pt), None);
+
+        // Element `from` (remapped from an iframe offset via `mark_aimed`) + element `to`, with an
+        // unrelated scroll `mark_aimed` in between: each endpoint keeps its own width.
+        let _from_local = state.aim_in_box(Point { x: 20.0, y: 20.0 }, 16.0, 60.0);
+        let from_page = Point { x: 70.0, y: 120.0 };
+        state.mark_aimed(from_page);
+        state.mark_aimed(Point { x: 500.0, y: 500.0 });
+        let to_page = state.aim_in_box(Point { x: 400.0, y: 250.0 }, 180.0, 90.0);
+        state.mark_aimed(to_page);
+        assert_eq!(state.take_target_width(from_page), Some(16.0));
+        assert_eq!(state.take_target_width(to_page), Some(90.0));
+        assert_eq!(state.take_target_width(from_page), None);
+
+        // Identical endpoints consume in FIFO order, and `clear_target_widths` discards leftovers.
+        let same = Point { x: 150.0, y: 150.0 };
+        let _ = state.aim_in_box(same, 12.0, 12.0);
+        state.mark_aimed(same);
+        let _ = state.aim_in_box(same, 80.0, 80.0);
+        state.mark_aimed(same);
+        assert_eq!(state.take_target_width(same), Some(12.0));
+        assert_eq!(state.take_target_width(same), Some(80.0));
+
+        let stale = state.aim_in_box(Point { x: 90.0, y: 90.0 }, 30.0, 30.0);
+        state.clear_target_widths();
+        assert_eq!(state.take_target_width(stale), None);
+    }
+
+    #[test]
+    fn retarget_target_width_drops_earlier_rejected_aim_at_track_pixel() {
+        let mut state = InputState::default();
+        // A covered 2x2 attempt centered on the track pixel (18, 30) stays in slot 0 when a retry succeeds on the
+        // full 116x20 slider. Retargeting to (18, 30) must keep 20 px, not the shadowed 2 px attempt.
+        let track = Point { x: 18.0, y: 30.0 };
+        let rejected = state.aim_in_box(track, 2.0, 2.0);
+        assert_eq!(rejected, track);
+        let accepted = state.aim_in_box(Point { x: 68.0, y: 30.0 }, 116.0, 20.0);
+        state.mark_aimed(accepted);
+        state.retarget_target_width(accepted, track);
+        assert_eq!(state.take_target_width(track), Some(20.0));
+        assert_eq!(state.take_target_width(track), None);
+        assert_eq!(state.take_target_width(accepted), None);
+
+        // Drag FIFO without retargeting remains unchanged.
+        let a = state.aim_in_box(track, 10.0, 10.0);
+        state.mark_aimed(track);
+        let _ = a;
+        let _ = state.aim_in_box(track, 30.0, 30.0);
+        state.mark_aimed(track);
+        assert_eq!(state.take_target_width(track), Some(10.0));
+        assert_eq!(state.take_target_width(track), Some(30.0));
     }
 }

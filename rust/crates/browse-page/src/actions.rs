@@ -88,6 +88,7 @@ fn describe(resolved: &Resolved, spec: &Spec) -> String {
 /// check and just returns the element.
 pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<(Resolved, Option<Point>)> {
     loop {
+        input.clear_target_widths();
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
         let resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: remaining, act: true }).await?;
         if force {

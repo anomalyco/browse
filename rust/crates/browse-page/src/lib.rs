@@ -14,6 +14,7 @@ mod fill_controls;
 pub mod human;
 pub mod input;
 pub mod keys;
+pub mod motor;
 mod navigation;
 mod outline;
 pub mod packaged;
