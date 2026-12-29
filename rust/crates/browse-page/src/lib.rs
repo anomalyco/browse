@@ -12,6 +12,7 @@ mod emulate;
 mod eval;
 pub mod human;
 pub mod input;
+pub mod keys;
 mod navigation;
 mod outline;
 pub mod packaged;

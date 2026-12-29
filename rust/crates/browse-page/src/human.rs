@@ -31,6 +31,9 @@ pub struct InputState {
     pub buttons: i64,
     /// Pressed buttons left behind by a cancelled input future that bypassed `reset()`.
     pub(crate) abandoned_buttons: i64,
+    /// Exact modifier keys (including physical `code`, such as `ShiftLeft` or `ShiftRight`) left down or uncertain
+    /// by a cancelled, timed-out, or failed release, in press order.
+    pub(crate) abandoned_modifiers: Vec<crate::keys::KeyDef>,
     /// Set while a failed or cancelled drag's left button is still abandoned: the pointer moves outside the
     /// viewport before releasing, so it neither drops on the page nor clicks where the drag started.
     pub(crate) drag_start: Option<Point>,

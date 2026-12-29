@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use browse_core::{
     Delivery, DragDelivery, DragOutcome, DriverError, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep,
     SideEffect, TabDriver,
@@ -25,286 +25,11 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeyDef {
-    pub key: String,
-    pub code: String,
-    pub text: String,
-}
-
-fn def(key: &str, code: &str, text: &str) -> KeyDef {
-    KeyDef { key: key.into(), code: code.into(), text: text.into() }
-}
-
-/// A US keyboard layout key (pure DOM key/code/text).
-pub fn key_definition(name: &str) -> Option<KeyDef> {
-    key_definition_in(name, false)
-}
-
-/// [key_definition], with Cyrillic and Greek letters on their physical keys when `layouts` is on (Labs).
-pub fn key_definition_in(name: &str, layouts: bool) -> Option<KeyDef> {
-    let named = match name {
-        "Enter" | "Return" => Some(def("Enter", "Enter", "\r")),
-        "Tab" => Some(def("Tab", "Tab", "")),
-        "Backspace" => Some(def("Backspace", "Backspace", "")),
-        "Escape" | "Esc" => Some(def("Escape", "Escape", "")),
-        "Delete" => Some(def("Delete", "Delete", "")),
-        "Insert" => Some(def("Insert", "Insert", "")),
-        "Home" => Some(def("Home", "Home", "")),
-        "End" => Some(def("End", "End", "")),
-        "PageUp" => Some(def("PageUp", "PageUp", "")),
-        "PageDown" => Some(def("PageDown", "PageDown", "")),
-        "ArrowLeft" => Some(def("ArrowLeft", "ArrowLeft", "")),
-        "ArrowUp" => Some(def("ArrowUp", "ArrowUp", "")),
-        "ArrowRight" => Some(def("ArrowRight", "ArrowRight", "")),
-        "ArrowDown" => Some(def("ArrowDown", "ArrowDown", "")),
-        "Space" | " " => Some(def(" ", "Space", " ")),
-        "CapsLock" => Some(def("CapsLock", "CapsLock", "")),
-        "ContextMenu" => Some(def("ContextMenu", "ContextMenu", "")),
-        "Shift" => Some(def("Shift", "ShiftLeft", "")),
-        "Control" => Some(def("Control", "ControlLeft", "")),
-        "Alt" => Some(def("Alt", "AltLeft", "")),
-        "Meta" => Some(def("Meta", "MetaLeft", "")),
-        _ => None,
-    };
-    if named.is_some() {
-        return named;
-    }
-    if let Some(number) = name.strip_prefix('F').and_then(|n| n.parse::<i64>().ok())
-        && (1..=12).contains(&number)
-    {
-        return Some(def(name, name, ""));
-    }
-    if let Some(rest) = name.strip_prefix("Key")
-        && rest.len() == 1
-        && rest.chars().all(|c| c.is_ascii_uppercase())
-    {
-        return key_definition(&rest.to_ascii_lowercase());
-    }
-    if let Some(rest) = name.strip_prefix("Digit")
-        && rest.len() == 1
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return key_definition(rest);
-    }
-    let mut chars = name.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-    char_definition_in(c, layouts).map(|(def, _)| def)
-}
-
-/// The Labs feature that types Cyrillic and Greek letters as keys instead of inserting them.
-pub(crate) const LAYOUTS_LAB: &str = browse_core::features_gen::LAB_KEY_LAYOUTS;
-
-/// Lowercase letters of layouts that give each letter its own key: Cyrillic JCUKEN (Russian, with the Ukrainian,
-/// Belarusian and Kazakh letters) and monotonic Greek. Uppercase is the same key with Shift. Accented letters need
-/// dead keys or AltGr, which differ between layouts, so they stay inserted text.
-const LAYOUT_LETTERS: &[(char, &str)] = &[
-    ('ё', "Backquote"),
-    ('й', "KeyQ"),
-    ('ц', "KeyW"),
-    ('у', "KeyE"),
-    ('к', "KeyR"),
-    ('е', "KeyT"),
-    ('н', "KeyY"),
-    ('г', "KeyU"),
-    ('ш', "KeyI"),
-    ('щ', "KeyO"),
-    ('з', "KeyP"),
-    ('х', "BracketLeft"),
-    ('ъ', "BracketRight"),
-    ('ф', "KeyA"),
-    ('ы', "KeyS"),
-    ('в', "KeyD"),
-    ('а', "KeyF"),
-    ('п', "KeyG"),
-    ('р', "KeyH"),
-    ('о', "KeyJ"),
-    ('л', "KeyK"),
-    ('д', "KeyL"),
-    ('ж', "Semicolon"),
-    ('э', "Quote"),
-    ('я', "KeyZ"),
-    ('ч', "KeyX"),
-    ('с', "KeyC"),
-    ('м', "KeyV"),
-    ('и', "KeyB"),
-    ('т', "KeyN"),
-    ('ь', "KeyM"),
-    ('б', "Comma"),
-    ('ю', "Period"),
-    // Ukrainian and Belarusian.
-    ('і', "KeyS"),
-    ('ї', "BracketRight"),
-    ('є', "Quote"),
-    ('ґ', "IntlBackslash"),
-    ('ў', "KeyO"),
-    // Kazakh, on the digit row.
-    ('ә', "Digit2"),
-    ('ң', "Digit4"),
-    ('ғ', "Digit5"),
-    ('ү', "Digit8"),
-    ('ұ', "Digit9"),
-    ('қ', "Digit0"),
-    ('ө', "Minus"),
-    ('һ', "Equal"),
-    // Greek; final sigma has its own key, and its uppercase is Σ on σ's key.
-    ('ς', "KeyW"),
-    ('ε', "KeyE"),
-    ('ρ', "KeyR"),
-    ('τ', "KeyT"),
-    ('υ', "KeyY"),
-    ('θ', "KeyU"),
-    ('ι', "KeyI"),
-    ('ο', "KeyO"),
-    ('π', "KeyP"),
-    ('α', "KeyA"),
-    ('σ', "KeyS"),
-    ('δ', "KeyD"),
-    ('φ', "KeyF"),
-    ('γ', "KeyG"),
-    ('η', "KeyH"),
-    ('ξ', "KeyJ"),
-    ('κ', "KeyK"),
-    ('λ', "KeyL"),
-    ('ζ', "KeyZ"),
-    ('χ', "KeyX"),
-    ('ψ', "KeyC"),
-    ('ω', "KeyV"),
-    ('β', "KeyB"),
-    ('ν', "KeyN"),
-    ('μ', "KeyM"),
-];
-
-/// The physical key of a Cyrillic or Greek letter and whether it needs Shift.
-fn layout_letter(c: char) -> Option<(&'static str, bool)> {
-    let find = |c: char| LAYOUT_LETTERS.iter().find(|(letter, _)| *letter == c).map(|(_, code)| *code);
-    if let Some(code) = find(c) {
-        return Some((code, false));
-    }
-    let mut lower = c.to_lowercase();
-    match (lower.next(), lower.next()) {
-        (Some(l), None) if l != c => find(l).map(|code| (code, true)),
-        _ => None,
-    }
-}
-
-/// The key for a typed character and whether it needs Shift.
-pub fn char_definition(c: char) -> Option<(KeyDef, bool)> {
-    char_definition_in(c, false)
-}
-
-/// [char_definition], with Cyrillic and Greek letters on their physical keys when `layouts` is on (Labs).
-pub fn char_definition_in(c: char, layouts: bool) -> Option<(KeyDef, bool)> {
-    let s = c.to_string();
-    if layouts
-        && !c.is_ascii()
-        && let Some((code, shift)) = layout_letter(c)
-    {
-        return Some((def(&s, code, &s), shift));
-    }
-    if c.is_ascii_lowercase() {
-        let upper = c.to_ascii_uppercase();
-        return Some((def(&s, &format!("Key{upper}"), &s), false));
-    }
-    if c.is_ascii_uppercase() {
-        return Some((def(&s, &format!("Key{c}"), &s), true));
-    }
-    if c.is_ascii_digit() {
-        return Some((def(&s, &format!("Digit{c}"), &s), false));
-    }
-    let shifted_digits = [(')', '0'), ('!', '1'), ('@', '2'), ('#', '3'), ('$', '4'), ('%', '5'), ('^', '6'), ('&', '7'), ('*', '8'), ('(', '9')];
-    if let Some((_, digit)) = shifted_digits.iter().find(|(symbol, _)| *symbol == c) {
-        return Some((def(&s, &format!("Digit{digit}"), &s), true));
-    }
-    let punctuation: [(char, char, &str); 11] = [
-        ('`', '~', "Backquote"),
-        ('-', '_', "Minus"),
-        ('=', '+', "Equal"),
-        ('[', '{', "BracketLeft"),
-        (']', '}', "BracketRight"),
-        ('\\', '|', "Backslash"),
-        (';', ':', "Semicolon"),
-        ('\'', '"', "Quote"),
-        (',', '<', "Comma"),
-        ('.', '>', "Period"),
-        ('/', '?', "Slash"),
-    ];
-    for (plain, shifted, code) in punctuation {
-        if c == plain {
-            return Some((def(&s, code, &s), false));
-        }
-        if c == shifted {
-            return Some((def(&s, code, &s), true));
-        }
-    }
-    match c {
-        ' ' => Some((def(" ", "Space", " "), false)),
-        '\n' | '\r' => Some((def("Enter", "Enter", "\r"), false)),
-        '\t' => Some((def("Tab", "Tab", ""), false)),
-        _ => None,
-    }
-}
-
-pub fn modifier_flag(key: &str) -> Modifiers {
-    match key {
-        "Alt" => Modifiers::ALT,
-        "Control" => Modifiers::CONTROL,
-        "Meta" => Modifiers::META,
-        "Shift" => Modifiers::SHIFT,
-        _ => Modifiers::NONE,
-    }
-}
-
-/// Splits "Control+Shift+K" into modifiers and the key; "ControlOrMeta" is Meta on macOS.
-pub fn parse_combo(combo: &str, mac: bool) -> Result<(Vec<String>, String)> {
-    parse_combo_in(combo, mac, false)
-}
-
-/// [parse_combo], taking Cyrillic and Greek letters as keys when `layouts` is on (Labs).
-pub fn parse_combo_in(combo: &str, mac: bool, layouts: bool) -> Result<(Vec<String>, String)> {
-    let combo = combo.trim();
-    if combo.is_empty() {
-        bail!("Empty key");
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for c in combo.chars() {
-        if c == '+' && !current.is_empty() {
-            parts.push(std::mem::take(&mut current));
-        } else {
-            current.push(c);
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    let key = parts.pop().ok_or_else(|| anyhow!("Empty key"))?;
-    let mut modifiers = Vec::new();
-    for part in parts {
-        let name = match part.as_str() {
-            "ControlOrMeta" | "CmdOrCtrl" => if mac { "Meta" } else { "Control" },
-            "Ctrl" => "Control",
-            "Cmd" | "Command" | "Super" => "Meta",
-            "Option" => "Alt",
-            other => other,
-        };
-        if modifier_flag(name) == Modifiers::NONE {
-            bail!("Unknown modifier {part:?} in {combo:?}; use Shift, Control, Alt, Meta or ControlOrMeta");
-        }
-        modifiers.push(name.to_string());
-    }
-    let key = match key.as_str() {
-        "ControlOrMeta" => if mac { "Meta".into() } else { "Control".into() },
-        _ => key,
-    };
-    if key_definition_in(&key, layouts).is_none() {
-        bail!("Unknown key {key:?}. Use a character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, F5");
-    }
-    Ok((modifiers, key))
-}
+pub(crate) use crate::keys::LAYOUTS_LAB;
+pub use crate::keys::{
+    KeyChord, KeyDef, KeySpec, Modifier, char_definition, char_definition_in, key_definition, key_definition_in,
+    modifier_flag, parse_combo, parse_combo_in,
+};
 
 /// Input on one tab; holding it serializes input, so a press never overtakes the movement before it.
 pub struct Input<'a> {
@@ -428,6 +153,65 @@ impl Drop for CancelButtonGuard<'_> {
     }
 }
 
+/// Tracks exact modifier keys acquired by [`Input::press`] and [`Input::type_text`] so cancellation or a failed release leaves them in
+/// [`InputState::abandoned_modifiers`] for reconciliation before further input.
+struct HeldModifiersGuard<'b, 'a> {
+    input: &'b mut Input<'a>,
+    held: Vec<KeyDef>,
+}
+
+impl HeldModifiersGuard<'_, '_> {
+    async fn acquire(&mut self, def: KeyDef) -> Result<()> {
+        if self.input.human {
+            self.input.state.before_key().await;
+        }
+        if self.input.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        // Record before dispatching so cancelling an in-flight or acknowledged key_down still reconciles it.
+        self.held.push(def.clone());
+        match self.input.dispatch_key_down(&def).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if !lost_contact(&err) && err.downcast_ref::<Interrupted>().is_none() {
+                    self.held.pop();
+                    self.input.modifiers.remove(modifier_flag(&def.key));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn release_all(&mut self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut idx = self.held.len();
+        while idx > 0 {
+            idx -= 1;
+            let def = self.held[idx].clone();
+            match self.input.release_modifier(&def).await {
+                Ok(()) => {
+                    self.held.remove(idx);
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for HeldModifiersGuard<'_, '_> {
+    fn drop(&mut self) {
+        for def in self.held.drain(..) {
+            self.input.record_abandoned_modifier(def);
+        }
+    }
+}
+
 enum DispatchOutcome {
     Acked,
     TimedOut,
@@ -449,7 +233,11 @@ impl<'a> Input<'a> {
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
         let driver = page.driver().clone();
-        let mut input = Input { page, driver, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false, dispatches: 0, target_frame: None };
+        let mut modifiers = Modifiers::NONE;
+        for def in &state.abandoned_modifiers {
+            modifiers.insert(modifier_flag(&def.key));
+        }
+        let mut input = Input { page, driver, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers, bounded: false, pressed: false, released: false, dispatches: 0, target_frame: None };
         let _ = input.release_abandoned().await;
         input
     }
@@ -463,17 +251,89 @@ impl<'a> Input<'a> {
         ScopedInput { input: self, prev }
     }
 
-    /// Releases any mouse buttons left down or uncertain by a cancelled, timed-out, or failed press before the next input action.
+    fn record_abandoned_modifier(&mut self, def: KeyDef) {
+        self.modifiers.insert(modifier_flag(&def.key));
+        if !self.state.abandoned_modifiers.iter().any(|m| m.code == def.code) {
+            self.state.abandoned_modifiers.push(def);
+        }
+    }
+
+    /// Releases any modifier keys left down or uncertain by a cancelled, timed-out, or failed release, in reverse press order.
+    async fn release_abandoned_modifiers(&mut self) -> Result<()> {
+        let pending: Vec<KeyDef> = self.state.abandoned_modifiers.iter().rev().cloned().collect();
+        let driver = self.driver.clone();
+        let mut first_err: Option<anyhow::Error> = None;
+        for def in pending {
+            if self.page.blocking_dialog().is_some() {
+                return Err(Interrupted.into());
+            }
+            let flag = modifier_flag(&def.key);
+            let mut next_modifiers = self.modifiers;
+            if !self.state.abandoned_modifiers.iter().any(|m| m.code != def.code && modifier_flag(&m.key) == flag) {
+                next_modifiers.remove(flag);
+            }
+            let event = KeyEvent {
+                down: false,
+                key: def.key.clone(),
+                code: def.code.clone(),
+                text: String::new(),
+                modifiers: next_modifiers,
+                mac: self.mac,
+            };
+            let outcome = tokio::select! {
+                biased;
+                result = driver.key(event) => result.map_err(crate::page::driver_error),
+                _ = self.page.dialog_pauses() => Err(Interrupted.into()),
+                _ = tokio::time::sleep(BOUNDED_REPLY) => Err(anyhow::Error::new(DriverError::Timeout(BOUNDED_REPLY))
+                    .context(format!("timed out releasing abandoned {} modifier", def.code))),
+            };
+            match outcome {
+                Ok(()) => {
+                    self.state.abandoned_modifiers.retain(|m| m.code != def.code);
+                    self.modifiers = next_modifiers;
+                }
+                Err(error) if error.downcast_ref::<Interrupted>().is_some() => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    first_err.get_or_insert(error);
+                }
+            }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Releases any modifiers or mouse buttons left down or uncertain by a cancelled, timed-out, or failed press before the next input action.
     async fn release_abandoned(&mut self) -> Result<()> {
         if self.state.abandoned_buttons & Self::button_bit("left") == 0 {
             self.state.drag_start = None;
         }
-        if self.state.abandoned_buttons == 0 {
+        if self.state.abandoned_buttons == 0 && self.state.abandoned_modifiers.is_empty() {
             return Ok(());
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        if !self.state.abandoned_modifiers.is_empty()
+            && let Err(error) = self.release_abandoned_modifiers().await
+        {
+            if error.downcast_ref::<Interrupted>().is_some() {
+                let remaining = std::mem::take(&mut self.state.abandoned_buttons);
+                self.state.buttons &= !remaining;
+                self.state.drag_start = None;
+                return Err(error);
+            }
+            first_err.get_or_insert(error);
+        }
+        if self.state.abandoned_buttons == 0 {
+            return match first_err {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
         let abandoned = self.state.abandoned_buttons;
         let driver = self.driver.clone();
-        let mut first_err: Option<anyhow::Error> = None;
         for name in ["left", "right", "middle", "back", "forward"] {
             let bit = Self::button_bit(name);
             if abandoned & bit == 0 {
@@ -495,7 +355,7 @@ impl<'a> Input<'a> {
                 let remaining = std::mem::take(&mut self.state.abandoned_buttons);
                 self.state.buttons &= !remaining;
                 self.state.drag_start = None;
-                return if self.page.blocking_dialog().is_some() { Err(Interrupted.into()) } else { Ok(()) };
+                return if self.page.blocking_dialog().is_some() { Err(Interrupted.into()) } else { first_err.map_or(Ok(()), Err) };
             }
             let event = PointerEvent::Up {
                 x: CANCEL_RELEASE.x, y: CANCEL_RELEASE.y, button: MouseButton::from_name(name).unwrap_or(MouseButton::Left),
@@ -1179,9 +1039,18 @@ impl<'a> Input<'a> {
     }
 
     pub async fn key_down(&mut self, key: &KeyDef) -> Result<()> {
+        self.release_abandoned().await?;
+        self.send_key_down(key).await
+    }
+
+    async fn send_key_down(&mut self, key: &KeyDef) -> Result<()> {
         if self.human {
             self.state.before_key().await;
         }
+        self.dispatch_key_down(key).await
+    }
+
+    async fn dispatch_key_down(&mut self, key: &KeyDef) -> Result<()> {
         self.modifiers.insert(modifier_flag(&key.key));
         let event = KeyEvent {
             down: true,
@@ -1194,29 +1063,40 @@ impl<'a> Input<'a> {
         self.dispatch(move |d| async move { d.key(event).await }).await
     }
 
-    pub async fn key_up(&mut self, key: &KeyDef) -> Result<()> {
-        self.modifiers.remove(modifier_flag(&key.key));
+    async fn dispatch_key_up(&mut self, key: &KeyDef, bounded: bool) -> Result<DispatchOutcome> {
+        let mut next_modifiers = self.modifiers;
+        next_modifiers.remove(modifier_flag(&key.key));
         let event = KeyEvent {
             down: false,
             key: key.key.clone(),
             code: key.code.clone(),
             text: String::new(),
-            modifiers: self.modifiers,
+            modifiers: next_modifiers,
             mac: self.mac,
         };
-        self.dispatch(move |d| async move { d.key(event).await }).await
+        let outcome = Self::dispatch_on(self.page, self.driver.clone(), bounded, move |d| async move { d.key(event).await }).await?;
+        if matches!(outcome, DispatchOutcome::Acked) {
+            self.modifiers = next_modifiers;
+        }
+        Ok(outcome)
     }
 
-    /// Releases Shift when a run held it, before a character that doesn't need it.
-    async fn release_shift(&mut self, shift: &mut Option<KeyDef>) -> Result<()> {
-        if let Some(def) = shift.clone() {
-            self.key_up(&def).await?;
-            *shift = None;
+    pub async fn key_up(&mut self, key: &KeyDef) -> Result<()> {
+        self.dispatch_key_up(key, self.bounded).await.map(|_| ())
+    }
+
+    async fn release_modifier(&mut self, key: &KeyDef) -> Result<()> {
+        // Bound modifier-release cleanup independently of mouse-click `bounded` mode so a stalled
+        // release after delivery yields a typed timeout instead of hitting the whole-tool timeout.
+        match self.dispatch_key_up(key, true).await? {
+            DispatchOutcome::Acked => Ok(()),
+            DispatchOutcome::TimedOut => Err(anyhow::Error::new(DriverError::Timeout(BOUNDED_REPLY))
+                .context(format!("timed out releasing {} modifier", key.code))),
         }
-        Ok(())
     }
 
     pub async fn press(&mut self, combo: &str) -> Result<()> {
+        self.release_abandoned().await?;
         let mut chars = combo.chars();
         if let (Some(c), None) = (chars.next(), chars.next())
             && char_definition_in(c, self.layouts).is_none()
@@ -1227,75 +1107,80 @@ impl<'a> Input<'a> {
             }
             return self.insert_text(combo).await;
         }
-        let (modifiers, key) = parse_combo_in(combo, self.mac, self.layouts)?;
-        let mut held = Vec::new();
-        for modifier in &modifiers {
-            let def = key_definition(modifier).unwrap();
-            self.key_down(&def).await?;
-            held.push(def);
+        let chord = KeyChord::parse_with_held(combo, self.mac, self.layouts, self.modifiers)?;
+        let mut guard = HeldModifiersGuard { input: self, held: Vec::with_capacity(chord.held().len() + 1) };
+        for &modifier in chord.held() {
+            let def = if modifier == Modifier::Shift && chord.auto_shift() {
+                shift_definition(guard.input.human)
+            } else {
+                modifier.key_def()
+            };
+            let acquired = guard.acquire(def).await;
+            if let Err(err) = guard.input.record_delivery(acquired, SideEffect::Press).into_result() {
+                let _ = guard.release_all().await;
+                return Err(err);
+            }
         }
-        let mut def = key_definition_in(&key, self.layouts).unwrap();
-        if self.modifiers.contains(Modifiers::SHIFT)
-            && def.key.chars().count() == 1
-            && let Some(upper) = shifted(&def)
-        {
-            def.key = upper.clone();
-            def.text = upper;
-        }
-        let down = self.key_down(&def).await;
-        let outcome = match self.record_delivery(down, SideEffect::Press) {
+        let def = chord.key().def();
+        let primary_is_mod = modifier_flag(&def.key) != Modifiers::NONE;
+        let down = if primary_is_mod {
+            guard.acquire(def.clone()).await
+        } else {
+            guard.input.send_key_down(def).await
+        };
+        let outcome = match guard.input.record_delivery(down, SideEffect::Press) {
             Delivery::Acked(()) => {
-                if self.human {
-                    self.state.before_key_up().await;
+                if guard.input.human {
+                    guard.input.state.before_key_up().await;
                 }
-                self.key_up(&def).await
+                if primary_is_mod { Ok(()) } else { guard.input.key_up(def).await }
             }
             failed => failed.into_result(),
         };
-        // Modifiers come up even when the key itself failed, so none is left stuck on the page.
-        for modifier in held.iter().rev() {
-            let _ = self.key_up(modifier).await;
-        }
-        outcome
+        // Modifiers come up even when the key itself failed; any failed release stays tracked and surfaces as an error.
+        let cleanup = guard.release_all().await;
+        drop(guard);
+        outcome.and(cleanup)
     }
 
     pub async fn type_text(&mut self, text: &str, delay_ms: f64) -> Result<()> {
-        let mut shift: Option<KeyDef> = None;
-        let outcome = self.type_run(text, delay_ms, &mut shift).await;
+        self.release_abandoned().await?;
+        let mut guard = HeldModifiersGuard { input: self, held: Vec::with_capacity(1) };
+        let outcome = Self::type_run(&mut guard, text, delay_ms).await;
         // Shift always comes up, even when typing stopped part-way (a dialog, a failed command).
-        if let Some(def) = shift {
-            let _ = self.key_up(&def).await;
-        }
-        outcome
+        let cleanup = guard.release_all().await;
+        drop(guard);
+        outcome.and(cleanup)
     }
 
     /// Types a run of characters, holding Shift down across neighbouring shifted keys as a person does.
-    async fn type_run(&mut self, text: &str, delay_ms: f64, shift: &mut Option<KeyDef>) -> Result<()> {
+    async fn type_run(guard: &mut HeldModifiersGuard<'_, 'a>, text: &str, delay_ms: f64) -> Result<()> {
         for c in text.chars() {
-            match char_definition_in(c, self.layouts) {
+            match char_definition_in(c, guard.input.layouts) {
                 Some((def, needs_shift)) => {
-                    let needs_shift = needs_shift || (self.shift_enter && def.key == "Enter");
-                    if needs_shift && shift.is_none() && !self.modifiers.contains(Modifiers::SHIFT) {
-                        let held = shift_definition(self.human);
-                        self.key_down(&held).await?;
-                        *shift = Some(held);
-                    } else if !needs_shift && shift.is_some() {
-                        self.release_shift(shift).await?;
+                    let needs_shift = needs_shift || (guard.input.shift_enter && def.key == "Enter");
+                    if needs_shift && guard.held.is_empty() && !guard.input.modifiers.contains(Modifiers::SHIFT) {
+                        let held = shift_definition(guard.input.human);
+                        guard.acquire(held).await?;
+                    } else if !needs_shift && !guard.held.is_empty() {
+                        guard.release_all().await?;
                     }
-                    let down = self.key_down(&def).await;
-                    self.record_delivery(down, SideEffect::Type).into_result()?;
-                    if self.human {
-                        self.state.before_key_up().await;
+                    let down = guard.input.send_key_down(&def).await;
+                    guard.input.record_delivery(down, SideEffect::Type).into_result()?;
+                    if guard.input.human {
+                        guard.input.state.before_key_up().await;
                     }
-                    self.key_up(&def).await?;
+                    guard.input.key_up(&def).await?;
                 }
                 None => {
                     // Inserted text is not a key: Shift must be up first.
-                    self.release_shift(shift).await?;
-                    if self.human {
-                        self.state.before_key().await;
+                    if !guard.held.is_empty() {
+                        guard.release_all().await?;
                     }
-                    self.insert_text(&c.to_string()).await?;
+                    if guard.input.human {
+                        guard.input.state.before_key().await;
+                    }
+                    guard.input.insert_text(&c.to_string()).await?;
                 }
             }
             if delay_ms > 0.0 {
@@ -1316,6 +1201,7 @@ impl<'a> Input<'a> {
     }
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
+        self.release_abandoned().await?;
         let text = text.to_string();
         let res = self.dispatch(move |d| async move { d.insert_text(&text).await }).await;
         self.record_delivery(res, SideEffect::Type).into_result()
@@ -1409,7 +1295,8 @@ impl<'a> Input<'a> {
     pub async fn reset(&mut self) {
         self.target_frame = None;
         for name in ["Shift", "Control", "Alt", "Meta"] {
-            if self.modifiers.contains(modifier_flag(name)) {
+            let flag = modifier_flag(name);
+            if self.modifiers.contains(flag) && !self.state.abandoned_modifiers.iter().any(|m| modifier_flag(&m.key) == flag) {
                 let def = key_definition(name).unwrap();
                 let _ = self.key_up(&def).await;
             }
@@ -1455,24 +1342,9 @@ pub(crate) fn after_dispatch<T>(delivery: Delivery<T, anyhow::Error>) -> Result<
     }
 }
 
-/// What a letter key types with Shift held: its uppercase, when that's on the same key (not `ς`, whose `Σ` is on `σ`'s).
-fn shifted(key: &KeyDef) -> Option<String> {
-    let c = key.key.chars().next()?;
-    if c.is_ascii_lowercase() {
-        return Some(c.to_ascii_uppercase().to_string());
-    }
-    let (code, false) = layout_letter(c)? else { return None };
-    let mut upper = c.to_uppercase();
-    let upper = match (upper.next(), upper.next()) {
-        (Some(u), None) if u != c => u,
-        _ => return None,
-    };
-    (code == key.code && layout_letter(upper) == Some((code, true))).then(|| upper.to_string())
-}
-
 /// The Shift key a run of shifted characters holds: people use either hand; without human input, the left one.
 fn shift_definition(human: bool) -> KeyDef {
-    let mut def = key_definition("Shift").unwrap();
+    let mut def = Modifier::Shift.key_def();
     if human && human::unit() < 0.5 {
         def.code = "ShiftRight".into();
     }
@@ -1485,70 +1357,22 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::broadcast;
 
-    #[test]
-    fn combos_parse() {
-        let (mods, key) = parse_combo("Control+Shift+K", false).unwrap();
-        assert_eq!(mods, vec!["Control", "Shift"]);
-        assert_eq!(key, "K");
-        let (mods, key) = parse_combo("ControlOrMeta+a", true).unwrap();
-        assert_eq!(mods, vec!["Meta"]);
-        assert_eq!(key, "a");
-        let (mods, key) = parse_combo("Shift++", false).unwrap();
-        assert_eq!(mods, vec!["Shift"]);
-        assert_eq!(key, "+");
-        assert!(parse_combo("Hyper+a", false).is_err());
-        assert!(parse_combo("NotAKey", false).is_err());
-    }
-
-    #[test]
-    fn characters_map_to_us_keys() {
-        assert_eq!(char_definition('A').unwrap().0.code, "KeyA");
-        assert!(char_definition('A').unwrap().1);
-        assert_eq!(char_definition('?').unwrap().0.code, "Slash");
-        assert_eq!(char_definition('é'), None);
-        assert_eq!(key_definition("F5").unwrap().code, "F5");
-        assert_eq!(key_definition("Enter").unwrap().text, "\r");
-    }
-
-    #[test]
-    fn cyrillic_and_greek_letters_map_to_their_keys_only_with_the_lab_on() {
-        for c in ['а', 'Ж', 'ς', 'ґ'] {
-            assert_eq!(char_definition(c), None, "{c} stays inserted text with the lab off");
-        }
-        let key = |c: char| char_definition_in(c, true).map(|(def, shift)| (def.code, def.key, def.text, shift));
-        assert_eq!(key('а'), Some(("KeyF".into(), "а".into(), "а".into(), false)));
-        assert_eq!(key('А'), Some(("KeyF".into(), "А".into(), "А".into(), true)));
-        assert_eq!(key('ж'), Some(("Semicolon".into(), "ж".into(), "ж".into(), false)));
-        assert_eq!(key('ґ').unwrap().0, "IntlBackslash");
-        assert_eq!(key('Ў').unwrap().0, "KeyO");
-        assert_eq!(key('Ә'), Some(("Digit2".into(), "Ә".into(), "Ә".into(), true)));
-        assert_eq!(key('ς'), Some(("KeyW".into(), "ς".into(), "ς".into(), false)));
-        assert_eq!(key('Σ'), Some(("KeyS".into(), "Σ".into(), "Σ".into(), true)));
-        assert_eq!(key('é'), None);
-        assert_eq!(key('ά'), None);
-        assert_eq!(key('a').unwrap().0, "KeyA");
-        assert!(parse_combo("Shift+а", false).is_err());
-        assert_eq!(parse_combo_in("Shift+а", false, true).unwrap().1, "а");
-    }
-
-    #[test]
-    fn shift_uppercases_a_letter_on_the_same_key() {
-        let key = |name: &str| key_definition_in(name, true).unwrap();
-        assert_eq!(shifted(&key("a")).as_deref(), Some("A"));
-        assert_eq!(shifted(&key("а")).as_deref(), Some("А"));
-        assert_eq!(shifted(&key("σ")).as_deref(), Some("Σ"));
-        assert_eq!(shifted(&key("ς")), None, "Σ is on σ's key");
-        assert_eq!(shifted(&key("1")), None);
-    }
-
     #[derive(Clone, Copy)]
     enum MoveBehavior { Immediate, FlushOnDown, DelayOk(std::time::Duration), DelayError(std::time::Duration) }
+
+    enum KeyBehavior {
+        Ok,
+        Err(&'static str),
+        /// Notifies once the key dispatch starts, then stays pending until cancelled.
+        Pending(Arc<tokio::sync::Notify>),
+    }
 
     /// A tab that records keys, text, and pointer ordering for input tests.
     struct RecordingTab {
         events: broadcast::Sender<browse_core::PageEvent>,
         keys: Mutex<Vec<KeyEvent>>,
         key_times: Mutex<Vec<std::time::Instant>>,
+        key_behaviors: Mutex<std::collections::VecDeque<KeyBehavior>>,
         inserts: Mutex<Vec<String>>,
         order: Mutex<Vec<&'static str>>,
         flush: tokio::sync::Notify,
@@ -1695,7 +1519,16 @@ mod tests {
         async fn key(&self, event: KeyEvent) -> browse_core::DriverResult<()> {
             self.keys.lock().unwrap().push(event);
             self.key_times.lock().unwrap().push(std::time::Instant::now());
-            Ok(())
+            let behavior = self.key_behaviors.lock().unwrap().pop_front().unwrap_or(KeyBehavior::Ok);
+            match behavior {
+                KeyBehavior::Ok => Ok(()),
+                KeyBehavior::Err(msg) => Err(DriverError::Protocol(msg.into())),
+                KeyBehavior::Pending(entered) => {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
             self.inserts.lock().unwrap().push(text.to_string());
@@ -1721,6 +1554,7 @@ mod tests {
     async fn recording_page_with(flushes_on_down: bool, move_behavior: MoveBehavior) -> (Arc<TabPage>, Arc<RecordingTab>) {
         let tab = Arc::new(RecordingTab {
             events: broadcast::channel(16).0, keys: Mutex::new(Vec::new()), key_times: Mutex::new(Vec::new()),
+            key_behaviors: Mutex::new(std::collections::VecDeque::new()),
             inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()), flush: tokio::sync::Notify::new(),
             flushes_on_down, move_behavior, drag_result: Mutex::new(None),
             sync_result: Mutex::new(None), sync_calls: Mutex::new(Vec::new()),
@@ -1799,6 +1633,567 @@ mod tests {
         assert_eq!(codes.len(), 4, "{codes:?}");
         assert!(matches!(codes[3].as_str(), "ShiftLeft" | "ShiftRight"), "Shift is up before the insert");
         assert_eq!(*tab.inserts.lock().unwrap(), vec!["é".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn press_emits_consistent_shift_state_and_no_duplicate_shift() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let expected_bang = vec![
+            ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+            ev(true, "Digit1", "!", Modifiers::SHIFT),
+            ev(false, "Digit1", "!", Modifiers::SHIFT),
+            ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+        ];
+        for combo in ["!", "Shift+!", "Shift+1", "Shift+Digit1"] {
+            input.press(combo).await.unwrap();
+            assert_eq!(drain(&tab), expected_bang, "{combo}");
+            assert_eq!(input.modifiers, Modifiers::NONE, "{combo}");
+        }
+
+        input.press("Control+A").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ControlLeft", "Control", Modifiers::CONTROL),
+                ev(true, "KeyA", "a", Modifiers::CONTROL),
+                ev(false, "KeyA", "a", Modifiers::CONTROL),
+                ev(false, "ControlLeft", "Control", Modifiers::NONE),
+            ]
+        );
+
+        let alt_shift = Modifiers(Modifiers::ALT.bits() | Modifiers::SHIFT.bits());
+        input.press("Alt+!").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "AltLeft", "Alt", Modifiers::ALT),
+                ev(true, "ShiftLeft", "Shift", alt_shift),
+                ev(true, "Digit1", "!", alt_shift),
+                ev(false, "Digit1", "!", alt_shift),
+                ev(false, "ShiftLeft", "Shift", Modifiers::ALT),
+                ev(false, "AltLeft", "Alt", Modifiers::NONE),
+            ]
+        );
+
+        input.press("Shift").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+
+        input.press("Shift+Tab").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Tab", "Tab", Modifiers::SHIFT),
+                ev(false, "Tab", "Tab", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+
+        // When Shift is already held, press("!") neither double-presses nor releases it.
+        input.key_down(&Modifier::Shift.key_def()).await.unwrap();
+        drain(&tab);
+        input.press("!").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+                ev(false, "Digit1", "!", Modifiers::SHIFT),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+    }
+
+    #[tokio::test]
+    async fn press_cancelled_after_shift_down_reconciles_before_next_key() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().extend([KeyBehavior::Ok, KeyBehavior::Pending(entered.clone())]);
+        {
+            let mut input = Input::new(&page, false).await;
+            {
+                let press = input.press("!");
+                tokio::pin!(press);
+                tokio::select! {
+                    biased;
+                    res = &mut press => panic!("press unexpectedly completed: {res:?}"),
+                    _ = entered.notified() => {}
+                }
+            }
+            assert_eq!(input.modifiers, Modifiers::SHIFT);
+            let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+            assert_eq!(codes, vec!["ShiftLeft"]);
+        }
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+            ]
+        );
+
+        // A new Input reconciles the exact abandoned Shift code before dispatching the next unshifted key.
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+        next.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        drop(next);
+
+        // Exact physical code (e.g. ShiftRight from human-mode auto-shift) is preserved on reconciliation.
+        page.input.lock().await.abandoned_modifiers.push(KeyDef {
+            key: "Shift".into(),
+            code: "ShiftRight".into(),
+            text: String::new(),
+        });
+        let mut right = Input::new(&page, false).await;
+        right.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftRight", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn press_rejected_shift_up_surfaces_error_and_reconciles_before_next_key() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        // Reused Input: rejected Shift up returns an error, keeps the local bit and code, and reconciles before "a".
+        let mut input = Input::new(&page, false).await;
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Err("shift up boom"),
+        ]);
+        let err = input.press("!").await.unwrap_err();
+        assert!(err.to_string().contains("shift up boom"), "{err}");
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        assert_eq!(input.state.abandoned_modifiers.len(), 1);
+        assert_eq!(input.state.abandoned_modifiers[0].code, "ShiftLeft");
+        drain(&tab);
+
+        input.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::NONE);
+        assert!(input.state.abandoned_modifiers.is_empty());
+
+        // New Input: if Input::new's reconcile also fails, Shift remains tracked and is released before "a".
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Err("shift up boom 2"),
+            KeyBehavior::Err("reconcile boom"),
+        ]);
+        let err = input.press("!").await.unwrap_err();
+        assert!(err.to_string().contains("shift up boom 2"), "{err}");
+        drop(input);
+        drain(&tab);
+
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::SHIFT);
+        assert_eq!(next.state.abandoned_modifiers.len(), 1);
+        assert_eq!(drain(&tab), vec![ev(false, "ShiftLeft", "Shift", Modifiers::NONE)]);
+
+        next.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn press_dialog_after_shift_down_retains_shift_until_dismissed() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+        let open_dialog = |tab: &RecordingTab| {
+            let dialog = browse_core::Dialog {
+                kind: browse_core::DialogKind::Confirm,
+                message: "sure?".into(),
+                default_prompt: String::new(),
+                url: "about:blank".into(),
+            };
+            let _ = tab.events.send(browse_core::PageEvent::DialogOpened(dialog));
+        };
+
+        // ShiftLeft down succeeds, then a dialog opens while "!" down is in flight.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().extend([KeyBehavior::Ok, KeyBehavior::Pending(entered.clone())]);
+        let mut input = Input::new(&page, false).await;
+        let (res, ()) = tokio::join!(input.press("!"), async {
+            entered.notified().await;
+            open_dialog(&tab);
+        });
+        assert!(res.unwrap_err().downcast_ref::<Interrupted>().is_some());
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+        assert_eq!(codes, vec!["ShiftLeft"]);
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+            ]
+        );
+        drop(input);
+
+        // Reconciliation while the dialog is still open must retain the held Shift code.
+        let mut during = Input::new(&page, false).await;
+        assert_eq!(during.modifiers, Modifiers::SHIFT);
+        assert_eq!(during.state.abandoned_modifiers.len(), 1);
+        assert_eq!(during.state.abandoned_modifiers[0].code, "ShiftLeft");
+        assert!(drain(&tab).is_empty());
+
+        // Once dismissed, the exact ShiftLeft up precedes the next unshifted key.
+        let _ = tab.events.send(browse_core::PageEvent::DialogClosed { accepted: false });
+        assert!(page.wait_until(std::time::Duration::from_secs(2), std::time::Duration::from_millis(5), |p| p.dialog().is_none()).await);
+        during.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(during.modifiers, Modifiers::NONE);
+        assert!(during.state.abandoned_modifiers.is_empty());
+        drop(during);
+
+        // A dialog opening while an abandoned ShiftRight release is in flight also retains that exact code.
+        page.input.lock().await.abandoned_modifiers.push(KeyDef {
+            key: "Shift".into(),
+            code: "ShiftRight".into(),
+            text: String::new(),
+        });
+        let releasing = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().push_back(KeyBehavior::Pending(releasing.clone()));
+        let (mut right, ()) = tokio::join!(Input::new(&page, false), async {
+            releasing.notified().await;
+            open_dialog(&tab);
+        });
+        assert_eq!(right.modifiers, Modifiers::SHIFT);
+        assert_eq!(right.state.abandoned_modifiers.len(), 1);
+        assert_eq!(right.state.abandoned_modifiers[0].code, "ShiftRight");
+        assert_eq!(drain(&tab), vec![ev(false, "ShiftRight", "Shift", Modifiers::NONE)]);
+
+        let _ = tab.events.send(browse_core::PageEvent::DialogClosed { accepted: false });
+        assert!(page.wait_until(std::time::Duration::from_secs(2), std::time::Duration::from_millis(5), |p| p.dialog().is_none()).await);
+        right.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftRight", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(right.modifiers, Modifiers::NONE);
+        assert!(right.state.abandoned_modifiers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn type_text_rejected_final_shift_up_blocks_submit_and_reconciles() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let mut input = Input::new(&page, false).await;
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Err("shift up boom"),
+        ]);
+        let budget = browse_core::EvictionBudget::new(page.tab());
+        let err = crate::actions::type_and_submit(&budget, &mut input, "A", 0.0, false, true).await.unwrap_err();
+        assert!(err.to_string().contains("shift up boom"), "{err}");
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+        assert_eq!(codes, vec!["ShiftLeft"]);
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "KeyA", "A", Modifiers::SHIFT),
+                ev(false, "KeyA", "A", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+
+        // Once the driver accepts the release, Enter is preceded by ShiftLeft up rather than sent as Shift+Enter.
+        input.press("Enter").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "Enter", "Enter", Modifiers::NONE),
+                ev(false, "Enter", "Enter", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::NONE);
+        assert!(input.state.abandoned_modifiers.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn press_stalled_shift_up_times_out_when_unbounded_and_warns_against_replay() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Pending(stalled),
+        ]);
+
+        let mut input = Input::new(&page, false).await;
+        assert!(!input.bounded, "normal press calls run with bounded = false");
+        let started = tokio::time::Instant::now();
+        let mut phase = input.phase(SideEffect::Press);
+        let res = tokio::time::timeout(BOUNDED_REPLY * 4, phase.press("!"))
+            .await
+            .expect("modifier release must time out even when bounded = false");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= BOUNDED_REPLY && elapsed < BOUNDED_REPLY * 4, "unexpected elapsed: {elapsed:?}");
+
+        let err = res.as_ref().unwrap_err();
+        assert!(
+            err.chain().any(|e| matches!(e.downcast_ref::<DriverError>(), Some(DriverError::Timeout(d)) if *d == BOUNDED_REPLY)),
+            "expected typed DriverError::Timeout, got: {err:?}"
+        );
+        assert!(lost_contact(err), "expected lost_contact for modifier release timeout: {err:?}");
+
+        let surfaced = after_dispatch(phase.finish(res)).unwrap_err().to_string();
+        assert!(surfaced.contains("may already have handled it"), "{surfaced}");
+        let lower = surfaced.to_ascii_lowercase();
+        assert!(!lower.contains("try again") && !lower.contains("retry"), "{surfaced}");
+
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+        assert_eq!(codes, vec!["ShiftLeft"]);
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+                ev(false, "Digit1", "!", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+        drop(input);
+
+        // Next Input reconciles the unacknowledged ShiftLeft before dispatching the next key.
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+        next.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn type_text_cancelled_during_delay_retains_shift_for_next_input() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        // Cancel type_text("A", 2000.0) during the post-character delay after KeyA up, while ShiftLeft is still held.
+        {
+            let mut input = Input::new(&page, false).await;
+            let cancelled = tokio::time::timeout(std::time::Duration::from_millis(500), input.type_text("A", 2000.0)).await;
+            assert!(cancelled.is_err(), "type_text should still be sleeping in the 2000 ms delay");
+            assert_eq!(input.modifiers, Modifiers::SHIFT);
+            let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+            assert_eq!(codes, vec!["ShiftLeft"]);
+        }
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "KeyA", "A", Modifiers::SHIFT),
+                ev(false, "KeyA", "A", Modifiers::SHIFT),
+            ]
+        );
+
+        // The next Input releases the retained ShiftLeft before dispatching its own key.
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+        next.type_text("a", 0.0).await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        drop(next);
+
+        // Cancelling while ShiftLeft down itself is still in flight also retains ShiftLeft for reconciliation.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().push_back(KeyBehavior::Pending(entered.clone()));
+        {
+            let mut input = Input::new(&page, false).await;
+            {
+                let typing = input.type_text("A", 0.0);
+                tokio::pin!(typing);
+                tokio::select! {
+                    biased;
+                    res = &mut typing => panic!("type_text unexpectedly completed: {res:?}"),
+                    _ = entered.notified() => {}
+                }
+            }
+            assert_eq!(input.modifiers, Modifiers::SHIFT);
+            let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+            assert_eq!(codes, vec!["ShiftLeft"]);
+        }
+        assert_eq!(drain(&tab), vec![ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT)]);
+
+        let mut after = Input::new(&page, false).await;
+        assert_eq!(after.modifiers, Modifiers::NONE);
+        assert!(after.state.abandoned_modifiers.is_empty());
+        after.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn press_rejects_already_held_primary_modifier_without_dispatch() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.key_down(&Modifier::Shift.key_def()).await.unwrap();
+        tab.keys.lock().unwrap().clear();
+
+        for combo in ["Shift", "Control+Shift", "Shift+Shift"] {
+            let err = input.press(combo).await.unwrap_err();
+            assert!(err.to_string().contains("already held"), "{combo}: {err}");
+            assert!(tab.keys.lock().unwrap().is_empty(), "{combo} must not dispatch any key event");
+            assert_eq!(input.modifiers, Modifiers::SHIFT, "{combo}");
+        }
+
+        // A different primary modifier still presses cleanly while preserving the caller's Shift.
+        input.press("Control").await.unwrap();
+        let ctrl_shift = Modifiers(Modifiers::CONTROL.bits() | Modifiers::SHIFT.bits());
+        let recorded: Vec<(bool, String, String, Modifiers)> = tab
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                (true, "ControlLeft".to_string(), "Control".to_string(), ctrl_shift),
+                (false, "ControlLeft".to_string(), "Control".to_string(), Modifiers::SHIFT),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
     }
 
     #[tokio::test]

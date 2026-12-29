@@ -484,7 +484,27 @@ export function handlePointer(p: PointerPayload): { ok: true } | { iframe: null 
   return { ok: true }
 }
 
-function keyCodeFor(key: string): number {
+// Gecko DOM_VK_* values for US-layout punctuation (IntlBackslash is omitted because Gecko derives it from the layout).
+const PUNCTUATION_KEY_CODES = new Map<string, number>([
+  ["Backquote", 192],
+  ["Minus", 173],
+  ["Equal", 61],
+  ["BracketLeft", 219],
+  ["BracketRight", 221],
+  ["Backslash", 220],
+  ["Semicolon", 59],
+  ["Quote", 222],
+  ["Comma", 188],
+  ["Period", 190],
+  ["Slash", 191],
+])
+
+function keyCodeFor(key: string, code?: string): number {
+  if (code) {
+    if (/^Digit[0-9]$/.test(code)) return code.charCodeAt(5)
+    const punct = PUNCTUATION_KEY_CODES.get(code)
+    if (punct !== undefined) return punct
+  }
   switch (key) {
     case "Enter":
       return 13
@@ -565,7 +585,7 @@ export function handleKey(k: KeyPayload): InputOutcome {
     selectAllTarget = null
   }
   const mods = modFlags(k.modifiers)
-  const kc = keyCodeFor(k.key)
+  const kc = keyCodeFor(k.key, k.code)
   const init = {
     key: k.key,
     code: k.code || "",

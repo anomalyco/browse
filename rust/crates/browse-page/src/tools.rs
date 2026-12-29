@@ -2780,6 +2780,10 @@ mod tests {
             ("press down-detach", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-detach"), false, None, true),
             ("press down-timeout", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-timeout"), false, None, true),
             ("press down-closed", &press_tool, json!({ "tab": 1, "key": "Enter" }), Some("down-closed"), false, None, true),
+            ("press shifted down-popup", &press_tool, json!({ "tab": 1, "key": "!" }), Some("down-popup"), false, None, false),
+            ("press shifted down-interrupted", &press_tool, json!({ "tab": 1, "key": "!" }), Some("down-interrupted"), false, None, true),
+            ("press shifted down-timeout", &press_tool, json!({ "tab": 1, "key": "!" }), Some("down-timeout"), false, None, true),
+            ("press shifted down-closed", &press_tool, json!({ "tab": 1, "key": "!" }), Some("down-closed"), false, None, true),
             ("press insert-popup", &press_tool, json!({ "tab": 1, "key": "é" }), Some("insert-popup"), false, None, false),
             ("press insert-interrupted", &press_tool, json!({ "tab": 1, "key": "é" }), Some("insert-interrupted"), false, None, true),
             ("press insert-timeout", &press_tool, json!({ "tab": 1, "key": "é" }), Some("insert-timeout"), false, None, true),
@@ -2792,6 +2796,7 @@ mod tests {
             ("drag down-interrupted", &drag_tool, json!({ "tab": 1, "from": { "selector": "#a" }, "to": { "selector": "#b" } }), None, false, Some("down-interrupted"), true),
             ("type partial-popup", &type_tool, json!({ "tab": 1, "selector": "#email", "text": "ab" }), Some("second-char-popup"), false, None, true),
             ("type submit-up-popup", &type_tool, json!({ "tab": 1, "selector": "#email", "text": "a", "submit": true }), Some("enter-up-popup"), false, None, true),
+            ("type submit-shift-up-popup", &type_tool, json!({ "tab": 1, "selector": "#email", "text": "A", "submit": true }), Some("modifier-up-popup"), false, None, true),
             ("fill submit-up-popup", &fill_tool, json!({ "tab": 1, "selector": "#email", "value": "a", "submit": true }), Some("enter-up-popup"), false, None, true),
             ("fill submit-down-popup", &fill_tool, json!({ "tab": 1, "selector": "#email", "value": "a", "submit": true }), Some("enter-down-popup"), false, None, true),
         ] {
