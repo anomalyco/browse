@@ -79,9 +79,9 @@ describe("Firefox content script packaged relay scripts", () => {
     expect(called.has("frameSelector")).toBe(true)
     expect([...called].filter((name) => !allowed.has(name)).sort()).toEqual([])
 
-    const toolsSrc = fs.readFileSync(path.join(root, "rust/crates/browse-page/src/tools.rs"), "utf8")
+    const selectSrc = fs.readFileSync(path.join(root, "rust/crates/browse-page/src/select.rs"), "utf8")
     const evalSrc = fs.readFileSync(path.join(root, "rust/crates/browse-ffext/src/eval.rs"), "utf8")
-    const decl = toolsSrc.match(/async fn select_state[\s\S]*?const DECLARATION: &str = r#"([\s\S]*?)"#;/)?.[1]
+    const decl = selectSrc.match(/async fn select_state[\s\S]*?const DECLARATION: &str = r#"([\s\S]*?)"#;/)?.[1]
     const expected = evalSrc.match(/fn is_select_state_declaration[\s\S]*?compact == "((?:\\.|[^"\\])*)"/)?.[1]
     expect(decl).toBeDefined()
     expect(expected).toBeDefined()

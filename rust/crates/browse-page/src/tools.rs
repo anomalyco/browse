@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use browse_core::{Arg as DriverArg, Delivery, DragOutcome, EvictionBudget, SideEffect, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Delivery, DragOutcome, EvictionBudget, SideEffect, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Map, Value, json};
 
 use crate::actions::{self, PointerOptions};
@@ -18,6 +18,7 @@ use crate::eval;
 use crate::emulate::emulate;
 use crate::schemas::*;
 use crate::scrolling;
+use crate::select::{select, select_by_key, select_options};
 use crate::upload::upload;
 use crate::webmcp::webmcp;
 use crate::navigation::{self, NavResult, WaitUntil};
@@ -451,13 +452,16 @@ struct Field {
     checked: Option<bool>,
 }
 
-/// Maximum length for typing single-line input fills key-by-key instead of `insertText`.
+/// Maximum length for typing editable fills key-by-key instead of a single `insertText`.
 const MAX_TYPED_FILL_CHARS: usize = 64;
 
+/// Whether a short, control-free value has at least one character mapped to a real key. `Input::type_text` emits key
+/// events for mapped characters and falls back to `insert_text` only for individual unmapped ones (such as `'é'`).
 fn is_typable_fill_text(text: &str, layouts: bool) -> bool {
     !text.is_empty()
         && text.chars().count() <= MAX_TYPED_FILL_CHARS
-        && text.chars().all(|c| !c.is_control() && crate::input::char_definition_in(c, layouts).is_some())
+        && text.chars().all(|c| !c.is_control())
+        && text.chars().any(|c| crate::input::char_definition_in(c, layouts).is_some())
 }
 
 fn parse_field(value: &Value) -> Result<Field> {
@@ -583,7 +587,15 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
         }
         "select" | "select-multiple" => {
             let value = field.value.as_ref().ok_or_else(|| anyhow!("{} is a select; pass the option's value or label as value", label))?;
-            let selected = select_options(c, &resolved.element, &[json!({ "valueOrLabel": value })], timeout).await;
+            let options = [json!({ "valueOrLabel": value })];
+            let selected = if kind == "select" && input.human() {
+                match select_by_key(c, input, &resolved.element, &options).await? {
+                    Some(selected) => Ok(selected),
+                    None => select_options(c, &resolved.element, &options, timeout).await,
+                }
+            } else {
+                select_options(c, &resolved.element, &options, timeout).await
+            };
             if selected.is_ok() || selected.as_ref().is_err_and(crate::input::may_have_run) {
                 input.mark_dispatched();
             }
@@ -607,9 +619,16 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
             // Always re-read kind on the fresh element after ensure_reachable so both human typing and
             // prepare_fill's DOM-mutation check see its current type (non-string / old "input" fail closed).
             let kind = page.call_element(&resolved.element, "kind", vec![], false).await?.as_str().unwrap_or_default().to_string();
-            let is_typed_kind = |k: &str| k == "text-input" || (k == "number" && page.driver().native_keyboard());
-            let typed_fill = input.human() && is_typed_kind(&kind) && is_typable_fill_text(&text, input.layouts());
-            if typed_fill
+            let human = input.human();
+            let is_editable_kind = matches!(kind.as_str(), "text-input" | "number" | "textarea" | "contenteditable");
+            let is_typed_kind = matches!(kind.as_str(), "text-input" | "textarea" | "contenteditable")
+                || (kind == "number" && page.driver().native_keyboard());
+            let typed_fill = human && is_typed_kind && is_typable_fill_text(&text, input.layouts());
+            // Child-frame contenteditable editors are clicked inside `prepare_fill`, which also waits for frame focus.
+            let frame_editor = kind == "contenteditable" && resolved.element.frame != page.main_frame();
+            if human
+                && is_editable_kind
+                && !frame_editor
                 && let Some(at) = point
                 && page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
             {
@@ -625,7 +644,7 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                     fill_state.typed = true;
                     let mut phase = input.phase(SideEffect::Fill);
                     let res = if text.is_empty() {
-                        phase.press("Delete").await
+                        phase.press(if human { "Backspace" } else { "Delete" }).await
                     } else if typed_fill {
                         phase.type_text(&text, 0.0).await
                     } else {
@@ -776,232 +795,6 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 out.insert("target".into(), target);
             }
             keys.press(&c.page, input, out).await
-        })
-    })
-    .await
-}
-
-// select
-
-async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Value], timeout: Duration) -> Result<Value> {
-    // Options that load late get a short wait; a select whose options are all there fails fast with them listed.
-    let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(500));
-    loop {
-        // Check enabled via checkStates (in ffext-helpers-v1) before mutating, so older Firefox add-ons whose
-        // selectOptions lacks the :disabled guard never change or clear a disabled select (e.g. values: []).
-        match c.page.call_element(element, "checkStates", vec![v(["enabled"])], true).await?.as_str() {
-            Some("ok") => {}
-            Some("enabled") if std::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-            Some("enabled") => bail!("The select is disabled"),
-            Some("notconnected") => bail!("The select was removed from the page"),
-            other => bail!("Could not verify whether the select is enabled ({other:?})"),
-        }
-        let result = c.page.call_element(element, "selectOptions", vec![v(options)], true).await?;
-        match result.as_str() {
-            Some("error:optionsnotfound") if std::time::Instant::now() < deadline => {}
-            Some("error:optionsnotfound") => {
-                let available = c.page.call_element(element, "optionLabels", vec![], true).await.unwrap_or(Value::Null);
-                let listed: Vec<String> = available
-                    .as_array()
-                    .map(|a| a.iter().map(|o| {
-                        let (value, label) = (o["value"].as_str().unwrap_or(""), o["label"].as_str().unwrap_or(""));
-                        let disabled = if o["disabled"] == true { " (disabled)" } else { "" };
-                        if value == label { format!("{label:?}{disabled}") } else { format!("{label:?} (value {value:?}){disabled}") }
-                    }).collect())
-                    .unwrap_or_default();
-                let wanted: Vec<String> = options.iter().map(|o| o.as_object().and_then(|m| m.values().next()).map(Value::to_string).unwrap_or_default()).collect();
-                if listed.is_empty() {
-                    bail!("No option matches {}; the select has no options", wanted.join(", "));
-                }
-                bail!("No option matches {}. Options: {}", wanted.join(", "), listed.join(", "));
-            }
-            Some("error:optionnotenabled") => bail!("The option is disabled"),
-            Some("error:notconnected") => bail!("The select was removed from the page"),
-            _ => return Ok(result),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Reads a `<select>`: whether it is a single select, its current index, and each option's value and state. None
-/// when the element is not a select or cannot be read, so the caller sets the option directly instead.
-async fn select_state(c: &Ctx, element: &crate::page::Element) -> Option<Value> {
-    const DECLARATION: &str = r#"function (element) {
-        if (!(element instanceof HTMLSelectElement)) return null;
-        return {
-            multiple: element.multiple,
-            disabled: element.matches(":disabled"),
-            selectedIndex: element.selectedIndex,
-            options: Array.from(element.options).map((option, index) => ({
-                index,
-                value: option.value,
-                label: option.label,
-                disabled: option.disabled || !!(option.parentElement && option.parentElement.nodeName === "OPTGROUP" && option.parentElement.disabled),
-                hidden: !!option.hidden,
-            })),
-        };
-    }"#;
-    let args = [DriverArg::Ref(element.handle.clone())];
-    c.page.call_helpers_fn(&element.frame, DECLARATION, &args, true, false).await.ok().filter(Value::is_object)
-}
-
-/// The index of the first option `wanted` names, matching as selectOptions does (value, label, index).
-fn option_index(state: &Value, wanted: &Value) -> Option<usize> {
-    let entries = state["options"].as_array()?;
-    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let index = wanted.get("index").and_then(Value::as_u64);
-    let value = wanted.get("value").and_then(Value::as_str);
-    let label = wanted.get("label").and_then(Value::as_str);
-    let value_or_label = wanted.get("valueOrLabel").and_then(Value::as_str);
-    entries.iter().position(|option| {
-        let has_label = option["label"].as_str().unwrap_or("");
-        let matches_label = |text: &str| has_label == text || normalize(has_label) == normalize(text);
-        if index.is_some_and(|index| option["index"].as_u64() != Some(index)) {
-            return false;
-        }
-        if let Some(value) = value
-            && option["value"].as_str() != Some(value)
-        {
-            return false;
-        }
-        if let Some(label) = label
-            && !matches_label(label)
-        {
-            return false;
-        }
-        if let Some(text) = value_or_label
-            && option["value"].as_str() != Some(text)
-            && !matches_label(text)
-        {
-            return false;
-        }
-        true
-    })
-}
-
-/// Focuses the select and says whether it now has focus; None when it cannot be focused (removed, disabled, hidden).
-async fn focus_select(c: &Ctx, element: &crate::page::Element) -> Option<bool> {
-    c.page.call_element(element, "focus", vec![], true).await.ok()?;
-    c.page.call_element(element, "isFocused", vec![], false).await.ok()?.as_bool()
-}
-
-/// If the target option's label starts with an ASCII alphanumeric character that no other enabled, visible option
-/// shares, pressing that single character selects it via the browser's native type-ahead on macOS, Linux and Windows
-/// without opening a native popup or firing intermediate change events.
-fn unique_typeahead_char(entries: &[Value], target_index: usize) -> Option<char> {
-    let first_alnum = |option: &Value| -> Option<char> {
-        let ch = option["label"].as_str()?.trim().chars().next()?;
-        ch.is_ascii_alphanumeric().then(|| ch.to_ascii_lowercase())
-    };
-    let wanted = first_alnum(entries.get(target_index)?)?;
-    let collision = entries.iter().enumerate().any(|(i, option)| {
-        i != target_index
-            && option["disabled"].as_bool() != Some(true)
-            && option["hidden"].as_bool() != Some(true)
-            && first_alnum(option) == Some(wanted)
-    });
-    (!collision).then_some(wanted)
-}
-
-/// Selects a single option with one trusted key press (unique first-letter type-ahead on all platforms, or a single
-/// arrow press on Linux/Windows), so the page sees one trusted key + input/change event without intermediate onchange
-/// triggers or macOS native popups. Returns None when selectOptions should set it directly instead.
-async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::Element, options: &[Value]) -> Result<Option<Value>> {
-    if !input.human() || options.len() != 1 {
-        return Ok(None);
-    }
-    let Some(state) = select_state(c, element).await else { return Ok(None) };
-    if state["multiple"].as_bool() != Some(false) || state["disabled"].as_bool() == Some(true) {
-        return Ok(None);
-    }
-    let Some(target_index) = option_index(&state, &options[0]) else { return Ok(None) };
-    let Some(entries) = state["options"].as_array() else { return Ok(None) };
-    let Some(target) = entries.get(target_index) else { return Ok(None) };
-    // A disabled or hidden option is not reachable with the keyboard (selectOptions reports the disabled one).
-    if target["disabled"].as_bool() == Some(true) || target["hidden"].as_bool() == Some(true) {
-        return Ok(None);
-    }
-    let current_index = state["selectedIndex"].as_i64().unwrap_or(-1);
-    let delta = target_index as i64 - current_index;
-    if delta == 0 {
-        // Older Firefox add-ons report element.disabled in selectState, missing a disabled ancestor fieldset.
-        if c.page.call_element(element, "checkStates", vec![v(["enabled"])], true).await?.as_str() != Some("ok") {
-            return Ok(None);
-        }
-        return Ok(Some(json!([target["value"].clone()])));
-    }
-    if let Some(ch) = unique_typeahead_char(entries, target_index) {
-        if focus_select(c, element).await != Some(true) {
-            return Ok(None);
-        }
-        let mut buf = [0u8; 4];
-        input.type_text(ch.encode_utf8(&mut buf), 0.0).await?;
-        return Ok(key_landed(c, element, target_index).await.then(|| json!([target["value"].clone()])));
-    }
-    // On macOS, ArrowDown/Up on a closed `<select>` opens the native popup menu instead of moving `selectedIndex`.
-    if input.mac() {
-        return Ok(None);
-    }
-    // Arrow keys skip options that are disabled or hidden; only take the key path when one press lands directly on
-    // the target so pages with onchange handlers never see intermediate values.
-    let (first, last, key) = if delta > 0 { (current_index + 1, target_index as i64, "ArrowDown") } else { (target_index as i64, current_index - 1, "ArrowUp") };
-    let steps = (first..=last)
-        .filter(|index| entries.get(*index as usize).is_some_and(|option| option["disabled"].as_bool() != Some(true) && option["hidden"].as_bool() != Some(true)))
-        .count();
-    if steps != 1 {
-        return Ok(None);
-    }
-    if focus_select(c, element).await != Some(true) {
-        return Ok(None);
-    }
-    input.press(key).await?;
-    Ok(key_landed(c, element, target_index).await.then(|| json!([target["value"].clone()])))
-}
-
-/// Whether the key press left the select on `target_index`. A select that can no longer be read because its frame
-/// went on to another document (a jump menu navigating on change) counts as landed: setting it again would fail.
-async fn key_landed(c: &Ctx, element: &crate::page::Element, target_index: usize) -> bool {
-    match select_state(c, element).await {
-        Some(state) => state["selectedIndex"].as_i64() == Some(target_index as i64),
-        None => c.page.document_changed(element, Duration::from_millis(500)).await,
-    }
-}
-
-async fn select(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
-    let c = open_input(&ctx, &args, "select").await?;
-    let spec = Spec::from_args(&args).ok_or_else(|| anyhow!("select needs a ref or a selector"))?;
-    let values: Vec<Value> = match args.get("values").or_else(|| args.get("value")) {
-        Some(Value::String(value)) => vec![json!(value)],
-        Some(Value::Number(value)) => vec![json!(value.to_string())],
-        Some(Value::Array(values)) => values.clone(),
-        _ => bail!("select needs values: the option values or labels to select"),
-    };
-    let by = str_arg(&args, "by").unwrap_or("valueOrLabel").to_string();
-    let options: Vec<Value> = values
-        .iter()
-        .map(|value| match by.as_str() {
-            "index" => Ok(json!({ "index": value.as_u64().or_else(|| value.as_str().and_then(|s| s.parse().ok())).ok_or_else(|| anyhow!("index values must be numbers"))? })),
-            "value" => Ok(json!({ "value": value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()) })),
-            "label" => Ok(json!({ "label": value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()) })),
-            _ => Ok(json!({ "valueOrLabel": value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()) })),
-        })
-        .collect::<Result<_>>()?;
-    let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
-    run_action(&c, AfterOptions::default(), move |c, input, out| {
-        Box::pin(async move {
-            let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
-            // A person chooses with the keyboard, so the page sees trusted key and change events; anything the keys
-            // can't reach is set directly.
-            let selected = match select_by_key(c, input, &resolved.element, &options).await? {
-                Some(selected) => selected,
-                None => select_options(c, &resolved.element, &options, timeout).await?,
-            };
-            out.insert("target".into(), target_label(&spec, &resolved.label));
-            out.insert("selected".into(), selected);
-            Ok(())
         })
     })
     .await
@@ -1583,24 +1376,12 @@ mod tests {
         assert!(is_typable_fill_text("Пароль1", true));
         assert!(is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS), true), "the limit counts characters, not bytes");
         assert!(!is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS + 1), true));
-        assert!(!is_typable_fill_text("café", true));
+        assert!(is_typable_fill_text("café", false));
+        assert!(is_typable_fill_text("José", false));
+        assert!(is_typable_fill_text("café", true));
+        assert!(!is_typable_fill_text("你好", false));
         assert!(!is_typable_fill_text("a\nb", true));
-    }
-
-    /// The keyboard path finds the same option selectOptions would, and only when it names exactly one.
-    #[test]
-    fn option_index_matches_like_select_options() {
-        let state = json!({ "options": [
-            { "index": 0, "value": "us", "label": "United States" },
-            { "index": 1, "value": "ca", "label": "Canada" },
-        ]});
-        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "us" })), Some(0));
-        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Canada" })), Some(1));
-        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Canada \n" })), Some(1));
-        assert_eq!(option_index(&state, &json!({ "value": "ca" })), Some(1));
-        assert_eq!(option_index(&state, &json!({ "label": "United  States" })), Some(0));
-        assert_eq!(option_index(&state, &json!({ "index": 1 })), Some(1));
-        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Atlantis" })), None);
+        assert!(!is_typable_fill_text("a\tb", false));
     }
 
     #[derive(Clone, Copy)]
@@ -2671,16 +2452,20 @@ mod tests {
         let cases = [
             Case { name: "human short text-input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: true, want_keys: true, want_insert: false },
             Case { name: "human number native", human: true, native_keyboard: true, kinds: &["number"], fill_state: "needsinput", value: "12.5", want_click: true, want_keys: true, want_insert: false },
-            Case { name: "human number synthetic", human: true, native_keyboard: false, kinds: &["number"], fill_state: "needsinput", value: "12.5", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human number synthetic", human: true, native_keyboard: false, kinds: &["number"], fill_state: "needsinput", value: "12.5", want_click: true, want_keys: false, want_insert: true },
             Case { name: "human text-input synthetic", human: true, native_keyboard: false, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: true, want_keys: true, want_insert: false },
             Case { name: "human swapped to non-text", human: true, native_keyboard: true, kinds: &["text-input", "other"], fill_state: "done", value: "hi", want_click: false, want_keys: false, want_insert: false },
             Case { name: "human legacy input token", human: true, native_keyboard: true, kinds: &["input"], fill_state: "done", value: "hi", want_click: false, want_keys: false, want_insert: false },
             Case { name: "non-human text-input", human: false, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "+5", want_click: false, want_keys: false, want_insert: true },
             Case { name: "human value-set input", human: true, native_keyboard: true, kinds: &["other"], fill_state: "done", value: "#ff0000", want_click: false, want_keys: false, want_insert: false },
-            Case { name: "human textarea", human: true, native_keyboard: true, kinds: &["textarea"], fill_state: "needsinput", value: "hi", want_click: false, want_keys: false, want_insert: true },
-            Case { name: "human overlong input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: &long, want_click: false, want_keys: false, want_insert: true },
-            Case { name: "human non-typable input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "café", want_click: false, want_keys: false, want_insert: true },
-            Case { name: "human control char input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "a\nb", want_click: false, want_keys: false, want_insert: true },
+            Case { name: "human textarea", human: true, native_keyboard: true, kinds: &["textarea"], fill_state: "needsinput", value: "hi", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human contenteditable", human: true, native_keyboard: true, kinds: &["contenteditable"], fill_state: "needsinput", value: "hi", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "human overlong input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: &long, want_click: true, want_keys: false, want_insert: true },
+            Case { name: "human mixed non-ascii input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "café", want_click: true, want_keys: true, want_insert: true },
+            Case { name: "human unmapped-only input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "пароль", want_click: true, want_keys: false, want_insert: true },
+            Case { name: "human control char input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "a\nb", want_click: true, want_keys: false, want_insert: true },
+            Case { name: "human clear input", human: true, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "", want_click: true, want_keys: true, want_insert: false },
+            Case { name: "non-human clear input", human: false, native_keyboard: true, kinds: &["text-input"], fill_state: "needsinput", value: "", want_click: false, want_keys: true, want_insert: false },
         ];
         for Case { name, human, native_keyboard, kinds, fill_state, value, want_click, want_keys, want_insert } in cases {
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2723,6 +2508,142 @@ mod tests {
             assert_eq!(ops.iter().any(|op| op == "pointer:down"), want_click, "{name}: click: {ops:?}");
             assert_eq!(ops.iter().any(|op| op.starts_with("key:")), want_keys, "{name}: keys: {ops:?}");
             assert_eq!(ops.iter().any(|op| op.starts_with("insert:")), want_insert, "{name}: insert: {ops:?}");
+            if value.is_empty() {
+                let expected_clear = if human { "key:Backspace" } else { "key:Delete" };
+                let other_clear = if human { "key:Delete" } else { "key:Backspace" };
+                assert!(ops.iter().any(|op| op == expected_clear), "{name}: expected {expected_clear}: {ops:?}");
+                assert!(!ops.iter().any(|op| op == other_clear), "{name}: unexpected {other_clear}: {ops:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_cancelled_after_select_all_modifier_down_releases_modifier() {
+        type KeyRec = (bool, String, String, browse_core::Modifiers);
+        struct CancelFillDriver {
+            inner: ProtectedFlowDriver,
+            platform: &'static str,
+            keys: Arc<std::sync::Mutex<Vec<KeyRec>>>,
+            hang_a: std::sync::atomic::AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl browse_core::CaptureDriver for CancelFillDriver {
+            async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> { self.inner.console().await }
+            async fn network(&self, o: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> { self.inner.network(o).await }
+            async fn body(&self, r: &browse_core::RequestId, k: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> { self.inner.body(r, k).await }
+        }
+        #[async_trait]
+        impl TabDriver for CancelFillDriver {
+            fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.inner.events() }
+            async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> { self.inner.frames().await }
+            async fn navigate(&self, u: &str, r: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { self.inner.navigate(u, r).await }
+            async fn reload(&self, i: bool) -> browse_core::DriverResult<()> { self.inner.reload(i).await }
+            async fn traverse_history(&self, d: i32) -> browse_core::DriverResult<bool> { self.inner.traverse_history(d).await }
+            async fn evaluate(&self, r: &browse_core::Realm, e: &str, o: browse_core::CallOptions) -> browse_core::Eval {
+                if e == "navigator.platform" {
+                    return Ok(Ok(browse_core::Evaluated::Json(json!(self.platform))));
+                }
+                self.inner.evaluate(r, e, o).await
+            }
+            async fn call(&self, r: &browse_core::Receiver, decl: &str, a: &[browse_core::Arg], o: browse_core::CallOptions) -> browse_core::Eval {
+                if decl.contains("nonEmpty") {
+                    return Ok(Ok(browse_core::Evaluated::Json(json!({ "state": "needsinput", "nonEmpty": true }))));
+                }
+                self.inner.call(r, decl, a, o).await
+            }
+            async fn release(&self, r: Vec<browse_core::RemoteRef>) { self.inner.release(r).await }
+            async fn adopt(&self, r: &browse_core::RemoteRef, w: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.adopt(r, w).await }
+            async fn frame_element(&self, f: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.frame_element(f).await }
+            async fn content_frame(&self, r: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> { self.inner.content_frame(r).await }
+            async fn set_files(&self, r: &browse_core::RemoteRef, p: &[std::path::PathBuf]) -> browse_core::DriverResult<()> { self.inner.set_files(r, p).await }
+            async fn pointer(&self, e: browse_core::PointerEvent) -> browse_core::DriverResult<()> { self.inner.pointer(e).await }
+            async fn key(&self, e: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+                let hang = e.down && e.key == "a" && self.hang_a.swap(false, Ordering::SeqCst);
+                self.keys.lock().unwrap().push((e.down, e.code.clone(), e.key.clone(), e.modifiers));
+                if hang {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+            async fn insert_text(&self, t: &str) -> browse_core::DriverResult<()> { self.inner.insert_text(t).await }
+            async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DragDelivery { self.inner.drag(a, b, s, m).await }
+            async fn answer_dialog(&self, a: bool, t: Option<&str>) -> browse_core::DriverResult<()> { self.inner.answer_dialog(a, t).await }
+            async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { self.inner.viewport().await }
+            async fn screenshot(&self, s: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { self.inner.screenshot(s).await }
+            fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+        }
+
+        for (platform, mod_code, mod_key, mod_flag) in [
+            ("Linux x86_64", "ControlLeft", "Control", browse_core::Modifiers::CONTROL),
+            ("MacIntel", "MetaLeft", "Meta", browse_core::Modifiers::META),
+        ] {
+            let keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let driver = Arc::new(CancelFillDriver {
+                inner: ProtectedFlowDriver {
+                    events: tokio::sync::broadcast::channel(16).0,
+                    log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                    protected_nav: false,
+                    redirect_mismatch: false,
+                    popup: std::sync::atomic::AtomicBool::new(false),
+                    popup_on_pointer: None,
+                    cut_off: Default::default(),
+                    fail_locate: false,
+                    key_mode: None,
+                    drag_mode: None,
+                    second_kind: None,
+                    fill_needsvalue: false,
+                },
+                platform,
+                keys: keys.clone(),
+                hang_a: std::sync::atomic::AtomicBool::new(true),
+                entered: entered.clone(),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let c = open_tab(&ctx, 1).await.unwrap();
+            {
+                let mut input = Input::new(&c.page, true).await;
+                let field = Field { spec: Spec::Selector("#f".into()), value: Some("hi".into()), checked: None };
+                let mut fill_state = FillState { budget: EvictionBudget::new(c.page.tab()), armed: false, typed: false };
+                let fut = fill_one(&c, &mut input, &field, Duration::from_secs(5), false, &mut fill_state);
+                tokio::pin!(fut);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::select! {
+                        biased;
+                        res = &mut fut => panic!("{platform}: fill unexpectedly completed: {res:?}"),
+                        _ = entered.notified() => {}
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{platform}: timed out waiting for select-all keydown"));
+            }
+            let first: Vec<KeyRec> = std::mem::take(&mut *keys.lock().unwrap());
+            assert_eq!(
+                first,
+                vec![
+                    (true, mod_code.to_string(), mod_key.to_string(), mod_flag),
+                    (true, "KeyA".to_string(), "a".to_string(), mod_flag),
+                ],
+                "{platform}"
+            );
+
+            let mut next = Input::new(&c.page, false).await;
+            next.press("x").await.unwrap();
+            let second: Vec<KeyRec> = std::mem::take(&mut *keys.lock().unwrap());
+            assert_eq!(
+                second,
+                vec![
+                    (false, mod_code.to_string(), mod_key.to_string(), browse_core::Modifiers::NONE),
+                    (true, "KeyX".to_string(), "x".to_string(), browse_core::Modifiers::NONE),
+                    (false, "KeyX".to_string(), "x".to_string(), browse_core::Modifiers::NONE),
+                ],
+                "{platform}"
+            );
         }
     }
 
@@ -3103,5 +3024,184 @@ mod tests {
         let c = open_tab(&ctx, 1).await.unwrap();
         assert_eq!(select_options(&c, &element, &[], Duration::ZERO).await.unwrap(), json!([]));
         assert_eq!(enabled.select_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_by_key_stops_when_popup_closes_or_navigates_and_escapes_on_enter_error() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            CloseAfterFirstChar,
+            NavigateAfterFirstChar,
+            FailEnter,
+        }
+
+        struct PopupSelectDriver {
+            inner: ProtectedFlowDriver,
+            mode: Mode,
+            open: std::sync::atomic::AtomicBool,
+            keys: std::sync::Mutex<Vec<String>>,
+            page: std::sync::Mutex<Option<std::sync::Weak<TabPage>>>,
+        }
+
+        #[async_trait]
+        impl browse_core::CaptureDriver for PopupSelectDriver {
+            async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> { self.inner.console().await }
+            async fn network(&self, o: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> { self.inner.network(o).await }
+            async fn body(&self, r: &browse_core::RequestId, k: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> { self.inner.body(r, k).await }
+        }
+
+        #[async_trait]
+        impl TabDriver for PopupSelectDriver {
+            fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.inner.events() }
+            async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> { self.inner.frames().await }
+            async fn navigate(&self, u: &str, r: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { self.inner.navigate(u, r).await }
+            async fn reload(&self, i: bool) -> browse_core::DriverResult<()> { self.inner.reload(i).await }
+            async fn traverse_history(&self, d: i32) -> browse_core::DriverResult<bool> { self.inner.traverse_history(d).await }
+            async fn evaluate(&self, r: &browse_core::Realm, e: &str, o: browse_core::CallOptions) -> browse_core::Eval {
+                if e == "navigator.platform" {
+                    return Ok(Ok(browse_core::Evaluated::Json(json!("Linux x86_64"))));
+                }
+                self.inner.evaluate(r, e, o).await
+            }
+            async fn call(&self, r: &browse_core::Receiver, decl: &str, a: &[browse_core::Arg], o: browse_core::CallOptions) -> browse_core::Eval {
+                if decl.starts_with("function (element)") {
+                    if decl.contains("selectedIndex: element.selectedIndex") {
+                        return Ok(Ok(browse_core::Evaluated::Json(json!({
+                            "multiple": false,
+                            "disabled": false,
+                            "selectedIndex": 0,
+                            "options": [
+                                { "index": 0, "value": "us", "label": "United States", "disabled": false, "hidden": false },
+                                { "index": 1, "value": "gb", "label": "United Kingdom", "disabled": false, "hidden": false },
+                                { "index": 2, "value": "ua", "label": "Ukraine", "disabled": false, "hidden": false },
+                            ],
+                        }))));
+                    }
+                    if decl.contains("element.size > 1") {
+                        return Ok(Ok(browse_core::Evaluated::Json(json!(true))));
+                    }
+                    if decl.contains("element.isConnected") && decl.contains("element.matches(\":open\")") {
+                        return Ok(Ok(browse_core::Evaluated::Json(json!(self.open.load(Ordering::SeqCst)))));
+                    }
+                }
+                self.inner.call(r, decl, a, o).await
+            }
+            async fn release(&self, r: Vec<browse_core::RemoteRef>) { self.inner.release(r).await }
+            async fn adopt(&self, r: &browse_core::RemoteRef, w: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.adopt(r, w).await }
+            async fn frame_element(&self, f: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.frame_element(f).await }
+            async fn content_frame(&self, r: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> { self.inner.content_frame(r).await }
+            async fn set_files(&self, r: &browse_core::RemoteRef, p: &[std::path::PathBuf]) -> browse_core::DriverResult<()> { self.inner.set_files(r, p).await }
+            async fn pointer(&self, e: browse_core::PointerEvent) -> browse_core::DriverResult<()> { self.inner.pointer(e).await }
+            async fn key(&self, e: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+                if !e.down {
+                    return Ok(());
+                }
+                self.keys.lock().unwrap().push(e.key.clone());
+                match e.key.as_str() {
+                    "ArrowDown" => {
+                        self.open.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    "u" if self.mode == Mode::CloseAfterFirstChar => {
+                        self.open.store(false, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    "u" if self.mode == Mode::NavigateAfterFirstChar => {
+                        let _ = self.inner.events.send(browse_core::PageEvent::Committed {
+                            frame: browse_core::FrameId::from("main"),
+                            url: "https://login.example/next".into(),
+                            document: browse_core::DocumentId(2),
+                            navigation: None,
+                            name: String::new(),
+                        });
+                        let page = self.page.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+                        if let Some(page) = page {
+                            let waited = tokio::time::timeout(Duration::from_secs(2), async {
+                                while page.frame("main").is_some_and(|f| f.generation == 1) {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            })
+                            .await;
+                            assert!(waited.is_ok(), "expected TabPage to apply Committed event");
+                        }
+                        Ok(())
+                    }
+                    "Enter" if self.mode == Mode::FailEnter => {
+                        Err(browse_core::DriverError::Refused("enter blocked".into()))
+                    }
+                    "Escape" => {
+                        self.open.store(false, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            async fn insert_text(&self, t: &str) -> browse_core::DriverResult<()> { self.inner.insert_text(t).await }
+            async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DragDelivery { self.inner.drag(a, b, s, m).await }
+            async fn answer_dialog(&self, a: bool, t: Option<&str>) -> browse_core::DriverResult<()> { self.inner.answer_dialog(a, t).await }
+            async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { self.inner.viewport().await }
+            async fn screenshot(&self, s: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { self.inner.screenshot(s).await }
+            fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+        }
+
+        async fn run(mode: Mode) -> (Result<Option<Value>>, Vec<String>, bool) {
+            let driver = Arc::new(PopupSelectDriver {
+                inner: ProtectedFlowDriver {
+                    events: tokio::sync::broadcast::channel(16).0,
+                    log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                    interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                    protected_nav: false,
+                    redirect_mismatch: false,
+                    popup: std::sync::atomic::AtomicBool::new(false),
+                    popup_on_pointer: None,
+                    cut_off: Default::default(),
+                    fail_locate: false,
+                    key_mode: None,
+                    drag_mode: None,
+                    second_kind: None,
+                    fill_needsvalue: false,
+                },
+                mode,
+                open: std::sync::atomic::AtomicBool::new(false),
+                keys: std::sync::Mutex::new(Vec::new()),
+                page: std::sync::Mutex::new(None),
+            });
+            let ctx = ToolContext {
+                browser: Arc::new(TrackingEvictBrowser { driver: driver.clone(), state: Arc::new(TabState::default()) }),
+                file_roots: Vec::new(),
+            };
+            let element = crate::page::Element {
+                frame: "main".into(),
+                handle: browse_core::RemoteRef::new(
+                    browse_core::FrameId::from("main"),
+                    browse_core::World::Isolated,
+                    browse_core::DocumentId(1),
+                    "el",
+                ),
+            };
+            let c = open_tab(&ctx, 1).await.unwrap();
+            *driver.page.lock().unwrap() = Some(Arc::downgrade(&c.page));
+            let mut input = Input::new(&c.page, true).await;
+            let outcome = select_by_key(&c, &mut input, &element, &[json!({ "valueOrLabel": "Ukraine" })]).await;
+            let keys = driver.keys.lock().unwrap().clone();
+            let open = driver.open.load(Ordering::SeqCst);
+            (outcome, keys, open)
+        }
+
+        let (closed, closed_keys, _) = run(Mode::CloseAfterFirstChar).await;
+        assert_eq!(closed.unwrap(), None);
+        assert_eq!(closed_keys, vec!["Alt", "ArrowDown", "u"]);
+
+        let (navigated, navigated_keys, _) = run(Mode::NavigateAfterFirstChar).await;
+        assert_eq!(navigated.unwrap(), None);
+        assert_eq!(navigated_keys, vec!["Alt", "ArrowDown", "u"]);
+
+        let (failed, failed_keys, still_open) = run(Mode::FailEnter).await;
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains("enter blocked"), "{err}");
+        assert_eq!(failed_keys, vec!["Alt", "ArrowDown", "u", "k", "Enter", "Escape"]);
+        assert!(!still_open);
     }
 }
