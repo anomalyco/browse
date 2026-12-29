@@ -17,6 +17,18 @@ use serde_json::{Value, json};
 /// A held-button move slower than this ends a drag's path early: hidden tabs where a field has had focus answer each
 /// move in ~1 s instead of a few ms, so a full path would outlast the call's timeout before the drop.
 const SLOW_DRAG_MOVE: Duration = Duration::from_millis(250);
+/// Major-axis distance (CSS px) past which Chromium's drag-start hysteresis fires at any angle, including after
+/// subpixel rounding.
+const DRAG_START_THRESHOLD_PX: f64 = 6.0;
+/// Short probe window for `Input.dragIntercepted` right after the first move past `DRAG_START_THRESHOLD_PX`, folded
+/// into the next step's own delay when present.
+const DRAG_INTERCEPT_PROBE: Duration = Duration::from_millis(25);
+/// Total post-threshold grace window before disarming drag interception on a fast drag.
+const DRAG_INTERCEPT_GRACE: Duration = Duration::from_millis(50);
+/// Extended post-threshold grace window when a held move exceeded `SLOW_DRAG_MOVE` (e.g. a throttled hidden tab).
+const DRAG_INTERCEPT_SLOW_GRACE: Duration = Duration::from_millis(150);
+/// Brief pause before `drop` on paced (non-zero-delay) HTML5 drags so `dragOver` and `drop` do not land back-to-back.
+const DRAG_DROP_SETTLE: Duration = Duration::from_millis(35);
 /// How long to wait for a compositor-flush screenshot before probing pointer routing anyway.
 const HIT_FLUSH_WAIT: Duration = Duration::from_millis(150);
 /// Minimum interval between compositor-flush screenshots, whether or not the prior flush finished.
@@ -32,6 +44,7 @@ const HIT_COORD_TOL: f64 = 2.0;
 /// Minimum primary-axis retry nudge (CSS px); exceeds `HIT_COORD_TOL` with rounding slack so it cannot satisfy a probe.
 const HIT_NUDGE_MIN_PX: f64 = 5.0;
 static HIT_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+static DRAG_INTERCEPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn is_fatal_sync_error(err: &DriverError) -> bool {
     matches!(
@@ -149,6 +162,111 @@ impl Drop for ProbeGuard {
             });
         }
     }
+}
+
+/// Best-effort, ownership-scoped cleanup for `Input.setInterceptDrags`, including on future cancellation.
+/// Both arm and disarm hold `owner` across the CDP RPC so a cancelled drag's cleanup cannot disable a newer drag.
+struct InterceptDragsGuard {
+    cdp: Arc<dyn crate::Cdp>,
+    owner: Arc<tokio::sync::Mutex<Option<u64>>>,
+    token: u64,
+    active: bool,
+}
+
+impl InterceptDragsGuard {
+    async fn arm(cdp: Arc<dyn crate::Cdp>, owner: Arc<tokio::sync::Mutex<Option<u64>>>) -> Self {
+        let token = DRAG_INTERCEPT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut slot = owner.lock().await;
+        *slot = Some(token);
+        let guard = Self { cdp: cdp.clone(), owner: owner.clone(), token, active: true };
+        let _ = cdp.send("Input.setInterceptDrags", json!({ "enabled": true }), None).await;
+        guard
+    }
+
+    async fn disarm(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut slot = self.owner.lock().await;
+        if *slot == Some(self.token) {
+            let _ = self.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
+            *slot = None;
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for InterceptDragsGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let cdp = self.cdp.clone();
+            let owner = self.owner.clone();
+            let token = self.token;
+            rt.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                    let mut slot = owner.lock().await;
+                    if *slot == Some(token) {
+                        let _ = cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
+                        *slot = None;
+                    }
+                })
+                .await;
+            });
+        }
+    }
+}
+
+enum DragPhase {
+    Pointer {
+        crossed_at: Option<tokio::time::Instant>,
+        probe_pending: bool,
+    },
+    Html5 {
+        data: Value,
+        entered: bool,
+        overed_to: bool,
+    },
+}
+
+fn drag_axis_distance(from: (f64, f64), pt: (f64, f64)) -> f64 {
+    (pt.0 - from.0).abs().max((pt.1 - from.1).abs())
+}
+
+/// Returns a single point strictly between `from` and `to` along `(to - from)` at `DRAG_START_THRESHOLD_PX` on the
+/// major axis, or `None` when `to` is already within that distance (including `from == to`) or non-finite.
+fn collinear_drag_step(from: (f64, f64), to: (f64, f64)) -> Option<(f64, f64)> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let major = dx.abs().max(dy.abs());
+    if !major.is_finite() || major <= DRAG_START_THRESHOLD_PX {
+        return None;
+    }
+    let t = DRAG_START_THRESHOLD_PX / major;
+    Some((from.0 + dx * t, from.1 + dy * t))
+}
+
+fn step_delay(delay_ms: f64) -> Duration {
+    if delay_ms.is_finite() && delay_ms > 0.0 {
+        Duration::from_micros((delay_ms * 1000.0) as u64)
+    } else {
+        Duration::ZERO
+    }
+}
+
+async fn wait_drag_data(
+    shared: &crate::Shared,
+    rx: &mut tokio::sync::watch::Receiver<u64>,
+    wait: Duration,
+) -> Option<Value> {
+    if let Some(data) = shared.state.lock().unwrap().drag_data.clone() {
+        return Some(data);
+    }
+    if wait.is_zero() {
+        return None;
+    }
+    let _ = tokio::time::timeout(wait, rx.wait_for(|_| shared.state.lock().unwrap().drag_data.is_some())).await;
+    shared.state.lock().unwrap().drag_data.clone()
 }
 
 fn mouse_move_params(x: f64, y: f64, buttons: i64, modifiers: Modifiers) -> Value {
@@ -717,15 +835,13 @@ impl crate::CdpTabDriver {
         at_origin: bool,
     ) -> DragDelivery {
         self.shared.state.lock().unwrap().drag_data = None;
-        let _ = self
-            .shared
-            .cdp
-            .send("Input.setInterceptDrags", json!({ "enabled": true }), None)
-            .await;
+        let mut rx = self.shared.drag_watch.subscribe();
+        let mut intercept =
+            InterceptDragsGuard::arm(self.shared.cdp.clone(), self.shared.drag_intercept.clone()).await;
         if !at_origin
             && let Err(err) = self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await
         {
-            let _ = self.shared.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
+            intercept.disarm().await;
             return DragDelivery::NotSent(err);
         }
         if let Err(err) = self
@@ -738,67 +854,130 @@ impl crate::CdpTabDriver {
             })
             .await
         {
-            let _ = self.shared.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
+            intercept.disarm().await;
             return DragDelivery::from_press_error(err);
         }
+
+        let send_drag = |kind: &str, (x, y): (f64, f64), data: &Value| {
+            let params = json!({
+                "type": kind,
+                "x": x,
+                "y": y,
+                "data": data,
+                "modifiers": modifiers.bits() as i64,
+            });
+            async move { self.cdp.send("Input.dispatchDragEvent", params, None).await.map(|_| ()).map_err(map_cdp_error) }
+        };
+
+        let paced = steps.iter().any(|s| s.delay_ms.is_finite() && s.delay_ms > 0.0);
         let mut last = from;
-        let nudge = (
-            from.0 + (to.0 - from.0).signum() * 5.0,
-            from.1 + (to.1 - from.1).signum() * 5.0,
-        );
-        let nudge_started = std::time::Instant::now();
-        let nudge_res = self.pointer(PointerEvent::Move { x: nudge.0, y: nudge.1, modifiers }).await;
-        let mut slow = nudge_started.elapsed() > SLOW_DRAG_MOVE;
-        if nudge_res.is_ok() {
-            last = nudge;
-            let mut rx = self.shared.drag_watch.subscribe();
-            let _ = tokio::time::timeout(
-                Duration::from_millis(150),
-                rx.wait_for(|_| self.shared.state.lock().unwrap().drag_data.is_some()),
-            )
-            .await;
-        }
-        let _ = self
-            .shared
-            .cdp
-            .send("Input.setInterceptDrags", json!({ "enabled": false }), None)
-            .await;
+        let mut slow = false;
+        let mut phase = DragPhase::Pointer { crossed_at: None, probe_pending: false };
 
         let outcome: DriverResult<DragOutcome> = async {
-            nudge_res?;
-            let data = self.shared.state.lock().unwrap().drag_data.clone();
             for step in steps {
                 if slow {
                     break;
                 }
-                if step.delay_ms > 0.0 {
-                    tokio::time::sleep(Duration::from_micros((step.delay_ms * 1000.0) as u64)).await;
+                let delay = step_delay(step.delay_ms);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
-                let started = std::time::Instant::now();
-                self.pointer(PointerEvent::Move { x: step.x, y: step.y, modifiers }).await?;
+                if let DragPhase::Pointer { probe_pending, .. } = &mut phase {
+                    let extra = if *probe_pending {
+                        *probe_pending = false;
+                        DRAG_INTERCEPT_PROBE.saturating_sub(delay)
+                    } else {
+                        Duration::ZERO
+                    };
+                    if let Some(data) = wait_drag_data(&self.shared, &mut rx, extra).await {
+                        intercept.disarm().await;
+                        phase = DragPhase::Html5 { data, entered: false, overed_to: false };
+                    }
+                }
+                let pt = (step.x, step.y);
+                let started = tokio::time::Instant::now();
+                match &mut phase {
+                    DragPhase::Pointer { crossed_at, probe_pending } => {
+                        self.pointer(PointerEvent::Move { x: pt.0, y: pt.1, modifiers }).await?;
+                        if crossed_at.is_none() && drag_axis_distance(from, pt) >= DRAG_START_THRESHOLD_PX {
+                            *crossed_at = Some(tokio::time::Instant::now());
+                            *probe_pending = true;
+                        }
+                    }
+                    DragPhase::Html5 { data, entered, overed_to } => {
+                        let kind = if *entered { "dragOver" } else { "dragEnter" };
+                        send_drag(kind, pt, data).await?;
+                        *overed_to = *entered && pt == to;
+                        *entered = true;
+                    }
+                }
                 slow = started.elapsed() > SLOW_DRAG_MOVE;
-                last = (step.x, step.y);
+                last = pt;
             }
-            self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
-            last = to;
 
-            if let Some(data) = data {
-                for kind in ["dragEnter", "dragOver", "drop"] {
-                    self.cdp
-                        .send(
-                            "Input.dispatchDragEvent",
-                            json!({
-                                "type": kind,
-                                "x": to.0,
-                                "y": to.1,
-                                "data": data,
-                                "modifiers": modifiers.bits() as i64,
-                            }),
-                            None,
-                        )
-                        .await
-                        .map_err(map_cdp_error)?;
+            // If no caller step crossed the drag-start threshold before `to`, emit one collinear step along
+            // `(to - from)` so Chromium can start an HTML5 drag before arriving at `to`.
+            if let DragPhase::Pointer { crossed_at, probe_pending } = &mut phase {
+                if crossed_at.is_none()
+                    && !slow
+                    && self.shared.state.lock().unwrap().drag_data.is_none()
+                    && let Some(pt) = collinear_drag_step(from, to)
+                {
+                    let started = tokio::time::Instant::now();
+                    self.pointer(PointerEvent::Move { x: pt.0, y: pt.1, modifiers }).await?;
+                    slow = started.elapsed() > SLOW_DRAG_MOVE;
+                    last = pt;
+                    *crossed_at = Some(tokio::time::Instant::now());
+                    *probe_pending = true;
                 }
+                let probe = if *probe_pending {
+                    *probe_pending = false;
+                    DRAG_INTERCEPT_PROBE
+                } else {
+                    Duration::ZERO
+                };
+                if let Some(data) = wait_drag_data(&self.shared, &mut rx, probe).await {
+                    intercept.disarm().await;
+                    phase = DragPhase::Html5 { data, entered: false, overed_to: false };
+                }
+            }
+
+            if let DragPhase::Pointer { crossed_at, .. } = &mut phase {
+                let mut crossed_on_final = false;
+                if last != to {
+                    let started = tokio::time::Instant::now();
+                    self.pointer(PointerEvent::Move { x: to.0, y: to.1, modifiers }).await?;
+                    slow |= started.elapsed() > SLOW_DRAG_MOVE;
+                    last = to;
+                    if crossed_at.is_none() {
+                        *crossed_at = Some(tokio::time::Instant::now());
+                        crossed_on_final = true;
+                    }
+                }
+                // A drag that only crossed the threshold on the final move (e.g. a slow sub-threshold first step
+                // skipped the collinear fallback) gets the short grace budget rather than a fresh 150 ms stall.
+                let grace = if slow && !crossed_on_final { DRAG_INTERCEPT_SLOW_GRACE } else { DRAG_INTERCEPT_GRACE };
+                let remaining = crossed_at.map_or(Duration::ZERO, |t| grace.saturating_sub(t.elapsed()));
+                let captured = wait_drag_data(&self.shared, &mut rx, remaining).await;
+                intercept.disarm().await;
+                if let Some(data) = captured.or_else(|| self.shared.state.lock().unwrap().drag_data.clone()) {
+                    phase = DragPhase::Html5 { data, entered: false, overed_to: false };
+                }
+            }
+
+            if let DragPhase::Html5 { data, entered, overed_to } = phase {
+                if !entered {
+                    send_drag("dragEnter", to, &data).await?;
+                }
+                if !overed_to {
+                    send_drag("dragOver", to, &data).await?;
+                }
+                if paced {
+                    tokio::time::sleep(DRAG_DROP_SETTLE).await;
+                }
+                send_drag("drop", to, &data).await?;
+                last = to;
                 self.shared.state.lock().unwrap().drag_data = None;
                 Ok(DragOutcome::Dropped)
             } else {
@@ -807,8 +986,14 @@ impl crate::CdpTabDriver {
         }
         .await;
 
+        intercept.disarm().await;
+
         // Release outside the viewport when the drag failed so it neither clicks the start element nor drops mid-path.
-        let (release_at, click_count) = if outcome.is_ok() { (last, 1) } else { ((-1.0, -1.0), 0) };
+        let (release_at, click_count) = match outcome {
+            Ok(DragOutcome::Dropped) => (last, 0),
+            Ok(DragOutcome::NotDraggable) => (last, 1),
+            Err(_) => ((-1.0, -1.0), 0),
+        };
         let up_res = self
             .pointer(PointerEvent::Up {
                 x: release_at.0,
@@ -1103,29 +1288,34 @@ mod tests {
         assert_move_unpressed(&cdp, &driver).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_held_moves_cut_the_drag_path_short_and_still_drop() {
         let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
-        *cdp.held_move_delay.lock().unwrap() = Some(SLOW_DRAG_MOVE + Duration::from_millis(50));
+        let move_delay = SLOW_DRAG_MOVE + Duration::from_millis(50);
+        *cdp.held_move_delay.lock().unwrap() = Some(move_delay);
         let steps: Vec<PointerStep> = (1..20).map(|i| PointerStep { x: 10.0 + i as f64 * 2.0, y: 20.0 + i as f64 * 2.0, delay_ms: 0.0 }).collect();
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.into_result().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2), "drag took {:?}", started.elapsed());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= move_delay * 2 + DRAG_INTERCEPT_GRACE + Duration::from_millis(5),
+            "drag waited past short post-ack grace: {elapsed:?}"
+        );
         {
             let sent = cdp.sent.lock().unwrap();
             let held = sent.iter().filter(|e| e["type"] == "mouseMoved" && e["buttons"] != 0).count();
-            assert_eq!(held, 2, "nudge and final move only");
+            assert_eq!(held, 2, "first step and final move only");
             let last_move = sent.iter().rev().find(|e| e["type"] == "mouseMoved").unwrap();
             assert_eq!((&last_move["x"], &last_move["y"]), (&json!(50.0), &json!(60.0)));
             assert_eq!(sent.last().unwrap()["type"], "mouseReleased");
         }
         assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
 
-        // Fast moves still walk the whole path.
+        // Fast moves still walk the whole path without an extra synthetic nudge.
         let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
         driver.drag((10.0, 20.0), (50.0, 60.0), &steps, Modifiers::NONE).await.into_result().unwrap();
         let held = cdp.sent.lock().unwrap().iter().filter(|e| e["type"] == "mouseMoved" && e["buttons"] != 0).count();
-        assert_eq!(held, steps.len() + 2);
+        assert_eq!(held, steps.len() + 1);
     }
 
     #[tokio::test]
@@ -1502,5 +1692,291 @@ mod tests {
         driver.drag((150.0, 300.0), (260.0, 340.0), &[], Modifiers::NONE).await.into_result().unwrap();
         let moves = cdp.moves.lock().unwrap().clone();
         assert_eq!(pre_press(&moves), vec![("mouseMoved".into(), 150.0, 300.0), ("mousePressed".into(), 150.0, 300.0)]);
+    }
+
+    struct DragSeqCdp {
+        events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
+        log: std::sync::Mutex<Vec<(String, Value)>>,
+        intercept_drags: std::sync::Mutex<Vec<bool>>,
+        disarmed: tokio::sync::Notify,
+        intercept_after_held_move: std::sync::Mutex<Option<usize>>,
+        held_moves: std::sync::atomic::AtomicUsize,
+        fail_drag_type: std::sync::Mutex<Option<&'static str>>,
+        pend_press: bool,
+        press_sent: tokio::sync::Notify,
+    }
+
+    impl DragSeqCdp {
+        fn new(intercept_after_held_move: Option<usize>) -> (Arc<Self>, Arc<crate::CdpTabDriver>) {
+            let cdp = Arc::new(Self {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: std::sync::Mutex::new(Vec::new()),
+                intercept_drags: std::sync::Mutex::new(Vec::new()),
+                disarmed: tokio::sync::Notify::new(),
+                intercept_after_held_move: std::sync::Mutex::new(intercept_after_held_move),
+                held_moves: 0.into(),
+                fail_drag_type: std::sync::Mutex::new(None),
+                pend_press: false,
+                press_sent: tokio::sync::Notify::new(),
+            });
+            (cdp.clone(), crate::CdpTabDriver::new(cdp))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Cdp for DragSeqCdp {
+        async fn send(&self, method: &str, params: Value, _: Option<&str>) -> Result<Value, crate::CdpError> {
+            match method {
+                "Input.setInterceptDrags" => {
+                    let enabled = params["enabled"].as_bool().unwrap_or(false);
+                    self.intercept_drags.lock().unwrap().push(enabled);
+                    if !enabled {
+                        self.disarmed.notify_waiters();
+                    }
+                }
+                "Input.dispatchMouseEvent" => {
+                    let kind = params["type"].as_str().unwrap_or_default().to_string();
+                    let held = kind == "mouseMoved" && params["buttons"].as_i64().unwrap_or(0) != 0;
+                    self.log.lock().unwrap().push((kind.clone(), params));
+                    if kind == "mousePressed" && self.pend_press {
+                        self.press_sent.notify_waiters();
+                        std::future::pending::<()>().await;
+                    }
+                    if held {
+                        let n = self.held_moves.fetch_add(1, Ordering::SeqCst) + 1;
+                        if *self.intercept_after_held_move.lock().unwrap() == Some(n) {
+                            let _ = self.events.send(crate::CdpEvent {
+                                session_id: None,
+                                method: "Input.dragIntercepted".into(),
+                                params: json!({ "data": { "items": [], "dragOperationsMask": 1 } }),
+                            });
+                        }
+                    }
+                }
+                "Input.dispatchDragEvent" => {
+                    let kind = params["type"].as_str().unwrap_or_default().to_string();
+                    self.log.lock().unwrap().push((kind.clone(), params));
+                    if self.fail_drag_type.lock().unwrap().is_some_and(|f| f == kind) {
+                        *self.fail_drag_type.lock().unwrap() = None;
+                        return Err(crate::CdpError::Protocol(format!("{kind} failed")));
+                    }
+                }
+                _ => {}
+            }
+            Ok(json!({}))
+        }
+
+        fn events(&self) -> tokio::sync::broadcast::Receiver<crate::CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn horizontal_and_vertical_drags_stay_collinear_without_reversal_or_stall() {
+        // Empty steps: purely horizontal drag inserts a single collinear step and never shifts y.
+        let (cdp, driver) = DragSeqCdp::new(None);
+        let started = tokio::time::Instant::now();
+        let out = driver.drag((10.0, 20.0), (100.0, 20.0), &[], Modifiers::NONE).await.into_result().unwrap();
+        assert_eq!(out, DragOutcome::NotDraggable);
+        assert!(started.elapsed() <= DRAG_INTERCEPT_GRACE + Duration::from_millis(5), "took {:?}", started.elapsed());
+        let held: Vec<(f64, f64)> = cdp
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, p)| k == "mouseMoved" && p["buttons"].as_i64().unwrap_or(0) != 0)
+            .map(|(_, p)| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(held, vec![(16.0, 20.0), (100.0, 20.0)]);
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+
+        // Empty steps: purely vertical drag never shifts x; sub-threshold steps get one collinear step before `to`.
+        let (cdp, driver) = DragSeqCdp::new(None);
+        let sub = [PointerStep { x: 10.0, y: 22.0, delay_ms: 0.0 }];
+        driver.drag((10.0, 20.0), (10.0, 100.0), &sub, Modifiers::NONE).await.into_result().unwrap();
+        let held: Vec<(f64, f64)> = cdp
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, p)| k == "mouseMoved" && p["buttons"].as_i64().unwrap_or(0) != 0)
+            .map(|(_, p)| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(held, vec![(10.0, 22.0), (10.0, 26.0), (10.0, 100.0)]);
+
+        // Caller steps starting close to `from` (1-2 px) walk monotonically with no backward reversal.
+        let (cdp, driver) = DragSeqCdp::new(None);
+        let steps = [11.0, 13.0, 17.0, 40.0, 75.0].map(|x| PointerStep { x, y: 20.0, delay_ms: 0.0 });
+        let started = tokio::time::Instant::now();
+        driver.drag((10.0, 20.0), (100.0, 20.0), &steps, Modifiers::NONE).await.into_result().unwrap();
+        assert!(started.elapsed() <= DRAG_INTERCEPT_GRACE + Duration::from_millis(5), "took {:?}", started.elapsed());
+        let held: Vec<(f64, f64)> = cdp
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, p)| k == "mouseMoved" && p["buttons"].as_i64().unwrap_or(0) != 0)
+            .map(|(_, p)| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(held, vec![(11.0, 20.0), (13.0, 20.0), (17.0, 20.0), (40.0, 20.0), (75.0, 20.0), (100.0, 20.0)]);
+
+        // Zero-length drag (from == to) does not jump (+5, +5) or stall.
+        let (cdp, driver) = DragSeqCdp::new(None);
+        let started = tokio::time::Instant::now();
+        let out = driver.drag((10.0, 20.0), (10.0, 20.0), &[], Modifiers::NONE).await.into_result().unwrap();
+        assert_eq!(out, DragOutcome::NotDraggable);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let kinds: Vec<String> = cdp.log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(kinds, vec!["mouseMoved", "mousePressed", "mouseReleased"]);
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn html5_drag_stops_mouse_moved_after_intercept_and_paces_drag_events() {
+        // Intercept on the 2nd held move (x = 18, first past threshold).
+        let (cdp, driver) = DragSeqCdp::new(Some(2));
+        let steps = [
+            PointerStep { x: 12.0, y: 20.0, delay_ms: 10.0 },
+            PointerStep { x: 18.0, y: 20.0, delay_ms: 10.0 },
+            PointerStep { x: 40.0, y: 20.0, delay_ms: 10.0 },
+            PointerStep { x: 70.0, y: 20.0, delay_ms: 10.0 },
+        ];
+        let started = tokio::time::Instant::now();
+        let out = driver.drag((10.0, 20.0), (100.0, 20.0), &steps, Modifiers::NONE).await.into_result().unwrap();
+        assert_eq!(out, DragOutcome::Dropped);
+        assert!(started.elapsed() >= Duration::from_millis(40) + DRAG_DROP_SETTLE, "took {:?}", started.elapsed());
+        let seq: Vec<(String, f64, f64)> = cdp
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, p)| (k.clone(), p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                ("mouseMoved".into(), 10.0, 20.0),
+                ("mousePressed".into(), 10.0, 20.0),
+                ("mouseMoved".into(), 12.0, 20.0),
+                ("mouseMoved".into(), 18.0, 20.0),
+                ("dragEnter".into(), 40.0, 20.0),
+                ("dragOver".into(), 70.0, 20.0),
+                ("dragOver".into(), 100.0, 20.0),
+                ("drop".into(), 100.0, 20.0),
+                ("mouseReleased".into(), 100.0, 20.0),
+            ]
+        );
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+        assert!(driver.shared.state.lock().unwrap().drag_data.is_none());
+        assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
+
+        // Zero-delay empty-steps HTML5 drag stays fast and emits dragEnter -> dragOver -> drop at `to`.
+        let (cdp, driver) = DragSeqCdp::new(Some(1));
+        let started = tokio::time::Instant::now();
+        let out = driver.drag((10.0, 20.0), (100.0, 20.0), &[], Modifiers::NONE).await.into_result().unwrap();
+        assert_eq!(out, DragOutcome::Dropped);
+        assert!(started.elapsed() < Duration::from_millis(5), "took {:?}", started.elapsed());
+        let kinds: Vec<String> = cdp.log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(kinds, vec!["mouseMoved", "mousePressed", "mouseMoved", "dragEnter", "dragOver", "drop", "mouseReleased"]);
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn drag_disarms_on_drag_event_error_and_cancellation() {
+        // Failure during dragOver sends dragCancel before releasing outside the viewport and disarms once.
+        let (cdp, driver) = DragSeqCdp::new(Some(1));
+        *cdp.fail_drag_type.lock().unwrap() = Some("dragOver");
+        let res = driver.drag((10.0, 20.0), (100.0, 20.0), &[], Modifiers::NONE).await;
+        assert!(matches!(res, DragDelivery::Uncertain { button_may_be_held: false, .. }), "{res:?}");
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+        let kinds: Vec<String> = cdp.log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec!["mouseMoved", "mousePressed", "mouseMoved", "dragEnter", "dragOver", "dragCancel", "mouseReleased"]
+        );
+        assert!(driver.shared.state.lock().unwrap().drag_data.is_none());
+        assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
+
+        // Aborting dispatch_drag mid-flight still disarms Input.setInterceptDrags via the drop guard.
+        let cdp = Arc::new(DragSeqCdp {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: std::sync::Mutex::new(Vec::new()),
+            intercept_drags: std::sync::Mutex::new(Vec::new()),
+            disarmed: tokio::sync::Notify::new(),
+            intercept_after_held_move: std::sync::Mutex::new(None),
+            held_moves: 0.into(),
+            fail_drag_type: std::sync::Mutex::new(None),
+            pend_press: true,
+            press_sent: tokio::sync::Notify::new(),
+        });
+        let driver = crate::CdpTabDriver::new(cdp.clone());
+        let pressed = cdp.press_sent.notified();
+        let disarmed = cdp.disarmed.notified();
+        tokio::pin!(pressed, disarmed);
+        pressed.as_mut().enable();
+        disarmed.as_mut().enable();
+        let task = tokio::spawn(async move {
+            driver.drag((10.0, 20.0), (100.0, 20.0), &[], Modifiers::NONE).await
+        });
+        pressed.await;
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_millis(500), disarmed).await.expect("expected disarm on cancel");
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_drag_does_not_disarm_immediate_retry() {
+        let cdp = Arc::new(DragSeqCdp {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: std::sync::Mutex::new(Vec::new()),
+            intercept_drags: std::sync::Mutex::new(Vec::new()),
+            disarmed: tokio::sync::Notify::new(),
+            intercept_after_held_move: std::sync::Mutex::new(None),
+            held_moves: 0.into(),
+            fail_drag_type: std::sync::Mutex::new(None),
+            pend_press: true,
+            press_sent: tokio::sync::Notify::new(),
+        });
+        let driver = crate::CdpTabDriver::new(cdp.clone());
+
+        let mut drag_a = Box::pin(driver.drag((10.0, 20.0), (100.0, 20.0), &[], Modifiers::NONE));
+        let pressed_a = cdp.press_sent.notified();
+        tokio::pin!(pressed_a);
+        pressed_a.as_mut().enable();
+        tokio::select! {
+            biased;
+            res = &mut drag_a => panic!("drag A unexpectedly finished: {res:?}"),
+            _ = &mut pressed_a => {}
+        }
+        drop(drag_a);
+
+        // Start drag B immediately without waiting for drag A's spawned cleanup task.
+        let mut drag_b = Box::pin(driver.drag((10.0, 20.0), (100.0, 20.0), &[], Modifiers::NONE));
+        let pressed_b = cdp.press_sent.notified();
+        let disarmed = cdp.disarmed.notified();
+        tokio::pin!(pressed_b, disarmed);
+        pressed_b.as_mut().enable();
+        disarmed.as_mut().enable();
+        tokio::select! {
+            biased;
+            res = &mut drag_b => panic!("drag B unexpectedly finished: {res:?}"),
+            _ = &mut pressed_b => {}
+        }
+
+        // Let drag A's spawned cleanup task run while drag B stays active.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *cdp.intercept_drags.lock().unwrap(),
+            vec![true, true],
+            "cancelled drag A must not send enabled: false after drag B armed"
+        );
+
+        // Dropping drag B still disarms interception once.
+        drop(drag_b);
+        tokio::time::timeout(Duration::from_millis(500), disarmed).await.expect("expected disarm on drag B cancel");
+        assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, true, false]);
     }
 }
