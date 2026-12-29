@@ -592,6 +592,13 @@ pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Eleme
             _ => {}
         }
     }
+    if input.human()
+        && page.driver().native_keyboard()
+        && dom_mutating
+        && let Some(state) = crate::fill_controls::try_fill(page, input, element, point, text).await?
+    {
+        return Ok(state);
+    }
     let mut filled = if dom_mutating {
         page.call_element(element, "fill", vec![v(text)], true).await
     } else {

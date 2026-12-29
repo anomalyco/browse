@@ -10,6 +10,7 @@ mod aftermath;
 pub mod challenge;
 mod emulate;
 mod eval;
+mod fill_controls;
 pub mod human;
 pub mod input;
 pub mod keys;
