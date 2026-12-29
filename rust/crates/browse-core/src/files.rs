@@ -236,6 +236,22 @@ pub fn check_upload(path: &str, roots: &[PathBuf]) -> anyhow::Result<PathBuf> {
     check_upload_with_owned(path, roots, &browse_owned())
 }
 
+/// Checks an upload path with [`check_upload`] and opens it without following symlinks, re-verifying the opened
+/// descriptor so a file in a shared root cannot be swapped between check and read.
+pub fn open_upload(path: &str, roots: &[PathBuf]) -> anyhow::Result<File> {
+    let owned = browse_owned();
+    let real = check_upload_with_owned(path, roots, &owned)?;
+    let file = os::open_options(false).open(&real)?;
+    let _ = check_upload_with_owned(path, roots, &owned)?;
+    if let Some(fd_real) = os::verify_open(&file, &real, false, "upload")? {
+        let Some(fd_path) = fd_real.to_str() else {
+            anyhow::bail!("upload: file changed while opening it");
+        };
+        let _ = check_upload_with_owned(fd_path, roots, &owned)?;
+    }
+    Ok(file)
+}
+
 fn check_upload_with_owned(path: &str, roots: &[PathBuf], owned: &[PathBuf]) -> anyhow::Result<PathBuf> {
     let target = Path::new(path);
     if path.is_empty() || !target.is_absolute() {
