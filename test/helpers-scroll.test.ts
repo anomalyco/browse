@@ -201,6 +201,7 @@ function loadHelpers(
     kind: (el: unknown) => string
     isFocused: (el: unknown, requireDocumentFocus?: boolean) => boolean
     isTextEntry: (el: unknown) => boolean
+    pageScrollPoint: (preferred?: { x: number; y: number } | null, anchor?: [number, number]) => { x: number; y: number } | null
   }
   helpers.inj = {
     elementState: () => ({ matches: true }),
@@ -405,5 +406,80 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     }
     expect(helpers.isTextEntry({ tagName: "BUTTON", isContentEditable: false })).toBe(false)
     expect(helpers.isTextEntry({ tagName: "A" })).toBe(false)
+  })
+
+  test("pageScrollPoint defaults to center, reuses a valid preferred pointer, and honors anchor", () => {
+    const { helpers, fakeDocument, body } = loadHelpers("visible", { width: 1000, height: 800 })
+    const rootChild = Object.assign(makeElement(makeRect(0, 0, 1000, 800), { parent: body }), { localName: "div", scrollHeight: 800, scrollWidth: 1000 })
+    const iframe = Object.assign(makeElement(makeRect(100, 100, 100, 100), { parent: body }), { localName: "iframe" })
+    const scroller = Object.assign(makeElement(makeRect(300, 300, 100, 100), { parent: body, overflowY: "auto" }), { localName: "div", scrollHeight: 500, scrollWidth: 100 })
+    Object.assign(fakeDocument, {
+      elementFromPoint: (x: number, y: number) => {
+        if (x >= 100 && x < 200 && y >= 100 && y < 200) return iframe
+        if (x >= 300 && x < 400 && y >= 300 && y < 400) return scroller
+        return rootChild
+      },
+    })
+
+    // Deterministic center when called without arguments.
+    expect(helpers.pageScrollPoint()).toEqual({ x: 500, y: 400 })
+    // Reuses preferred pointer when comfortably inside the viewport and over the root scroller.
+    expect(helpers.pageScrollPoint({ x: 720.4, y: 260.2 }, [0.42, 0.58])).toEqual({ x: 720, y: 260 })
+    // Skips preferred pointer near edge, over an iframe, or over a nested scroller; uses anchor instead.
+    expect(helpers.pageScrollPoint({ x: 10, y: 260 }, [0.42, 0.58])).toEqual({ x: 420, y: 464 })
+    expect(helpers.pageScrollPoint({ x: 150, y: 150 }, [0.42, 0.58])).toEqual({ x: 420, y: 464 })
+    expect(helpers.pageScrollPoint({ x: 350, y: 350 }, [0.42, 0.58])).toEqual({ x: 420, y: 464 })
+    // Falls back to [0.5, 0.5] when anchor itself lands on a nested scroller.
+    expect(helpers.pageScrollPoint(null, [0.35, 0.45])).toEqual({ x: 500, y: 400 })
+    // Returns null when preferred, anchor, center, and every fallback grid candidate are rejected.
+    Object.assign(fakeDocument, { elementFromPoint: () => scroller })
+    expect(helpers.pageScrollPoint({ x: 200, y: 150 }, [0.42, 0.58])).toBeNull()
+  })
+
+  test("pageScrollPoint skips scrollers, slotted children, and iframes inside open shadow roots", () => {
+    const { helpers, fakeDocument, body } = loadHelpers("visible", { width: 1000, height: 800 })
+    const rootChild = Object.assign(makeElement(makeRect(0, 0, 1000, 800), { parent: body }), { localName: "div", scrollHeight: 800, scrollWidth: 1000 })
+
+    // Off-center non-scrolling host containing an overflow: auto scroller, a slot, and an iframe in its open shadow root.
+    const host = Object.assign(makeElement(makeRect(100, 100, 200, 200), { parent: body }), { localName: "x-panel", scrollHeight: 200, scrollWidth: 200 })
+    const shadowRoot = {
+      nodeType: 11,
+      host,
+      elementFromPoint: (x: number, y: number): unknown => {
+        if (x < 200 && y < 200) return shadowLeaf
+        if (x >= 200 && y < 200) return shadowIframe
+        return shadowPlain
+      },
+    }
+    const shadowScroller = Object.assign(makeElement(makeRect(100, 100, 100, 100), { overflowY: "auto" }), { localName: "div", parentNode: shadowRoot, scrollHeight: 500, scrollWidth: 100 })
+    const shadowLeaf = Object.assign(makeElement(makeRect(100, 100, 100, 100), { parent: shadowScroller }), { localName: "span", scrollHeight: 100, scrollWidth: 100 })
+    const slot = Object.assign(makeElement(makeRect(100, 100, 100, 100), { parent: shadowScroller }), { localName: "slot", scrollHeight: 100, scrollWidth: 100 })
+    const slotted = Object.assign(makeElement(makeRect(100, 200, 100, 100), { parent: host }), { localName: "p", assignedSlot: slot, scrollHeight: 100, scrollWidth: 100 })
+    const shadowIframe = Object.assign(makeElement(makeRect(200, 100, 100, 100)), { localName: "iframe", parentNode: shadowRoot })
+    const shadowPlain = Object.assign(makeElement(makeRect(200, 200, 100, 100)), { localName: "div", parentNode: shadowRoot, scrollHeight: 100, scrollWidth: 100 })
+    Object.assign(host, { shadowRoot })
+
+    // Non-scrolling shadow child whose host lives inside a light-DOM scroller (exercises shadowRoot.host traversal).
+    const outerScroller = Object.assign(makeElement(makeRect(700, 100, 100, 100), { parent: body, overflowY: "auto" }), { localName: "div", scrollHeight: 400, scrollWidth: 100 })
+    const nestedHost = Object.assign(makeElement(makeRect(700, 100, 100, 100), { parent: outerScroller }), { localName: "x-badge", scrollHeight: 100, scrollWidth: 100 })
+    const nestedRoot = { nodeType: 11, host: nestedHost, elementFromPoint: () => nestedLeaf }
+    const nestedLeaf = Object.assign(makeElement(makeRect(700, 100, 100, 100)), { localName: "span", parentNode: nestedRoot, scrollHeight: 100, scrollWidth: 100 })
+    Object.assign(nestedHost, { shadowRoot: nestedRoot })
+
+    Object.assign(fakeDocument, {
+      elementFromPoint: (x: number, y: number) => {
+        if (x >= 100 && x < 200 && y >= 200 && y < 300) return slotted
+        if (x >= 100 && x < 300 && y >= 100 && y < 300) return host
+        if (x >= 700 && x < 800 && y >= 100 && y < 200) return nestedHost
+        return rootChild
+      },
+    })
+
+    expect(helpers.pageScrollPoint({ x: 150, y: 150 })).toEqual({ x: 500, y: 400 })
+    expect(helpers.pageScrollPoint({ x: 150, y: 250 })).toEqual({ x: 500, y: 400 })
+    expect(helpers.pageScrollPoint({ x: 250, y: 150 })).toEqual({ x: 500, y: 400 })
+    expect(helpers.pageScrollPoint({ x: 750, y: 150 })).toEqual({ x: 500, y: 400 })
+    // Non-scrolling content inside an open shadow root outside any scroller remains usable.
+    expect(helpers.pageScrollPoint({ x: 250, y: 250 })).toEqual({ x: 250, y: 250 })
   })
 })

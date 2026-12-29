@@ -892,18 +892,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                         let (_, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { timeout, force: false, position: None, hit_test: false, enabled: false }).await?;
                         at
                     }
-                    None => {
-                        // A page-level scroll goes over the page's own scroller, not a nested scrollable area the
-                        // pointer happens to be over.
-                        let point = c.page.call_value(&main, "pageScrollPoint", vec![], false).await.unwrap_or(Value::Null);
-                        match (point["x"].as_f64(), point["y"].as_f64()) {
-                            (Some(x), Some(y)) => Point { x, y },
-                            _ => {
-                                let vp = c.page.call_value(&main, "viewport", vec![], false).await?;
-                                Point { x: vp["width"].as_f64().unwrap_or(800.0) / 2.0, y: vp["height"].as_f64().unwrap_or(600.0) / 2.0 }
-                            }
-                        }
-                    }
+                    None => scrolling::page_scroll_point(&c.page, &main, input).await?,
                 };
                 // The wheel scrolls the nearest ancestor with room, which may not be what `read` reports, so
                 // whether it landed is judged on the whole chain of scrollers under the pointer.
@@ -917,13 +906,15 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 let room = scrolling::has_room(&start, dx, dy);
                 let goal = if element.is_none() { scrolling::goal(&start, dx, dy) } else { None };
                 wheel_slow = input.wheel_timed(at, dx, dy).await?;
-                // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
-                // once, when nothing moved but there was room to. A hidden tab gets its wheel late, so it waits
+                let landed = input.pointer().unwrap_or(at);
+                // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again when
+                // nothing moved but there was room to, reusing the landed coordinate without re-aiming while
+                // preserving wheel pacing and slow-ack detection. A hidden tab gets its wheel late, so it waits
                 // longer before calling it dropped.
                 if room {
                     let chain_moved = scrolling::settle_scroll(&chain, &chain_start, goal, scrolling::Patience::for_wheel(&start, wheel_slow)).await?;
                     if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] {
-                        input.wheel_direct(at, dx, dy).await?;
+                        wheel_slow |= input.wheel_timed_at(landed, dx, dy).await?;
                     }
                 }
             } else if let Some(resolved) = &element {

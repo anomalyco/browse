@@ -447,14 +447,18 @@ impl crate::CdpTabDriver {
                     "force": 0.0,
                 })
             }
-            PointerEvent::Wheel { x, y, delta_x, delta_y, modifiers } => json!({
-                "type": "mouseWheel",
-                "x": x,
-                "y": y,
-                "deltaX": delta_x,
-                "deltaY": delta_y,
-                "modifiers": modifiers.bits() as i64,
-            }),
+            PointerEvent::Wheel { x, y, delta_x, delta_y, modifiers } => {
+                let buttons = self.shared.state.lock().unwrap().buttons;
+                json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "buttons": buttons,
+                    "deltaX": delta_x,
+                    "deltaY": delta_y,
+                    "modifiers": modifiers.bits() as i64,
+                })
+            }
         };
         if let Some(modifiers) = cancel_drag_modifiers {
             // Only cancel a drag that `Input.dragIntercepted` captured: sending `Input.cancelDragging` or `dragCancel`

@@ -1004,10 +1004,13 @@
       return { x: xs, y: ys }
     },
     // A viewport point over the page's own scroller, not inside a nested scrollable area; null when none is found.
-    pageScrollPoint() {
+    // Optional `preferred` ({ x, y }) is tried first when comfortably inside the viewport; optional `anchor`
+    // ([fx, fy]) is tried before the default [0.5, 0.5] and fallback grid.
+    pageScrollPoint(preferred, anchor) {
       const root = document.scrollingElement || document.documentElement
+      const flatParent = (e) => e.assignedSlot ?? e.parentElement ?? (e.parentNode && e.parentNode.nodeType === 11 ? e.parentNode.host : null)
       const nested = (element) => {
-        for (let e = element; e && e !== root && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+        for (let e = element; e && e !== root && e !== document.body && e !== document.documentElement; e = flatParent(e)) {
           const style = getComputedStyle(e)
           const scrollsY = /(auto|scroll|overlay)/.test(style.overflowY) && e.scrollHeight > e.clientHeight + 1
           const scrollsX = /(auto|scroll|overlay)/.test(style.overflowX) && e.scrollWidth > e.clientWidth + 1
@@ -1016,12 +1019,27 @@
         return false
       }
       const width = innerWidth, height = innerHeight
-      const points = [[0.5, 0.5]]
+      const ok = (x, y) => {
+        let element = document.elementFromPoint(x, y)
+        while (element?.shadowRoot) {
+          const inner = element.shadowRoot.elementFromPoint(x, y)
+          if (!inner || inner === element) break
+          element = inner
+        }
+        return Boolean(element && element.localName !== "iframe" && !nested(element))
+      }
+      if (preferred && Number.isFinite(preferred.x) && Number.isFinite(preferred.y)) {
+        const x = Math.round(preferred.x), y = Math.round(preferred.y)
+        const mx = Math.min(24, width * 0.1), my = Math.min(24, height * 0.1)
+        if (x >= mx && x < width - mx && y >= my && y < height - my && ok(x, y)) return { x, y }
+      }
+      const first = Array.isArray(anchor) && Number.isFinite(anchor[0]) && Number.isFinite(anchor[1]) ? anchor : [0.5, 0.5]
+      const points = [first]
+      if (first[0] !== 0.5 || first[1] !== 0.5) points.push([0.5, 0.5])
       for (const fy of [0.3, 0.7, 0.15, 0.85]) for (const fx of [0.5, 0.25, 0.75, 0.1, 0.9]) points.push([fx, fy])
       for (const [fx, fy] of points) {
         const x = Math.round(width * fx), y = Math.round(height * fy)
-        const element = document.elementFromPoint(x, y)
-        if (element && element.localName !== "iframe" && !nested(element)) return { x, y }
+        if (ok(x, y)) return { x, y }
       }
       return null
     },

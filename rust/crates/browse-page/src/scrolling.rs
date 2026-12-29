@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use browse_core::{DriverError, Modifiers, PointerEvent, TabDriver};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::human::{self, Point};
-use crate::input::Interrupted;
-use crate::page::TabPage;
+use crate::input::{Input, Interrupted};
+use crate::page::{Arg, TabPage};
 
 /// A wheel frame ack at or above this means input delivery is throttled (for example, a background tab's ~1 Hz
 /// compositor tick, even when `Emulation.setFocusEmulationEnabled(true)` makes `document.hidden` report `false`).
@@ -50,8 +50,9 @@ impl Patience {
     }
 }
 
-/// Sends a human wheel glide at ~60 Hz without dropping slow in-flight frames, then waits for every frame's ack up to
-/// `drain_wait`. Returns `true` when any frame ack took at least `WHEEL_SLOW_ACK` or draining timed out.
+/// Sends discrete human wheel notches with inter-notch pauses without dropping slow in-flight ticks, then waits for
+/// every tick's ack up to `drain_wait`. Returns `true` when any tick ack took at least `WHEEL_SLOW_ACK` or draining
+/// timed out.
 pub(crate) async fn send_glide(
     page: &TabPage,
     driver: &Arc<dyn TabDriver>,
@@ -82,8 +83,8 @@ pub(crate) async fn send_glide(
         let event = PointerEvent::Wheel {
             x: at.x,
             y: at.y,
-            delta_x: (frame.x * 100.0).round() / 100.0,
-            delta_y: (frame.y * 100.0).round() / 100.0,
+            delta_x: frame.x,
+            delta_y: frame.y,
             modifiers,
         };
         let d = driver.clone();
@@ -96,7 +97,7 @@ pub(crate) async fn send_glide(
             record(joined, &mut slow, &mut last_err);
         }
         if i < last {
-            human::sleep_ms(human::random(15.5, 18.0)).await;
+            human::sleep_ms(human::wheel_notch_pause_ms()).await;
         }
     }
     let deadline = tokio::time::sleep(drain_wait);
@@ -116,6 +117,35 @@ pub(crate) async fn send_glide(
         Some(err) => Err(crate::page::driver_error(err)),
         None => Ok(slow),
     }
+}
+
+/// Picks a viewport point over the page's own scroller, not an iframe or nested scrollable area.
+/// With `human` on, reuses the current pointer only when `pageScrollPoint` accepts it, otherwise trying a varied
+/// point in the central band before the standard fallback grid. When no safe point is found, falls back to the
+/// viewport center rather than reusing a rejected pointer.
+pub(crate) async fn page_scroll_point(page: &TabPage, frame: &str, input: &mut Input<'_>) -> Result<Point> {
+    let human = input.human();
+    let args = if human {
+        let preferred = input.pointer().map(|p| json!({ "x": p.x, "y": p.y })).unwrap_or(Value::Null);
+        let anchor = json!([human::random(0.35, 0.65), human::random(0.35, 0.65)]);
+        vec![Arg::Value(preferred), Arg::Value(anchor)]
+    } else {
+        Vec::new()
+    };
+    let point = page.call_value(frame, "pageScrollPoint", args, false).await.unwrap_or(Value::Null);
+    let at = match (point["x"].as_f64(), point["y"].as_f64()) {
+        (Some(x), Some(y)) => Point { x, y },
+        _ => {
+            let vp = page.call_value(frame, "viewport", vec![], false).await?;
+            let width = vp["width"].as_f64().unwrap_or(800.0);
+            let height = vp["height"].as_f64().unwrap_or(600.0);
+            Point { x: width / 2.0, y: height / 2.0 }
+        }
+    };
+    if human {
+        input.mark_aimed(at);
+    }
+    Ok(at)
 }
 
 /// Once the scroller is here it stops waiting: within 150 ms of still.
@@ -194,7 +224,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn page(y: f64, hidden: bool) -> Value {
         json!({ "x": 0.0, "y": y, "width": 800.0, "height": 6000.0, "clientWidth": 800.0, "clientHeight": 600.0, "hidden": hidden })
