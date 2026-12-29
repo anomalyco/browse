@@ -266,7 +266,7 @@ pub struct Run<'a> {
     pub callable: bool,
     pub deadline: Option<tokio::time::Instant>,
     /// When set (during post-deadline grace polling), [`execute`] only finishes awaiting an already-dispatched
-    /// driver call and never dispatches a retry or hint probe.
+    /// driver call and never dispatches a retry.
     pub drain_only: &'a AtomicBool,
 }
 
@@ -351,11 +351,7 @@ where
                         exception_text(&details, &expression)
                     );
                 }
-                let hint = if remaining_budget().is_ok() {
-                    main_world_hint(page, target, &details, &expression).await
-                } else {
-                    None
-                };
+                let hint = main_world_hint(target, &details, &expression);
                 bail!("{}{}", exception_text(&details, &expression), hint.unwrap_or_default());
             }
             Ok(Evaluated::Json(value)) => value,
@@ -426,27 +422,23 @@ pub fn missing_globals(details: &JsError, expression: &str) -> Vec<String> {
     names
 }
 
-/// For an eval in browse's isolated world that failed on a missing global: which of those the page's own world has
-/// (`name in globalThis`, which runs none of the page's code), as a hint to retry with world "main".
-async fn main_world_hint(page: &Arc<TabPage>, target: &Target, details: &JsError, expression: &str) -> Option<String> {
+/// For an eval in browse's isolated world that failed on a missing global, a hint to retry with world "main"
+/// without probing the page's main world.
+fn main_world_hint(target: &Target, details: &JsError, expression: &str) -> Option<String> {
     let world = match target {
-        Target::Element { handle } => &handle.world,
-        Target::Realm(realm) => &realm.world,
+        Target::Element { handle } => handle.world,
+        Target::Realm(realm) => realm.world,
     };
-    if !matches!(world, World::Isolated) {
+    if world != World::Isolated {
         return None;
     }
-    let receiver = Receiver::Global(Realm { frame: FrameId::from(target.frame_id()), world: World::Main });
-    let mut found: Vec<String> = Vec::new();
-    for name in missing_globals(details, expression) {
-        let args = [DriverArg::Json(Value::String(name.clone()))];
-        let probe = page.call_driver(&receiver, "function (name) { return name in globalThis }", &args, call_options());
-        if let Ok(Ok(Ok(Evaluated::Json(Value::Bool(true))))) = tokio::time::timeout(Duration::from_secs(1), probe).await {
-            found.push(name);
-        }
+    let missing = missing_globals(details, expression);
+    if missing.is_empty() {
+        return None;
     }
-    let names = found.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-    (!found.is_empty()).then(|| format!(". {names} {} in the page's own JavaScript, which eval's default isolated world can't see: run it again with world: \"main\"", if found.len() == 1 { "exists" } else { "exist" }))
+    let names = missing.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    let (kind, pronoun) = if missing.len() == 1 { ("is a page global", "it") } else { ("are page globals", "them") };
+    Some(format!(". If {names} {kind}, eval's default isolated world can't see {pronoun}; run it again with world: \"main\"."))
 }
 
 pub fn exception_text(details: &JsError, expression: &str) -> String {
@@ -635,6 +627,175 @@ mod tests {
         assert_eq!(missing_globals(&error("TypeError", "can't access property \"render\", window.turnstile is undefined"), "window.turnstile.render()"), ["turnstile"]);
         assert!(missing_globals(&error("SyntaxError", "turnstile is not defined"), "x").is_empty());
         assert!(missing_globals(&error("ReferenceError", "Cannot access 'a' before initialization"), "a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn isolated_reference_error_never_probes_main_world() {
+        use std::sync::atomic::AtomicUsize;
+
+        use browse_core::{PageEvent, TabDriver};
+        use tokio::sync::broadcast;
+
+        struct ProbeCountingTab {
+            events: broadcast::Sender<PageEvent>,
+            present_in_main: bool,
+            main_world_calls: AtomicUsize,
+            isolated_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl browse_core::CaptureDriver for ProbeCountingTab {
+            async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+                Err(DriverError::Unsupported("console"))
+            }
+            async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+                Err(DriverError::Unsupported("network"))
+            }
+            async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+                Ok(None)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl TabDriver for ProbeCountingTab {
+            fn events(&self) -> broadcast::Receiver<PageEvent> {
+                self.events.subscribe()
+            }
+            async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+                Ok(vec![browse_core::Frame {
+                    id: FrameId::from("top"),
+                    parent: None,
+                    url: "https://example.com/".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(1),
+                }])
+            }
+            async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+                Err(DriverError::Unsupported("navigate"))
+            }
+            async fn reload(&self, _: bool) -> browse_core::DriverResult<()> {
+                Err(DriverError::Unsupported("reload"))
+            }
+            async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
+                Ok(false)
+            }
+            async fn evaluate(&self, realm: &Realm, _: &str, _: CallOptions) -> browse_core::Eval {
+                if realm.world == World::Main {
+                    self.main_world_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(DriverError::Unsupported("evaluate"))
+            }
+            async fn call(&self, on: &Receiver, _: &str, _: &[DriverArg], _: CallOptions) -> browse_core::Eval {
+                let world = match on {
+                    Receiver::Global(realm) => realm.world,
+                    Receiver::Ref(handle) => handle.world,
+                };
+                if world == World::Main {
+                    self.main_world_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Ok(Evaluated::Json(Value::Bool(self.present_in_main))));
+                }
+                self.isolated_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Err(Box::new(JsError {
+                    name: Some("ReferenceError".into()),
+                    message: "ReferenceError: turnstile is not defined".into(),
+                    ..Default::default()
+                })))
+            }
+            async fn release(&self, _: Vec<RemoteRef>) {}
+            async fn adopt(&self, _: &RemoteRef, world: World) -> browse_core::DriverResult<RemoteRef> {
+                if world == World::Main {
+                    self.main_world_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(DriverError::Unsupported("adopt"))
+            }
+            async fn frame_element(&self, _: &FrameId) -> browse_core::DriverResult<RemoteRef> {
+                Err(DriverError::Unsupported("frame_element"))
+            }
+            async fn content_frame(&self, _: &RemoteRef) -> browse_core::DriverResult<Option<FrameId>> {
+                Ok(None)
+            }
+            async fn set_files(&self, _: &RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
+                Err(DriverError::Unsupported("set_files"))
+            }
+            async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+                Ok(())
+            }
+            async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+                Ok(())
+            }
+            async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> {
+                Ok(())
+            }
+            async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DragDelivery {
+                browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable)
+            }
+            async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
+                Err(DriverError::NoDialog)
+            }
+            async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+                Err(DriverError::Unsupported("viewport"))
+            }
+            async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+                Err(DriverError::Unsupported("screenshot"))
+            }
+            fn capture(&self) -> &dyn browse_core::CaptureDriver {
+                self
+            }
+        }
+
+        async fn run_once(present_in_main: bool) -> (String, usize, usize) {
+            let tab = Arc::new(ProbeCountingTab {
+                events: broadcast::channel(16).0,
+                present_in_main,
+                main_world_calls: AtomicUsize::new(0),
+                isolated_calls: AtomicUsize::new(0),
+            });
+            let page = TabPage::attach(1, tab.clone()).await.unwrap();
+            let target = Target::Realm(Realm { frame: FrameId::from("top"), world: World::Isolated });
+            let prepared = prepare(&page, None, None, "turnstile.render()").await.unwrap();
+            let drain_only = AtomicBool::new(false);
+            let dispatched = AtomicBool::new(false);
+            let run = Run { arg: None, callable: false, deadline: None, drain_only: &drain_only };
+            let Err(error) = execute(&page, &target, prepared, run, |_| true, &dispatched).await else {
+                panic!("expected ReferenceError");
+            };
+            (
+                error.to_string(),
+                tab.main_world_calls.load(Ordering::SeqCst),
+                tab.isolated_calls.load(Ordering::SeqCst),
+            )
+        }
+
+        let (present_err, present_main, present_iso) = run_once(true).await;
+        let (absent_err, absent_main, absent_iso) = run_once(false).await;
+        assert_eq!(present_main, 0, "isolated eval must not call into World::Main");
+        assert_eq!(absent_main, 0, "isolated eval must not call into World::Main");
+        assert_eq!(present_iso, 1);
+        assert_eq!(absent_iso, 1);
+        assert_eq!(present_err, absent_err);
+        assert_eq!(
+            present_err,
+            "ReferenceError: turnstile is not defined. If `turnstile` is a page global, eval's default isolated world can't see it; run it again with world: \"main\"."
+        );
+
+        let main_target = Target::Realm(Realm { frame: FrameId::from("top"), world: World::Main });
+        let ref_err = JsError {
+            name: Some("ReferenceError".into()),
+            message: "ReferenceError: turnstile is not defined".into(),
+            ..Default::default()
+        };
+        assert_eq!(main_world_hint(&main_target, &ref_err, "turnstile.render()"), None);
+
+        let iso_target = Target::Realm(Realm { frame: FrameId::from("top"), world: World::Isolated });
+        let multi_err = JsError {
+            name: Some("TypeError".into()),
+            message: "Cannot read properties of undefined (reading 'render')".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            main_world_hint(&iso_target, &multi_err, "grecaptcha?.render(); hcaptcha['render']()").as_deref(),
+            Some(". If `grecaptcha`, `hcaptcha` are page globals, eval's default isolated world can't see them; run it again with world: \"main\"."),
+        );
     }
 
     #[tokio::test]

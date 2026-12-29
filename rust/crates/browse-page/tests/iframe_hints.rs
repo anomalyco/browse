@@ -63,19 +63,19 @@ async fn a_frameset_miss_suggests_a_working_chain() {
     assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"go\"");
 }
 
-/// An isolated-world eval that fails on a global the page defined says so and suggests world "main"; one that fails
-/// on a name the page doesn't have gets no such hint.
+/// An isolated-world eval that fails on a missing global suggests world "main" without probing whether the page's
+/// main world defines it, so present and absent names get the same hint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eval_suggests_the_main_world_for_page_globals() {
     let h = harness!(false);
     let url = h.server.page("/widget", r#"<!doctype html><title>Widget</title><script>window.turnstile = { render: () => "rendered" }</script>"#);
     h.ok("navigate", json!({ "url": url })).await;
     let missing = h.err("eval", json!({ "expression": "window.turnstile.render()" })).await;
-    assert!(missing.contains("`turnstile` exists in the page's own JavaScript") && missing.contains("world: \"main\""), "{missing}");
+    assert!(missing.contains("If `turnstile` is a page global") && missing.contains("world: \"main\""), "{missing}");
     let undefined = h.err("eval", json!({ "expression": "turnstile.render()" })).await;
-    assert!(undefined.contains("world: \"main\""), "{undefined}");
+    assert!(undefined.contains("If `turnstile` is a page global") && undefined.contains("world: \"main\""), "{undefined}");
     let absent = h.err("eval", json!({ "expression": "nothingHere.render()" })).await;
-    assert!(!absent.contains("world: \"main\""), "{absent}");
+    assert!(absent.contains("If `nothingHere` is a page global") && absent.contains("world: \"main\""), "{absent}");
     assert_eq!(h.ok("eval", json!({ "expression": "window.turnstile.render()", "world": "main" })).await, "\"rendered\"");
 }
 
