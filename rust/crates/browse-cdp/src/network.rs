@@ -34,6 +34,9 @@ pub(crate) fn enable_params() -> Value {
 pub(crate) struct NetworkDomain {
     pub capture: bool,
     pub offline: bool,
+    /// Whether offline emulation is desired for child targets across reattach, even before root `offline` is restored
+    /// (or if root restore fails).
+    pub desired_offline: bool,
     /// Whether emulation overrides are in force that new child targets must get before they run, so they start paused.
     pub emulating: bool,
     /// Child sessions whose `Network.enable` finished, so `CdpTabDriver` does not resume a paused child target before
@@ -42,7 +45,7 @@ pub(crate) struct NetworkDomain {
     pub session_ready: watch::Sender<u64>,
     /// Live child sessions on the current debugger attachment (`session_id -> target type`), kept across capture
     /// stop/restart because direct CDP transports do not replay `Target.attachedToTarget` for existing children.
-    /// Offline emulation also keeps `Network` enabled on iframe sessions.
+    /// Offline emulation also keeps `Network` enabled on iframe and worker sessions.
     attached_sessions: HashMap<String, String>,
     /// Monotonic capture id so stale listener or child-enable tasks cannot mutate a later capture.
     generation: u64,
@@ -75,6 +78,7 @@ impl NetworkDomain {
     pub(crate) fn reset_on_reattach(&mut self) {
         self.emulating = false;
         self.offline = false;
+        // Keep `desired_offline`: children attaching before root restore still apply retained offline emulation.
         self.attached_sessions.clear();
     }
 }
@@ -84,6 +88,7 @@ impl Default for NetworkDomain {
         Self {
             capture: false,
             offline: false,
+            desired_offline: false,
             emulating: false,
             enabled_sessions: HashSet::new(),
             session_ready: watch::channel(0).0,
@@ -593,7 +598,7 @@ pub(crate) async fn set_offline(
 }
 
 struct ReleasedCapture {
-    /// `(session_id, is_iframe)` sorted by session id.
+    /// `(session_id, offline_owned)` sorted by session id.
     children: Vec<(String, bool)>,
     child_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -616,8 +621,11 @@ fn release_capture(domain: &Mutex<NetworkDomain>, epoch: u64) -> Option<Released
     let mut children: Vec<(String, bool)> = sessions
         .into_iter()
         .map(|session| {
-            let is_iframe = guard.attached_sessions.get(&session).is_some_and(|kind| kind == "iframe");
-            (session, is_iframe)
+            let offline_owned = guard
+                .attached_sessions
+                .get(&session)
+                .is_some_and(|kind| crate::emulation::ChildKind::parse(kind).is_some());
+            (session, offline_owned)
         })
         .collect();
     children.sort_by(|a, b| a.0.cmp(&b.0));
@@ -645,13 +653,16 @@ async fn teardown_cdp(
             )
             .await;
     }
-    // Offline emulation only keeps `Network` enabled on the root tab and iframe child sessions; workers are always
-    // disabled when capture ends.
-    let targets = std::iter::once((None, true)).chain(children.into_iter().map(|(s, is_iframe)| (Some(s), is_iframe)));
+    // Offline emulation keeps `Network` enabled on the root tab, iframes, and workers: Chromium's
+    // `NetworkHandler::Disable` clears emulated network conditions, so disabling a worker while offline would drop
+    // its override while leaving its emulation slot marked offline. Children also check `desired_offline` because a
+    // child attaching after reattach applies retained offline emulation before root restore runs (or if it fails).
+    let targets = std::iter::once((None, true)).chain(children.into_iter().map(|(s, offline_owned)| (Some(s), offline_owned)));
     for (session, offline_owned) in targets {
         let (capture, offline) = {
             let guard = domain.lock().unwrap();
-            (guard.capture, guard.offline)
+            let offline = guard.offline || (session.is_some() && guard.desired_offline);
+            (guard.capture, offline)
         };
         if capture {
             break;
@@ -1974,6 +1985,9 @@ mod tests {
                 gate.release.notified().await;
                 flag.1 = false;
             }
+            if method == "Page.getFrameTree" && session_id.is_none() {
+                return Ok(json!({ "frameTree": { "frame": { "id": "main", "loaderId": "loader-main", "url": "https://example.com/" } } }));
+            }
             Ok(json!({}))
         }
 
@@ -2153,8 +2167,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_start_aborts_and_disables_gated_worker_enable() {
-        for kind in ["worker", "service_worker"] {
+    async fn dropping_start_aborts_gated_worker_enable_and_keeps_it_while_offline() {
+        for kind in ["worker", "shared_worker", "service_worker"] {
             for offline in [false, true] {
                 let calls = drop_start_with_gated_child(kind, offline).await;
                 let mut expected: Vec<(String, Option<String>)> = vec![
@@ -2165,8 +2179,8 @@ mod tests {
                 ];
                 if !offline {
                     expected.push(("Network.disable".into(), None));
+                    expected.push(("Network.disable".into(), Some("child-1".into())));
                 }
-                expected.push(("Network.disable".into(), Some("child-1".into())));
                 assert_eq!(calls, expected, "kind={kind} offline={offline}");
             }
         }
@@ -2191,13 +2205,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_stop_disables_workers_but_keeps_root_and_iframe() {
+    async fn offline_stop_keeps_root_iframe_and_workers() {
         let cdp = GateCdp::new();
         let domain = Arc::new(Mutex::new(NetworkDomain { offline: true, emulating: true, ..NetworkDomain::default() }));
         let bodies = Arc::new(Mutex::new(NetworkBodyMap::default()));
         let sub = start(cdp.clone(), domain.clone(), bodies, NetworkOptions { bodies: None }).await.unwrap();
 
-        for (session, kind) in [("iframe-1", "iframe"), ("worker-1", "worker"), ("sw-1", "service_worker")] {
+        let children = [
+            ("iframe-1", "iframe"),
+            ("worker-1", "worker"),
+            ("sh-1", "shared_worker"),
+            ("sw-1", "service_worker"),
+        ];
+        for (session, kind) in children {
             let _ = cdp.events.send(CdpEvent {
                 method: "Target.attachedToTarget".into(),
                 params: json!({ "sessionId": session, "targetInfo": { "targetId": session, "type": kind } }),
@@ -2205,7 +2225,7 @@ mod tests {
             });
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            while domain.lock().unwrap().enabled_sessions.len() < 3 {
+            while domain.lock().unwrap().enabled_sessions.len() < children.len() {
                 tokio::task::yield_now().await;
             }
         })
@@ -2221,7 +2241,7 @@ mod tests {
             .filter(|(m, _, _)| m == "Network.disable")
             .map(|(_, _, s)| s.clone())
             .collect();
-        assert_eq!(disabled, vec![Some("sw-1".into()), Some("worker-1".into())]);
+        assert!(disabled.is_empty(), "expected no Network.disable while offline, got {disabled:?}");
     }
 
     #[tokio::test]
@@ -2443,7 +2463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reattach_clears_offline_ownership_for_cancelled_startup() {
+    async fn reattach_drops_stale_sessions_and_restores_offline_ownership_for_cancelled_startup() {
         use browse_core::{CaptureDriver, Emulation, TabDriver};
 
         use crate::CdpTabDriver;
@@ -2465,16 +2485,55 @@ mod tests {
         .expect("old-worker was not recorded");
         assert!(driver.shared.network_domain.lock().unwrap().offline);
 
+        // Reattach clears the old attachment's offline flag and child sessions while keeping emulating true, and
+        // sends nothing until ensure_page_enabled lazily restores offline emulation on the new attachment.
+        let before_reattach = cdp.sent.lock().unwrap().len();
         let _ = cdp.events.send(CdpEvent {
             method: crate::wire::DEBUGGER_REATTACHED.into(),
             params: json!({}),
             session_id: None,
         });
         tokio::time::timeout(Duration::from_secs(2), async {
+            while driver.shared.state.lock().unwrap().reattach_generation < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reattach was not observed");
+        {
+            let guard = driver.shared.network_domain.lock().unwrap();
+            assert!(!guard.offline);
+            assert!(guard.emulating);
+            assert!(guard.attached_sessions.is_empty());
+        }
+        assert_eq!(cdp.sent.lock().unwrap().len(), before_reattach);
+
+        driver.shared.ensure_page_enabled(cdp.as_ref()).await.unwrap();
+        assert!(driver.shared.network_domain.lock().unwrap().offline);
+
+        let before = cdp.sent.lock().unwrap().len();
+        let attach = cdp.gate("Target.setAutoAttach", None);
+        let worker_enable = cdp.gate("Network.enable", Some("new-worker"));
+        let mut fut = Box::pin(driver.network(NetworkOptions { bodies: None }));
+        tokio::select! {
+            _ = &mut fut => panic!("network start resolved while Target.setAutoAttach was held"),
+            _ = attach.entered.notified() => {}
+        }
+        for (session, kind) in [("iframe-1", "iframe"), ("new-worker", "worker")] {
+            let _ = cdp.events.send(CdpEvent {
+                method: "Target.attachedToTarget".into(),
+                params: json!({ "sessionId": session, "targetInfo": { "targetId": session, "type": kind } }),
+                session_id: None,
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(2), worker_enable.entered.notified())
+            .await
+            .expect("new-worker Network.enable did not start");
+        tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 {
                     let guard = driver.shared.network_domain.lock().unwrap();
-                    if !guard.offline && !guard.emulating && guard.attached_sessions.is_empty() {
+                    if guard.enabled_sessions.contains("iframe-1") || guard.child_enables.contains_key("iframe-1") {
                         break;
                     }
                 }
@@ -2482,24 +2541,7 @@ mod tests {
             }
         })
         .await
-        .expect("reattach did not reset network domain state");
-
-        let before = cdp.sent.lock().unwrap().len();
-        let attach = cdp.gate("Target.setAutoAttach", None);
-        let iframe_enable = cdp.gate("Network.enable", Some("iframe-1"));
-        let mut fut = Box::pin(driver.network(NetworkOptions { bodies: None }));
-        tokio::select! {
-            _ = &mut fut => panic!("network start resolved while Target.setAutoAttach was held"),
-            _ = attach.entered.notified() => {}
-        }
-        let _ = cdp.events.send(CdpEvent {
-            method: "Target.attachedToTarget".into(),
-            params: json!({ "sessionId": "iframe-1", "targetInfo": { "targetId": "iframe-1", "type": "iframe" } }),
-            session_id: None,
-        });
-        tokio::time::timeout(Duration::from_secs(2), iframe_enable.entered.notified())
-            .await
-            .expect("iframe Network.enable did not start");
+        .expect("iframe-1 was not tracked by capture");
 
         drop(fut);
         let lifecycle = driver.shared.network_domain.lock().unwrap().lifecycle.clone();
@@ -2513,14 +2555,106 @@ mod tests {
             .filter(|(m, _, _)| m == "Network.disable")
             .map(|(_, _, s)| s.clone())
             .collect();
-        assert_eq!(disabled, vec![None, Some("iframe-1".into())]);
+        assert!(disabled.is_empty(), "expected no Network.disable while offline, got {disabled:?}");
         assert!(sent.iter().all(|(_, _, s)| s.as_deref() != Some("old-worker")));
         let last_root_wait = sent
             .iter()
             .rev()
             .find(|(m, _, s)| m == "Target.setAutoAttach" && s.is_none())
             .and_then(|(_, p, _)| p["waitForDebuggerOnStart"].as_bool());
-        assert_eq!(last_root_wait, Some(false));
+        assert_eq!(last_root_wait, Some(true));
+    }
+
+    #[tokio::test]
+    async fn reattach_keeps_child_offline_ownership_before_root_restore() {
+        use browse_core::{CaptureDriver, Emulation, TabDriver};
+
+        use crate::CdpTabDriver;
+
+        let cdp = GateCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        driver.emulate(Emulation::Offline(true)).await.unwrap();
+
+        let _ = cdp.events.send(CdpEvent {
+            method: crate::wire::DEBUGGER_REATTACHED.into(),
+            params: json!({}),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while driver.shared.state.lock().unwrap().reattach_generation < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reattach was not observed");
+        {
+            let guard = driver.shared.network_domain.lock().unwrap();
+            assert!(!guard.offline);
+            assert!(guard.desired_offline);
+            assert!(guard.emulating);
+        }
+
+        // Start capture before ensure_page_enabled restores root offline (matching a pre-restore or failed restore).
+        let before = cdp.sent.lock().unwrap().len();
+        let sub = driver.network(NetworkOptions { bodies: None }).await.unwrap();
+        for (session, kind) in [("iframe-1", "iframe"), ("new-worker", "worker")] {
+            let _ = cdp.events.send(CdpEvent {
+                method: "Target.attachedToTarget".into(),
+                params: json!({ "sessionId": session, "targetInfo": { "targetId": session, "type": kind } }),
+                session_id: None,
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let enabled = driver.shared.network_domain.lock().unwrap().enabled_sessions.len() >= 2;
+                let (iframe_offline, worker_offline) = {
+                    let sent = cdp.sent.lock().unwrap();
+                    let slice = &sent[before..];
+                    let iframe = slice.iter().any(|(m, p, s)| {
+                        s.as_deref() == Some("iframe-1")
+                            && m == "Network.emulateNetworkConditions"
+                            && p["offline"].as_bool() == Some(true)
+                    });
+                    let worker = slice.iter().any(|(m, p, s)| {
+                        s.as_deref() == Some("new-worker")
+                            && m == "Network.emulateNetworkConditionsByRule"
+                            && p["offline"].as_bool() == Some(true)
+                    });
+                    (iframe, worker)
+                };
+                if enabled && iframe_offline && worker_offline {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("children did not enable network and apply retained offline override");
+
+        sub.stop().await;
+        let disabled: Vec<Option<String>> = cdp.sent.lock().unwrap()[before..]
+            .iter()
+            .filter(|(m, _, _)| m == "Network.disable")
+            .map(|(_, _, s)| s.clone())
+            .collect();
+        assert_eq!(disabled, vec![None]);
+
+        // Clearing offline with no active capture drops desired ownership and disables the kept child sessions.
+        let before_reset = cdp.sent.lock().unwrap().len();
+        driver.emulate(Emulation::Offline(false)).await.unwrap();
+        {
+            let guard = driver.shared.network_domain.lock().unwrap();
+            assert!(!guard.offline);
+            assert!(!guard.desired_offline);
+            assert!(!guard.emulating);
+        }
+        let mut reset_disabled: Vec<Option<String>> = cdp.sent.lock().unwrap()[before_reset..]
+            .iter()
+            .filter(|(m, _, _)| m == "Network.disable")
+            .map(|(_, _, s)| s.clone())
+            .collect();
+        reset_disabled.sort();
+        assert_eq!(reset_disabled, vec![None, Some("iframe-1".into()), Some("new-worker".into())]);
     }
 
     #[tokio::test]
