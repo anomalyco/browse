@@ -182,12 +182,20 @@ pub(crate) struct ChildEmulation {
 }
 
 fn viewport_params(v: &ViewportOverride) -> Value {
-    json!({
+    let mut params = json!({
         "width": v.width,
         "height": v.height,
         "deviceScaleFactor": v.device_scale_factor,
         "mobile": v.mobile,
-    })
+    });
+    // CDP treats 0 as "don't override", so only derive screen metrics when both dimensions are set.
+    if v.mobile && v.width > 0 && v.height > 0 {
+        let (orientation, angle) = if v.height >= v.width { ("portraitPrimary", 0) } else { ("landscapePrimary", 90) };
+        params["screenWidth"] = json!(v.width);
+        params["screenHeight"] = json!(v.height);
+        params["screenOrientation"] = json!({ "type": orientation, "angle": angle });
+    }
+    params
 }
 
 fn media_params(override_: &MediaOverride) -> Value {
@@ -1478,5 +1486,58 @@ mod tests {
         assert_eq!(st.emulation.desired.viewport.as_ref().map(|v| &v["width"]), Some(&json!(1024)));
         drop(st);
         assert_eq!(driver.shared.pending_emulation_restore(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn viewport_params_sets_screen_metrics_only_for_sized_mobile_viewports() {
+        let portrait = ViewportOverride { width: 390, height: 844, device_scale_factor: 3.0, mobile: true };
+        let expected_portrait = json!({
+            "width": 390,
+            "height": 844,
+            "deviceScaleFactor": 3.0,
+            "mobile": true,
+            "screenWidth": 390,
+            "screenHeight": 844,
+            "screenOrientation": { "type": "portraitPrimary", "angle": 0 },
+        });
+        assert_eq!(viewport_params(&portrait), expected_portrait);
+
+        let landscape = ViewportOverride { width: 844, height: 390, device_scale_factor: 3.0, mobile: true };
+        assert_eq!(
+            viewport_params(&landscape),
+            json!({
+                "width": 844,
+                "height": 390,
+                "deviceScaleFactor": 3.0,
+                "mobile": true,
+                "screenWidth": 844,
+                "screenHeight": 390,
+                "screenOrientation": { "type": "landscapePrimary", "angle": 90 },
+            })
+        );
+
+        let square = ViewportOverride { width: 500, height: 500, device_scale_factor: 2.0, mobile: true };
+        assert_eq!(
+            viewport_params(&square)["screenOrientation"],
+            json!({ "type": "portraitPrimary", "angle": 0 })
+        );
+
+        for (width, height, mobile) in [(0, 844, true), (390, 0, true), (0, 0, true), (1280, 720, false), (600, 900, false)] {
+            let params = viewport_params(&ViewportOverride { width, height, device_scale_factor: 1.0, mobile });
+            assert_eq!(
+                params,
+                json!({ "width": width, "height": height, "deviceScaleFactor": 1.0, "mobile": mobile }),
+                "({width}, {height}, mobile={mobile})"
+            );
+        }
+
+        // The full mobile payload is sent on emulate and re-sent identically on reattach restore.
+        let cdp = FakeCdp::new();
+        let driver = CdpTabDriver::new(cdp.clone());
+        driver.emulate(Emulation::Viewport(Some(portrait))).await.unwrap();
+        cdp.reattach();
+        until(|| driver.shared.state.lock().unwrap().reattach_generation == 1).await;
+        driver.shared.ensure_page_enabled(cdp.as_ref()).await.unwrap();
+        assert_eq!(cdp.params_for(None, "Emulation.setDeviceMetricsOverride"), vec![expected_portrait.clone(), expected_portrait]);
     }
 }
