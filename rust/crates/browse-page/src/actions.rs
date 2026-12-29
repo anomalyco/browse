@@ -300,7 +300,9 @@ pub(crate) async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Poin
     Ok(None)
 }
 
-/// Scrolls an element into view; with human input, the page first scrolls toward it in wheel flicks.
+/// Scrolls an element into view; with human input, the page (or a clipping nested scroller) first scrolls toward it in
+/// wheel flicks, then `scroll_element_into_view` confirms visibility (via `IntersectionObserver` on foreground tabs,
+/// falling back to the synchronous check when hidden or timed out).
 pub async fn scroll_into_view(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Element) -> Result<()> {
     if input.human() && element.frame == page.main_frame() {
         human_scroll(page, input, element).await?;
@@ -315,33 +317,108 @@ async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Elem
         return Ok(());
     }
     let goal = height * human::random(0.35, 0.5);
-    let measure = || async {
+    let read_rect = || async {
         let rect = page.call_element(element, "rect", vec![], false).await.ok()?;
-        let top = rect["y"].as_f64()?;
-        let bottom = top + rect["height"].as_f64()?;
-        Some(((top + bottom) / 2.0 - goal, top >= 0.0 && bottom <= height))
+        let x = rect["x"].as_f64()?;
+        let y = rect["y"].as_f64()?;
+        let h = rect["height"].as_f64()?;
+        Some((x, y, y + h))
     };
-    let Some(mut at) = measure().await else { return Ok(()) };
-    if at.1 {
-        return Ok(());
-    }
-    let pointer = match input.pointer() {
-        Some(pointer) => pointer,
-        None => {
-            let rest = Point { x: width * human::random(0.35, 0.65), y: height * human::random(0.35, 0.65) };
-            input.move_to(rest, 1).await?
-        }
+    let read_info = |pointer: Option<Point>| async move {
+        let preferred = pointer.map(|p| json!({ "x": p.x, "y": p.y })).unwrap_or(Value::Null);
+        let anchor = json!([human::random(0.35, 0.65), human::random(0.35, 0.65)]);
+        page.call_element(element, "scrollChain", vec![v(true), v(preferred), v(anchor)], false).await.ok()
     };
     let read_scroll = || page.call_value(&element.frame, "scrollState", vec![v(Value::Null)], false);
     let read_chain = || page.call_element(element, "scrollChain", vec![], false);
+
+    let mut info = read_info(input.pointer()).await;
+    if info.as_ref().and_then(|val| val["visible"].as_bool()) == Some(true) {
+        return Ok(());
+    }
+    let Some(mut elem_rect) = read_rect().await else { return Ok(()) };
+    let mut page_pointer: Option<Point> = None;
+    let mut scrolled_nested = false;
+
     for _ in 0..12 {
-        if at.0.abs() <= 2.0 {
+        let scroller = info.as_ref().and_then(|val| crate::scrolling::NestedScroller::from_value(&val["scroller"]));
+        if let Some(sc) = scroller
+            && let Some(vis) = sc.visible_box
+        {
+            // Defer straight to native `scrollIntoView` when the visible nested scroller has no verified wheel point
+            // (for example, covered by a scrollable overlay).
+            let Some(at) = sc.point else {
+                break;
+            };
+            let cap = human::random(450.0, 900.0);
+            let step_x = if sc.dx.abs() < 1.0 { 0.0 } else { sc.dx.signum() * sc.dx.abs().min(cap) };
+            let step_y = if sc.dy.abs() < 1.0 { 0.0 } else { sc.dy.signum() * sc.dy.abs().min(cap) };
+            if step_x == 0.0 && step_y == 0.0 {
+                break;
+            }
+            let chain_start = info.clone();
+            let slow = match input.pointer() {
+                Some(p) if vis.contains_inside(p) && p.x.round() == at.x && p.y.round() == at.y => {
+                    input.wheel_timed_at(at, step_x, step_y).await?
+                }
+                _ => {
+                    input.mark_aimed(at);
+                    input.wheel_timed(at, step_x, step_y).await?
+                }
+            };
+            scrolled_nested = true;
+            let settle_began = Instant::now();
+            if let Some(ref start) = chain_start {
+                let patience = if slow || sc.hidden {
+                    crate::scrolling::Patience::HIDDEN
+                } else {
+                    crate::scrolling::Patience::VISIBLE
+                };
+                let _ = crate::scrolling::settle_scroll(&read_chain, start, None, patience).await;
+            }
+            info = read_info(input.pointer()).await;
+            if info.as_ref().and_then(|val| val["visible"].as_bool()) == Some(true) {
+                break;
+            }
+            let Some(next_rect) = read_rect().await else { break };
+            if (next_rect.0 - elem_rect.0).abs() < 1.0 && (next_rect.1 - elem_rect.1).abs() < 1.0 {
+                break;
+            }
+            elem_rect = next_rect;
+            // Once a throttled tab's flick has landed, let `scroll_element_into_view` finish the jump instead of
+            // queueing more ~1 Hz flicks.
+            if slow {
+                break;
+            }
+            human::sleep_ms(human::random(90.0, 240.0) - settle_began.elapsed().as_secs_f64() * 1000.0).await;
+            continue;
+        }
+
+        // Scroll the page toward an offscreen clipping scroller when one exists, otherwise toward the element itself.
+        let (top, bottom) = match scroller {
+            Some(sc) => (sc.rect.y, sc.rect.y + sc.rect.height),
+            None => (elem_rect.1, elem_rect.2),
+        };
+        let delta = (top + bottom) / 2.0 - goal;
+        if (top >= 0.0 && bottom <= height) || delta.abs() <= 2.0 {
             break;
         }
-        let amount = at.0.signum() * at.0.abs().min(human::random(450.0, 900.0));
+        let pointer = match page_pointer {
+            Some(p) => p,
+            None if scrolled_nested => crate::scrolling::page_scroll_point(page, &element.frame, input).await?,
+            None => match input.pointer() {
+                Some(p) => p,
+                None => {
+                    let rest = Point { x: width * human::random(0.35, 0.65), y: height * human::random(0.35, 0.65) };
+                    input.move_to(rest, 1).await?
+                }
+            },
+        };
+        page_pointer = Some(pointer);
+        let amount = delta.signum() * delta.abs().min(human::random(450.0, 900.0));
         let start = read_scroll().await.ok();
         let room = start.as_ref().is_some_and(|s| crate::scrolling::has_room(s, 0.0, amount));
-        let chain_start = if room { None } else { read_chain().await.ok() };
+        let chain_start = if room { None } else { info.clone() };
         let slow = input.wheel_timed(pointer, 0.0, amount).await?;
         let settle_began = Instant::now();
         // Chromium can ack `mouseWheel` a full compositor tick before committing the scroll offset, so wait for the
@@ -354,14 +431,25 @@ async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Elem
         } else if slow && let Some(ref chain_start) = chain_start {
             let _ = crate::scrolling::settle_scroll(&read_chain, chain_start, None, crate::scrolling::Patience::HIDDEN).await;
         }
-        let Some(next) = measure().await else { break };
-        if (next.0 - at.0).abs() < 1.0 {
+        info = read_info(input.pointer()).await;
+        if info.as_ref().and_then(|val| val["visible"].as_bool()) == Some(true) {
             break;
         }
-        at = next;
+        let Some(next_rect) = read_rect().await else { break };
+        if (next_rect.1 - elem_rect.1).abs() < 1.0 {
+            break;
+        }
+        elem_rect = next_rect;
         // Once a throttled tab's flick has landed, let `scroll_element_into_view` finish the jump instead of
         // queueing more ~1 Hz flicks.
-        if slow || at.1 || at.0.abs() <= 2.0 {
+        if slow {
+            break;
+        }
+        let next_has_scroller = info
+            .as_ref()
+            .and_then(|val| crate::scrolling::NestedScroller::from_value(&val["scroller"]))
+            .is_some();
+        if !next_has_scroller && elem_rect.1 >= 0.0 && elem_rect.2 <= height {
             break;
         }
         human::sleep_ms(human::random(90.0, 240.0) - settle_began.elapsed().as_secs_f64() * 1000.0).await;

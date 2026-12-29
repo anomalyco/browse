@@ -38,6 +38,7 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "count",
   "describe",
   "domQuiet",
+  "elementScrollPoint",
   "fileInput",
   "fill",
   "first",

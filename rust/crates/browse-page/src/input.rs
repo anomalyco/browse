@@ -1465,6 +1465,7 @@ mod tests {
         wheels: Mutex<Vec<(f64, f64, f64, f64)>>,
         scroll_point: Mutex<Option<serde_json::Value>>,
         scroll_point_calls: Mutex<Vec<serde_json::Value>>,
+        scroll_into_view_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1560,7 +1561,45 @@ mod tests {
                 return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "width": 800.0, "height": 600.0 }))));
             }
             if decl.contains("return this.scrollIntoView(...args)") {
+                self.scroll_into_view_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Ok(Ok(browse_core::Evaluated::Json(serde_json::Value::Bool(false))));
+            }
+            if decl.contains("return this.scrollChain(...args)") && matches!(token, "nested" | "nested-far" | "nested-covered") {
+                let (start_y, max_scroll) = if token == "nested-far" { (2000.0, 2000.0) } else { (450.0, 400.0) };
+                let scrolled_y: f64 = self
+                    .wheels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(x, y, _, _)| (50.0..=350.0).contains(x) && (100.0..=300.0).contains(y))
+                    .map(|(_, _, _, dy)| *dy)
+                    .sum::<f64>()
+                    .clamp(0.0, max_scroll);
+                let elem_y = start_y - scrolled_y;
+                let visible = elem_y >= 100.0 && elem_y + 30.0 <= 300.0;
+                let point = if token == "nested-covered" {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({ "x": 200.0, "y": 200.0 })
+                };
+                let scroller = if visible {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({
+                        "dx": 0.0,
+                        "dy": (elem_y + 15.0) - 200.0,
+                        "rect": { "x": 50.0, "y": 100.0, "width": 300.0, "height": 200.0 },
+                        "box": { "x": 50.0, "y": 100.0, "width": 300.0, "height": 200.0 },
+                        "point": point,
+                        "hidden": false,
+                    })
+                };
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({
+                    "x": [0.0, 0.0],
+                    "y": [scrolled_y, 0.0],
+                    "visible": visible,
+                    "scroller": scroller,
+                }))));
             }
             if decl.contains("return this.rect(...args)") {
                 let rect = match token {
@@ -1569,6 +1608,19 @@ mod tests {
                         serde_json::json!({ "x": 200.0, "y": 1200.0, "width": 40.0, "height": 40.0 })
                     }
                     "dst" => serde_json::json!({ "x": 200.0, "y": 300.0, "width": 40.0, "height": 40.0 }),
+                    "nested" | "nested-far" | "nested-covered" => {
+                        let (start_y, max_scroll) = if token == "nested-far" { (2000.0, 2000.0) } else { (450.0, 400.0) };
+                        let scrolled_y: f64 = self
+                            .wheels
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(x, y, _, _)| (50.0..=350.0).contains(x) && (100.0..=300.0).contains(y))
+                            .map(|(_, _, _, dy)| *dy)
+                            .sum::<f64>()
+                            .clamp(0.0, max_scroll);
+                        serde_json::json!({ "x": 60.0, "y": start_y - scrolled_y, "width": 120.0, "height": 30.0 })
+                    }
                     _ => return Err(DriverError::Unsupported("call")),
                 };
                 return Ok(Ok(browse_core::Evaluated::Json(rect)));
@@ -1712,6 +1764,7 @@ mod tests {
             wheels: Mutex::new(Vec::new()),
             scroll_point: Mutex::new(None),
             scroll_point_calls: Mutex::new(Vec::new()),
+            scroll_into_view_calls: std::sync::atomic::AtomicUsize::new(0),
         });
         (TabPage::attach(1, tab.clone()).await.unwrap(), tab)
     }
@@ -1828,9 +1881,15 @@ mod tests {
         let call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
         assert_eq!(call[0]["v"], serde_json::json!({ "x": 200.0, "y": 150.0 }));
 
-        // When pageScrollPoint returns null (preferred and every grid candidate rejected), fall back to center
-        // instead of reusing the rejected pointer.
+        assert_eq!(
+            crate::scrolling::find_page_scroll_point(&page, "top", &mut input).await,
+            Some(Point { x: 200.0, y: 150.0 }),
+        );
+
+        // When pageScrollPoint returns null (preferred and every grid candidate rejected), edge-scroll lookup
+        // preserves None while normal page_scroll_point falls back to center instead of reusing the rejected pointer.
         *tab.scroll_point.lock().unwrap() = Some(serde_json::Value::Null);
+        assert_eq!(crate::scrolling::find_page_scroll_point(&page, "top", &mut input).await, None);
         let fallback = crate::scrolling::page_scroll_point(&page, "top", &mut input).await.unwrap();
         assert_eq!(fallback, Point { x: 400.0, y: 300.0 });
         drop(input);
@@ -1841,6 +1900,118 @@ mod tests {
         assert_eq!(plain_fallback, Point { x: 400.0, y: 300.0 });
         let last_call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
         assert_eq!(last_call, serde_json::json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scroll_into_view_wheels_nested_scroller_and_stops_when_slow() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        let make_el = |id: &str| Element {
+            frame: "top".into(),
+            handle: browse_core::RemoteRef::new(
+                FrameId::from("top"),
+                browse_core::World::Isolated,
+                browse_core::DocumentId(1),
+                id,
+            ),
+        };
+
+        let nested = make_el("nested");
+        crate::actions::scroll_into_view(&page, &mut input, &nested).await.unwrap();
+        let wheels = tab.wheels.lock().unwrap().clone();
+        assert!(!wheels.is_empty(), "expected wheel flicks over the nested scroller");
+        for (x, y, _, _) in &wheels {
+            assert!((51.0..=349.0).contains(x) && (101.0..=299.0).contains(y), "wheel ({x}, {y}) missed nested box");
+        }
+        // Foreground tabs still call helpers.scrollIntoView so IntersectionObserver confirms visibility.
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Already visible now: no wheel flick runs, and helpers.scrollIntoView still confirms via IntersectionObserver.
+        let before = wheels.len();
+        crate::actions::scroll_into_view(&page, &mut input, &nested).await.unwrap();
+        assert_eq!(tab.wheels.lock().unwrap().len(), before);
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Covered nested scroller (point: null): even with the pointer already inside the box, sends no wheel and
+        // defers straight to native scrollIntoView.
+        tab.wheels.lock().unwrap().clear();
+        assert_eq!(input.pointer(), Some(Point { x: 200.0, y: 200.0 }));
+        let covered = make_el("nested-covered");
+        crate::actions::scroll_into_view(&page, &mut input, &covered).await.unwrap();
+        assert!(tab.wheels.lock().unwrap().is_empty(), "must not wheel a covered nested scroller");
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Throttled tab (slow wheel ack): stops after a single flick and lets scrollIntoView finish.
+        tab.wheels.lock().unwrap().clear();
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let far = make_el("nested-far");
+        crate::actions::scroll_into_view(&page, &mut input, &far).await.unwrap();
+        let total_dy: f64 = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((450.0..=900.0).contains(&total_dy), "expected one bounded flick before slow break, got {total_dy}");
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_to_edge_uses_bounded_flicks_and_falls_back_when_far_stuck_or_slow() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        let at = Point { x: 400.0, y: 300.0 };
+        let state_of = |y: f64, height: f64| {
+            serde_json::json!({
+                "x": 0.0,
+                "y": y,
+                "width": 800.0,
+                "height": height,
+                "clientWidth": 800.0,
+                "clientHeight": 600.0,
+                "hidden": false,
+            })
+        };
+
+        // Already at top: no wheel and no fallback needed.
+        let top = state_of(0.0, 2000.0);
+        let read_top = || std::future::ready(Ok(state_of(0.0, 2000.0)));
+        assert!(crate::scrolling::wheel_to_edge(&mut input, at, "top", &top, &read_top).await.unwrap());
+        assert!(tab.wheels.lock().unwrap().is_empty());
+
+        // Reachable bottom (1400 px): wheels across flicks at one landed coordinate without fallback.
+        let read_2000 = || {
+            let y = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum::<f64>().clamp(0.0, 1400.0);
+            std::future::ready(Ok(state_of(y, 2000.0)))
+        };
+        assert!(crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &top, &read_2000).await.unwrap());
+        let wheels = tab.wheels.lock().unwrap().clone();
+        assert!(!wheels.is_empty());
+        let (first_x, first_y, _, _) = wheels[0];
+        assert!(wheels.iter().all(|(x, y, _, _)| *x == first_x && *y == first_y), "re-aimed between flicks: {wheels:?}");
+        let sum_dy: f64 = wheels.iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((sum_dy - 1400.0).abs() <= 2.0, "expected ~1400 px, got {sum_dy}");
+
+        // Too far (> EDGE_MAX_WHEEL_PX): returns false immediately without sending wheels.
+        tab.wheels.lock().unwrap().clear();
+        let huge = state_of(0.0, 20_000.0);
+        let read_huge = || std::future::ready(Ok(state_of(0.0, 20_000.0)));
+        assert!(!crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &huge, &read_huge).await.unwrap());
+        assert!(tab.wheels.lock().unwrap().is_empty());
+
+        // Stuck scroller: stops after one flick and returns false.
+        let stuck = state_of(0.0, 3000.0);
+        let read_stuck = || std::future::ready(Ok(state_of(0.0, 3000.0)));
+        assert!(!crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &stuck, &read_stuck).await.unwrap());
+        let stuck_dy: f64 = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((700.0..=1000.0).contains(&stuck_dy), "expected one flick when stuck, got {stuck_dy}");
+
+        // Slow/throttled ack: stops after one flick and returns false when still short of bottom.
+        tab.wheels.lock().unwrap().clear();
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let slow_start = state_of(0.0, 4000.0);
+        let read_4000 = || {
+            let y = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum::<f64>().clamp(0.0, 3400.0);
+            std::future::ready(Ok(state_of(y, 4000.0)))
+        };
+        assert!(!crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &slow_start, &read_4000).await.unwrap());
+        let slow_dy: f64 = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((700.0..=1000.0).contains(&slow_dy), "expected one flick when slow, got {slow_dy}");
     }
 
     #[tokio::test]

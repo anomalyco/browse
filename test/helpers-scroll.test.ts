@@ -15,7 +15,18 @@ type FakeEl = {
   clientWidth: number
   clientHeight: number
   parentElement: FakeEl | null
-  style: { position: string; overflow: string; overflowX: string; overflowY: string }
+  style: {
+    position: string
+    overflow: string
+    overflowX: string
+    overflowY: string
+    transform?: string
+    scale?: string
+    rotate?: string
+    zoom?: string
+    direction?: string
+    writingMode?: string
+  }
   scrolled: number
   getBoundingClientRect: () => Rect
   getClientRects: () => Rect[]
@@ -31,20 +42,34 @@ function makeElement(
     overflow?: string
     overflowX?: string
     overflowY?: string
+    transform?: string
+    scale?: string
+    rotate?: string
+    zoom?: string
+    direction?: string
+    writingMode?: string
+    clientWidth?: number
+    clientHeight?: number
   } = {},
 ): FakeEl {
   const el: FakeEl = {
     rect,
     clientLeft: 0,
     clientTop: 0,
-    clientWidth: rect.width,
-    clientHeight: rect.height,
+    clientWidth: opts.clientWidth ?? rect.width,
+    clientHeight: opts.clientHeight ?? rect.height,
     parentElement: opts.parent ?? null,
     style: {
       position: opts.position ?? "static",
       overflow: opts.overflow ?? "visible",
       overflowX: opts.overflowX ?? opts.overflow ?? "visible",
       overflowY: opts.overflowY ?? opts.overflow ?? "visible",
+      transform: opts.transform ?? "none",
+      scale: opts.scale ?? "none",
+      rotate: opts.rotate ?? "none",
+      zoom: opts.zoom ?? "1",
+      direction: opts.direction ?? "ltr",
+      writingMode: opts.writingMode ?? "horizontal-tb",
     },
     scrolled: 0,
     getBoundingClientRect: () => el.rect,
@@ -60,7 +85,13 @@ function makeElement(
 function loadHelpers(
   visibilityState: "visible" | "hidden",
   viewport = { width: 1280, height: 800 },
-  opts: { scripts?: unknown[]; captureResult?: Record<string, unknown>; noCancel?: boolean } = {},
+  opts: {
+    scripts?: unknown[]
+    captureResult?: Record<string, unknown>
+    noCancel?: boolean
+    ioMode?: "auto" | "stall" | number
+    isIframe?: boolean
+  } = {},
 ) {
   const captureLiteral = JSON.stringify(opts.captureResult ?? {})
   const src = fs
@@ -76,7 +107,7 @@ function loadHelpers(
     scrollX: 0,
     scrollY: 0,
   }
-  fakeWindow.top = fakeWindow
+  fakeWindow.top = opts.isIframe ? {} : fakeWindow
 
   const fakeDocument = {
     visibilityState,
@@ -93,6 +124,12 @@ function loadHelpers(
     }
     observe(el: FakeEl) {
       ioCalled++
+      if (opts.ioMode === "stall") return
+      if (typeof opts.ioMode === "number") {
+        const ratio = opts.ioMode
+        queueMicrotask(() => this.cb([{ intersectionRatio: ratio }]))
+        return
+      }
       const r = el.getBoundingClientRect()
       const inView = r.top >= 0 && r.left >= 0 && r.bottom <= viewport.height && r.right <= viewport.width
       queueMicrotask(() => this.cb([{ intersectionRatio: inView ? 1 : 0 }]))
@@ -202,6 +239,42 @@ function loadHelpers(
     isFocused: (el: unknown, requireDocumentFocus?: boolean) => boolean
     isTextEntry: (el: unknown) => boolean
     pageScrollPoint: (preferred?: { x: number; y: number } | null, anchor?: [number, number]) => { x: number; y: number } | null
+    elementScrollPoint: (
+      el: FakeEl,
+      axis: "x" | "y",
+      anchor?: [number, number],
+      preferred?: { x: number; y: number } | null,
+    ) => { x: number; y: number } | null
+    scrollState: (el: FakeEl | null) => {
+      x: number
+      y: number
+      width: number
+      height: number
+      clientWidth: number
+      clientHeight: number
+      hidden: boolean
+      rtl: boolean
+      vertical: boolean
+    }
+    scrollTo: (el: FakeEl | null, edge: "top" | "bottom" | "left" | "right") => void
+    scrollChain: (
+      el: FakeEl,
+      includeTarget?: boolean,
+      preferred?: { x: number; y: number } | null,
+      anchor?: [number, number],
+    ) => {
+      x: number[]
+      y: number[]
+      visible?: boolean
+      scroller?: {
+        dx: number
+        dy: number
+        rect: { x: number; y: number; width: number; height: number }
+        box: { x: number; y: number; width: number; height: number } | null
+        point: { x: number; y: number } | null
+        hidden: boolean
+      } | null
+    }
   }
   helpers.inj = {
     elementState: () => ({ matches: true }),
@@ -278,6 +351,119 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     const visibleInside = makeElement(makeRect(60, 140, 120, 30), { parent: scroller })
     await helpers.scrollIntoView(visibleInside)
     expect(visibleInside.scrolled).toBe(0)
+  })
+
+  test("visible tab falls back to synchronous visibility only when IntersectionObserver times out (null)", async () => {
+    const { helpers, body, getIoCalled } = loadHelpers("visible", undefined, { ioMode: "stall" })
+    const inView = makeElement(makeRect(100, 200, 180, 40), { parent: body })
+    const offscreen = makeElement(makeRect(100, 1200, 180, 40), { parent: body })
+    const scroller = makeElement(makeRect(50, 100, 300, 200), { parent: body, overflowY: "auto" })
+    const visibleInside = makeElement(makeRect(60, 140, 120, 30), { parent: scroller })
+    const clippedBelow = makeElement(makeRect(60, 340, 120, 30), { parent: scroller })
+
+    // Shadow-root child and slotted child clipped by a scrollable container still scroll on timeout.
+    const host = makeElement(makeRect(50, 100, 300, 200), { parent: scroller })
+    const shadowChild = makeElement(makeRect(60, 340, 120, 30))
+    shadowChild.getRootNode = () => ({ nodeType: 11, host } as { nodeType: number })
+    const slotHost = makeElement(makeRect(400, 100, 300, 200), { parent: body })
+    const shadowScroller = makeElement(makeRect(400, 100, 300, 200), { overflowY: "auto" })
+    shadowScroller.getRootNode = () => ({ nodeType: 11, host: slotHost } as { nodeType: number })
+    const slot = makeElement(makeRect(400, 100, 300, 200), { parent: shadowScroller })
+    const slottedClipped = Object.assign(makeElement(makeRect(410, 350, 120, 30), { parent: slotHost }), { assignedSlot: slot })
+
+    const iframeEnv = loadHelpers("visible", undefined, { ioMode: "stall", isIframe: true })
+    const inIframe = makeElement(makeRect(100, 200, 180, 40), { parent: iframeEnv.body })
+
+    const results = await Promise.all([
+      helpers.scrollIntoView(inView),
+      helpers.scrollIntoView(offscreen),
+      helpers.scrollIntoView(visibleInside),
+      helpers.scrollIntoView(clippedBelow),
+      helpers.scrollIntoView(shadowChild),
+      helpers.scrollIntoView(slottedClipped),
+      iframeEnv.helpers.scrollIntoView(inIframe),
+    ])
+    expect(getIoCalled()).toBe(6)
+    expect(results).toEqual([false, "called", false, "called", "called", "called", "called"])
+    expect([inView.scrolled, offscreen.scrolled, visibleInside.scrolled, clippedBelow.scrolled, shadowChild.scrolled, slottedClipped.scrolled, inIframe.scrolled])
+      .toEqual([0, 1, 0, 1, 1, 1, 1])
+
+    // Explicit 0 or partial ratios from IntersectionObserver must still scroll; 1 still skips.
+    for (const [ratio, expected] of [[0, "called"], [0.5, "called"], [1, false]] as const) {
+      const env = loadHelpers("visible", undefined, { ioMode: ratio })
+      const el = makeElement(makeRect(100, 200, 180, 40), { parent: env.body })
+      expect(await env.helpers.scrollIntoView(el)).toBe(expected)
+      expect(el.scrolled).toBe(expected === false ? 0 : 1)
+    }
+  })
+
+  test("scrollChain(el, true) reports visibility and nearest clipping scrollable ancestor while keeping 1-arg shape", () => {
+    const { helpers, fakeDocument, body } = loadHelpers("visible", { width: 1000, height: 800 })
+    const scroller = Object.assign(makeElement(makeRect(50, 100, 300, 200), { parent: body, overflowY: "auto" }), {
+      localName: "div",
+      scrollLeft: 0,
+      scrollTop: 0,
+      scrollWidth: 300,
+      scrollHeight: 1000,
+    })
+    Object.assign(fakeDocument, { elementFromPoint: () => scroller })
+    const visibleRow = Object.assign(makeElement(makeRect(60, 140, 120, 30), { parent: scroller }), { scrollLeft: 0, scrollTop: 0 })
+    const clippedRow = Object.assign(makeElement(makeRect(60, 450, 120, 30), { parent: scroller }), { scrollLeft: 0, scrollTop: 0 })
+
+    expect(helpers.scrollChain(clippedRow)).toEqual({ x: [0, 0, 0], y: [0, 0, 0] })
+    expect(helpers.scrollChain(visibleRow, true)).toEqual({ x: [0, 0, 0], y: [0, 0, 0], visible: true, scroller: null })
+
+    const clipped = helpers.scrollChain(clippedRow, true)
+    expect(clipped.visible).toBe(false)
+    expect(clipped.scroller).toEqual({
+      dx: 0,
+      dy: 265,
+      rect: { x: 50, y: 100, width: 300, height: 200 },
+      box: { x: 50, y: 100, width: 300, height: 200 },
+      point: { x: 200, y: 200 },
+      hidden: false,
+    })
+
+    // Reuses a preferred pointer when it directly hits the scroller, skips it when covered, and returns point: null
+    // when a scrollable overlay covers the entire nested box (even when the preferred pointer lies inside box).
+    expect(helpers.scrollChain(clippedRow, true, { x: 120, y: 150 }, [0.5, 0.5]).scroller?.point).toEqual({ x: 120, y: 150 })
+    const overlay = Object.assign(makeElement(makeRect(50, 100, 300, 200), { parent: body, overflowY: "auto" }), {
+      localName: "div",
+      scrollWidth: 300,
+      scrollHeight: 900,
+    })
+    Object.assign(fakeDocument, { elementFromPoint: (x: number, y: number) => (x === 120 && y === 150 ? overlay : scroller) })
+    expect(helpers.scrollChain(clippedRow, true, { x: 120, y: 150 }, [0.5, 0.5]).scroller?.point).toEqual({ x: 200, y: 200 })
+    Object.assign(fakeDocument, { elementFromPoint: () => overlay })
+    const covered = helpers.scrollChain(clippedRow, true, { x: 120, y: 150 }, [0.5, 0.5])
+    expect(covered.scroller?.box).toEqual({ x: 50, y: 100, width: 300, height: 200 })
+    expect(covered.scroller?.point).toBeNull()
+    Object.assign(fakeDocument, { elementFromPoint: () => scroller })
+
+    // Offscreen nested scroller reports box: null and its own rect so the page can scroll toward it first.
+    const offScroller = Object.assign(makeElement(makeRect(50, 1200, 300, 200), { parent: body, overflowY: "auto" }), {
+      scrollLeft: 0,
+      scrollTop: 0,
+      scrollWidth: 300,
+      scrollHeight: 1000,
+    })
+    const offRow = Object.assign(makeElement(makeRect(60, 1600, 120, 30), { parent: offScroller }), { scrollLeft: 0, scrollTop: 0 })
+    const off = helpers.scrollChain(offRow, true)
+    expect(off.visible).toBe(false)
+    expect(off.scroller?.box).toBeNull()
+    expect(off.scroller?.point).toBeNull()
+    expect(off.scroller?.rect).toEqual({ x: 50, y: 1200, width: 300, height: 200 })
+
+    // Doubly nested: inner scroller is clipped out of outer scroller, so the visible outer scroller is chosen first.
+    const inner = Object.assign(makeElement(makeRect(60, 500, 200, 100), { parent: scroller, overflowY: "auto" }), {
+      scrollLeft: 0,
+      scrollTop: 0,
+      scrollWidth: 200,
+      scrollHeight: 600,
+    })
+    const deepRow = Object.assign(makeElement(makeRect(70, 750, 100, 20), { parent: inner }), { scrollLeft: 0, scrollTop: 0 })
+    const deep = helpers.scrollChain(deepRow, true)
+    expect(deep.scroller?.box).toEqual({ x: 50, y: 100, width: 300, height: 200 })
   })
 
   test("clickPoint returns visible box width and height alongside center coordinates", () => {
@@ -481,5 +667,194 @@ describe("helpers.js scrollIntoView and clickPoint (Wave 2 P0)", () => {
     expect(helpers.pageScrollPoint({ x: 750, y: 150 })).toEqual({ x: 500, y: 400 })
     // Non-scrolling content inside an open shadow root outside any scroller remains usable.
     expect(helpers.pageScrollPoint({ x: 250, y: 250 })).toEqual({ x: 250, y: 250 })
+  })
+
+  test("elementScrollPoint requires wheel-eligible overflow, unclipped viewport bounds, and direct hit-test", () => {
+    const { helpers, fakeDocument, body } = loadHelpers("visible", { width: 1000, height: 800 })
+    const makeBox = (rect: Rect, opts: Parameters<typeof makeElement>[1], scrollWidth = rect.width, scrollHeight = rect.height) =>
+      Object.assign(makeElement(rect, opts), { localName: "div", scrollWidth, scrollHeight })
+
+    // Eligible overflow values on the requested axis succeed; hidden/clip/visible and wrong axis return null.
+    for (const ov of ["auto", "scroll", "overlay"]) {
+      const box = makeBox(makeRect(100, 100, 200, 200), { parent: body, overflowY: ov, overflowX: "hidden" }, 600, 600)
+      Object.assign(fakeDocument, { elementFromPoint: () => box })
+      expect(helpers.elementScrollPoint(box, "y", [0.5, 0.5])).toEqual({ x: 200, y: 200 })
+      expect(helpers.elementScrollPoint(box, "x", [0.5, 0.5])).toBeNull()
+    }
+    for (const ov of ["hidden", "clip", "visible"]) {
+      const box = makeBox(makeRect(100, 100, 200, 200), { parent: body, overflowY: ov }, 200, 600)
+      Object.assign(fakeDocument, { elementFromPoint: () => box })
+      expect(helpers.elementScrollPoint(box, "y")).toBeNull()
+    }
+
+    // No scroll range on the requested axis or vertical writing mode returns null.
+    const noRange = makeBox(makeRect(100, 100, 200, 200), { parent: body, overflowY: "auto" }, 200, 200)
+    const vertical = makeBox(makeRect(100, 100, 200, 200), { parent: body, overflowY: "auto", writingMode: "vertical-rl" }, 600, 600)
+    Object.assign(fakeDocument, { elementFromPoint: () => noRange })
+    expect(helpers.elementScrollPoint(noRange, "y")).toBeNull()
+    Object.assign(fakeDocument, { elementFromPoint: () => vertical })
+    expect(helpers.elementScrollPoint(vertical, "y")).toBeNull()
+
+    // Fully clipped box (whose rect is still inside the viewport, so clickPoint says inViewport: true) returns null.
+    const wrapper = makeBox(makeRect(100, 100, 200, 100), { parent: body, overflowY: "auto" }, 200, 600)
+    const clipped = makeBox(makeRect(100, 300, 200, 100), { parent: wrapper, overflowY: "auto" }, 200, 600)
+    Object.assign(fakeDocument, { elementFromPoint: () => body })
+    expect(helpers.clickPoint(clipped)?.inViewport).toBe(true)
+    expect(helpers.elementScrollPoint(clipped, "y")).toBeNull()
+    // Even if elementFromPoint were called, clipToScrollers already rejects it.
+    Object.assign(fakeDocument, { elementFromPoint: () => clipped })
+    expect(helpers.elementScrollPoint(clipped, "y")).toBeNull()
+
+    // Offscreen box and box covered by an overlay return null.
+    const offscreen = makeBox(makeRect(100, 1200, 200, 200), { parent: body, overflowY: "auto" }, 200, 600)
+    expect(helpers.elementScrollPoint(offscreen, "y")).toBeNull()
+    const target = makeBox(makeRect(100, 100, 200, 200), { parent: body, overflowY: "auto" }, 200, 600)
+    const overlay = makeBox(makeRect(100, 100, 200, 200), { parent: body })
+    Object.assign(fakeDocument, { elementFromPoint: () => overlay })
+    expect(helpers.elementScrollPoint(target, "y")).toBeNull()
+
+    // Intervening nested scroller on the same axis is skipped (and rejected when covering all candidates);
+    // a nested scroller only on the other axis is allowed.
+    const innerY = makeBox(makeRect(100, 100, 200, 200), { parent: target, overflowY: "auto" }, 200, 500)
+    const innerX = makeBox(makeRect(100, 100, 200, 200), { parent: target, overflowX: "auto" }, 500, 200)
+    const iframe = Object.assign(makeElement(makeRect(100, 100, 200, 200), { parent: target }), { localName: "iframe" })
+    Object.assign(fakeDocument, { elementFromPoint: () => innerY })
+    expect(helpers.elementScrollPoint(target, "y")).toBeNull()
+    Object.assign(fakeDocument, { elementFromPoint: (x: number, y: number) => (x === 200 && y === 200 ? innerY : target) })
+    expect(helpers.elementScrollPoint(target, "y", [0.5, 0.5])).toEqual({ x: 200, y: 160 })
+    Object.assign(fakeDocument, { elementFromPoint: () => innerX })
+    expect(helpers.elementScrollPoint(target, "y", [0.5, 0.5])).toEqual({ x: 200, y: 200 })
+    Object.assign(fakeDocument, { elementFromPoint: () => iframe })
+    expect(helpers.elementScrollPoint(target, "y")).toBeNull()
+
+    // Even a 1 px positive scroll range (201 vs 200) on an intervening scroller is rejected on the requested axis;
+    // 200 vs 200 is allowed.
+    const innerY201 = makeBox(makeRect(100, 100, 200, 200), { parent: target, overflowY: "auto" }, 200, 201)
+    const innerY200 = makeBox(makeRect(100, 100, 200, 200), { parent: target, overflowY: "auto" }, 200, 200)
+    Object.assign(fakeDocument, { elementFromPoint: () => innerY201 })
+    expect(helpers.elementScrollPoint(target, "y", [0.5, 0.5])).toBeNull()
+    Object.assign(fakeDocument, { elementFromPoint: () => innerY200 })
+    expect(helpers.elementScrollPoint(target, "y", [0.5, 0.5])).toEqual({ x: 200, y: 200 })
+    const targetX = makeBox(makeRect(100, 100, 200, 200), { parent: body, overflowX: "auto" }, 600, 200)
+    const innerX201 = makeBox(makeRect(100, 100, 200, 200), { parent: targetX, overflowX: "auto" }, 201, 200)
+    Object.assign(fakeDocument, { elementFromPoint: () => innerX201 })
+    expect(helpers.elementScrollPoint(targetX, "x", [0.5, 0.5])).toBeNull()
+
+    // Descends open shadow roots: allows plain shadow descendants, rejects shadow nested scrollers on the same axis.
+    const host = makeBox(makeRect(100, 100, 200, 200), { parent: target })
+    let shadowHit: unknown = null
+    const shadowRoot = { nodeType: 11, host, elementFromPoint: () => shadowHit }
+    const shadowPlain = Object.assign(makeBox(makeRect(100, 100, 200, 200), {}), { parentNode: shadowRoot })
+    const shadowScroller = Object.assign(makeBox(makeRect(100, 100, 200, 200), { overflowY: "auto" }, 200, 500), { parentNode: shadowRoot })
+    const shadowLeaf = makeBox(makeRect(100, 100, 200, 200), { parent: shadowScroller })
+    Object.assign(host, { shadowRoot })
+    Object.assign(fakeDocument, { elementFromPoint: () => host })
+    shadowHit = shadowPlain
+    expect(helpers.elementScrollPoint(target, "y", [0.5, 0.5])).toEqual({ x: 200, y: 200 })
+    shadowHit = shadowLeaf
+    expect(helpers.elementScrollPoint(target, "y", [0.5, 0.5])).toBeNull()
+  })
+
+  test("synchronous visibility rejects transformed/scaled/rotated/zoomed ancestors (e.g. scale(0.5) overflow:auto)", async () => {
+    for (const [vis, ioMode] of [["hidden", undefined], ["visible", "stall"]] as const) {
+      const { helpers, body } = loadHelpers(vis, { width: 1000, height: 800 }, { ioMode })
+      // 200x200 local overflow:auto box with transform: scale(0.5) renders at 0..100 in viewport coordinates,
+      // while clientWidth/clientHeight stay 200. A child at local y=260..300 renders at viewport y=130..150 (clipped!).
+      const scaled = Object.assign(
+        makeElement(makeRect(0, 0, 100, 100), {
+          parent: body,
+          overflowY: "auto",
+          transform: "matrix(0.5, 0, 0, 0.5, 0, 0)",
+          clientWidth: 200,
+          clientHeight: 200,
+        }),
+        { scrollLeft: 0, scrollTop: 0, scrollWidth: 200, scrollHeight: 500 },
+      )
+      const clippedChild = Object.assign(makeElement(makeRect(0, 130, 80, 20), { parent: scaled }), { scrollLeft: 0, scrollTop: 0 })
+      expect(helpers.scrollChain(clippedChild, true)).toMatchObject({ visible: false, scroller: null })
+      expect(await helpers.scrollIntoView(clippedChild)).toBe("called")
+      expect(clippedChild.scrolled).toBe(1)
+
+      // A position: fixed child is still contained and clipped by a transformed overflow: auto ancestor.
+      const fixedChild = Object.assign(
+        makeElement(makeRect(0, 130, 80, 20), { parent: scaled, position: "fixed" }),
+        { scrollLeft: 0, scrollTop: 0 },
+      )
+      expect(helpers.scrollChain(fixedChild, true)).toMatchObject({ visible: false, scroller: null })
+      expect(await helpers.scrollIntoView(fixedChild)).toBe("called")
+      expect(fixedChild.scrolled).toBe(1)
+    }
+
+    // Individual scale/rotate/zoom properties and a transformed grandparent also defer to scrolling.
+    const { helpers, body } = loadHelpers("hidden", { width: 1000, height: 800 })
+    for (const prop of [{ scale: "0.5" }, { rotate: "10deg" }, { zoom: "0.5" }]) {
+      const grand = makeElement(makeRect(0, 0, 100, 100), { parent: body, ...prop })
+      const box = makeElement(makeRect(0, 0, 100, 100), { parent: grand, overflowY: "auto", clientWidth: 200, clientHeight: 200 })
+      const child = makeElement(makeRect(0, 130, 80, 20), { parent: box })
+      expect(await helpers.scrollIntoView(child)).toBe("called")
+      expect(child.scrolled).toBe(1)
+    }
+  })
+
+  test("RTL horizontal scrolling uses signed [-max, 0] bounds at scrollLeft 0 and -100, and skips vertical writingMode", () => {
+    const { helpers, body } = loadHelpers("visible", { width: 1000, height: 800 })
+    const makeRtl = (scrollLeft: number) =>
+      Object.assign(
+        makeElement(makeRect(50, 100, 300, 200), { parent: body, overflowX: "auto", direction: "rtl" }),
+        { scrollLeft, scrollTop: 0, scrollWidth: 1000, scrollHeight: 200 },
+      )
+
+    // At scrollLeft = 0 (rightmost edge, range [-700, 0]): can scroll left (negative dx), cannot scroll right.
+    const rtlAt0 = makeRtl(0)
+    const leftChild0 = Object.assign(makeElement(makeRect(-200, 120, 100, 40), { parent: rtlAt0 }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(leftChild0, true).scroller?.dx).toBe(-350)
+    const farLeft0 = Object.assign(makeElement(makeRect(-1000, 120, 100, 40), { parent: rtlAt0 }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(farLeft0, true).scroller?.dx).toBe(-700)
+    const rightChild0 = Object.assign(makeElement(makeRect(360, 120, 80, 40), { parent: rtlAt0 }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(rightChild0, true).scroller).toBeNull()
+
+    // At scrollLeft = -100 (room: -600 left, +100 right).
+    const rtlAtNeg100 = makeRtl(-100)
+    const leftChild100 = Object.assign(makeElement(makeRect(-100, 120, 100, 40), { parent: rtlAtNeg100 }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(leftChild100, true).scroller?.dx).toBe(-250)
+    const farLeft100 = Object.assign(makeElement(makeRect(-1000, 120, 100, 40), { parent: rtlAtNeg100 }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(farLeft100, true).scroller?.dx).toBe(-600)
+    const rightChild100 = Object.assign(makeElement(makeRect(360, 120, 80, 40), { parent: rtlAtNeg100 }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(rightChild100, true).scroller?.dx).toBe(100)
+    const inView100 = Object.assign(makeElement(makeRect(100, 120, 80, 40), { parent: rtlAtNeg100 }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(inView100, true)).toMatchObject({ visible: true, scroller: null })
+
+    // Vertical writing mode returns scroller: null so callers fall back to scrollIntoView/scrollTo.
+    const vert = Object.assign(
+      makeElement(makeRect(50, 100, 300, 200), { parent: body, overflowX: "auto", writingMode: "vertical-rl" }),
+      { scrollLeft: 0, scrollTop: 0, scrollWidth: 1000, scrollHeight: 200 },
+    )
+    const vertChild = Object.assign(makeElement(makeRect(-200, 120, 100, 40), { parent: vert }), { scrollLeft: 0, scrollTop: 0 })
+    expect(helpers.scrollChain(vertChild, true).scroller).toBeNull()
+
+    // scrollState reports rtl/vertical and scrollTo uses signed horizontal bounds.
+    expect(helpers.scrollState(rtlAtNeg100)).toMatchObject({ x: -100, rtl: true, vertical: false })
+    expect(helpers.scrollState(vert)).toMatchObject({ x: 0, rtl: false, vertical: true })
+
+    const calls: Array<Record<string, unknown>> = []
+    const record = (el: FakeEl) => Object.assign(el, { scrollTo: (opts: Record<string, unknown>) => calls.push(opts) })
+    helpers.scrollTo(record(rtlAt0), "left")
+    helpers.scrollTo(record(rtlAt0), "right")
+    helpers.scrollTo(record(vert), "left")
+    helpers.scrollTo(record(vert), "right")
+    const ltr = Object.assign(
+      makeElement(makeRect(50, 100, 300, 200), { parent: body, overflowX: "auto" }),
+      { scrollLeft: 0, scrollTop: 0, scrollWidth: 1000, scrollHeight: 200 },
+    )
+    helpers.scrollTo(record(ltr), "left")
+    helpers.scrollTo(record(ltr), "right")
+    expect(calls).toEqual([
+      { left: -700, behavior: "instant" },
+      { left: 0, behavior: "instant" },
+      { left: -700, behavior: "instant" },
+      { left: 0, behavior: "instant" },
+      { left: 0, behavior: "instant" },
+      { left: 700, behavior: "instant" },
+    ])
   })
 })
