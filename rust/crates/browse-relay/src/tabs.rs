@@ -730,13 +730,7 @@ impl Relay {
         let mut options = Self::normalize_options(options)?;
         // OpenCode callers may target the in-app driver, which confines file:// URLs itself; defer the
         // file:// check until the target browser is chosen, while still rejecting all other restricted schemes.
-        if let Some(refusal) = crate::guardrails::guard_for_driver(
-            "Target.createTarget",
-            &json!({ "url": url }),
-            false,
-            self.st().in_app_visible_to_caller(),
-            &Vec::new,
-        ) {
+        if let Some(refusal) = crate::guardrails::guard_for_driver("Target.createTarget", &json!({ "url": url }), false, self.st().in_app_visible_to_caller(), &Vec::new) {
             bail!(refusal);
         }
         if let Some(refusal) = self.navigation_refusal(&options, None, "Target.createTarget", url).await {
