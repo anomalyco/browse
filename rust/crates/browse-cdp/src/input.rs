@@ -300,6 +300,10 @@ pub(crate) fn pressed_button(buttons: i64) -> &'static str {
         "right"
     } else if buttons & 4 != 0 {
         "middle"
+    } else if buttons & 8 != 0 {
+        "back"
+    } else if buttons & 16 != 0 {
+        "forward"
     } else {
         "none"
     }
@@ -519,6 +523,10 @@ impl crate::CdpTabDriver {
     }
 
     pub(crate) async fn dispatch_pointer(&self, event: PointerEvent) -> DriverResult<()> {
+        self.dispatch_pointer_inner(event, (0.0, 0.0)).await
+    }
+
+    async fn dispatch_pointer_inner(&self, event: PointerEvent, drag_cancel_at: (f64, f64)) -> DriverResult<()> {
         let mut commit_down: Option<(i64, u64)> = None;
         let mut commit_up: Option<i64> = None;
         let mut cancel_drag_modifiers: Option<Modifiers> = None;
@@ -561,8 +569,8 @@ impl crate::CdpTabDriver {
                     "buttons": buttons,
                     "clickCount": click_count as i64,
                     "modifiers": modifiers.bits() as i64,
-                    // A released pointer carries no pressure.
-                    "force": 0.0,
+                    // Keep active-button pressure while another button remains held.
+                    "force": if buttons != 0 { 0.5 } else { 0.0 },
                 })
             }
             PointerEvent::Wheel { x, y, delta_x, delta_y, modifiers } => {
@@ -590,8 +598,8 @@ impl crate::CdpTabDriver {
                         "Input.dispatchDragEvent",
                         json!({
                             "type": "dragCancel",
-                            "x": 0.0,
-                            "y": 0.0,
+                            "x": drag_cancel_at.0,
+                            "y": drag_cancel_at.1,
                             "data": data,
                             "modifiers": modifiers.bits() as i64,
                         }),
@@ -969,9 +977,11 @@ impl crate::CdpTabDriver {
             if let DragPhase::Html5 { data, entered, overed_to } = phase {
                 if !entered {
                     send_drag("dragEnter", to, &data).await?;
+                    last = to;
                 }
                 if !overed_to {
                     send_drag("dragOver", to, &data).await?;
+                    last = to;
                 }
                 if paced {
                     tokio::time::sleep(DRAG_DROP_SETTLE).await;
@@ -995,13 +1005,16 @@ impl crate::CdpTabDriver {
             Err(_) => ((-1.0, -1.0), 0),
         };
         let up_res = self
-            .pointer(PointerEvent::Up {
-                x: release_at.0,
-                y: release_at.1,
-                button: MouseButton::Left,
-                click_count,
-                modifiers,
-            })
+            .dispatch_pointer_inner(
+                PointerEvent::Up {
+                    x: release_at.0,
+                    y: release_at.1,
+                    button: MouseButton::Left,
+                    click_count,
+                    modifiers,
+                },
+                last,
+            )
             .await;
 
         match (outcome, up_res) {
@@ -1179,6 +1192,69 @@ mod tests {
         let sent = cdp.sent.lock().unwrap();
         let mv = sent.last().unwrap();
         assert_eq!((&mv["type"], &mv["buttons"], &mv["button"], &mv["force"]), (&json!("mouseMoved"), &json!(0), &json!("none"), &json!(0.0)));
+    }
+
+    #[test]
+    fn pressed_button_maps_all_mouse_buttons() {
+        for button in [
+            MouseButton::None,
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Back,
+            MouseButton::Forward,
+        ] {
+            assert_eq!(pressed_button(button_bit(button)), button.as_str());
+        }
+        assert_eq!(pressed_button(8), "back");
+        assert_eq!(pressed_button(16), "forward");
+        assert_eq!(pressed_button(8 | 16), "back");
+        assert_eq!(pressed_button(1 | 8), "left");
+        assert_eq!(pressed_button(32), "none");
+
+        let back_move = mouse_move_params(5.0, 6.0, button_bit(MouseButton::Back), Modifiers::NONE);
+        assert_eq!(
+            (&back_move["button"], &back_move["buttons"], &back_move["force"]),
+            (&json!("back"), &json!(8), &json!(0.5)),
+        );
+        let fwd_move = mouse_move_params(5.0, 6.0, button_bit(MouseButton::Forward), Modifiers::NONE);
+        assert_eq!(
+            (&fwd_move["button"], &fwd_move["buttons"], &fwd_move["force"]),
+            (&json!("forward"), &json!(16), &json!(0.5)),
+        );
+    }
+
+    #[tokio::test]
+    async fn chorded_release_keeps_pressure_until_last_button_up() {
+        let (cdp, driver) = PointerCdp::driver(DownMode::Ok);
+        driver
+            .pointer(PointerEvent::Down { x: 10.0, y: 20.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+            .await
+            .unwrap();
+        driver
+            .pointer(PointerEvent::Down { x: 10.0, y: 20.0, button: MouseButton::Right, click_count: 1, modifiers: Modifiers::NONE })
+            .await
+            .unwrap();
+        driver
+            .pointer(PointerEvent::Up { x: 10.0, y: 20.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+            .await
+            .unwrap();
+        driver
+            .pointer(PointerEvent::Up { x: 10.0, y: 20.0, button: MouseButton::Right, click_count: 1, modifiers: Modifiers::NONE })
+            .await
+            .unwrap();
+
+        let sent = cdp.sent.lock().unwrap();
+        let released: Vec<&Value> = sent.iter().filter(|e| e["type"] == "mouseReleased").collect();
+        assert_eq!(released.len(), 2);
+        assert_eq!(
+            (&released[0]["button"], &released[0]["buttons"], &released[0]["force"]),
+            (&json!("left"), &json!(2), &json!(0.5)),
+        );
+        assert_eq!(
+            (&released[1]["button"], &released[1]["buttons"], &released[1]["force"]),
+            (&json!("right"), &json!(0), &json!(0.0)),
+        );
     }
 
     #[tokio::test]
@@ -1889,11 +1965,20 @@ mod tests {
         let res = driver.drag((10.0, 20.0), (100.0, 20.0), &[], Modifiers::NONE).await;
         assert!(matches!(res, DragDelivery::Uncertain { button_may_be_held: false, .. }), "{res:?}");
         assert_eq!(*cdp.intercept_drags.lock().unwrap(), vec![true, false]);
-        let kinds: Vec<String> = cdp.log.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        let (kinds, cancel_xy): (Vec<String>, Option<(f64, f64)>) = {
+            let log = cdp.log.lock().unwrap();
+            let kinds = log.iter().map(|(k, _)| k.clone()).collect();
+            let cancel_xy = log
+                .iter()
+                .find(|(k, _)| k.as_str() == "dragCancel")
+                .map(|(_, p)| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap()));
+            (kinds, cancel_xy)
+        };
         assert_eq!(
             kinds,
             vec!["mouseMoved", "mousePressed", "mouseMoved", "dragEnter", "dragOver", "dragCancel", "mouseReleased"]
         );
+        assert_eq!(cancel_xy, Some((100.0, 20.0)));
         assert!(driver.shared.state.lock().unwrap().drag_data.is_none());
         assert_eq!(driver.shared.state.lock().unwrap().buttons, 0);
 
