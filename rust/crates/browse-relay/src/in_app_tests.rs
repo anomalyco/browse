@@ -141,7 +141,8 @@ fn call_json(output: &Value) -> Value {
 struct FakeDesktop {
     opens: Mutex<Vec<Value>>,
     cdp: Mutex<Vec<Value>>,
-    closes: Mutex<Vec<String>>,
+    closes: Mutex<Vec<Value>>,
+    focuses: Mutex<Vec<Value>>,
     urls: Mutex<HashMap<String, String>>,
     next_target: AtomicU64,
 }
@@ -175,8 +176,13 @@ fn spawn_fake_desktop(mut socket: Socket) -> (Arc<FakeDesktop>, mpsc::UnboundedS
                         }
                         "tabs.close" => {
                             let target_id = params["targetId"].as_str().unwrap_or_default().to_string();
-                            shared.closes.lock().unwrap().push(target_id.clone());
+                            shared.closes.lock().unwrap().push(params.clone());
                             shared.urls.lock().unwrap().remove(&target_id);
+                            let reply = json!({ "id": id, "result": {} });
+                            let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                        }
+                        "tabs.focus" => {
+                            shared.focuses.lock().unwrap().push(params.clone());
                             let reply = json!({ "id": id, "result": {} });
                             let _ = socket.send(Message::Text(reply.to_string().into())).await;
                         }
@@ -353,11 +359,31 @@ async fn registers_reserved_id_replaces_cleanly_and_keeps_extension_status_exten
     assert_eq!(ext_cli["browsers"], json!([]));
 
     let auth = format!("Bearer {token}");
-    let ext_oc = crate::client::request(
+    // OpenCode without a session ID also cannot see in-app.
+    let ext_oc_no_session = crate::client::request(
         port,
         "GET",
         "/extension/status",
         &[("Authorization", auth.as_str()), (browse_core::CLIENT_HEADER, "opencode")],
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(ext_oc_no_session["browserConnected"], false);
+    assert_eq!(ext_oc_no_session["browsers"], json!([]));
+
+    let ext_oc = crate::client::request(
+        port,
+        "GET",
+        "/extension/status",
+        &[
+            ("Authorization", auth.as_str()),
+            (browse_core::CLIENT_HEADER, "opencode"),
+            (browse_core::SESSION_HEADER, "ses_status"),
+        ],
         None,
         Duration::from_secs(5),
     )
@@ -422,27 +448,39 @@ async fn forwards_session_id_allows_file_urls_and_handles_tab_events() {
         assert_eq!(opens[0]["options"]["group"], "demo");
     }
 
-    // Invalid session IDs (whitespace) are dropped instead of forwarded.
+    // Invalid session IDs (whitespace) are rejected rather than opening without a session.
+    let bad_session = call_as(
+        port,
+        &token,
+        Some("opencode"),
+        Some("bad session id"),
+        "tabs",
+        json!({ "action": "new", "browser": "in-app" }),
+    )
+    .await;
+    assert_eq!(bad_session["isError"], true, "{bad_session}");
+    assert_eq!(desktop.opens.lock().unwrap().len(), 1);
+
     let opened2 = call_json(
         &call_as(
             port,
             &token,
             Some("opencode"),
-            Some("bad session id"),
+            Some("ses_abc123"),
             "tabs",
             json!({ "action": "new", "browser": "in-app" }),
         )
         .await,
     );
     let tab2 = opened2["tab"].as_i64().unwrap();
-    assert!(desktop.opens.lock().unwrap()[1].get("sessionId").is_none());
+    assert_eq!(desktop.opens.lock().unwrap()[1]["sessionId"], "ses_abc123");
 
     // Navigating an existing in-app tab to file:// works; chrome:// remains blocked.
     let nav_ok = call_as(
         port,
         &token,
         Some("opencode"),
-        None,
+        Some("ses_abc123"),
         "navigate",
         json!({ "tab": tab, "url": "file:///workspace/second.html" }),
     )
@@ -452,7 +490,7 @@ async fn forwards_session_id_allows_file_urls_and_handles_tab_events() {
         port,
         &token,
         Some("opencode"),
-        None,
+        Some("ses_abc123"),
         "tabs",
         json!({ "action": "new", "browser": "in-app", "url": "chrome://settings" }),
     )
@@ -544,35 +582,47 @@ async fn scopes_in_app_and_its_tabs_to_opencode_clients() {
     );
     let tab = opened["tab"].as_i64().unwrap();
 
-    for client in [None, Some(""), Some("claude-code"), Some("cursor")] {
-        let status = call_json(&call_as(port, &token, client, None, "status", json!({})).await);
-        assert_eq!(status["connected"], false, "client={client:?}: {status}");
-        assert_eq!(status["extension"]["browsers"], json!([]), "client={client:?}");
-        assert_eq!(status["extension"]["activeTargets"], 0, "client={client:?}");
-        assert_eq!(status["tabs"], json!([]), "client={client:?}");
+    h.handle.relay.tools.write().unwrap().extend(browse_page::tools());
+    for (client, session) in [
+        (None, None),
+        (Some(""), None),
+        (Some("claude-code"), None),
+        (Some("claude-code"), Some("ses_1")),
+        (Some("cursor"), None),
+        (Some("opencode"), None),
+        (Some("opencode"), Some("")),
+        (Some("opencode"), Some("bad session")),
+    ] {
+        let status = call_json(&call_as(port, &token, client, session, "status", json!({})).await);
+        assert_eq!(status["connected"], false, "client={client:?} session={session:?}: {status}");
+        assert_eq!(status["extension"]["browsers"], json!([]), "client={client:?} session={session:?}");
+        assert_eq!(status["extension"]["activeTargets"], 0, "client={client:?} session={session:?}");
+        assert_eq!(status["tabs"], json!([]), "client={client:?} session={session:?}");
 
-        let list = call_json(&call_as(port, &token, client, None, "tabs", json!({ "action": "list" })).await);
-        assert_eq!(list["tabs"], json!([]), "client={client:?}");
-        let list_named = call_json(&call_as(port, &token, client, None, "tabs", json!({ "action": "list", "browser": "in-app" })).await);
-        assert_eq!(list_named["tabs"], json!([]), "client={client:?}");
+        let list = call_json(&call_as(port, &token, client, session, "tabs", json!({ "action": "list" })).await);
+        assert_eq!(list["tabs"], json!([]), "client={client:?} session={session:?}");
+        let list_named = call_json(&call_as(port, &token, client, session, "tabs", json!({ "action": "list", "browser": "in-app" })).await);
+        assert_eq!(list_named["tabs"], json!([]), "client={client:?} session={session:?}");
 
-        let refused = call_as(port, &token, client, None, "tabs", json!({ "action": "new", "browser": "in-app" })).await;
-        assert_eq!(refused["isError"], true, "client={client:?}");
+        let refused = call_as(port, &token, client, session, "tabs", json!({ "action": "new", "browser": "in-app" })).await;
+        assert_eq!(refused["isError"], true, "client={client:?} session={session:?}");
         let msg = call_text(&refused);
         assert!(msg.contains("No connected browser is called \"in-app\""), "{msg}");
         assert!(msg.contains("No browser is connected."), "{msg}");
         assert!(!msg.contains(IN_APP_NAME), "{msg}");
 
-        let close_id = call_as(port, &token, client, None, "tabs", json!({ "action": "close", "tab": tab })).await;
-        assert_eq!(close_id["isError"], true, "client={client:?}");
-        let close_chosen = call_as(port, &token, client, None, "tabs", json!({ "action": "close", "tab": "preview-1" })).await;
-        assert_eq!(close_chosen["isError"], true, "client={client:?}");
-        let close_group = call_json(&call_as(port, &token, client, None, "tabs", json!({ "action": "close", "group": "shared" })).await);
-        assert_eq!(close_group["closed"], json!([]), "client={client:?}");
+        let nav = call_as(port, &token, client, session, "navigate", json!({ "tab": tab, "url": "https://example.com" })).await;
+        assert_eq!(nav["isError"], true, "client={client:?} session={session:?}");
+        let close_id = call_as(port, &token, client, session, "tabs", json!({ "action": "close", "tab": tab })).await;
+        assert_eq!(close_id["isError"], true, "client={client:?} session={session:?}");
+        let close_chosen = call_as(port, &token, client, session, "tabs", json!({ "action": "close", "tab": "preview-1" })).await;
+        assert_eq!(close_chosen["isError"], true, "client={client:?} session={session:?}");
+        let close_group = call_json(&call_as(port, &token, client, session, "tabs", json!({ "action": "close", "group": "shared" })).await);
+        assert_eq!(close_group["closed"], json!([]), "client={client:?} session={session:?}");
     }
 
-    // OpenCode still sees the tab intact.
-    let oc_list = call_json(&call_as(port, &token, Some("opencode"), None, "tabs", json!({ "action": "list" })).await);
+    // OpenCode with a valid session still sees the tab intact.
+    let oc_list = call_json(&call_as(port, &token, Some("opencode"), Some("ses_1"), "tabs", json!({ "action": "list" })).await);
     assert_eq!(oc_list["tabs"].as_array().unwrap().len(), 1);
     assert_eq!(oc_list["tabs"][0]["tab"], tab);
 
@@ -590,27 +640,30 @@ async fn ranks_in_app_after_extensions_and_external_drivers_for_default() {
     let token = h.handle.token().to_string();
     let relay = h.handle.relay.clone();
 
-    let default_id = |client: Option<&str>| -> Option<String> {
+    let default_id = |client: Option<&str>, session: Option<&str>| -> Option<String> {
         crate::serve::CLIENT_NAME.sync_scope(client.map(str::to_string), || {
-            relay.st().default_browser().map(|b| match b {
-                BrowserRef::Extension(l) => l.id.clone(),
-                BrowserRef::Direct(d) => d.id.clone(),
+            crate::serve::SESSION_ID.sync_scope(session.map(str::to_string), || {
+                relay.st().default_browser().map(|b| match b {
+                    BrowserRef::Extension(l) => l.id.clone(),
+                    BrowserRef::Direct(d) => d.id.clone(),
+                })
             })
         })
     };
 
     // Connect in-app FIRST.
     let (_in_app, _) = register_in_app(port, &token, "134.0.0").await;
-    assert_eq!(default_id(Some("opencode")).as_deref(), Some(IN_APP_ID));
-    assert_eq!(default_id(Some("claude-code")), None);
+    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(IN_APP_ID));
+    assert_eq!(default_id(Some("opencode"), None), None);
+    assert_eq!(default_id(Some("claude-code"), Some("ses_1")), None);
 
     // Register Firefox driver SECOND: it must beat in-app even though in-app connected first.
     let ff = relay
         .register_driver(DummyDriver::new("firefox-webext", "Firefox"), "driver:ffext:order".into(), "Firefox".into(), None, None, true)
         .await
         .unwrap();
-    assert_eq!(default_id(Some("opencode")).as_deref(), Some(ff.id.as_str()));
-    assert_eq!(default_id(Some("claude-code")).as_deref(), Some(ff.id.as_str()));
+    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(ff.id.as_str()));
+    assert_eq!(default_id(Some("claude-code"), None).as_deref(), Some(ff.id.as_str()));
 
     // Connect Chrome extension THIRD: it beats both Firefox and in-app.
     let ext_socket = pair_with_token(port, &h.paths, "profile-order").await;
@@ -618,10 +671,132 @@ async fn ranks_in_app_after_extensions_and_external_drivers_for_default() {
     events.send(json!({ "method": "ready" })).unwrap();
     eventually("chrome connected", || relay.st().connected()).await;
     let chrome_id = relay.st().links[0].id.clone();
-    assert_eq!(default_id(Some("opencode")).as_deref(), Some(chrome_id.as_str()));
+    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(chrome_id.as_str()));
 
-    // Explicit preferredBrowser = "in-app" selects in-app for OpenCode only.
+    // Explicit preferredBrowser = "in-app" selects in-app only for OpenCode with a session.
     relay.set_preferred_browser(Some(IN_APP_ID.into())).unwrap();
-    assert_eq!(default_id(Some("opencode")).as_deref(), Some(IN_APP_ID));
-    assert_eq!(default_id(Some("claude-code")).as_deref(), Some(chrome_id.as_str()));
+    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(IN_APP_ID));
+    assert_eq!(default_id(Some("opencode"), None).as_deref(), Some(chrome_id.as_str()));
+    assert_eq!(default_id(Some("claude-code"), None).as_deref(), Some(chrome_id.as_str()));
+}
+
+#[tokio::test]
+async fn forwards_caller_session_id_and_allows_relay_internal_close() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let token = h.handle.token().to_string();
+    let relay = h.handle.relay.clone();
+    relay.tools.write().unwrap().extend(browse_page::tools());
+
+    let (socket, _) = register_in_app(port, &token, "134.0.0").await;
+    let (desktop, _events) = spawn_fake_desktop(socket);
+
+    let tab1 = call_json(
+        &call_as(port, &token, Some("opencode"), Some("ses_owner"), "tabs", json!({ "action": "new", "browser": "in-app" })).await,
+    )["tab"]
+        .as_i64()
+        .unwrap();
+    let tab2 = call_json(
+        &call_as(port, &token, Some("opencode"), Some("ses_owner"), "tabs", json!({ "action": "new", "browser": "in-app" })).await,
+    )["tab"]
+        .as_i64()
+        .unwrap();
+    let tab3 = call_json(
+        &call_as(port, &token, Some("opencode"), Some("ses_owner"), "tabs", json!({ "action": "new", "browser": "in-app" })).await,
+    )["tab"]
+        .as_i64()
+        .unwrap();
+
+    // Tool call on an existing tab forwards callerSessionId on cdp.send without setting CDP sessionId.
+    let nav = call_as(
+        port,
+        &token,
+        Some("opencode"),
+        Some("ses_subagent"),
+        "navigate",
+        json!({ "tab": tab1, "url": "https://example.com" }),
+    )
+    .await;
+    assert_ne!(nav["isError"], true, "{nav}");
+    {
+        let cdp = desktop.cdp.lock().unwrap();
+        let page_nav = cdp
+            .iter()
+            .rev()
+            .find(|p| p["targetId"] == "cef-target-1" && p["method"] == "Page.navigate")
+            .expect("Page.navigate sent");
+        assert_eq!(page_nav["callerSessionId"], "ses_subagent");
+        assert!(page_nav.get("sessionId").is_none());
+    }
+
+    // Flattened CDP child/OOPIF sessionId does not collide with callerSessionId.
+    let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
+    crate::serve::CALL
+        .scope(
+            999,
+            crate::serve::CLIENT_NAME.scope(
+                Some("opencode".into()),
+                crate::serve::SESSION_ID.scope(Some("ses_subagent".into()), async {
+                    crate::in_app::send_cdp_for_test(&relay, &entry, "cef-target-1", "Page.enable", json!({}), Some("oopif-42"))
+                        .await
+                        .unwrap();
+                    crate::in_app::focus_tab(&relay, &entry, "cef-target-1").await.unwrap();
+                }),
+            ),
+        )
+        .await;
+    {
+        let cdp = desktop.cdp.lock().unwrap();
+        let child = cdp.iter().rev().find(|p| p["sessionId"] == "oopif-42").expect("child cdp.send");
+        assert_eq!(child["callerSessionId"], "ses_subagent");
+        let focuses = desktop.focuses.lock().unwrap();
+        assert_eq!(focuses.len(), 1);
+        assert_eq!(focuses[0]["targetId"], "cef-target-1");
+        assert_eq!(focuses[0]["callerSessionId"], "ses_subagent");
+    }
+
+    // Inside a tool call without a session ID, the wire boundary itself refuses cdp.send.
+    let refused = crate::serve::CALL
+        .scope(
+            1000,
+            crate::serve::CLIENT_NAME.scope(
+                Some("opencode".into()),
+                crate::serve::SESSION_ID.scope(None, async {
+                    crate::in_app::send_cdp_for_test(&relay, &entry, "cef-target-1", "Page.enable", json!({}), None).await
+                }),
+            ),
+        )
+        .await;
+    assert!(refused.is_err());
+
+    // Tool-call tabs.close forwards callerSessionId.
+    let closed = call_json(
+        &call_as(port, &token, Some("opencode"), Some("ses_subagent"), "tabs", json!({ "action": "close", "tab": tab1 })).await,
+    );
+    assert_eq!(closed["closed"], json!([tab1]));
+    {
+        let closes = desktop.closes.lock().unwrap();
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0]["targetId"], "cef-target-1");
+        assert_eq!(closes[0]["callerSessionId"], "ses_subagent");
+    }
+
+    // POST /drivers/disconnect without an OpenCode client header does not disconnect in-app.
+    let (disc_status, disc_body) = http(port, "POST", "/drivers/disconnect", Some(&token), Some(json!({ "browser": "in-app" }))).await;
+    assert_eq!(disc_status, 200);
+    assert_eq!(disc_body["disconnected"], false);
+    assert!(entry.connected());
+
+    // Relay-internal close (idle reaper) and shutdown succeed without callerSessionId.
+    relay.close_or_release_why(tab2, "idle").await.unwrap();
+    relay.shutdown_drivers().await;
+    assert!(!relay.st().tabs.contains_key(&tab2));
+    assert!(!relay.st().tabs.contains_key(&tab3));
+    {
+        let closes = desktop.closes.lock().unwrap();
+        let c2 = closes.iter().find(|p| p["targetId"] == "cef-target-2").expect("tab2 closed");
+        let c3 = closes.iter().find(|p| p["targetId"] == "cef-target-3").expect("tab3 closed");
+        assert!(c2.get("callerSessionId").is_none(), "{c2}");
+        assert!(c3.get("callerSessionId").is_none(), "{c3}");
+    }
 }

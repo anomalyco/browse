@@ -734,7 +734,7 @@ impl Relay {
             "Target.createTarget",
             &json!({ "url": url }),
             false,
-            crate::serve::caller_is_opencode(),
+            crate::serve::caller_can_use_in_app(),
             &Vec::new,
         ) {
             bail!(refusal);

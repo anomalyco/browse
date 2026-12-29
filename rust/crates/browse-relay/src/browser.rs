@@ -458,7 +458,7 @@ impl Relay {
                 Some(target) if target.connected() => return Ok(target),
                 Some(BrowserRef::Extension(link)) if link.unresponsive() => protocol::BROWSER_UNRESPONSIVE,
                 Some(_) => "The browser isn't ready yet.",
-                None if crate::serve::caller_is_opencode() && crate::in_app::is_in_app_name(name) => "Open OpenCode Desktop to connect the in-app browser.",
+                None if crate::serve::caller_can_use_in_app() && crate::in_app::is_in_app_name(name) => "Open OpenCode Desktop to connect the in-app browser.",
                 None if st.known_browser_keys(name).any(|key| crate::ffext::profile_key(key).is_some()) => "Open Firefox with the browse extension enabled.",
                 None if st.known_browser_keys(name).any(|key| key.starts_with("driver:")) => "Ask the user to run `browse firefox` to connect it again.",
                 None => "Check the browser id or open that browser.",

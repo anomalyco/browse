@@ -613,9 +613,11 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 relay.st().install_waiting_until = Some(Instant::now() + Duration::from_secs(5));
             }
             let status = CLIENT_NAME.sync_scope(client, || {
-                let mut status = relay.extension_status();
-                status["targets"] = Value::Array(relay.tab_summaries());
-                status
+                SESSION_ID.sync_scope(session_id, || {
+                    let mut status = relay.extension_status();
+                    status["targets"] = Value::Array(relay.tab_summaries());
+                    status
+                })
             });
             json_response(StatusCode::OK, &status)
         }
@@ -650,7 +652,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 Ok(body) => body,
                 Err(response) => return finish(*response),
             };
-            let (status, value) = crate::drivers::disconnect(&relay, &body).await;
+            let (status, value) = CLIENT_NAME.scope(client, crate::drivers::disconnect(&relay, &body)).await;
             json_response(status, &value)
         }
         // `browse show`: the user brings a tab waiting on them to the front. Never an MCP tool; only a tab with a
@@ -660,19 +662,28 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 Ok(body) => body,
                 Err(response) => return finish(*response),
             };
-            let tab = match body.get("tab").filter(|value| !value.is_null()).map(browse_core::tab_argument) {
-                None => None,
-                Some(Ok(browse_core::TabArg::Id(tab))) => Some(tab),
-                Some(Ok(browse_core::TabArg::Chosen(name))) => match relay.resolve_chosen_tab(&name) {
-                    Ok(tab) => Some(tab),
-                    Err(error) => return finish(json_response(StatusCode::NOT_FOUND, &json!({ "error": format!("{error:#}") }))),
-                },
-                Some(Err(error)) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("{error:#}"), "code": "invalid-request" }))),
-            };
-            match relay.show_handoff_tab(tab).await {
-                Ok(shown) => json_response(StatusCode::OK, &shown),
-                Err((status, error)) => json_response(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), &json!({ "error": error })),
-            }
+            CLIENT_NAME
+                .scope(
+                    client,
+                    SESSION_ID.scope(session_id, async {
+                        let tab = match body.get("tab").filter(|value| !value.is_null()).map(browse_core::tab_argument) {
+                            None => None,
+                            Some(Ok(browse_core::TabArg::Id(tab))) => Some(tab),
+                            Some(Ok(browse_core::TabArg::Chosen(name))) => match relay.resolve_chosen_tab(&name) {
+                                Ok(tab) => Some(tab),
+                                Err(error) => return json_response(StatusCode::NOT_FOUND, &json!({ "error": format!("{error:#}") })),
+                            },
+                            Some(Err(error)) => {
+                                return json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("{error:#}"), "code": "invalid-request" }));
+                            }
+                        };
+                        match relay.show_handoff_tab(tab).await {
+                            Ok(shown) => json_response(StatusCode::OK, &shown),
+                            Err((status, error)) => json_response(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), &json!({ "error": error })),
+                        }
+                    }),
+                )
+                .await
         }
         ("POST", "/config") => {
             let body = match parsed() {
@@ -828,6 +839,11 @@ tokio::task_local! {
     pub static SESSION_ID: Option<String>;
 }
 
+/// Whether the running task is inside an incoming MCP/HTTP tool call.
+pub(crate) fn in_tool_call() -> bool {
+    CALL.try_with(|_| ()).is_ok()
+}
+
 /// Whether the running request or tool call came from an OpenCode client.
 pub(crate) fn caller_is_opencode() -> bool {
     CLIENT_NAME
@@ -835,12 +851,22 @@ pub(crate) fn caller_is_opencode() -> bool {
         .unwrap_or(false)
 }
 
-/// The validated OpenCode session ID for the running tool call, if any (only for OpenCode callers).
+/// The validated OpenCode session ID for the running request or tool call, if any (only for OpenCode callers).
 pub(crate) fn caller_session_id() -> Option<String> {
     if !caller_is_opencode() {
         return None;
     }
-    SESSION_ID.try_with(Clone::clone).ok().flatten()
+    SESSION_ID
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .filter(|id| browse_core::valid_session_id(id))
+}
+
+/// Whether the running request or tool call may see and target the `in-app` browser.
+/// Requires both an OpenCode client name and a valid `OpenCode-Browser-Session`.
+pub(crate) fn caller_can_use_in_app() -> bool {
+    caller_session_id().is_some()
 }
 
 /// Runs one tool call. The tabs it uses (named in its arguments, or opened by it) count as busy until it ends, and

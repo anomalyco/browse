@@ -1154,7 +1154,10 @@ pub(crate) async fn disconnect(relay: &Arc<Relay>, body: &Value) -> (StatusCode,
         return failure(StatusCode::BAD_REQUEST, "invalid-request", "browser is required".into());
     };
     let quit = body.get("quit").and_then(Value::as_bool).unwrap_or(false);
-    let entry = relay.st().driver_by_name(browser);
+    let entry = relay
+        .st()
+        .driver_by_name(browser)
+        .filter(|entry| !entry.is_in_app() || crate::serve::caller_is_opencode());
     match entry {
         Some(entry) => {
             relay.disconnect_driver(&entry, quit).await;

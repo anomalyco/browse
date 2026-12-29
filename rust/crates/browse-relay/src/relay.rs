@@ -231,9 +231,9 @@ impl DriverEntry {
         self.is_in_app()
     }
 
-    /// Whether the current caller may see and target this driver (`in-app` is OpenCode-only).
+    /// Whether the current caller may see and target this driver (`in-app` requires an OpenCode session).
     pub fn visible_to_caller(&self) -> bool {
-        !self.is_in_app() || crate::serve::caller_is_opencode()
+        !self.is_in_app() || crate::serve::caller_can_use_in_app()
     }
 
     /// The tool-facing window id for a `clientWindow`, the same one every time (ids start at 1, like Chrome's).
@@ -560,7 +560,7 @@ impl State {
     pub fn effective_preferred_browser(&self) -> Option<&str> {
         self.preferred_browser
             .as_deref()
-            .filter(|name| crate::serve::caller_is_opencode() || !crate::in_app::is_in_app_name(name))
+            .filter(|name| crate::serve::caller_can_use_in_app() || !crate::in_app::is_in_app_name(name))
     }
 
     /// An exact id wins even while its browser is offline: another browser may use it as a display name.

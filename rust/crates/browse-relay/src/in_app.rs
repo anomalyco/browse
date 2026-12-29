@@ -349,6 +349,20 @@ impl Drop for InAppTransport {
     }
 }
 
+/// Attaches `callerSessionId` when a validated OpenCode session is in scope, and refuses
+/// incoming tool calls that lack one. Relay-internal tasks (idle reaper, shutdown, driver
+/// disconnect teardown, background `CdpTabDriver` work) run outside `CALL` and proceed without it.
+fn attach_caller_session(params: &mut Value) -> Result<(), &'static str> {
+    if let Some(session_id) = crate::serve::caller_session_id() {
+        params["callerSessionId"] = json!(session_id);
+        return Ok(());
+    }
+    if crate::serve::in_tool_call() {
+        return Err("browse blocked in-app operation: an OpenCode session (OpenCode-Browser-Session) is required");
+    }
+    Ok(())
+}
+
 struct InAppTabCdp {
     transport: Arc<InAppTransport>,
     target_id: String,
@@ -367,9 +381,12 @@ impl Cdp for InAppTabCdp {
             "method": method,
             "params": params,
         });
+        // `sessionId` is strictly the flattened CDP child/OOPIF session ID; the OpenCode caller
+        // session travels separately in `callerSessionId`.
         if let Some(session_id) = session_id {
             payload["sessionId"] = json!(session_id);
         }
+        attach_caller_session(&mut payload).map_err(|msg| CdpError::Protocol(msg.to_string()))?;
         self.transport.call("cdp.send", payload, RPC_TIMEOUT).await.map_err(InAppRpcError::into_cdp_error)
     }
 
@@ -412,12 +429,14 @@ impl BrowserDriver for InAppBrowserDriver {
     }
 
     async fn open(&self, url: Option<&str>, opts: &TabOptions) -> DriverResult<TargetId> {
-        let mut params = json!({ "options": opts });
+        let Some(session_id) = crate::serve::caller_session_id() else {
+            return Err(DriverError::Refused(
+                "browse blocked opening an in-app tab: an OpenCode session (OpenCode-Browser-Session) is required".into(),
+            ));
+        };
+        let mut params = json!({ "options": opts, "sessionId": session_id });
         if let Some(url) = url {
             params["url"] = json!(url);
-        }
-        if let Some(session_id) = crate::serve::caller_session_id() {
-            params["sessionId"] = json!(session_id);
         }
         let result = self.transport.call("tabs.open", params, OPEN_TIMEOUT).await.map_err(InAppRpcError::into_driver_error)?;
         let target_id = str_field(&result, "targetId")
@@ -428,11 +447,19 @@ impl BrowserDriver for InAppBrowserDriver {
     }
 
     async fn close(&self, target: &TargetId) -> DriverResult<()> {
-        let result = self.transport.call("tabs.close", json!({ "targetId": target.as_str() }), RPC_TIMEOUT).await;
-        self.transport.remove_tab_channel(target.as_str());
+        let mut params = json!({ "targetId": target.as_str() });
+        attach_caller_session(&mut params).map_err(|msg| DriverError::Refused(msg.to_string()))?;
+        let result = self.transport.call("tabs.close", params, RPC_TIMEOUT).await;
         match result {
-            Ok(_) => Ok(()),
-            Err(err) if matches!(err.code.as_str(), "missing_tab" | "closed") => Ok(()),
+            Ok(_) => {
+                self.transport.remove_tab_channel(target.as_str());
+                Ok(())
+            }
+            Err(err) if matches!(err.code.as_str(), "missing_tab" | "closed") => {
+                self.transport.remove_tab_channel(target.as_str());
+                Ok(())
+            }
+            // Keep the tab's CDP event channel intact if Desktop refused the close (e.g. wrong session).
             Err(err) => Err(err.into_driver_error()),
         }
     }
@@ -488,6 +515,21 @@ pub(crate) async fn close_for_user_disconnect(relay: &Relay, entry: &DriverEntry
     close_bound_transport(relay, entry.reg_id, CLOSE_USER_DISCONNECT, "Disconnected by user");
 }
 
+#[cfg(test)]
+pub(crate) async fn send_cdp_for_test(
+    relay: &Relay,
+    entry: &DriverEntry,
+    target_id: &str,
+    method: &str,
+    params: Value,
+    cdp_session_id: Option<&str>,
+) -> Result<Value, CdpError> {
+    let transport = bound_transport(relay, entry.reg_id).ok_or(CdpError::Disconnected)?;
+    let sender = transport.tab_channel(target_id);
+    let cdp = InAppTabCdp { transport, target_id: target_id.to_string(), events: Arc::downgrade(&sender) };
+    cdp.send(method, params, cdp_session_id).await
+}
+
 /// Brings an in-app tab with a waiting handoff to the front when Desktop supports `tabs.focus`.
 pub(crate) async fn focus_tab(relay: &Relay, entry: &DriverEntry, target_id: &str) -> Result<(), (u16, String)> {
     let Some(transport) = bound_transport(relay, entry.reg_id) else {
@@ -496,7 +538,9 @@ pub(crate) async fn focus_tab(relay: &Relay, entry: &DriverEntry, target_id: &st
     if !transport.supports(CAPABILITY_TABS_FOCUS) {
         return Err((422, "OpenCode Desktop did not advertise tabs.focus; switch to the tab in OpenCode Desktop".into()));
     }
-    match transport.call("tabs.focus", json!({ "targetId": target_id }), FOCUS_TIMEOUT).await {
+    let mut params = json!({ "targetId": target_id });
+    attach_caller_session(&mut params).map_err(|msg| (403, msg.to_string()))?;
+    match transport.call("tabs.focus", params, FOCUS_TIMEOUT).await {
         Ok(_) => Ok(()),
         Err(err) if err.code == "unsupported" => {
             Err((422, "OpenCode Desktop does not support bringing this tab to the front; switch to it in OpenCode Desktop".into()))
