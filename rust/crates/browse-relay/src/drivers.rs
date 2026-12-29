@@ -291,7 +291,14 @@ impl Relay {
                 bail!("Couldn't attach to the new tab in {}: {error}", entry.name);
             }
         };
-        let tab = match self.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), opener, chosen, false).await {
+        let owner_root = if entry.is_in_app() {
+            opener
+                .and_then(|o| self.st().tabs.get(&o).and_then(Tab::direct).and_then(|d| d.owner_root.clone()))
+                .or_else(|| entry.caller_root())
+        } else {
+            None
+        };
+        let tab = match self.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), opener, chosen, false, owner_root).await {
             Ok(tab) => tab,
             Err(error) => {
                 let _ = tokio::time::timeout(Duration::from_secs(5), entry.driver.close(&target)).await;
@@ -311,7 +318,7 @@ impl Relay {
             window = opened.window.as_deref().map(|window| entry.window_id(window)),
         );
         let Some(url) = url else { return Ok(tab) };
-        let main = {
+        let mut main = {
             let st = self.st();
             let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} went away") };
             entry.main_frame.clone()
@@ -333,6 +340,8 @@ impl Relay {
         let _ = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await {
+                    Ok(PageEvent::FrameDetached(frame)) if main.as_deref() == Some(frame.as_str()) => main = None,
+                    Ok(PageEvent::Committed { frame, .. }) if main.is_none() => main = Some(frame.to_string()),
                     Ok(PageEvent::Loaded { frame, state: LoadState::Load, .. }) if main.as_deref().is_none_or(|m| m == frame.as_str()) => break,
                     Ok(PageEvent::Closed(_)) | Err(broadcast::error::RecvError::Closed) => break,
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -346,6 +355,7 @@ impl Relay {
             if !url_allowed(&options, &top.url) {
                 let _ = tokio::time::timeout(Duration::from_secs(10), raw.navigate("about:blank", None)).await;
             } else if let Some(entry) = self.st().tabs.get_mut(&tab) {
+                entry.main_frame = Some(top.id.to_string());
                 entry.set_url(top.url.clone());
             }
         }
@@ -519,8 +529,9 @@ impl Relay {
         opener: Option<i64>,
         chosen: Option<ChosenId>,
         fresh_popup: bool,
+        owner_root: Option<String>,
     ) -> anyhow::Result<i64> {
-        self.insert_direct_tab_with_owner(entry, target, raw, Owner::Relay, options, opener, chosen, fresh_popup).await
+        self.insert_direct_tab_with_owner(entry, target, raw, Owner::Relay, options, opener, chosen, fresh_popup, owner_root).await
     }
 
     /// Registers an attached direct tab with explicit `owner` (`Relay` or user-lent `User`) and starts
@@ -536,6 +547,7 @@ impl Relay {
         opener: Option<i64>,
         chosen: Option<ChosenId>,
         fresh_popup: bool,
+        owner_root: Option<String>,
     ) -> anyhow::Result<i64> {
         let events = raw.events();
         let frames = tokio::time::timeout(Duration::from_secs(5), raw.frames()).await.ok().and_then(Result::ok).unwrap_or_default();
@@ -566,7 +578,7 @@ impl Relay {
                 last_used_at: browse_core::time::now_iso(),
                 fresh_popup,
                 driver: Some(guarded),
-                transport: TabTransport::Direct(DirectTab { entry: entry.clone(), raw_driver: raw, observer: None }),
+                transport: TabTransport::Direct(DirectTab { entry: entry.clone(), raw_driver: raw, observer: None, owner_root }),
             }) {
                 Ok(ended) => ended,
                 Err(PublishError::ChosenLost) => {
@@ -638,7 +650,7 @@ impl Relay {
                 }
             };
             let inserted = relay
-                .insert_direct_tab_with_owner(&entry, &target, raw, Owner::User, TabOptions::default(), None, None, false)
+                .insert_direct_tab_with_owner(&entry, &target, raw, Owner::User, TabOptions::default(), None, None, false, None)
                 .await;
             entry.end_adopt(target.as_str());
             let Ok(tab) = inserted else {
@@ -649,7 +661,7 @@ impl Relay {
     }
 
     fn adopt_direct_popup(self: &Arc<Self>, entry: &Arc<DriverEntry>, target: TargetId, opener: TargetId) {
-        let (opener_tab, options) = {
+        let (opener_tab, options, owner_root) = {
             let st = self.st();
             // Already registered, or announced again while it's being attached to (Firefox does that for a popup
             // without an opener): it's the same tab, so it isn't adopted twice.
@@ -674,7 +686,8 @@ impl Relay {
                 return;
             }
             entry.begin_adopt(target.as_str());
-            (opener.id(), opener.options.clone())
+            let owner_root = opener.direct().and_then(|d| d.owner_root.clone());
+            (opener.id(), opener.options.clone(), owner_root)
         };
         let relay = self.clone();
         let entry = entry.clone();
@@ -688,7 +701,7 @@ impl Relay {
                     return;
                 }
             };
-            let inserted = relay.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), Some(opener_tab), None, true).await;
+            let inserted = relay.insert_direct_tab(&entry, &target, raw.clone(), options.clone(), Some(opener_tab), None, true, owner_root).await;
             entry.end_adopt(target.as_str());
             let Ok(tab) = inserted else {
                 let _ = entry.driver.release(&target).await;
@@ -907,12 +920,14 @@ impl Relay {
 }
 
 /// Follows a direct tab's main-frame navigation for the allowlist, its URL, and its going away.
-async fn observe(relay: Arc<Relay>, tab: i64, main: String, mut events: broadcast::Receiver<PageEvent>) {
+async fn observe(relay: Arc<Relay>, tab: i64, mut main: String, mut events: broadcast::Receiver<PageEvent>) {
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                resync(&relay, tab).await;
+                if let Some(next_main) = resync(&relay, tab).await {
+                    main = next_main;
+                }
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => {
@@ -921,6 +936,11 @@ async fn observe(relay: Arc<Relay>, tab: i64, main: String, mut events: broadcas
             }
         };
         match event {
+            // A main-frame replacement (e.g. CEF browser recreation on ReopenNav, or prerender activation)
+            // detaches the old main frame right before committing the new one.
+            PageEvent::FrameDetached(frame) if !main.is_empty() && frame.as_str() == main => {
+                main.clear();
+            }
             PageEvent::NavigationStarted { frame, url, .. } if frame.as_str() == main => {
                 if (url.starts_with("http:") || url.starts_with("https:"))
                     && let Some((rules, _)) = relay.enforced(tab)
@@ -929,18 +949,30 @@ async fn observe(relay: Arc<Relay>, tab: i64, main: String, mut events: broadcas
                     relay.allowlist_violation(tab, &url, &reason);
                 }
             }
-            PageEvent::Committed { frame, url, .. } if frame.as_str() == main => {
-                match relay.st().tabs.get_mut(&tab) {
-                    Some(entry) => {
+            PageEvent::Committed { frame, url, .. } => {
+                let is_main = {
+                    let mut st = relay.st();
+                    let Some(entry) = st.tabs.get_mut(&tab) else { return };
+                    let matched = main.is_empty()
+                        || frame.as_str() == main
+                        || entry.main_frame.as_deref() == Some(frame.as_str());
+                    if matched {
+                        main = frame.to_string();
+                        entry.main_frame = Some(main.clone());
                         entry.nav_seq += 1;
                         entry.url = url.clone();
                     }
-                    None => return,
+                    matched
+                };
+                if is_main {
+                    relay.check_committed_url(tab, &url);
                 }
-                relay.check_committed_url(tab, &url);
             }
-            PageEvent::UrlChanged { frame, url } if frame.as_str() == main => {
-                if let Some(entry) = relay.st().tabs.get_mut(&tab) {
+            PageEvent::UrlChanged { frame, url } => {
+                if let Some(entry) = relay.st().tabs.get_mut(&tab)
+                    && (frame.as_str() == main || entry.main_frame.as_deref() == Some(frame.as_str()))
+                {
+                    main = frame.to_string();
                     entry.nav_seq += 1;
                     entry.url = url;
                 }
@@ -954,23 +986,29 @@ async fn observe(relay: Arc<Relay>, tab: i64, main: String, mut events: broadcas
     }
 }
 
-/// Missed page events: read the main frame's URL again and check it.
-async fn resync(relay: &Arc<Relay>, tab: i64) {
-    let Some(raw) = relay.st().tabs.get(&tab).and_then(Tab::direct).map(|d| d.raw_driver.clone()) else { return };
+/// Missed page events: read the main frame's id and URL again and check it.
+async fn resync(relay: &Arc<Relay>, tab: i64) -> Option<String> {
+    let raw = relay.st().tabs.get(&tab).and_then(Tab::direct).map(|d| d.raw_driver.clone())?;
     match tokio::time::timeout(Duration::from_secs(2), raw.frames()).await {
         Ok(Ok(frames)) => {
-            let Some(url) = frames.first().map(|f| f.url.clone()) else { return };
-            match relay.st().tabs.get_mut(&tab) {
-                Some(entry) => {
-                    entry.nav_seq += 1;
-                    entry.url = url.clone();
-                }
-                None => return,
+            let top = frames.first()?;
+            let id = top.id.to_string();
+            let url = top.url.clone();
+            {
+                let mut st = relay.st();
+                let entry = st.tabs.get_mut(&tab)?;
+                entry.main_frame = Some(id.clone());
+                entry.nav_seq += 1;
+                entry.url = url.clone();
             }
             relay.check_committed_url(tab, &url);
+            Some(id)
         }
-        Ok(Err(DriverError::Closed(reason))) => relay.direct_tab_closed(tab, &reason),
-        _ => {}
+        Ok(Err(DriverError::Closed(reason))) => {
+            relay.direct_tab_closed(tab, &reason);
+            None
+        }
+        _ => None,
     }
 }
 
@@ -998,11 +1036,37 @@ async fn pump(relay: Arc<Relay>, entry: Arc<DriverEntry>, mut events: broadcast:
 
 /// A direct tab's URL and title, read in browse's isolated world without changing the cached page.
 pub(crate) async fn direct_page_info(relay: &Relay, tab: i64) -> (Option<String>, Option<String>) {
-    let found = relay.st().tabs.get(&tab).and_then(|t| Some((t.direct()?.raw_driver.clone(), t.main_frame.clone()?)));
-    let Some((raw, main)) = found else { return (None, None) };
-    let realm = Realm { frame: browse_core::FrameId::from(main), world: World::Isolated };
+    let found = relay.st().tabs.get(&tab).and_then(|t| Some((t.direct()?.raw_driver.clone(), t.main_frame.clone())));
+    let Some((raw, cached_main)) = found else { return (None, None) };
     let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
-    let Ok(Ok(Ok(Evaluated::Json(Value::Array(values))))) = tokio::time::timeout(Duration::from_secs(2), raw.evaluate(&realm, &browse_page::packaged::TAB_INFO.call(&[]), opts)).await else {
+    let eval_info = |frame: String| {
+        let raw = raw.clone();
+        async move {
+            let realm = Realm { frame: browse_core::FrameId::from(frame), world: World::Isolated };
+            tokio::time::timeout(Duration::from_secs(2), raw.evaluate(&realm, &browse_page::packaged::TAB_INFO.call(&[]), opts)).await
+        }
+    };
+    let mut result = match cached_main.clone() {
+        Some(main) => Some(eval_info(main).await),
+        None => None,
+    };
+    // If the main frame was replaced (e.g. CEF browser recreation on ReopenNav), refresh it from frames() once.
+    if !matches!(result, Some(Ok(Ok(Ok(Evaluated::Json(Value::Array(_)))))))
+        && let Ok(Ok(frames)) = tokio::time::timeout(Duration::from_secs(2), raw.frames()).await
+        && let Some(top) = frames.first()
+    {
+        let live_main = top.id.to_string();
+        if cached_main.as_deref() != Some(live_main.as_str()) {
+            if let Some(entry) = relay.st().tabs.get_mut(&tab) {
+                entry.main_frame = Some(live_main.clone());
+            }
+            result = Some(eval_info(live_main).await);
+        }
+        if !matches!(result, Some(Ok(Ok(Ok(Evaluated::Json(Value::Array(_))))))) && real_url(&top.url) {
+            return (Some(top.url.clone()), None);
+        }
+    }
+    let Some(Ok(Ok(Ok(Evaluated::Json(Value::Array(values)))))) = result else {
         return (None, None);
     };
     (values.first().and_then(Value::as_str).map(str::to_string), values.get(1).and_then(Value::as_str).map(str::to_string))

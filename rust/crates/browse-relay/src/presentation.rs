@@ -1229,11 +1229,12 @@ impl Relay {
     pub async fn show_handoff_tab(self: &Arc<Self>, tab: Option<i64>) -> Result<Value, (u16, String)> {
         let (tab, url, handoff, detached) = {
             let st = self.st();
+            let visible_handoff = |id: i64| st.tabs.has_handoff(id) && st.tabs.get(&id).is_none_or(|t| t.visible_to_caller());
             let tab = match tab {
-                Some(tab) if st.tabs.has_handoff(tab) => tab,
+                Some(tab) if visible_handoff(tab) => tab,
                 Some(tab) => return Err((404, format!("Tab {tab} isn't waiting on you: only a tab with a handoff waiting can be brought to the front"))),
                 None => {
-                    let mut waiting: Vec<i64> = st.tabs.handoffs().map(|h| h.tab).collect();
+                    let mut waiting: Vec<i64> = st.tabs.handoffs().map(|h| h.tab).filter(|id| visible_handoff(*id)).collect();
                     waiting.sort_unstable();
                     match waiting.as_slice() {
                         [] => return Err((404, "No tab is waiting on you".into())),

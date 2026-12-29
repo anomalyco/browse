@@ -965,6 +965,12 @@ pub(crate) async fn call_tool_for(
             Ok(chosen) => chosen,
             Err(message) => return CallOutcome::Early(ToolOutput::error(message)),
         };
+        if let Some(tab) = arguments.get("tab").and_then(Value::as_i64)
+            && task_relay.st().tabs.get(&tab).is_some_and(|t| !t.visible_to_caller())
+            && let Err(error) = task_relay.usable_tab(tab)
+        {
+            return CallOutcome::Early(ToolOutput::error(format!("{error:#}")));
+        }
         // `dialog` never waits or holds the tab: the dialog it answers can be what keeps the running call from finishing.
         if let Some(chosen) = chosen.as_ref().filter(|_| task_name != "dialog") {
             let tab = arguments["tab"].as_i64().unwrap_or_default();

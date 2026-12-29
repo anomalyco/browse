@@ -135,6 +135,8 @@ pub struct DirectTab {
     pub raw_driver: Arc<dyn browse_core::TabDriver>,
     /// Page-event observer task for this tab.
     pub observer: Option<tokio::task::AbortHandle>,
+    /// In-memory owning root OpenCode session ID for `in-app` tabs (never persisted to `tabs.json`).
+    pub(crate) owner_root: Option<String>,
 }
 
 /// How browse reaches a tab: through the Chrome extension's link, or a direct protocol driver (WebDriver BiDi).
@@ -232,9 +234,9 @@ impl Tab {
         matches!(self.transport, TabTransport::Direct(_))
     }
 
-    /// Whether the current caller may see and use this tab (`in-app` tabs are OpenCode-only).
+    /// Whether the current caller may see and use this tab (`in-app` tabs are scoped to their owning root session).
     pub fn visible_to_caller(&self) -> bool {
-        self.direct().is_none_or(|d| d.entry.visible_to_caller())
+        self.direct().is_none_or(|d| d.entry.tab_visible_to_caller(d.owner_root.as_deref()))
     }
 
     pub fn extension(&self) -> Option<&ExtensionTab> {

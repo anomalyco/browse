@@ -14,6 +14,9 @@ use crate::browser::BrowserRef;
 use crate::in_app::{IN_APP_DRIVER_VERSION, IN_APP_ID, IN_APP_KEY, IN_APP_NAME, IN_APP_PROTOCOL, IN_APP_ROUTE};
 use crate::protocol::{CLOSE_HELLO_OR_LIVENESS, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, EXTENSION_PROTOCOL_VERSION};
 
+#[path = "in_app_tests/isolation.rs"]
+mod isolation;
+
 struct DummyDriver {
     info: DriverInfo,
     events: broadcast::Sender<BrowserEvent>,
@@ -720,7 +723,7 @@ async fn forwards_caller_session_id_and_allows_relay_internal_close() {
     let relay = h.handle.relay.clone();
     relay.tools.write().unwrap().extend(browse_page::tools());
 
-    let (socket, _) = register_in_app(port, &token, "134.0.0", &["ses_owner", "ses_subagent"]).await;
+    let (socket, _) = isolation::register_with_roots(port, &token, &["ses_owner", "ses_subagent"], json!({ "ses_subagent": "ses_owner" })).await;
     let (desktop, _events) = spawn_fake_desktop(socket);
 
     let tab1 = call_json(

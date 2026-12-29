@@ -752,7 +752,7 @@ impl Relay {
                 "default": selected && entry.connected(),
                 "connected": entry.connected(),
                 "version": entry.version,
-                "tabs": st.tabs.values().filter(|t| t.link_key() == entry.key).count(),
+                "tabs": st.tabs.values().filter(|t| t.link_key() == entry.key && t.visible_to_caller()).count(),
             });
             if selected && st.effective_preferred_browser().is_some() {
                 value["preferred"] = true.into();
@@ -803,6 +803,9 @@ pub(crate) fn handoff_blocked_message(action: &str) -> String {
 }
 
 fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result<(), String> {
+    if st.tabs.get(&tab).is_some_and(|t| !t.visible_to_caller()) {
+        return Err(format!("Tab {tab} isn't a browse tab: browse didn't open it and the user didn't lend it. Open one with navigate (without tab), or list the tabs you can use with tabs."));
+    }
     if st.tabs.options(tab).is_none() {
         return Err(format!("Tab {tab} is closed"));
     }

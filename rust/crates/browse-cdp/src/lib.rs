@@ -535,7 +535,7 @@ impl Shared {
                     unreachable
                 };
                 let name = str_of(frame_obj, "name");
-                let parent = frame_obj.get("parentId").and_then(Value::as_str).map(FrameId::from);
+                let parent = frame_obj.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(FrameId::from);
                 let loader = str_of(frame_obj, "loaderId");
                 let is_main = parent.is_none() && session.is_none();
 

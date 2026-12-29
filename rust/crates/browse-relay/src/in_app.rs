@@ -55,6 +55,8 @@ pub const MAX_IN_APP_SESSIONS: usize = 16_384;
 pub(crate) struct InAppSessions {
     pub(crate) prefer_in_app: bool,
     pub(crate) sessions: HashSet<String>,
+    /// Optional map from open session/subagent ID to its root session ID (defaults to the session itself).
+    pub(crate) roots: HashMap<String, String>,
 }
 
 impl InAppSessions {
@@ -70,7 +72,24 @@ impl InAppSessions {
             .take(MAX_IN_APP_SESSIONS)
             .map(str::to_string)
             .collect();
-        Self { prefer_in_app, sessions }
+        let roots = params
+            .get("roots")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(sid, root)| {
+                let root = root.as_str()?;
+                (browse_core::valid_session_id(sid) && browse_core::valid_session_id(root))
+                    .then(|| (sid.clone(), root.to_string()))
+            })
+            .take(MAX_IN_APP_SESSIONS)
+            .collect();
+        Self { prefer_in_app, sessions, roots }
+    }
+
+    /// The root session ID for `session_id`, defaulting to `session_id` when omitted from `roots`.
+    pub(crate) fn root_of(&self, session_id: &str) -> String {
+        self.roots.get(session_id).cloned().unwrap_or_else(|| session_id.to_string())
     }
 }
 
@@ -513,11 +532,18 @@ impl BrowserDriver for InAppBrowserDriver {
     }
 
     async fn release(&self, target: &TargetId) -> DriverResult<()> {
-        let result = self.transport.call("tabs.release", json!({ "targetId": target.as_str() }), RPC_TIMEOUT).await;
-        self.transport.remove_tab_channel(target.as_str());
+        let mut params = json!({ "targetId": target.as_str() });
+        attach_caller_session(&mut params).map_err(|msg| DriverError::Refused(msg.to_string()))?;
+        let result = self.transport.call("tabs.release", params, RPC_TIMEOUT).await;
         match result {
-            Ok(_) => Ok(()),
-            Err(err) if matches!(err.code.as_str(), "unsupported" | "missing_tab" | "closed") => Ok(()),
+            Ok(_) => {
+                self.transport.remove_tab_channel(target.as_str());
+                Ok(())
+            }
+            Err(err) if matches!(err.code.as_str(), "unsupported" | "missing_tab" | "closed") => {
+                self.transport.remove_tab_channel(target.as_str());
+                Ok(())
+            }
             Err(err) => Err(err.into_driver_error()),
         }
     }

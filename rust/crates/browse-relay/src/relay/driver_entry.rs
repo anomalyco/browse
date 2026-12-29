@@ -107,18 +107,34 @@ impl DriverEntry {
         self.is_in_app()
     }
 
+    /// The current caller's resolved root session ID when this is `in-app` and the caller's session
+    /// is currently synced as open in OpenCode Desktop.
+    pub(crate) fn caller_root(&self) -> Option<String> {
+        if !self.is_in_app() {
+            return None;
+        }
+        let session_id = crate::serve::caller_session_id()?;
+        let state = self.in_app_sessions.as_ref()?.read().unwrap_or_else(|p| p.into_inner());
+        state.sessions.contains(&session_id).then(|| state.root_of(&session_id))
+    }
+
     /// Whether the current caller may see and target this driver (`in-app` requires an OpenCode
     /// session currently synced as open in OpenCode Desktop; fails closed when empty).
     pub fn visible_to_caller(&self) -> bool {
+        !self.is_in_app() || self.caller_root().is_some()
+    }
+
+    /// Whether the current caller may see and use a tab owned by `owner_root` on this driver.
+    /// For `in-app`, requires the caller's session to be open in Desktop and share `owner_root`
+    /// (fails closed when `owner_root` is `None`).
+    pub(crate) fn tab_visible_to_caller(&self, owner_root: Option<&str>) -> bool {
         if !self.is_in_app() {
             return true;
         }
-        let Some(session_id) = crate::serve::caller_session_id() else {
+        let (Some(caller_root), Some(owner_root)) = (self.caller_root(), owner_root) else {
             return false;
         };
-        self.in_app_sessions
-            .as_ref()
-            .is_some_and(|state| state.read().unwrap_or_else(|p| p.into_inner()).sessions.contains(&session_id))
+        caller_root == owner_root
     }
 
     /// Whether OpenCode Desktop asked to prefer `in-app` as the default for its open sessions.

@@ -1632,7 +1632,7 @@ mod tests {
                 eviction: None,
             }));
             let mut init = TabInit::test_extension(target, 1);
-            init.transport = TabTransport::Direct(DirectTab { entry, raw_driver: raw, observer: None });
+            init.transport = TabTransport::Direct(DirectTab { entry, raw_driver: raw, observer: None, owner_root: None });
             table.publish(ext_key(id, key, target, None), init);
         };
 
