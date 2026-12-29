@@ -18,7 +18,7 @@ async fn execute_harness() -> Harness {
 }
 
 /// [execute_harness] with a connected fake extension.
-async fn connected_with_execute(profile: &str, next_tab: i64) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
+pub(super) async fn connected_with_execute(profile: &str, next_tab: i64) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
     let h = execute_harness().await;
     let socket = pair_with_token(h.handle.port(), &h.paths, profile).await;
     let (seen, events) = fake_extension(socket, next_tab);

@@ -63,7 +63,7 @@ impl Tool for TabsTool {
         properties.insert("idleMinutes".into(), json!({ "type": "number", "minimum": 0, "description": "close: only tabs no call used for this long. It narrows tab, tabs or group; it doesn't pick tabs on its own." }));
         ToolSpec {
             name: "tabs".into(),
-            description: "List, open or close tabs. Tabs are the handle every other tool takes as `tab`. `list` returns every agent tab and every tab the user lent (tab id, id when one was chosen, url, title, group, options, lent, lastUsed, busy, handoff, browser and window: the browser window it is in, to tell which tabs share one). `handoff` is there while a call in that tab waits on the user: it has the message shown to them and when it started (`startedAt`). An id or group from that list tells you which tabs you opened; use only those unless the user asks you to touch another. `new` opens a background tab (at `url`, else about:blank), waits for it to load and returns its `tab` id; `navigate` without `tab` does the same. Give it an `id` like `work-mail` to name the tab yourself: opening that id again returns the tab it already names, without navigating it, and the id lasts while the tab is open (a relay restart or extension reload keeps it; a browser restart loses it, and opening the id again is a fresh tab). Use it as `tab` in every tool. `keepOpen: true` keeps the tab until an agent or the user closes it, instead of idle cleanup. `close` needs explicit tabs: `tab`, `tabs` or a whole `group`; a lent tab is given back to the user instead of closed. Tabs open in the background and never take focus from the user; close the ones you opened when you're done.\n\n`restrict` narrows the sites an open tab may load, including a tab the user lent: pass `tab` and `allowedOrigins`. A tab without a list gets this one; a tab with a list only takes entries it already allows, never more. It is refused when the tab's current page is outside the new list, so setting it never moves the page. Afterwards every navigation in the tab is checked, the user's own included: a load outside the list is stopped, or sent to about:blank once it committed. The list lasts while the tab is open (a lent tab drops it when the user takes it back); tabs and popups it already opened keep theirs. Widening still means asking the user and opening a new tab with navigate.".into(),
+            description: "List, open or close tabs. Tabs are the handle every other tool takes as `tab`. `list` returns every agent tab and every tab the user lent (tab id, id when one was chosen, url, title, group, options, lent, lastUsed, busy, handoff, browser and window: the browser window it is in, to tell which tabs share one). `handoff` is there while a call in that tab waits on the user: it has `handoffId`, the message shown to them and when it started (`startedAt`). An id or group from that list tells you which tabs you opened; use only those unless the user asks you to touch another. `new` opens a background tab (at `url`, else about:blank), waits for it to load and returns its `tab` id; `navigate` without `tab` does the same. Give it an `id` like `work-mail` to name the tab yourself: opening that id again returns the tab it already names, without navigating it, and the id lasts while the tab is open (a relay restart or extension reload keeps it; a browser restart loses it, and opening the id again is a fresh tab). Use it as `tab` in every tool. `keepOpen: true` keeps the tab until an agent or the user closes it, instead of idle cleanup. `close` needs explicit tabs: `tab`, `tabs` or a whole `group`; a lent tab is given back to the user instead of closed. Tabs open in the background and never take focus from the user; close the ones you opened when you're done.\n\n`restrict` narrows the sites an open tab may load, including a tab the user lent: pass `tab` and `allowedOrigins`. A tab without a list gets this one; a tab with a list only takes entries it already allows, never more. It is refused when the tab's current page is outside the new list, so setting it never moves the page. Afterwards every navigation in the tab is checked, the user's own included: a load outside the list is stopped, or sent to about:blank once it committed. The list lasts while the tab is open (a lent tab drops it when the user takes it back); tabs and popups it already opened keep theirs. Widening still means asking the user and opening a new tab with navigate.".into(),
             input_schema: object(Value::Object(properties), &[]),
             output_schema: Some(browse_core::output_schema(json!({ "tabs": { "type": "array", "description": "list: your tabs and the ones the user lent" }, "tab": { "type": "integer", "description": "new: the tab id" }, "browser": { "type": "string", "description": "new: the browser id" }, "url": { "type": "string" }, "title": { "type": "string" }, "window": { "type": "integer", "description": "the browser window the tab is in" }, "existed": { "type": "boolean" }, "closed": { "type": "array" } }), &[])),
         }
@@ -420,30 +420,85 @@ async fn handoff_tab(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<i64> {
     Ok(tab)
 }
 
+enum HandoffCall {
+    Start { message: String, timeout: Duration, wait: bool },
+    Cancel { handoff_id: Option<String> },
+}
+
+impl HandoffCall {
+    fn parse(args: &Value) -> anyhow::Result<Self> {
+        let action = match args.get("action") {
+            None => "start",
+            Some(Value::String(action)) => action.as_str(),
+            Some(other) => bail!("action must be \"start\" or \"cancel\"; got {other}"),
+        };
+        let handoff_id = match args.get("handoffId") {
+            None => None,
+            Some(Value::String(raw)) => {
+                let id = raw.trim();
+                if id.is_empty() {
+                    bail!("handoffId must be a non-empty string");
+                }
+                Some(id.to_string())
+            }
+            Some(other) => bail!("handoffId must be a string; got {other}"),
+        };
+        match action {
+            "start" => {
+                if handoff_id.is_some() {
+                    bail!("handoffId is only valid with action \"cancel\"");
+                }
+                let message = string(args, "message").context("message is required")?;
+                let wait = match args.get("wait") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Bool(value)) => *value,
+                    Some(other) => bail!("wait must be a boolean; got {other}"),
+                };
+                let default_timeout = if wait {
+                    crate::presentation::DEFAULT_HANDOFF_TIMEOUT
+                } else {
+                    crate::presentation::DEFAULT_ASYNC_HANDOFF_TIMEOUT
+                };
+                let timeout = handoff_timeout_with_default(args, default_timeout)?;
+                Ok(Self::Start { message, timeout, wait })
+            }
+            "cancel" => Ok(Self::Cancel { handoff_id }),
+            other => bail!("action must be \"start\" or \"cancel\"; got {other:?}"),
+        }
+    }
+}
+
 struct HandoffTool;
 
 #[async_trait]
 impl Tool for HandoffTool {
     fn spec(&self) -> ToolSpec {
-        let mut schema = handoff_schema("What the user should do, in one or two plain sentences, e.g. \"Sign in to GitHub, then click Continue.\"");
-        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-            properties.insert(
-                "wait".into(),
-                json!({
+        let schema = object(
+            json!({
+                "action": { "type": "string", "enum": ["start", "cancel"], "description": "What to do. Defaults to start." },
+                "tab": browse_core::tab_schema(),
+                "message": { "type": "string", "description": "start: What the user should do, in one or two plain sentences, e.g. \"Sign in to GitHub, then click Continue.\"" },
+                "timeoutSeconds": { "type": "integer", "minimum": 1, "description": "start: How long to wait for the user. Defaults to 600." },
+                "wait": {
                     "type": "boolean",
-                    "description": "Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event (default timeout 900s).",
-                }),
-            );
-        }
+                    "description": "start: Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event (default timeout 900s).",
+                },
+                "handoffId": {
+                    "type": "string",
+                    "description": "cancel: only cancel this handoff (from handoff or tabs); errors if a different handoff is waiting.",
+                },
+            }),
+            &["tab"],
+        );
         ToolSpec {
             name: "handoff".into(),
-            description: "Ask the user to do something in a tab only a person can do (a login or 2FA you have no credentials or codes for, a passkey, a payment confirmation, or a captcha you couldn't clear) and wait until they finish. The tab shows a card with your message and a Continue button (the browse toolbar button also continues). Returns `outcome`: continued, timeout, closed (the tab went away) or cancelled. For a captcha, try solving it first before handing off. Re-read the page afterwards: it has probably changed.".into(),
+            description: "Ask the user to do something in a tab only a person can do (a login or 2FA you have no credentials or codes for, a passkey, a payment confirmation, or a captcha you couldn't clear) and wait until they finish. The tab shows a card with your message and a Continue button (the browse toolbar button also continues). Returns `outcome`: continued, timeout, closed (the tab went away) or cancelled. For a captcha, try solving it first before handing off. Re-read the page afterwards: it has probably changed. Pass `action: \"cancel\"` to withdraw a waiting handoff: it removes the card, leaves the page untouched, unlocks input, and emits `outcome: \"cancelled\"` (never `\"continued\"` — only the user's real click returns `\"continued\"`), returning `\"none\"` when nothing is waiting or the winning outcome if `handoffId` already finished.".into(),
             input_schema: schema,
             output_schema: Some(browse_core::output_schema(
                 json!({
-                    "outcome": { "type": "string", "description": "continued, timeout, closed, cancelled, or waiting (when wait is false)" },
+                    "outcome": { "type": "string", "description": "continued, timeout, closed, cancelled, waiting (when wait is false), or none (when cancel finds nothing waiting)" },
                     "tab": { "type": "integer", "description": "The tab id the handoff ran in" },
-                    "handoffId": { "type": "string", "description": "Set when wait is false; pass to the handoff.finished event stream" },
+                    "handoffId": { "type": "string", "description": "Set when wait is false (pass to the handoff.finished event stream) or when cancel matches a waiting or finished handoff" },
                     "cursor": { "type": "string", "description": "Set when wait is false; starting cursor for the handoff.finished event stream" },
                 }),
                 &["outcome"],
@@ -453,31 +508,39 @@ impl Tool for HandoffTool {
 
     async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         let relay = relay()?;
-        let message = string(&args, "message").context("message is required")?;
-        let wait = match args.get("wait") {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(value)) => *value,
-            Some(other) => bail!("wait must be a boolean; got {other}"),
-        };
-        let default_timeout = if wait {
-            crate::presentation::DEFAULT_HANDOFF_TIMEOUT
-        } else {
-            crate::presentation::DEFAULT_ASYNC_HANDOFF_TIMEOUT
-        };
-        let timeout = handoff_timeout_with_default(&args, default_timeout)?;
-        let tab = handoff_tab(&relay, &args).await?;
-        if !wait {
-            let started = relay.start_handoff(tab, &message, timeout, None).await?;
-            return Ok(json_output(json!({
-                "outcome": "waiting",
-                "handoffId": started.id,
-                "tab": tab,
-                "cursor": started.cursor,
-            })));
+        match HandoffCall::parse(&args)? {
+            HandoffCall::Start { message, timeout, wait } => {
+                let tab = handoff_tab(&relay, &args).await?;
+                if !wait {
+                    let started = relay.start_handoff(tab, &message, timeout, None).await?;
+                    return Ok(json_output(json!({
+                        "outcome": "waiting",
+                        "handoffId": started.id,
+                        "tab": tab,
+                        "cursor": started.cursor,
+                    })));
+                }
+                let result = relay.run_handoff(tab, &message, timeout).await?;
+                let output = json!({ "outcome": result.outcome, "tab": tab });
+                Ok(if result.outcome == "continued" { json_output(output) } else { ToolOutput { is_error: true, ..json_output(output) } })
+            }
+            HandoffCall::Cancel { handoff_id } => {
+                let tab = browse_core::require_tab(&args)?;
+                relay.note_call_tab(tab);
+                let output = match relay.cancel_handoff(tab, handoff_id.as_deref()).await? {
+                    crate::presentation::CancelHandoff::Cancelled { id, outcome } => {
+                        json!({ "outcome": outcome, "tab": tab, "handoffId": id })
+                    }
+                    crate::presentation::CancelHandoff::AlreadyFinished { id, outcome } => {
+                        json!({ "outcome": outcome, "tab": tab, "handoffId": id })
+                    }
+                    crate::presentation::CancelHandoff::NoneWaiting => {
+                        json!({ "outcome": "none", "tab": tab })
+                    }
+                };
+                Ok(json_output(output))
+            }
         }
-        let result = relay.run_handoff(tab, &message, timeout).await?;
-        let output = json!({ "outcome": result.outcome, "tab": tab });
-        Ok(if result.outcome == "continued" { json_output(output) } else { ToolOutput { is_error: true, ..json_output(output) } })
     }
 }
 

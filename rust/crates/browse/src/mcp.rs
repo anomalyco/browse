@@ -483,10 +483,15 @@ fn strip_async_handoff(specs: &mut [browse_core::ToolSpec]) {
             .and_then(|schema| schema.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
-            properties.remove("handoffId");
             properties.remove("cursor");
+            if let Some(handoff_id) = properties.get_mut("handoffId").and_then(Value::as_object_mut) {
+                handoff_id.insert("description".into(), json!("Set when cancel matches a waiting or finished handoff"));
+            }
             if let Some(outcome) = properties.get_mut("outcome").and_then(Value::as_object_mut) {
-                outcome.insert("description".into(), json!("continued, timeout, closed or cancelled"));
+                outcome.insert(
+                    "description".into(),
+                    json!("continued, timeout, closed, cancelled, or none (when cancel finds nothing waiting)"),
+                );
             }
         }
     }
@@ -1038,6 +1043,46 @@ mod tests {
         assert_eq!(read, "listed");
         assert_eq!(listed["resources"][0]["size"], read.len());
         assert_eq!(frozen(&mut kept, "cursor", || "other client".into()), "other client");
+    }
+
+    #[test]
+    fn strip_async_handoff_keeps_cancel_and_matches_output_schema() {
+        let mut modern: Vec<_> = browse_relay::tools().into_iter().map(|t| t.spec()).collect();
+        let modern_handoff = modern.iter().find(|s| s.name == "handoff").unwrap().clone();
+        strip_async_handoff(&mut modern);
+        let legacy_handoff = modern.iter().find(|s| s.name == "handoff").unwrap();
+
+        let legacy_in = legacy_handoff.input_schema["properties"].as_object().unwrap();
+        assert!(!legacy_in.contains_key("wait"));
+        assert_eq!(legacy_in["action"]["enum"], json!(["start", "cancel"]));
+        assert!(legacy_in.contains_key("handoffId"));
+
+        let legacy_out = legacy_handoff.output_schema.as_ref().unwrap();
+        let legacy_props = legacy_out["properties"].as_object().unwrap();
+        assert!(!legacy_props.contains_key("cursor"));
+        assert!(legacy_props.contains_key("handoffId"));
+        let id_desc = legacy_props["handoffId"]["description"].as_str().unwrap();
+        assert!(!id_desc.contains("wait is false") && !id_desc.contains("handoff.finished"), "{id_desc}");
+        assert!(legacy_props["outcome"]["description"].as_str().unwrap().contains("none"));
+
+        let modern_out = modern_handoff.output_schema.as_ref().unwrap();
+        let check_strict = |schema: &Value, sample: &Value| {
+            assert_eq!(browse_core::schema_mismatch(schema, sample), None, "{sample}");
+            let props = schema["properties"].as_object().unwrap();
+            for key in sample.as_object().unwrap().keys() {
+                assert!(props.contains_key(key), "undeclared key {key} in {sample} for {schema}");
+            }
+        };
+        for sample in [
+            json!({ "outcome": "continued", "tab": 1 }),
+            json!({ "outcome": "cancelled", "tab": 1, "handoffId": "abc" }),
+            json!({ "outcome": "continued", "tab": 1, "handoffId": "abc" }),
+            json!({ "outcome": "none", "tab": 1 }),
+        ] {
+            check_strict(modern_out, &sample);
+            check_strict(legacy_out, &sample);
+        }
+        check_strict(modern_out, &json!({ "outcome": "waiting", "tab": 1, "handoffId": "abc", "cursor": "i:0" }));
     }
 
     #[test]

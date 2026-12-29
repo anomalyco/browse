@@ -220,6 +220,17 @@ impl Drop for StartGuard {
     }
 }
 
+/// Outcome of withdrawing a waiting handoff via [`Relay::cancel_handoff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CancelHandoff {
+    /// This call withdrew the waiting handoff and recorded `outcome` (`"cancelled"`).
+    Cancelled { id: String, outcome: &'static str },
+    /// The handoff had already finished (or a concurrent finish won the race) with `outcome`.
+    AlreadyFinished { id: String, outcome: String },
+    /// No handoff was waiting on the tab (and no matching finished `handoffId` was retained).
+    NoneWaiting,
+}
+
 /// A handoff that has been registered and shown to the user. Blocking callers await `wait()`; non-blocking callers
 /// drop the handle and watch for the `handoff.finished` event.
 pub struct StartedHandoff {
@@ -261,6 +272,18 @@ impl Drop for CardGuard {
 }
 
 impl Relay {
+    /// Sends a presentation update only while `(worker, epoch)` is still current under the `State` lock that enqueues
+    /// it, returning `Ok(None)` when a newer epoch (such as a newly started handoff) or worker superseded it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_presentation_fenced(
+        &self, link: &Arc<Link>, tab: i64, local: i64, attachment_epoch: u64, worker: u64, epoch: u64, method: &str, params: Value,
+    ) -> Result<Option<Value>, crate::link::RpcError> {
+        self.ext_tab_on_fenced_if(link, tab, local, attachment_epoch, method, params, |st| {
+            st.tabs.presented(tab).is_some_and(|p| p.worker == worker && p.epoch == epoch)
+        })
+        .await
+    }
+
     /// Brings what the extension shows for the tab up to date; `regroup` resends its group even when unchanged.
     pub fn refresh_presentation(self: &Arc<Self>, tab: i64, regroup: bool) {
         let worker = {
@@ -336,17 +359,19 @@ impl Relay {
                         apply(presented, value);
                     }
                 };
-                if let Some(badge) = badge
-                    && is_current()
-                    && relay.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "action.setBadge", badge.clone()).await.is_ok()
-                {
-                    record(|p, v| p.badge = Some(v), badge);
+                if let Some(badge) = badge {
+                    match relay.send_presentation_fenced(&link, tab, local, attachment_epoch, worker, epoch, "action.setBadge", badge.clone()).await {
+                        Ok(Some(_)) => record(|p, v| p.badge = Some(v), badge),
+                        Ok(None) => continue,
+                        Err(_) => {}
+                    }
                 }
-                if let Some(status) = status
-                    && is_current()
-                    && relay.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "pageStatus.set", json!({ "status": status })).await.is_ok()
-                {
-                    record(|p, v| p.status = Some(v), status);
+                if let Some(status) = status {
+                    match relay.send_presentation_fenced(&link, tab, local, attachment_epoch, worker, epoch, "pageStatus.set", json!({ "status": status })).await {
+                        Ok(Some(_)) => record(|p, v| p.status = Some(v), status),
+                        Ok(None) => continue,
+                        Err(_) => {}
+                    }
                 }
                 if let Some(group) = group
                     && is_current()
@@ -940,8 +965,13 @@ impl Relay {
                     let dest = st.browser_tab(tab).map(|(link, local)| (link, local, attachment_epoch));
                     if let Some((link, local, attachment_epoch)) = dest.clone() {
                         let relay = self.clone();
+                        let badge_id = id.clone();
                         tokio::spawn(async move {
-                            let _ = relay.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "action.setBadge", badge).await;
+                            let _ = relay
+                                .ext_tab_on_fenced_if(&link, tab, local, attachment_epoch, "action.setBadge", badge, |st| {
+                                    st.tabs.handoff(tab).is_some_and(|h| h.id == badge_id)
+                                })
+                                .await;
                         });
                     }
                     HandoffUi::Extension { dest, status, release_focus }
@@ -971,7 +1001,10 @@ impl Relay {
                 rlog!("handoff.started", tabId = tab);
                 let sent = match dest {
                     Some((link, local, attachment_epoch)) => {
-                        self.ext_tab_on_fenced(&link, tab, local, attachment_epoch, "pageStatus.set", json!({ "status": status })).await
+                        self.ext_tab_on_fenced_if(&link, tab, local, attachment_epoch, "pageStatus.set", json!({ "status": status }), |st| {
+                            st.tabs.handoff(tab).is_some_and(|h| h.id == id)
+                        })
+                        .await
                     }
                     None => Err(crate::link::RpcError::NotConnected(crate::protocol::NOT_CONNECTED.into())),
                 };
@@ -1088,6 +1121,79 @@ impl Relay {
             self.refresh_presentation(tab, false);
             if let Some((handoff_id, terminal)) = orphaned {
                 self.finish_orphaned_handoff(tab, handoff_id, terminal, "cancelled");
+            }
+        }
+    }
+
+    /// Withdraws a waiting handoff on `tab` (active or `Away`, without stalling on reconnect), clears its card,
+    /// awaits `reattach_after_handoff`, and records the single winning `handoff.finished` event.
+    pub(crate) async fn cancel_handoff(self: &Arc<Self>, tab: i64, handoff_id: Option<&str>) -> anyhow::Result<CancelHandoff> {
+        enum Step {
+            Taken { id: String, won: bool, outcome: &'static str },
+            Finished { id: String, outcome: String },
+            NoneWaiting,
+            CheckUsable,
+        }
+        let step = {
+            let mut st = self.st();
+            if st.tabs.is_closing(tab) {
+                bail!("Tab {tab} is closing.");
+            }
+            if let Some(active) = st.tabs.handoff(tab) {
+                if let Some(want) = handoff_id
+                    && want != active.id
+                {
+                    bail!("Tab {tab} is waiting on a different handoff ({}), not {want}", active.id);
+                }
+                let id = active.id.clone();
+                let mut handoff = st.tabs.take_handoff_if_id(tab, &id).expect("handoff checked under state lock");
+                let (won, outcome) = Self::claim_handoff_outcome(&handoff.terminal, "cancelled");
+                if let Some(done) = handoff.done.take() {
+                    let _ = done.send("cancelled");
+                }
+                Step::Taken { id, won, outcome }
+            } else if let Some(want) = handoff_id
+                && let Some(event) = st.handoff_events.iter().rev().find(|e| e.tab == tab && e.handoff_id == want)
+            {
+                Step::Finished { id: event.handoff_id.clone(), outcome: event.outcome.clone() }
+            } else if st.tabs.is_open(tab) || st.tabs.is_away(tab) {
+                Step::NoneWaiting
+            } else {
+                Step::CheckUsable
+            }
+        };
+        match step {
+            Step::Taken { id, won, outcome } => {
+                if won {
+                    rlog!("handoff.cancelled", tabId = tab, from = "agent");
+                }
+                if !self.is_stopping() {
+                    self.refresh_presentation(tab, false);
+                }
+                // Spawn settlement so aborting the cancel call mid-reattach still finishes reattaching and publishes
+                // the single `handoff.finished` event claimed on `terminal`.
+                let relay = self.clone();
+                let event_id = id.clone();
+                let settle = tokio::spawn(async move {
+                    if !relay.is_stopping() {
+                        relay.reattach_after_handoff(tab).await;
+                    }
+                    if won {
+                        relay.record_handoff_event(event_id, tab, outcome);
+                    }
+                });
+                let _ = settle.await;
+                if won {
+                    Ok(CancelHandoff::Cancelled { id, outcome })
+                } else {
+                    Ok(CancelHandoff::AlreadyFinished { id, outcome: outcome.to_string() })
+                }
+            }
+            Step::Finished { id, outcome } => Ok(CancelHandoff::AlreadyFinished { id, outcome }),
+            Step::NoneWaiting => Ok(CancelHandoff::NoneWaiting),
+            Step::CheckUsable => {
+                self.usable_tab(tab)?;
+                Ok(CancelHandoff::NoneWaiting)
             }
         }
     }
