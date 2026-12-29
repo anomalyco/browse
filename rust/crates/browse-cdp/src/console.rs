@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use browse_core::{CloseReason, ConsoleEntry, ConsoleEvent, DriverResult, Subscription};
+use browse_core::{CloseReason, ConsoleEntry, ConsoleEvent, DriverError, DriverResult, Subscription};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -14,7 +14,8 @@ use crate::wire::{Cdp, CdpEvent, map_cdp_error};
 struct Tracker {
     isolated: HashSet<(Option<String>, i64)>,
     children: HashMap<String, String>,
-    child_enables: HashMap<String, tokio::task::JoinHandle<()>>,
+    child_enables: HashMap<String, (u64, tokio::task::JoinHandle<()>)>,
+    next_enable_id: u64,
     stopped: bool,
 }
 
@@ -24,6 +25,12 @@ impl Tracker {
             return None;
         }
         self.children.insert(session.clone(), kind).is_none().then_some(session)
+    }
+
+    fn finish_child_enable(&mut self, session: &str, id: u64) {
+        if self.child_enables.get(session).is_some_and(|(current, _)| *current == id) {
+            self.child_enables.remove(session);
+        }
     }
 
     fn observe(&mut self, event: &CdpEvent) -> Option<String> {
@@ -55,7 +62,7 @@ impl Tracker {
             "Target.detachedFromTarget" => {
                 let session = params.get("sessionId").and_then(Value::as_str)?.to_string();
                 self.children.remove(&session);
-                if let Some(handle) = self.child_enables.remove(&session) {
+                if let Some((_, handle)) = self.child_enables.remove(&session) {
                     handle.abort();
                 }
                 self.isolated
@@ -90,7 +97,7 @@ pub(crate) async fn start(
     let mut events = cdp.events();
     let mut tracker = Tracker::default();
     let mut startup = StartGuard { cdp: cdp.clone(), permit: Some(permit), children: Vec::new(), armed: true };
-    if let Err(err) = enable(cdp.as_ref(), None).await {
+    if let Err(err) = enable(cdp.as_ref(), None, true).await {
         startup.armed = false;
         return Err(err);
     }
@@ -110,7 +117,7 @@ pub(crate) async fn start(
             continue;
         }
         startup.children.push(child.clone());
-        let _ = enable(cdp.as_ref(), Some(&child)).await;
+        let _ = enable(cdp.as_ref(), Some(&child), true).await;
         children.extend(drain_replays(&mut events, &mut tracker, &network_domain));
     }
     let tracker = Arc::new(Mutex::new(tracker));
@@ -136,11 +143,18 @@ pub(crate) async fn start(
                     let cdp = task_cdp.clone();
                     let done_tracker = task_tracker.clone();
                     let task_child = child.clone();
+                    let id = tracker.next_enable_id;
+                    tracker.next_enable_id += 1;
                     let handle = tokio::spawn(async move {
-                        let _ = enable(cdp.as_ref(), Some(&task_child)).await;
-                        done_tracker.lock().unwrap().child_enables.remove(&task_child);
+                        if done_tracker.lock().unwrap().stopped {
+                            return;
+                        }
+                        // Live children attach after capture starts (often without waitForDebuggerOnStart), so keep
+                        // entries buffered between attach and Runtime.enable instead of discarding them.
+                        let _ = enable(cdp.as_ref(), Some(&task_child), false).await;
+                        done_tracker.lock().unwrap().finish_child_enable(&task_child, id);
                     });
-                    if let Some(prev) = tracker.child_enables.insert(child, handle) {
+                    if let Some((_, prev)) = tracker.child_enables.insert(child, (id, handle)) {
                         prev.abort();
                     }
                     true
@@ -163,6 +177,14 @@ pub(crate) async fn start(
                 }
             }
         };
+        {
+            // Keep handles in child_enables so cleanup still awaits them before disabling.
+            let mut tracker = task_tracker.lock().unwrap();
+            tracker.stopped = true;
+            for (_, handle) in tracker.child_enables.values() {
+                handle.abort();
+            }
+        }
         let _ = tx.send(ConsoleEvent::Closed(reason));
     });
     let cleanup = Box::new(move || {
@@ -172,7 +194,7 @@ pub(crate) async fn start(
             tracker.stopped = true;
             let mut sessions: HashSet<String> = tracker.children.keys().cloned().collect();
             let mut tasks = Vec::with_capacity(tracker.child_enables.len());
-            for (session, handle) in tracker.child_enables.drain() {
+            for (session, (_, handle)) in tracker.child_enables.drain() {
                 handle.abort();
                 sessions.insert(session);
                 tasks.push(handle);
@@ -227,12 +249,49 @@ async fn disable_all(cdp: &dyn Cdp, children: Vec<String>) {
     }
 }
 
-async fn enable(cdp: &dyn Cdp, session: Option<&str>) -> DriverResult<()> {
+async fn enable(cdp: &dyn Cdp, session: Option<&str>, discard_buffered: bool) -> DriverResult<()> {
+    // Clear pre-start buffered entries before Runtime.enable so V8 does not retroactively serialize
+    // already-logged objects (which can invoke getters or proxy traps) only for drain_replays to drop them.
+    if discard_buffered
+        && let Err(err) = cdp.send("Runtime.discardConsoleEntries", json!({}), session).await
+    {
+        match map_cdp_error(err) {
+            DriverError::Unsupported(_) => {}
+            DriverError::Protocol(message) if is_unsupported_discard(&message) => {}
+            other => return Err(other),
+        }
+    }
     cdp.send("Runtime.enable", json!({}), session)
         .await
         .map_err(map_cdp_error)?;
     let _ = cdp.send("Log.enable", json!({}), session).await;
     Ok(())
+}
+
+/// Whether a `Runtime.discardConsoleEntries` protocol error reports an unsupported or missing CDP method,
+/// rather than a dropped/failed command (such as a full relay send queue or missing session).
+fn is_unsupported_discard(message: &str) -> bool {
+    let trimmed = message.trim();
+    // Chrome's `chrome.debugger.sendCommand` may wrap CDP errors as `{"code":...,"message":"..."}`.
+    let parsed = trimmed
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(trimmed).ok())
+        .flatten();
+    if parsed.as_ref().and_then(|v| v.get("code")).and_then(Value::as_i64) == Some(-32601) {
+        return true;
+    }
+    let text = parsed
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(Value::as_str)
+        .map_or(trimmed, str::trim);
+    let lower = text.to_ascii_lowercase();
+    lower.contains("method not found")
+        || matches!(lower.as_str(), "not supported" | "not implemented")
+        || (lower.contains("runtime.discardconsoleentries")
+            && (lower.contains("wasn't found")
+                || lower.contains("not supported")
+                || lower.contains("not implemented")))
 }
 
 fn drain_replays(
@@ -411,6 +470,7 @@ mod tests {
         events: broadcast::Sender<CdpEvent>,
         sent: Mutex<Vec<(String, Value, Option<String>)>>,
         gates: Mutex<Vec<Arc<Gate>>>,
+        errors: Mutex<Vec<(String, Option<String>, crate::CdpError)>>,
         emit_child_on_auto_attach: bool,
     }
 
@@ -421,8 +481,13 @@ mod tests {
                 events,
                 sent: Mutex::new(Vec::new()),
                 gates: Mutex::new(Vec::new()),
+                errors: Mutex::new(Vec::new()),
                 emit_child_on_auto_attach,
             })
+        }
+
+        fn fail(&self, method: &str, session: Option<&str>, error: crate::CdpError) {
+            self.errors.lock().unwrap().push((method.to_string(), session.map(str::to_string), error));
         }
 
         fn gate(&self, method: &str, session: Option<&str>) -> Arc<Gate> {
@@ -473,6 +538,16 @@ mod tests {
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
+            let error = {
+                let mut errors = self.errors.lock().unwrap();
+                errors
+                    .iter()
+                    .position(|(m, s, _)| m == method && s.as_deref() == session_id)
+                    .map(|idx| errors.remove(idx).2)
+            };
+            if let Some(error) = error {
+                return Err(error);
+            }
             Ok(json!({}))
         }
 
@@ -496,7 +571,7 @@ mod tests {
         }
         drop(fut);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while cdp.sent.lock().unwrap().len() < 5 {
+            while cdp.sent.lock().unwrap().len() < 6 {
                 tokio::task::yield_now().await;
             }
         })
@@ -505,6 +580,7 @@ mod tests {
         assert_eq!(
             cdp.calls(),
             vec![
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
@@ -524,7 +600,7 @@ mod tests {
         }
         drop(fut);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while cdp.sent.lock().unwrap().len() < 9 {
+            while cdp.sent.lock().unwrap().len() < 11 {
                 tokio::task::yield_now().await;
             }
         })
@@ -533,9 +609,11 @@ mod tests {
         assert_eq!(
             cdp.calls(),
             vec![
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
+                ("Runtime.discardConsoleEntries".into(), Some("child-1".into())),
                 ("Runtime.enable".into(), Some("child-1".into())),
                 ("Log.enable".into(), Some("child-1".into())),
                 ("Runtime.disable".into(), None),
@@ -574,6 +652,7 @@ mod tests {
         assert_eq!(
             cdp.calls(),
             vec![
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
@@ -590,11 +669,13 @@ mod tests {
         assert_eq!(
             cdp.calls(),
             vec![
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
                 ("Runtime.disable".into(), None),
                 ("Log.disable".into(), None),
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
@@ -743,6 +824,7 @@ mod tests {
         assert_eq!(
             cdp.calls(),
             vec![
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
@@ -793,18 +875,22 @@ mod tests {
         assert_eq!(
             cdp.calls(),
             vec![
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
+                ("Runtime.discardConsoleEntries".into(), Some("worker-1".into())),
                 ("Runtime.enable".into(), Some("worker-1".into())),
                 ("Log.enable".into(), Some("worker-1".into())),
                 ("Runtime.disable".into(), None),
                 ("Log.disable".into(), None),
                 ("Runtime.disable".into(), Some("worker-1".into())),
                 ("Log.disable".into(), Some("worker-1".into())),
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
+                ("Runtime.discardConsoleEntries".into(), Some("worker-1".into())),
                 ("Runtime.enable".into(), Some("worker-1".into())),
                 ("Log.enable".into(), Some("worker-1".into())),
             ]
@@ -855,13 +941,158 @@ mod tests {
         assert_eq!(
             cdp.calls(),
             vec![
+                ("Runtime.discardConsoleEntries".into(), None),
                 ("Runtime.enable".into(), None),
                 ("Log.enable".into(), None),
                 ("Target.setAutoAttach".into(), None),
+                ("Runtime.discardConsoleEntries".into(), Some("child-1".into())),
                 ("Runtime.enable".into(), Some("child-1".into())),
                 ("Log.enable".into(), Some("child-1".into())),
             ]
         );
         sub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn start_ignores_unsupported_discard_and_propagates_transport_or_refusal_errors() {
+        for message in [
+            "'Runtime.discardConsoleEntries' wasn't found",
+            r#"{"code":-32601,"message":"'Runtime.discardConsoleEntries' wasn't found"}"#,
+            r#"{"code":-32601,"message":"Method not found"}"#,
+            "'Runtime.discardConsoleEntries' is not supported",
+        ] {
+            let cdp = GateCdp::new(false);
+            cdp.fail("Runtime.discardConsoleEntries", None, crate::CdpError::Protocol(message.into()));
+            let sub =
+                start(cdp.clone(), Arc::new(tokio::sync::Mutex::new(())), Arc::new(Mutex::new(NetworkDomain::default())))
+                    .await
+                    .unwrap_or_else(|err| panic!("expected unsupported discard {message:?} to proceed, got {err:?}"));
+            assert_eq!(
+                cdp.calls(),
+                vec![
+                    ("Runtime.discardConsoleEntries".into(), None),
+                    ("Runtime.enable".into(), None),
+                    ("Log.enable".into(), None),
+                    ("Target.setAutoAttach".into(), None),
+                ],
+                "{message}",
+            );
+            sub.stop().await;
+        }
+
+        for message in [
+            "browse extension send queue is full",
+            "Session with given id not found",
+            r#"{"code":-32603,"message":"Internal error"}"#,
+        ] {
+            let cdp = GateCdp::new(false);
+            cdp.fail("Runtime.discardConsoleEntries", None, crate::CdpError::Protocol(message.into()));
+            let Err(err) =
+                start(cdp.clone(), Arc::new(tokio::sync::Mutex::new(())), Arc::new(Mutex::new(NetworkDomain::default())))
+                    .await
+            else {
+                panic!("expected start to fail for protocol error {message:?}");
+            };
+            assert!(matches!(&err, DriverError::Protocol(m) if m.as_str() == message), "{err:?}");
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(cdp.calls(), vec![("Runtime.discardConsoleEntries".into(), None)], "{message}");
+        }
+
+        let cdp = GateCdp::new(false);
+        cdp.fail("Runtime.discardConsoleEntries", None, crate::CdpError::Timeout(500));
+        let Err(err) =
+            start(cdp.clone(), Arc::new(tokio::sync::Mutex::new(())), Arc::new(Mutex::new(NetworkDomain::default()))).await
+        else {
+            panic!("expected start to fail when Runtime.discardConsoleEntries times out");
+        };
+        assert!(matches!(err, DriverError::Timeout(_)), "{err:?}");
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cdp.calls(), vec![("Runtime.discardConsoleEntries".into(), None)]);
+
+        let cdp = GateCdp::new(false);
+        cdp.fail(
+            "Runtime.discardConsoleEntries",
+            None,
+            crate::CdpError::Protocol("browse blocked Runtime.discardConsoleEntries: read-only".into()),
+        );
+        let Err(err) =
+            start(cdp.clone(), Arc::new(tokio::sync::Mutex::new(())), Arc::new(Mutex::new(NetworkDomain::default()))).await
+        else {
+            panic!("expected start to fail when Runtime.discardConsoleEntries is refused");
+        };
+        assert!(matches!(err, DriverError::Refused(_)), "{err:?}");
+        assert_eq!(cdp.calls(), vec![("Runtime.discardConsoleEntries".into(), None)]);
+    }
+
+    #[tokio::test]
+    async fn close_event_aborts_in_flight_child_enable_and_stale_finish_keeps_newer_handle() {
+        use std::time::Duration;
+
+        let mut tracker = Tracker::default();
+        let first = tokio::spawn(std::future::pending::<()>());
+        let second = tokio::spawn(std::future::pending::<()>());
+        tracker.child_enables.insert("child-1".into(), (0, first));
+        if let Some((_, prev)) = tracker.child_enables.insert("child-1".into(), (1, second)) {
+            prev.abort();
+        }
+        tracker.finish_child_enable("child-1", 0);
+        assert_eq!(tracker.child_enables.get("child-1").map(|(id, _)| *id), Some(1));
+        if let Some((_, current)) = tracker.child_enables.get("child-1") {
+            current.abort();
+        }
+        tracker.finish_child_enable("child-1", 1);
+        assert!(tracker.child_enables.is_empty());
+
+        let cdp = GateCdp::new(false);
+        let mut sub =
+            start(cdp.clone(), Arc::new(tokio::sync::Mutex::new(())), Arc::new(Mutex::new(NetworkDomain::default())))
+                .await
+                .unwrap();
+        let worker_runtime = cdp.gate("Runtime.enable", Some("worker-1"));
+        let _ = cdp.events.send(CdpEvent {
+            method: "Target.attachedToTarget".into(),
+            params: json!({ "sessionId": "worker-1", "targetInfo": { "type": "worker" } }),
+            session_id: None,
+        });
+        tokio::time::timeout(Duration::from_secs(2), worker_runtime.entered.notified())
+            .await
+            .expect("worker Runtime.enable did not start");
+
+        let _ = cdp.events.send(CdpEvent {
+            method: "Inspector.detached".into(),
+            params: json!({ "reason": "target_closed" }),
+            session_id: None,
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("close event did not arrive")
+            .expect("console subscription ended without Closed");
+        assert!(matches!(event, ConsoleEvent::Closed(CloseReason::Detached(_))), "{event:?}");
+
+        worker_runtime.release.notify_one();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!cdp.calls().iter().any(|(m, s)| m == "Log.enable" && s.as_deref() == Some("worker-1")));
+
+        sub.stop().await;
+        assert_eq!(
+            cdp.calls(),
+            vec![
+                ("Runtime.discardConsoleEntries".into(), None),
+                ("Runtime.enable".into(), None),
+                ("Log.enable".into(), None),
+                ("Target.setAutoAttach".into(), None),
+                ("Runtime.enable".into(), Some("worker-1".into())),
+                ("Runtime.disable".into(), None),
+                ("Log.disable".into(), None),
+                ("Runtime.disable".into(), Some("worker-1".into())),
+                ("Log.disable".into(), Some("worker-1".into())),
+            ]
+        );
     }
 }
