@@ -884,8 +884,27 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             let start = read().await?;
             let mut wheel_slow = false;
             if let Some(edge) = &to {
-                let arg = element.as_ref().map(|r| Arg::Element(r.element.clone())).unwrap_or(Arg::Value(Value::Null));
-                c.page.call_value(&frame, "scrollTo", vec![arg, v(edge)], false).await?;
+                let mut reached = false;
+                if input.human() && frame == main {
+                    if scrolling::at_edge(&start, edge, 0.5) {
+                        reached = true;
+                    } else if scrolling::edge_delta(&start, edge)
+                        .is_some_and(|(rx, ry)| rx.abs().max(ry.abs()) <= scrolling::EDGE_MAX_WHEEL_PX)
+                    {
+                        let axis = if matches!(edge.as_str(), "left" | "right") { "x" } else { "y" };
+                        let at = match &element {
+                            Some(resolved) => scrolling::element_scroll_point(&c.page, &resolved.element, axis, input).await,
+                            None => scrolling::find_page_scroll_point(&c.page, &main, input).await,
+                        };
+                        if let Some(at) = at {
+                            reached = scrolling::wheel_to_edge(input, at, edge, &start, &read).await?;
+                        }
+                    }
+                }
+                if !reached {
+                    let arg = element.as_ref().map(|r| Arg::Element(r.element.clone())).unwrap_or(Arg::Value(Value::Null));
+                    c.page.call_value(&frame, "scrollTo", vec![arg, v(edge)], false).await?;
+                }
             } else if dx != 0.0 || dy != 0.0 {
                 let at = match &spec {
                     Some(spec) => {
