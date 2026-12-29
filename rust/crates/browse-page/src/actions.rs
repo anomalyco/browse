@@ -224,6 +224,8 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                         .saturating_duration_since(Instant::now())
                         .clamp(Duration::from_millis(250), HIT_SYNC_WAIT);
                     input.expect_frame(element.clone(), name, mapped.point, local_point, wait);
+                } else {
+                    input.expect_hit_target(element.clone(), name, mapped.point, local_point);
                 }
                 return Ok(Some(mapped.point));
             }
@@ -660,9 +662,13 @@ pub(crate) async fn drag_ends(page: &Arc<TabPage>, tab_state: &PageTab, input: &
     let mut retried = false;
     loop {
         let (source, from_at) = locate(page, tab_state, input, from_spec, options).await?;
+        // Hold the source's pending hit-test expectation across destination lookup so scrolling `to` into view
+        // (`human_scroll` -> `wheel_timed` -> `move_to`) cannot consume it before `Input::drag` approaches `from`.
+        let source_target = input.take_expected_target();
         let before = page_box(page, &source).await;
         let (target, to_at) = locate(page, tab_state, input, to_spec, to_options).await?;
         if !box_moved(before, page_box(page, &source).await) {
+            input.restore_expected_target(source_target);
             let end = |spec: &Spec, resolved: &Resolved, at| DragEnd { label: Some(crate::tools::target_label(spec, &resolved.label)), at };
             return Ok((end(from_spec, &source, from_at), end(to_spec, &target, to_at)));
         }

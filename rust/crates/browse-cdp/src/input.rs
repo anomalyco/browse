@@ -29,8 +29,8 @@ const HIT_MOVE_WAIT: Duration = Duration::from_millis(40);
 const HIT_POLL_GAP: Duration = Duration::from_millis(25);
 /// Frame-local CSS pixel tolerance for matching `clientX`/`clientY` (covers subpixel offset and integer rounding).
 const HIT_COORD_TOL: f64 = 2.0;
-/// Offset to break Blink's duplicate-`mouseMoved` suppression; well above `HIT_COORD_TOL` so it cannot satisfy a probe.
-const HIT_NUDGE_PX: f64 = 6.0;
+/// Minimum primary-axis retry nudge (CSS px); exceeds `HIT_COORD_TOL` with rounding slack so it cannot satisfy a probe.
+const HIT_NUDGE_MIN_PX: f64 = 5.0;
 static HIT_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn is_fatal_sync_error(err: &DriverError) -> bool {
@@ -46,6 +46,30 @@ fn arrival_matches((ox, oy): (f64, f64), (ex, ey): (f64, f64)) -> bool {
         && (ox - ex).abs() <= HIT_COORD_TOL && (oy - ey).abs() <= HIT_COORD_TOL
 }
 
+fn mix_u64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn step_axis(coord: f64, mag: f64, prefer_neg: bool, limit: Option<f64>) -> f64 {
+    let upper = limit.map(|m| (m - 1.0).max(0.0)).unwrap_or(f64::INFINITY);
+    let base = coord.clamp(0.0, upper);
+    let (neg, pos) = ((base - mag).round(), (base + mag).round());
+    let (first, second) = if prefer_neg { (neg, pos) } else { (pos, neg) };
+    if (0.0..=upper).contains(&first) { first }
+    else if (0.0..=upper).contains(&second) { second }
+    else if base >= upper - base { 0.0 } else { upper.floor() }
+}
+
+/// Picks a varied whole-pixel 2D offset (`5..=9` px major, `2..=6` px minor) strictly outside `HIT_COORD_TOL`, kept
+/// non-negative and inside `bounds` (viewport width, height) when known.
+fn nudge_point((x, y): (f64, f64), bounds: Option<(f64, f64)>, bits: u64) -> (f64, f64) {
+    let (major, minor) = (HIT_NUDGE_MIN_PX + (bits % 5) as f64, (2 + ((bits >> 8) % 5)) as f64);
+    let (mx, my) = if (bits >> 16) & 1 == 0 { (major, minor) } else { (minor, major) };
+    (step_axis(x, mx, (bits >> 17) & 1 == 0, bounds.map(|b| b.0)), step_axis(y, my, (bits >> 18) & 1 == 0, bounds.map(|b| b.1)))
+}
+
 fn parse_probe_poll(value: &Value) -> DriverResult<Option<(f64, f64, u64)>> {
     if value == &Value::Bool(false) {
         return Ok(None);
@@ -59,11 +83,12 @@ fn parse_probe_poll(value: &Value) -> DriverResult<Option<(f64, f64, u64)>> {
 }
 
 /// Polls a probe `mouseMoved` in-place so it is queued in exact call order, parking stalled acks in `moves`.
-async fn queue_probe_move(cdp: Arc<dyn crate::Cdp>, params: Value, wait: Duration, moves: &mut tokio::task::JoinSet<DriverResult<()>>) -> DriverResult<()> {
+/// Returns `true` when the ack arrived within `wait`, or `false` when the stalled ack was parked.
+async fn queue_probe_move(cdp: Arc<dyn crate::Cdp>, params: Value, wait: Duration, moves: &mut tokio::task::JoinSet<DriverResult<()>>) -> DriverResult<bool> {
     let mut fut = Box::pin(async move { cdp.send("Input.dispatchMouseEvent", params, None).await.map(|_| ()).map_err(map_cdp_error) });
     match tokio::time::timeout(wait, &mut fut).await {
-        Ok(res) => res,
-        Err(_) => { moves.spawn(fut); Ok(()) }
+        Ok(res) => res.map(|()| true),
+        Err(_) => { moves.spawn(fut); Ok(false) }
     }
 }
 
@@ -485,13 +510,19 @@ impl crate::CdpTabDriver {
         let deadline = Instant::now() + timeout;
         let realm = Realm { frame: frame.clone(), world: World::Isolated };
         let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
-        let key = format!("__b_hit_{}", HIT_PROBE_SEQ.fetch_add(1, Ordering::Relaxed));
+        let probe_id = HIT_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key = format!("__b_hit_{probe_id}");
         let arm_js = format!(
             "(() => {{ \
                 const k = {key:?}; \
                 const evs = ['pointerrawupdate', 'pointermove', 'mousemove', 'pointerover', 'mouseover']; \
-                const s = {{ last: null, seq: 0, stop() {{}} }}; \
-                const on = (e) => {{ if (e && e.isTrusted && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {{ s.last = [e.clientX, e.clientY]; s.seq += 1; }} }}; \
+                const s = {{ last: null, ts: NaN, seq: 0, stop() {{}} }}; \
+                const on = (e) => {{ \
+                    if (e && e.isTrusted && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {{ \
+                        const same = s.last && Number.isFinite(e.timeStamp) && s.ts === e.timeStamp && Math.abs(s.last[0] - e.clientX) <= 1 && Math.abs(s.last[1] - e.clientY) <= 1; \
+                        s.last = [e.clientX, e.clientY]; s.ts = e.timeStamp; if (!same) s.seq += 1; \
+                    }} \
+                }}; \
                 const timer = setTimeout(() => s.stop(), 10000); \
                 s.stop = () => {{ clearTimeout(timer); for (const t of evs) window.removeEventListener(t, on, true); delete globalThis[k]; }}; \
                 for (const t of evs) window.addEventListener(t, on, {{ capture: true, passive: true }}); \
@@ -530,10 +561,23 @@ impl crate::CdpTabDriver {
                 Err(_) => Ok(None),
             }
         };
-        let arrived = |sample: Option<(f64, f64, u64)>, observed_seq: &mut u64, min_seq: u64| -> bool {
-            let Some((cx, cy, seq)) = sample else { return false };
-            *observed_seq = (*observed_seq).max(seq);
-            seq > min_seq && arrival_matches((cx, cy), local)
+        let drain_moves = |moves: &mut tokio::task::JoinSet<DriverResult<()>>| -> DriverResult<u64> {
+            while let Some(joined) = moves.try_join_next() {
+                if let Ok(Err(err)) = joined {
+                    return Err(err);
+                }
+            }
+            Ok(moves.len() as u64)
+        };
+        let arrived = |sample: Option<(f64, f64, u64)>, still_parked: u64, observed_seq: &mut u64, seq_cap: &mut u64, min_seq: u64| -> bool {
+            if let Some((_, _, seq)) = sample {
+                *observed_seq = (*observed_seq).max(seq);
+            }
+            // Moves acked before the poll are already reflected in `observed_seq`; each still-parked move can emit at
+            // most one future `seq` increment without exceeding `seq_cap` (incremented only for unacked dispatches).
+            let obs = *observed_seq;
+            *seq_cap = (*seq_cap).clamp(obs, obs.saturating_add(still_parked));
+            sample.is_some_and(|(cx, cy, seq)| seq > min_seq && arrival_matches((cx, cy), local))
         };
 
         // Unclipped quality-1 JPEG matches `raster.rs`'s background-tab nudge (a `clip` resizes Chrome's view, and only
@@ -542,7 +586,10 @@ impl crate::CdpTabDriver {
         let mut flushes: tokio::task::JoinSet<DriverResult<()>> = tokio::task::JoinSet::new();
         let mut moves: tokio::task::JoinSet<DriverResult<()>> = tokio::task::JoinSet::new();
         let (mut flush_count, mut last_flush) = (0usize, None::<Instant>);
-        let (mut observed_seq, mut min_seq) = (0u64, 0u64);
+        let (mut observed_seq, mut min_seq, mut seq_cap) = (0u64, 0u64, 0u64);
+        let mut bounds: Option<Option<(f64, f64)>> = None;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9e37_79b9);
+        let mut rng = nanos ^ probe_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
 
         let outcome: DriverResult<bool> = async {
             for attempt in 0usize.. {
@@ -551,11 +598,7 @@ impl crate::CdpTabDriver {
                         return Err(err);
                     }
                 }
-                while let Some(joined) = moves.try_join_next() {
-                    if let Ok(Err(err)) = joined {
-                        return Err(err);
-                    }
-                }
+                drain_moves(&mut moves)?;
                 if Instant::now() >= deadline {
                     return Err(DriverError::Timeout(timeout));
                 }
@@ -578,33 +621,75 @@ impl crate::CdpTabDriver {
                         return Err(err);
                     }
                     // A newly flushed BeginMainFrame may have delivered the previous attempt's queued move.
-                    if attempt > 0 && arrived(poll().await?, &mut observed_seq, min_seq) {
-                        return Ok(true);
+                    if attempt > 0 {
+                        let parked = drain_moves(&mut moves)?;
+                        if arrived(poll().await?, parked, &mut observed_seq, &mut seq_cap, min_seq) {
+                            return Ok(true);
+                        }
                     }
                 }
 
                 if Instant::now() >= deadline {
                     return Err(DriverError::Timeout(timeout));
                 }
-                min_seq = observed_seq;
                 let buttons = self.shared.state.lock().unwrap().buttons;
+                rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let bits = mix_u64(rng);
                 if attempt >= 1 {
-                    // Step off by `HIT_NUDGE_PX` and immediately back to `(x, y)` in-place so Blink cannot suppress a
-                    // duplicate `mouseMoved` and the target move is always queued after the nudge before polling.
-                    let nudge_x = if x >= HIT_NUDGE_PX { x - HIT_NUDGE_PX } else { x + HIT_NUDGE_PX };
-                    let wait = Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now()));
-                    queue_probe_move(self.cdp.clone(), mouse_move_params(nudge_x, y, buttons, modifiers), wait, &mut moves).await?;
+                    let vp = match bounds {
+                        Some(vp) => vp,
+                        None => {
+                            let wait = HIT_MOVE_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+                            let vp = tokio::time::timeout(wait, self.viewport()).await.ok().and_then(Result::ok).and_then(|m| m.layout_width.zip(m.layout_height));
+                            *bounds.insert(vp)
+                        }
+                    };
+                    // Step off by a varied 2D offset and pause 18..=38 ms before returning to `(x, y)` so Blink cannot
+                    // suppress a duplicate `mouseMoved` and retries do not ping-pong horizontally within a few ms.
+                    let (nudge_x, nudge_y) = nudge_point((x, y), vp, bits);
+                    let nudge_gap = Duration::from_millis(18 + ((bits >> 24) % 21));
+                    let started = Instant::now();
+                    let remaining = deadline.saturating_duration_since(started);
+                    if remaining.is_zero() {
+                        return Err(DriverError::Timeout(timeout));
+                    }
+                    let nudge_acked = queue_probe_move(self.cdp.clone(), mouse_move_params(nudge_x, nudge_y, buttons, modifiers), nudge_gap.min(remaining), &mut moves).await?;
+                    if !nudge_acked {
+                        seq_cap = seq_cap.saturating_add(1);
+                    }
+                    let rest = nudge_gap.saturating_sub(started.elapsed()).min(deadline.saturating_duration_since(Instant::now()));
+                    if !rest.is_zero() {
+                        tokio::time::sleep(rest).await;
+                    }
+                    // Advance past any event delivered by the nudge so a stale Viz offset mapping the nudge onto
+                    // `local` cannot confirm arrival when the return move misses. Drain completed acks before polling
+                    // so `seq_cap` bounds every still-parked pre-return move (including earlier delayed target moves);
+                    // if the nudge ack was parked, require a sequence strictly above `seq_cap`.
+                    let parked = drain_moves(&mut moves)?;
+                    let _ = arrived(poll().await?, parked, &mut observed_seq, &mut seq_cap, u64::MAX);
+                    min_seq = if nudge_acked { min_seq.clamp(observed_seq, seq_cap) } else { seq_cap };
+                    if Instant::now() >= deadline {
+                        return Err(DriverError::Timeout(timeout));
+                    }
+                } else {
+                    min_seq = observed_seq;
                 }
                 let wait = HIT_MOVE_WAIT.min(deadline.saturating_duration_since(Instant::now()));
-                queue_probe_move(self.cdp.clone(), mouse_move_params(x, y, buttons, modifiers), wait, &mut moves).await?;
+                let return_acked = queue_probe_move(self.cdp.clone(), mouse_move_params(x, y, buttons, modifiers), wait, &mut moves).await?;
+                if !return_acked {
+                    seq_cap = seq_cap.saturating_add(1);
+                }
 
-                if arrived(poll().await?, &mut observed_seq, min_seq) {
+                let parked = drain_moves(&mut moves)?;
+                if arrived(poll().await?, parked, &mut observed_seq, &mut seq_cap, min_seq) {
                     return Ok(true);
                 }
-                let gap = HIT_POLL_GAP.min(deadline.saturating_duration_since(Instant::now()));
+                let poll_gap = if attempt == 0 { HIT_POLL_GAP } else { Duration::from_millis(40 + ((bits >> 32) % 35)) };
+                let gap = poll_gap.min(deadline.saturating_duration_since(Instant::now()));
                 if !gap.is_zero() {
                     tokio::time::sleep(gap).await;
-                    if arrived(poll().await?, &mut observed_seq, min_seq) {
+                    let parked = drain_moves(&mut moves)?;
+                    if arrived(poll().await?, parked, &mut observed_seq, &mut seq_cap, min_seq) {
                         return Ok(true);
                     }
                 }
@@ -625,6 +710,7 @@ impl crate::CdpTabDriver {
         to: (f64, f64),
         steps: &[PointerStep],
         modifiers: Modifiers,
+        at_origin: bool,
     ) -> DragDelivery {
         self.shared.state.lock().unwrap().drag_data = None;
         let _ = self
@@ -632,7 +718,9 @@ impl crate::CdpTabDriver {
             .cdp
             .send("Input.setInterceptDrags", json!({ "enabled": true }), None)
             .await;
-        if let Err(err) = self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await {
+        if !at_origin
+            && let Err(err) = self.pointer(PointerEvent::Move { x: from.0, y: from.1, modifiers }).await
+        {
             let _ = self.shared.cdp.send("Input.setInterceptDrags", json!({ "enabled": false }), None).await;
             return DragDelivery::NotSent(err);
         }
@@ -1071,6 +1159,7 @@ mod tests {
         events: tokio::sync::broadcast::Sender<crate::CdpEvent>,
         polls: std::sync::Mutex<std::collections::VecDeque<Value>>,
         moves: std::sync::Mutex<Vec<Value>>,
+        pend_moves: std::sync::Mutex<Vec<usize>>,
         screenshots: std::sync::atomic::AtomicUsize,
         stops: std::sync::atomic::AtomicUsize,
         fail_arm: bool,
@@ -1085,6 +1174,7 @@ mod tests {
                 events: tokio::sync::broadcast::channel(8).0,
                 polls: std::sync::Mutex::new(polls.into()),
                 moves: std::sync::Mutex::new(Vec::new()),
+                pend_moves: std::sync::Mutex::new(Vec::new()),
                 screenshots: 0.into(),
                 stops: 0.into(),
                 fail_arm,
@@ -1107,7 +1197,16 @@ mod tests {
                     Ok(json!({}))
                 }
                 "Input.dispatchMouseEvent" => {
-                    self.moves.lock().unwrap().push(params);
+                    let idx = {
+                        let mut moves = self.moves.lock().unwrap();
+                        let idx = moves.len();
+                        moves.push(params);
+                        idx
+                    };
+                    let pend = self.pend_moves.lock().unwrap().contains(&idx);
+                    if pend {
+                        std::future::pending::<()>().await;
+                    }
                     Ok(json!({}))
                 }
                 "Runtime.evaluate" => {
@@ -1175,23 +1274,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_hit_test_attempt_zero_arrival_sends_no_nudge() {
+        let (cdp, driver) = HitSyncCdp::new(vec![json!([100.0, 200.0, 1])], false, false);
+        let child = seed_child_frame(&driver, true, true);
+        let ok = driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_secs(1)).await.unwrap();
+        assert!(ok);
+        let moves = cdp.moves.lock().unwrap().clone();
+        assert_eq!(moves.len(), 1, "attempt-0 arrival must send only the target move, got {moves:?}");
+        assert_eq!((&moves[0]["x"], &moves[0]["y"]), (&json!(150.0), &json!(300.0)));
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn nudge_point_is_varied_2d_outside_tolerance_and_in_bounds() {
+        let cases = [
+            ((0.0, 0.0), None),
+            ((2.0, 1.0), Some((800.0, 600.0))),
+            ((150.4, 300.6), Some((800.0, 600.0))),
+            ((799.0, 599.0), Some((800.0, 600.0))),
+            ((5.0, 5.0), Some((12.0, 12.0))),
+        ];
+        for (at, bounds) in cases {
+            let mut seen = std::collections::HashSet::new();
+            for i in 0..64u64 {
+                let (nx, ny) = nudge_point(at, bounds, mix_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                assert!(nx >= 0.0 && ny >= 0.0, "negative nudge ({nx}, {ny}) for {at:?}");
+                assert_eq!((nx.fract(), ny.fract()), (0.0, 0.0), "non-integer nudge ({nx}, {ny})");
+                if let Some((w, h)) = bounds {
+                    assert!(nx <= w - 1.0 && ny <= h - 1.0, "out-of-bounds nudge ({nx}, {ny}) for {bounds:?}");
+                }
+                let (dx, dy) = ((nx - at.0).abs(), (ny - at.1).abs());
+                assert!(dx.max(dy) > HIT_COORD_TOL, "nudge ({nx}, {ny}) within tolerance of {at:?}");
+                assert!(!arrival_matches((nx, ny), at), "nudge ({nx}, {ny}) must not match {at:?}");
+                assert!(dx > 0.0 && dy > 0.0, "expected 2D nudge for {at:?}, got ({nx}, {ny})");
+                seen.insert((nx as i64, ny as i64));
+            }
+            if at == (150.4, 300.6) {
+                assert!(seen.len() >= 10, "expected varied 2D nudges, got only {} distinct", seen.len());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sync_hit_test_rejects_wrong_coords_and_nudge_and_preserves_modifiers() {
         let polls = vec![
             json!([10.0, 10.0, 1]),
-            json!([100.0 - HIT_NUDGE_PX, 200.0, 2]),
-            json!([100.5, 199.5, 3]),
+            json!([100.0 - HIT_NUDGE_MIN_PX, 200.0, 2]),
+            // Post-nudge poll (advances the sequence floor before the return move).
+            json!([100.0 - HIT_NUDGE_MIN_PX, 200.0, 3]),
+            json!([100.5, 199.5, 4]),
         ];
         let (cdp, driver) = HitSyncCdp::new(polls, false, false);
         let child = seed_child_frame(&driver, true, true);
         let ok = driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::SHIFT, Duration::from_secs(1)).await.unwrap();
         assert!(ok);
         let moves = cdp.moves.lock().unwrap().clone();
-        assert!(moves.len() >= 2, "expected retry after rejecting stray/nudge events: {moves:?}");
+        assert_eq!(moves.len(), 3, "expected arrival, nudge, and return move: {moves:?}");
+        let (nx, ny) = (moves[1]["x"].as_f64().unwrap(), moves[1]["y"].as_f64().unwrap());
+        assert!(!arrival_matches((nx, ny), (150.0, 300.0)) && nx != 150.0 && ny != 300.0, "expected 2D nudge: {moves:?}");
+        assert_eq!((&moves[2]["x"], &moves[2]["y"]), (&json!(150.0), &json!(300.0)));
         assert!(moves.iter().all(|m| m["type"] == "mouseMoved" && m["modifiers"] == Modifiers::SHIFT.bits() as i64), "{moves:?}");
         assert_eq!(cdp.screenshots.load(Ordering::SeqCst), 1, "completed screenshot must not repeat within 600 ms");
         assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
 
-        let wrong_only = vec![json!([10.0, 10.0, 1]), json!([100.0 - HIT_NUDGE_PX, 200.0, 2])];
+        let wrong_only = vec![json!([10.0, 10.0, 1]), json!([100.0 - HIT_NUDGE_MIN_PX, 200.0, 2])];
         let (cdp, driver) = HitSyncCdp::new(wrong_only, false, false);
         let child = seed_child_frame(&driver, true, true);
         let err = driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_millis(120)).await.unwrap_err();
@@ -1218,5 +1364,139 @@ mod tests {
         let _ = task.await;
         tokio::time::timeout(Duration::from_millis(200), cdp.stopped.notified()).await.unwrap();
         assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_rejects_matching_nudge_without_return_event() {
+        // Attempt 0 misses (two polls). On attempt 1 a stale Viz offset makes the nudge land right on `local`
+        // (seq 1), and the return move produces no new event, so subsequent polls keep reporting seq 1.
+        let mut polls = vec![json!(false), json!(false)];
+        polls.extend(std::iter::repeat_n(json!([100.0, 200.0, 1]), 10));
+        let (cdp, driver) = HitSyncCdp::new(polls, false, false);
+        let child = seed_child_frame(&driver, true, true);
+        let err = driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_millis(160)).await.unwrap_err();
+        assert!(matches!(err, DriverError::Timeout(_)), "matching nudge without return event must not confirm: {err:?}");
+        assert!(cdp.moves.lock().unwrap().len() >= 3, "expected arrival, nudge, and return move");
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+
+        // Once the return move delivers a strictly newer matching event (seq 2), sync succeeds.
+        let polls = vec![json!(false), json!(false), json!([100.0, 200.0, 1]), json!([100.5, 199.5, 2])];
+        let (cdp, driver) = HitSyncCdp::new(polls, false, false);
+        let child = seed_child_frame(&driver, true, true);
+        assert!(driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_secs(1)).await.unwrap());
+        assert_eq!(cdp.moves.lock().unwrap().len(), 3);
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_rejects_delayed_unacked_nudge_without_return_event() {
+        // Attempt 0 misses (two polls). On attempt 1 the nudge ack times out and is parked, so the pre-return poll
+        // still sees `false`; the delayed nudge then lands on `local` (seq 1) while the return move misses.
+        let mut polls = vec![json!(false), json!(false), json!(false)];
+        polls.extend(std::iter::repeat_n(json!([100.0, 200.0, 1]), 10));
+        let (cdp, driver) = HitSyncCdp::new(polls, false, false);
+        *cdp.pend_moves.lock().unwrap() = vec![1];
+        let child = seed_child_frame(&driver, true, true);
+        let err = driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_millis(180)).await.unwrap_err();
+        assert!(matches!(err, DriverError::Timeout(_)), "delayed unacked nudge without return event must not confirm: {err:?}");
+        assert!(cdp.moves.lock().unwrap().len() >= 3, "expected arrival, nudge, and return move");
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+
+        // Once the return move delivers a distinct newer matching event (seq 2), sync succeeds without blocking on
+        // the hung nudge ack.
+        let polls = vec![json!(false), json!(false), json!(false), json!([100.0, 200.0, 1]), json!([100.5, 199.5, 2])];
+        let (cdp, driver) = HitSyncCdp::new(polls, false, false);
+        *cdp.pend_moves.lock().unwrap() = vec![1];
+        let child = seed_child_frame(&driver, true, true);
+        assert!(driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_secs(1)).await.unwrap());
+        assert_eq!(cdp.moves.lock().unwrap().len(), 3);
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_rejects_overlapping_unacked_move_and_nudge() {
+        // Attempt 0's initial move (0) stays parked and misses both polls. On attempt 1 the nudge (1) also stays
+        // parked, then the delayed initial move lands off-target during the pre-return poll (seq 1). The delayed
+        // nudge then lands on `local` under the same stale offset (seq 2) while the parked return (2) never arrives.
+        let mut polls = vec![json!(false), json!(false), json!([94.0, 196.0, 1])];
+        polls.extend(std::iter::repeat_n(json!([100.0, 200.0, 2]), 10));
+        let (cdp, driver) = HitSyncCdp::new(polls, false, false);
+        *cdp.pend_moves.lock().unwrap() = vec![0, 1, 2];
+        let child = seed_child_frame(&driver, true, true);
+        let err = driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_millis(300)).await.unwrap_err();
+        assert!(matches!(err, DriverError::Timeout(_)), "delayed nudge after delayed initial move must not confirm: {err:?}");
+        assert!(cdp.moves.lock().unwrap().len() >= 3, "expected arrival, nudge, and return move");
+        assert!(cdp.polls.lock().unwrap().len() < 10, "expected seq 2 poll to be observed and rejected");
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+
+        // Once the return move delivers seq 3, sync succeeds without blocking on the parked acks.
+        let polls = vec![
+            json!(false),
+            json!(false),
+            json!([94.0, 196.0, 1]),
+            json!([100.0, 200.0, 2]),
+            json!([100.5, 199.5, 3]),
+        ];
+        let (cdp, driver) = HitSyncCdp::new(polls, false, false);
+        *cdp.pend_moves.lock().unwrap() = vec![0, 1, 2];
+        let child = seed_child_frame(&driver, true, true);
+        assert!(driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_secs(1)).await.unwrap());
+        assert_eq!(cdp.moves.lock().unwrap().len(), 3);
+        assert!(cdp.polls.lock().unwrap().is_empty(), "expected sync to wait for seq 3");
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_accepts_return_after_mixed_acked_and_parked_moves() {
+        // Attempt 0's acked move (0) misses both polls. On attempt 1 the nudge (1) stays parked after delivering
+        // off-target seq 1, and the acked return (2) misses without inflating `seq_cap`. On attempt 2 the nudge (3)
+        // stays parked after delivering off-target seq 2, so the acked return (4) arriving at seq 3 must succeed.
+        let mut polls = vec![
+            json!(false),
+            json!(false),
+            json!([94.0, 196.0, 1]),
+            json!([94.0, 196.0, 1]),
+            json!([94.0, 196.0, 1]),
+            json!([93.0, 195.0, 2]),
+        ];
+        polls.extend(std::iter::repeat_n(json!([100.0, 200.0, 3]), 10));
+        let (cdp, driver) = HitSyncCdp::new(polls, false, false);
+        *cdp.pend_moves.lock().unwrap() = vec![1, 3];
+        let child = seed_child_frame(&driver, true, true);
+        let res = driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_secs(1)).await;
+        assert!(matches!(res, Ok(true)), "expected genuine return at seq 3 to confirm, got {res:?}");
+        assert_eq!(cdp.moves.lock().unwrap().len(), 5);
+        assert_eq!(cdp.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn drag_from_current_skips_duplicate_arrival_move() {
+        let pre_press = |moves: &[Value]| -> Vec<(String, f64, f64)> {
+            let mut out = Vec::new();
+            for m in moves {
+                let kind = m["type"].as_str().unwrap().to_string();
+                let is_press = kind == "mousePressed";
+                out.push((kind, m["x"].as_f64().unwrap(), m["y"].as_f64().unwrap()));
+                if is_press {
+                    break;
+                }
+            }
+            out
+        };
+
+        let (cdp, driver) = HitSyncCdp::new(vec![json!([100.0, 200.0, 1])], false, false);
+        let child = seed_child_frame(&driver, true, true);
+        assert!(driver.sync_hit_test(&child, (150.0, 300.0), (100.0, 200.0), Modifiers::NONE, Duration::from_secs(1)).await.unwrap());
+        let after_sync = cdp.moves.lock().unwrap().len();
+        assert_eq!(after_sync, 1);
+        driver.drag_from_current((150.0, 300.0), (260.0, 340.0), &[], Modifiers::NONE).await.into_result().unwrap();
+        let moves = cdp.moves.lock().unwrap().clone();
+        assert_eq!(pre_press(&moves), vec![("mouseMoved".into(), 150.0, 300.0), ("mousePressed".into(), 150.0, 300.0)]);
+        assert_eq!(pre_press(&moves[after_sync..]), vec![("mousePressed".into(), 150.0, 300.0)]);
+
+        let (cdp, driver) = HitSyncCdp::new(vec![], false, false);
+        driver.drag((150.0, 300.0), (260.0, 340.0), &[], Modifiers::NONE).await.into_result().unwrap();
+        let moves = cdp.moves.lock().unwrap().clone();
+        assert_eq!(pre_press(&moves), vec![("mouseMoved".into(), 150.0, 300.0), ("mousePressed".into(), 150.0, 300.0)]);
     }
 }
