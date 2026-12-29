@@ -369,3 +369,64 @@ async fn reopen_nav_main_frame_id_change_updates_url_and_title() {
     assert_eq!(list2["tabs"][0]["url"], "http://127.0.0.1:14199/");
     assert_eq!(list2["tabs"][0]["title"], "Home");
 }
+
+#[tokio::test]
+async fn mac_meta_a_sends_select_all_even_if_initial_platform_probe_fails() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let token = h.handle.token().to_string();
+    h.handle.relay.tools.write().unwrap().extend(browse_page::tools());
+
+    let (mut socket, _) = register_in_app(port, &token, "134.0.0", &["ses_a"]).await;
+    let keys: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let recorded = keys.clone();
+    tokio::spawn(async move {
+        let mut platform_calls = 0u32;
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let Some(id) = req.get("id").and_then(Value::as_u64) else { continue };
+            let params = &req["params"];
+            let reply = match req["method"].as_str().unwrap_or_default() {
+                "tabs.open" => json!({ "id": id, "result": { "targetId": "t-1" } }),
+                "cdp.send" => match params["method"].as_str().unwrap_or_default() {
+                    "Page.getFrameTree" => json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "f-1", "loaderId": "l-1", "url": "https://example.com/", "securityOrigin": "", "mimeType": "text/html" } } }
+                    }),
+                    "Page.createIsolatedWorld" => json!({ "id": id, "result": { "executionContextId": 9 } }),
+                    "Runtime.evaluate" if params["params"]["expression"] == "navigator.platform" => {
+                        platform_calls += 1;
+                        if platform_calls == 1 {
+                            json!({ "id": id, "error": { "code": "protocol", "message": "not ready" } })
+                        } else {
+                            json!({ "id": id, "result": { "result": { "type": "string", "value": "MacIntel" } } })
+                        }
+                    }
+                    "Input.dispatchKeyEvent" => {
+                        recorded.lock().unwrap().push(params["params"].clone());
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                },
+                _ => json!({ "id": id, "result": {} }),
+            };
+            let _ = socket.send(Message::Text(reply.to_string().into())).await;
+        }
+    });
+
+    let tab = call_json(
+        &call_as(port, &token, Some("opencode"), Some("ses_a"), "tabs", json!({ "action": "new", "browser": "in-app" })).await,
+    )["tab"]
+        .as_i64()
+        .unwrap();
+
+    // First page tool call triggers the failing initial navigator.platform probe.
+    let _ = call_as(port, &token, Some("opencode"), Some("ses_a"), "press", json!({ "tab": tab, "key": "Escape" })).await;
+    // Second call retries navigator.platform -> "MacIntel", so Meta+a sends commands: ["selectAll"].
+    let pressed = call_as(port, &token, Some("opencode"), Some("ses_a"), "press", json!({ "tab": tab, "key": "Meta+a" })).await;
+    assert_ne!(pressed["isError"], true, "{pressed}");
+
+    let sent = keys.lock().unwrap();
+    let key_a = sent.iter().find(|k| k["type"] == "rawKeyDown" && k["code"] == "KeyA").expect("KeyA rawKeyDown");
+    assert_eq!(key_a["commands"], json!(["selectAll"]), "{key_a}");
+}

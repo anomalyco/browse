@@ -122,7 +122,7 @@ async fn platform(page: &TabPage) -> Option<String> {
     let options = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
     let read = page.driver().evaluate(&realm, "navigator.platform", options);
     match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
-        Ok(Ok(Ok(Evaluated::Json(serde_json::Value::String(platform))))) => Some(platform),
+        Ok(Ok(Ok(Evaluated::Json(serde_json::Value::String(platform))))) if !platform.is_empty() => Some(platform),
         _ => None,
     }
 }
@@ -165,11 +165,13 @@ impl PageTab {
                 }
             }
         };
+        let mut probed = false;
         let page = slot
             .page
             .get_or_try_init(|| async {
                 let page = TabPage::attach_with_eviction(tab, slot.driver.clone(), eviction).await?;
-                if page.platform().is_none() {
+                if page.platform().is_none() && page.dialog().is_none() {
+                    probed = true;
                     let probe = match eviction {
                         Some(budget) => page.with_eviction(budget.clone()),
                         None => page.clone(),
@@ -182,10 +184,19 @@ impl PageTab {
             })
             .await?;
         let scoped = page.scoped();
-        Ok(match eviction {
+        let scoped = match eviction {
             Some(budget) => scoped.with_eviction(budget.clone()),
             None => scoped,
-        })
+        };
+        // Retry on a later call if the initial attach probe (e.g. on an unready about:blank) returned nothing.
+        if !probed
+            && page.platform().is_none()
+            && page.dialog().is_none()
+            && let Some(platform) = platform(&scoped).await
+        {
+            page.set_platform(platform);
+        }
+        Ok(scoped)
     }
 }
 
