@@ -765,6 +765,9 @@ impl BiDiTabDriver {
             build_tree(&mut state, root, None);
         }
         if !state.frames.contains_key(&top) {
+            if let Some(id) = &subscription {
+                let _ = transport.send("session.unsubscribe", json!({ "subscriptions": [id] })).await;
+            }
             return Err(DriverError::Closed(CloseReason::Closed));
         }
         let (events, _) = broadcast::channel(2048);

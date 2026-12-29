@@ -115,6 +115,17 @@ async fn attach_reads_the_frame_tree_and_subscribes() {
 }
 
 #[tokio::test]
+async fn attach_unsubscribes_when_tree_omits_top() {
+    for contexts in [json!([]), json!([{ "context": "other", "url": "http://a/", "children": [] }])] {
+        let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+        fake.set_tree(contexts);
+        let result = BiDiTabDriver::attach(fake.clone(), TargetId::from("top")).await;
+        assert!(matches!(result, Err(DriverError::Closed(CloseReason::Closed))));
+        assert_eq!(fake.sent("session.unsubscribe"), [json!({ "subscriptions": ["sub-1"] })]);
+    }
+}
+
+#[tokio::test]
 async fn lifecycle_events_become_page_events() {
     let fake = Fake::new(|_, _| Some(Ok(json!({}))));
     let tab = attach(&fake).await;
