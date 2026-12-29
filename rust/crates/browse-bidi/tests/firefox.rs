@@ -664,7 +664,7 @@ async fn emulation_and_unsupported_settings() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_end_so_the_next_client_can_connect() {
-    let Some(firefox) = support::launch().await else {
+    let Some(mut firefox) = support::launch().await else {
         eprintln!("no Firefox found; skipping");
         return;
     };
@@ -711,6 +711,7 @@ async fn sessions_end_so_the_next_client_can_connect() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let third = browse_bidi::BiDiBrowserDriver::connect(&firefox.ws).await.expect("a dropped client ends its session");
     third.shutdown().await;
+    firefox.stop().await;
 }
 
 
@@ -804,7 +805,8 @@ async fn keys_and_focus_changes_work_in_a_background_tab() {
 <input id=zip style="position:fixed;left:10px;top:120px;width:80px;height:30px" onfocus="log('zip-focus:' + (event.view === window))" onmouseup="log('zip-up')">
 <script>function log(x) { document.title += ' ' + x }</script>"#,
     );
-    h.json("navigate", json!({ "url": url })).await;
+    let nav = h.json("navigate", json!({ "url": url })).await;
+    assert_eq!(nav["title"], "log:", "{nav}");
     h.ok("press", json!({ "selector": "#save", "key": "Enter" })).await;
     // A key the page cancels activates nothing.
     h.ok("press", json!({ "selector": "#held", "key": "Enter" })).await;
