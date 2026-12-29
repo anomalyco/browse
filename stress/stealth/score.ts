@@ -1,6 +1,6 @@
 // Deterministic 0-100 stealth scorecard for browse's local probe (probe.html v2).
 // Pure TypeScript (no browser or network I/O) so it can be unit-tested and used for baseline diffing.
-import { mdEscape } from "../lib/results.ts"
+import { mdEscape, oneLine } from "../lib/results.ts"
 
 export type BrowserKind = "chromium" | "firefox" | "other"
 export type CheckStatus = "pass" | "warn" | "fail" | "skip"
@@ -54,6 +54,55 @@ const GROUP_META: readonly { readonly id: GroupId; readonly label: string; reado
   { id: "runtime", label: "Runtime & execution integrity", weight: 15 },
   { id: "parity", label: "Environment & network parity", weight: 15 },
 ]
+
+export type EvictedDecoy = {
+  readonly tag?: string
+  readonly id?: string
+  readonly t?: number
+}
+
+export type DecoyIframeCheck = {
+  readonly status: "kept" | "evicted" | "blocked" | "error"
+  readonly evictedDecoys?: readonly EvictedDecoy[]
+  readonly error?: string
+  readonly closeError?: string
+}
+
+const PROTECTED_UI_PATTERN =
+  /another extension's popup|chrome blocks browse from the tab|cannot access a chrome-extension:\/\//i
+
+/** Classify an untruncated error from decoy-tab navigation or evaluation. */
+export function classifyDecoyError(error: unknown): "blocked" | "error" {
+  const raw = String(error instanceof Error ? error.message : error)
+  return PROTECTED_UI_PATTERN.test(raw) ? "blocked" : "error"
+}
+
+/** Validate the isolated ?decoy=1 probe payload before reporting kept or evicted. */
+export function evaluateDecoyReport(payload: {
+  readonly error?: unknown
+  readonly decoyIframeIncluded?: unknown
+  readonly evictedDecoys?: unknown
+  readonly present?: unknown
+} | null | undefined): DecoyIframeCheck {
+  if (!payload || typeof payload !== "object") {
+    return { status: "error", error: "decoy probe returned no report" }
+  }
+  if (payload.error !== undefined && payload.error !== null && payload.error !== false) {
+    return { status: "error", error: `decoy probe report failed: ${oneLine(payload.error)}` }
+  }
+  if (payload.decoyIframeIncluded !== true) {
+    return { status: "error", error: "decoy probe report missing decoyIframeIncluded === true" }
+  }
+  if (!Array.isArray(payload.evictedDecoys)) {
+    return { status: "error", error: "decoy probe report missing evictedDecoys array" }
+  }
+  if (typeof payload.present !== "boolean") {
+    return { status: "error", error: "decoy probe report missing boolean present flag" }
+  }
+  const evictedDecoys = payload.evictedDecoys as readonly EvictedDecoy[]
+  const iframeEvicted = !payload.present || evictedDecoys.some((d) => d?.tag === "iframe")
+  return { status: iframeEvicted ? "evicted" : "kept", evictedDecoys }
+}
 
 export function detectBrowserKind(report: any, hint?: string): BrowserKind {
   if (hint) {
@@ -135,31 +184,81 @@ export function scoreProbe(
   const evicted = Array.isArray(artifacts.evictedDecoys) ? (artifacts.evictedDecoys as any[]) : []
   const evictedPmDecoys = evicted.filter((d) => d?.tag !== "iframe")
   const evictedExtFrames = evicted.filter((d) => d?.tag === "iframe")
+  const decoyIframeIncluded = typeof artifacts.decoyIframeIncluded === "boolean" ? artifacts.decoyIframeIncluded : undefined
+  const decoyCheck = report?.decoyIframeCheck as { status?: string; evictedDecoys?: any[]; error?: string; closeError?: string } | undefined
+  const isolatedEvicted = Array.isArray(decoyCheck?.evictedDecoys) ? decoyCheck.evictedDecoys : []
+  const isolatedPmCount = isolatedEvicted.filter((d) => d?.tag !== "iframe").length
+  const isolatedExtCount = decoyCheck?.status === "evicted"
+    ? Math.max(1, isolatedEvicted.filter((d) => d?.tag === "iframe").length)
+    : isolatedEvicted.filter((d) => d?.tag === "iframe").length
+  const totalPmEvicted = evictedPmDecoys.length + isolatedPmCount
+  const totalExtEvicted = evictedExtFrames.length + isolatedExtCount
+  const iframeDecoyState: "evicted" | "blocked" | "kept" | "skipped" | "error" | undefined =
+    totalExtEvicted > 0
+      ? "evicted"
+      : decoyCheck?.status === "blocked"
+        ? "blocked"
+        : decoyCheck?.status === "kept"
+          ? "kept"
+          : decoyCheck?.status === "error"
+            ? "error"
+            : decoyIframeIncluded === false
+              ? "skipped"
+              : decoyIframeIncluded === true
+                ? "kept"
+                : undefined
+  const decoyDetail = totalPmEvicted > 0
+    ? `removed ${totalPmEvicted} password-manager decoy(s) + ${totalExtEvicted} extension iframe(s) (evictForeignFrames oracle)`
+    : totalExtEvicted > 0
+      ? `reactive recovery removed ${totalExtEvicted} chrome-extension:// iframe (0 password-manager decoys touched)${isolatedExtCount > 0 ? " [isolated ?decoy=1 tab]" : ""}`
+      : iframeDecoyState === "skipped"
+        ? "no decoy DOM nodes evicted (extension iframe decoy skipped; isolated behind ?decoy=1)"
+        : iframeDecoyState === "blocked"
+          ? "no decoy DOM nodes evicted (isolated ?decoy=1 extension iframe blocked by browser debugger)"
+          : iframeDecoyState === "error"
+            ? `no decoy DOM nodes evicted (isolated ?decoy=1 check errored: ${decoyCheck?.error ?? "unknown"})`
+            : decoyCheck?.status === "kept"
+              ? "no decoy DOM nodes evicted (isolated ?decoy=1 extension iframe kept)"
+              : "no decoy DOM nodes evicted"
   add({
     id: "flags.dom.foreign-frame-eviction",
     group: "flags",
     weight: 5,
-    hardFail: evictedPmDecoys.length > 0,
-    status: evictedPmDecoys.length > 0 ? "fail" : evictedExtFrames.length > 0 ? "warn" : "pass",
-    value: { total: evicted.length, passwordManagerDecoys: evictedPmDecoys.length, extensionIframes: evictedExtFrames.length },
+    hardFail: totalPmEvicted > 0,
+    status: totalPmEvicted > 0 ? "fail" : totalExtEvicted > 0 ? "warn" : "pass",
+    value: {
+      total: totalPmEvicted + totalExtEvicted,
+      passwordManagerDecoys: totalPmEvicted,
+      extensionIframes: totalExtEvicted,
+      ...(iframeDecoyState !== undefined ? { iframeDecoy: iframeDecoyState } : {}),
+    },
     threshold: "0 evicted (0 password-manager decoys, 0 extension iframes)",
-    detail: evictedPmDecoys.length
-      ? `removed ${evictedPmDecoys.length} password-manager decoy(s) + ${evictedExtFrames.length} extension iframe(s) (evictForeignFrames oracle)`
-      : evictedExtFrames.length
-        ? `reactive recovery removed ${evictedExtFrames.length} chrome-extension:// iframe (0 password-manager decoys touched)`
-        : "no decoy DOM nodes evicted",
+    detail: decoyCheck?.closeError ? `${decoyDetail}; decoy tab close failed: ${decoyCheck.closeError}` : decoyDetail,
   })
 
   const handoffNodes = Array.isArray(artifacts.handoffNodes) ? artifacts.handoffNodes : []
   const unexpectedNodes = Array.isArray(artifacts.unexpectedNodes) ? artifacts.unexpectedNodes : []
+  const unexpectedAttrs = Array.isArray(artifacts.unexpectedAttributes) ? artifacts.unexpectedAttributes : []
   add({
     id: "flags.dom.unexpected-nodes",
     group: "flags",
     weight: 3,
-    status: handoffNodes.length > 0 ? "fail" : unexpectedNodes.length > 0 ? "warn" : "pass",
-    value: { handoff: handoffNodes.length, unexpected: unexpectedNodes.length },
+    status: handoffNodes.length > 0 ? "fail" : unexpectedNodes.length > 0 || unexpectedAttrs.length > 0 ? "warn" : "pass",
+    value: {
+      handoff: handoffNodes.length,
+      unexpected: unexpectedNodes.length,
+      ...(unexpectedAttrs.length > 0 ? { unexpectedAttributes: unexpectedAttrs.length } : {}),
+    },
     threshold: "0 handoff, 0 unexpected",
-    detail: handoffNodes.length ? `handoff DOM injected (${handoffNodes.length})` : unexpectedNodes.length ? `${unexpectedNodes.length} unexpected DOM node(s)` : "DOM clean",
+    detail: handoffNodes.length
+      ? `handoff DOM injected (${handoffNodes.length})`
+      : unexpectedNodes.length && unexpectedAttrs.length
+        ? `${unexpectedNodes.length} unexpected DOM node(s), ${unexpectedAttrs.length} unexpected attribute mutation(s)`
+        : unexpectedNodes.length
+          ? `${unexpectedNodes.length} unexpected DOM node(s)`
+          : unexpectedAttrs.length
+            ? `${unexpectedAttrs.length} unexpected attribute mutation(s)`
+            : "DOM clean",
   })
 
   const autoGlobals = [...(artifacts.automationGlobals ?? []), ...(artifacts.documentAutomationKeys ?? [])]
