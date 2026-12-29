@@ -68,7 +68,8 @@ fn mode(name: &str, arguments: &Value) -> Option<(Scope, Mode)> {
     }
     let key = tab_key(arguments.get("tab")?)?;
     let mode = match name {
-        "handoff" | "demonstrate" => Mode::Start,
+        "handoff" if !browse_core::is_handoff_cancel(name, arguments) => Mode::Start,
+        "demonstrate" => Mode::Start,
         _ => Mode::Hold,
     };
     Some((Scope::Tabs(vec![key]), mode))
@@ -520,5 +521,25 @@ mod tests {
 
         let state = order.state.lock().unwrap();
         assert!(state.queues.is_empty() && state.barriers.is_empty());
+    }
+
+    #[test]
+    fn handoff_cancel_runs_past_start_and_holds_later_fill() {
+        let order = Arc::new(TabOrder::default());
+        let mut start = order.enqueue("handoff", &json!({ "tab": 1, "message": "Sign in" }));
+        let mut cancel = order.enqueue("handoff", &json!({ "tab": 1, "action": "cancel" }));
+        let mut fill = order.enqueue("fill", &json!({ "tab": 1 }));
+
+        assert!(start.wait(|| false));
+        // `start` is Mode::Start so `cancel` runs immediately even while `start`'s ticket stays alive.
+        assert!(is_ready(&order, &cancel));
+        assert!(cancel.wait(|| false));
+        // `cancel` is Mode::Hold so a subsequent `fill` waits until `cancel` finishes.
+        assert!(!is_ready(&order, &fill));
+
+        drop(cancel);
+        assert!(fill.wait(|| false));
+        drop((fill, start));
+        assert!(order.state.lock().unwrap().queues.is_empty());
     }
 }

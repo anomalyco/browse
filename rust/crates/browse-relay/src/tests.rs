@@ -36,6 +36,7 @@ mod lifecycle_tests;
 mod link_tests;
 #[path = "preferred_tests.rs"]
 mod preferred_tests;
+#[path = "handoff_cancel_tests.rs"] mod handoff_cancel_tests;
 #[path = "handoff_events_tests.rs"]
 mod handoff_events_tests;
 #[path = "protected_ui_tests.rs"]
@@ -181,6 +182,7 @@ struct TargetAnswers {
     fail_focus_enable: HashMap<i64, String>,
     /// Holds the next `mouseMoved` reply for the tab without blocking other commands.
     hold_mouse_move: HashMap<i64, Arc<Notify>>,
+    hold_command: HashMap<(String, i64), Arc<Notify>>,
 }
 
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
@@ -235,6 +237,14 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                     json!({ "windows": windows, "pages": pages })
                 }
                 "debugger.attach" => json!({}),
+                m @ ("pageStatus.set" | "tabs.remove") if m == "tabs.remove" || params["status"]["state"] == "waiting" => {
+                    if let Some(hold) = urls.lock().unwrap().hold_command.remove(&(m.to_string(), params["tabId"].as_i64().unwrap_or(0))) {
+                        let replies = replies.clone();
+                        tokio::spawn(async move { hold.notified().await; let _ = replies.send(json!({ "id": id, "result": {} })); });
+                        continue;
+                    }
+                    json!({})
+                }
                 "settings.get" | "settings.set" => {
                     let mut settings = settings.lock().unwrap();
                     if let Some(values) = params["values"].as_object() {

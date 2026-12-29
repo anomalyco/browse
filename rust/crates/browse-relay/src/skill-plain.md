@@ -15,4 +15,4 @@
 - **Narrowest tool.** Use `navigate` for URLs, `scroll`, `wait_for`, and `upload` for file inputs or chooser buttons.
 - **Batch in code mode.** Run `navigate`, `snapshot`, act, and `snapshot` in one script when using code mode.
 - **Verify each step.** Re-read after meaningful actions with a fresh `snapshot` (or `screenshot`/`eval`). A returned click or acknowledged handoff isn't proof it worked.
-- **Handoffs.** Pass `tab` and one plain sentence saying what to do to `handoff`, wait for it to return, check `outcome`, and re-read the page.
+- **Handoffs.** Pass `tab` and one plain sentence saying what to do to `handoff`, wait for it to return (or pass `wait: false` and listen for `handoff.finished` when MCP events are available), check `outcome`, and re-read the page. Pass `action: "cancel"` to take the tab back.

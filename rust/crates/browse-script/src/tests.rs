@@ -77,7 +77,8 @@ impl Tool for Fake {
             "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
-                ToolOutput::text(json!({ "outcome": "continued" }).to_string())
+                let outcome = if args["action"].as_str() == Some("cancel") { "cancelled" } else { "continued" };
+                ToolOutput::text(json!({ "outcome": outcome }).to_string())
             }
             "tabs" => {
                 if let Some(ms) = args["ms"].as_u64() {
@@ -367,6 +368,24 @@ async fn handoff_pauses_the_timeout() {
     let (text, output) = run_in(&context(), json!({ "code": "await browse.handoff({ ms: 600 }); return 'after'", "timeoutMs": 300 })).await;
     assert!(!output.is_error, "{text}");
     assert!(text.starts_with("after") && text.contains("1 handoff"), "{text}");
+}
+
+#[tokio::test]
+async fn handoff_cancel_does_not_count_or_pause_timeout() {
+    let (text, output) = run_in(
+        &context(),
+        json!({ "code": "const r = await browse.handoff({ tab: 7, action: 'cancel' }); return r.outcome", "timeoutMs": 1000 }),
+    )
+    .await;
+    assert!(!output.is_error, "{text}");
+    assert!(text.starts_with("cancelled") && !text.contains("handoff"), "{text}");
+
+    let (slow, timed_out) = run_in(
+        &context(),
+        json!({ "code": "await browse.handoff({ tab: 7, action: 'cancel', ms: 1500 }); return 'after'", "timeoutMs": 200 }),
+    )
+    .await;
+    assert!(timed_out.is_error && slow.contains("timed out after 200 ms"), "{slow}");
 }
 
 #[tokio::test]

@@ -589,7 +589,7 @@ impl Relay {
                     value["crashed"] = true.into();
                 }
                 if let Some(handoff) = st.tabs.handoff(t.id()) {
-                    value["handoff"] = json!({ "message": handoff.message, "startedAt": handoff.started_at });
+                    value["handoff"] = json!(handoff.info());
                 }
                 value
             })
@@ -768,6 +768,10 @@ pub(crate) struct RelayTabPolicy {
     pub(crate) tab: TabId,
 }
 
+pub(crate) fn handoff_blocked_message(action: &str) -> String {
+    format!("browse blocked {action}: a handoff is waiting on the user in this tab; wait for them to click Continue, or call handoff with action \"cancel\" to take the tab back if they already replied in chat or no longer need it")
+}
+
 fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result<(), String> {
     if st.tabs.options(tab).is_none() {
         return Err(format!("Tab {tab} is closed"));
@@ -780,7 +784,7 @@ fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result
     }
     // Answering a JS dialog stays allowed during a handoff so a blocking dialog can still be accepted or dismissed.
     if action != "dialog" && st.tabs.has_handoff(tab) {
-        return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
+        return Err(handoff_blocked_message(action));
     }
     Ok(())
 }
@@ -972,11 +976,27 @@ impl Browser for RelayBrowser {
             browse_core::TabArg::Chosen(chosen) => self.0.resolve_chosen_tab(&chosen),
         }
     }
+
+    fn resolve_tab_for_cancel(&self, value: &Value) -> anyhow::Result<TabId> {
+        match browse_core::tab_argument(value)? {
+            browse_core::TabArg::Id(tab) => Ok(tab),
+            browse_core::TabArg::Chosen(chosen) => self.0.resolve_chosen_tab_including_away(&chosen),
+        }
+    }
 }
 
 impl Relay {
     /// The tab a caller-chosen id like `work-mail` stands for, or why it can't be used.
     pub fn resolve_chosen_tab(&self, chosen: &str) -> anyhow::Result<TabId> {
+        self.resolve_chosen_tab_inner(chosen, false)
+    }
+
+    /// Atomically resolves an active or `Away` caller-chosen id under one state lock without waiting for reconnect.
+    pub fn resolve_chosen_tab_including_away(&self, chosen: &str) -> anyhow::Result<TabId> {
+        self.resolve_chosen_tab_inner(chosen, true)
+    }
+
+    fn resolve_chosen_tab_inner(&self, chosen: &str, allow_away: bool) -> anyhow::Result<TabId> {
         if !browse_core::valid_chosen_id(chosen) {
             bail!("tab must be a numeric tab id (from navigate or tabs) or a chosen id like `work-mail` (lowercase letters, digits and dashes, starting with a letter), not {chosen:?}");
         }
@@ -984,7 +1004,10 @@ impl Relay {
         if let Some(tab) = st.tabs.tab_by_chosen(chosen) {
             return Ok(tab);
         }
-        if st.tabs.away_tab_by_chosen(chosen).is_some() {
+        if let Some(tab) = st.tabs.away_tab_by_chosen(chosen) {
+            if allow_away {
+                return Ok(tab);
+            }
             bail!("`{chosen}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
         }
         if let Some(gone) = st.tabs.gone_tab_by_chosen(chosen) {

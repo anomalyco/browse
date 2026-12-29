@@ -250,9 +250,16 @@ impl TabInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffInfo {
+    #[serde(rename = "handoffId", default, skip_serializing_if = "String::is_empty")]
+    pub handoff_id: String,
     pub message: String,
     #[serde(rename = "startedAt")]
     pub started_at: String,
+}
+
+/// Whether a tool call withdraws a waiting handoff (`handoff` with `action: "cancel"`) instead of waiting on the user.
+pub fn is_handoff_cancel(name: &str, args: &Value) -> bool {
+    name == "handoff" && args.get("action").and_then(Value::as_str) == Some("cancel")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +368,11 @@ pub trait Browser: Send + Sync {
     fn set_busy(&self, _tab: TabId, _key: &str, _busy: bool) {}
     fn resolve_tab(&self, value: &Value) -> anyhow::Result<TabId> {
         tab_arg(value)
+    }
+    /// Like [`Self::resolve_tab`], but also resolves a caller-chosen id whose browser is temporarily disconnected
+    /// without waiting for reconnect (for `handoff` `cancel`).
+    fn resolve_tab_for_cancel(&self, value: &Value) -> anyhow::Result<TabId> {
+        self.resolve_tab(value)
     }
 }
 

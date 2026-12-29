@@ -544,11 +544,12 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         .expect("handoff tool listed for legacy client");
     assert!(legacy_handoff["inputSchema"]["properties"].get("wait").is_none(), "{legacy_handoff}");
     assert!(legacy_handoff["outputSchema"]["properties"].get("tab").is_some(), "{legacy_handoff}");
-    assert!(legacy_handoff["outputSchema"]["properties"].get("handoffId").is_none(), "{legacy_handoff}");
+    assert!(legacy_handoff["inputSchema"]["properties"].get("action").is_some(), "{legacy_handoff}");
+    assert!(legacy_handoff["outputSchema"]["properties"].get("handoffId").is_some(), "{legacy_handoff}");
     assert!(legacy_handoff["outputSchema"]["properties"].get("cursor").is_none(), "{legacy_handoff}");
     assert_eq!(
         legacy_handoff["outputSchema"]["properties"]["outcome"]["description"],
-        "continued, timeout, closed or cancelled",
+        "continued, timeout, closed, cancelled, or none (when cancel finds nothing waiting)",
         "{legacy_handoff}"
     );
     let legacy_wait_false = legacy.request(
@@ -572,7 +573,8 @@ fn mcp_events_streams_non_blocking_handoff_end_to_end() {
         .expect("handoff tool listed");
     assert!(plain_handoff["inputSchema"]["properties"].get("wait").is_none(), "{plain_handoff}");
     assert!(plain_handoff["outputSchema"]["properties"].get("tab").is_some(), "{plain_handoff}");
-    assert!(plain_handoff["outputSchema"]["properties"].get("handoffId").is_none(), "{plain_handoff}");
+    assert!(plain_handoff["inputSchema"]["properties"].get("action").is_some(), "{plain_handoff}");
+    assert!(plain_handoff["outputSchema"]["properties"].get("handoffId").is_some(), "{plain_handoff}");
     assert!(plain_handoff["outputSchema"]["properties"].get("cursor").is_none(), "{plain_handoff}");
     let plain_events = modern_no_events.request_raw("events/list", json!({ "_meta": plain_meta }));
     assert_eq!(plain_events["error"]["code"], -32601, "{plain_events}");

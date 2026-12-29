@@ -783,15 +783,20 @@ pub async fn call_tool(relay: &Arc<Relay>, request: ToolCallRequest, client_pid:
 /// Rewrites `tab` (and every entry of `tabs`) from a caller-chosen id like `work-mail` to the relay's numeric id, and
 /// says which chosen id `tab` named. A numeric id sent as a string (some MCP clients do that) becomes the number.
 /// Arguments every tool shares pass through here once.
-async fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Option<String>, String> {
+async fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value, allow_away: bool) -> Result<Option<String>, String> {
     let Some(map) = arguments.as_object_mut() else { return Ok(None) };
     let mut chosen = None;
     if let Some(value) = map.get_mut("tab").filter(|value| !value.is_null()) {
         match browse_core::tab_argument(value).map_err(|error| format!("{error:#}"))? {
             browse_core::TabArg::Id(tab) => *value = json!(tab),
             browse_core::TabArg::Chosen(name) => {
-                relay.await_chosen_tab(&name).await;
-                let tab = relay.resolve_chosen_tab(&name).map_err(|error| format!("{error:#}"))?;
+                let tab = if allow_away {
+                    relay.resolve_chosen_tab_including_away(&name)
+                } else {
+                    relay.await_chosen_tab(&name).await;
+                    relay.resolve_chosen_tab(&name)
+                }
+                .map_err(|error| format!("{error:#}"))?;
                 *value = json!(tab);
                 chosen = Some(name);
             }
@@ -833,7 +838,8 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     }
     // `handoff` and `demonstrate` wait on the user, not the page: they still respect a call already running in the
     // tab, then let later calls on the same chosen id proceed (matching numeric-id tabs and MCP ordering).
-    let waits_on_user = matches!(request.name.as_str(), "handoff" | "demonstrate");
+    let cancels_handoff = browse_core::is_handoff_cancel(&request.name, &arguments);
+    let waits_on_user = matches!(request.name.as_str(), "handoff" | "demonstrate") && !cancels_handoff;
     let initial_tab = arguments.get("tab").and_then(Value::as_i64);
     let name = request.name.clone();
     let started = Instant::now();
@@ -848,7 +854,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
             return CallOutcome::Ran(Err(anyhow::anyhow!("call cancelled before start")));
         };
         // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
-        let chosen = match resolve_tab_arguments(&task_relay, &mut arguments).await {
+        let chosen = match resolve_tab_arguments(&task_relay, &mut arguments, cancels_handoff).await {
             Ok(chosen) => chosen,
             Err(message) => return CallOutcome::Early(ToolOutput::error(message)),
         };

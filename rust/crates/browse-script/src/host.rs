@@ -346,7 +346,7 @@ impl RunHost {
 
     /// Keeps a tool result's images (handing the engine their ids) and notes navigations, handoffs, challenges and
     /// warnings for the aftermath.
-    fn absorb(&self, value: Value) -> Value {
+    fn absorb(&self, value: Value, count_handoff: bool) -> Value {
         let Value::Object(mut map) = value else { return value };
         let mut col = self.collected.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(Value::Array(images)) = map.remove("images") {
@@ -371,7 +371,7 @@ impl RunHost {
             if navigated && after.navigations.len() < 25 {
                 after.navigations.push(url);
             }
-            if matches!(tool.as_str(), "handoff" | "demonstrate") {
+            if count_handoff {
                 after.handoffs += 1;
             }
             if let Some(tabs) = result.get("newTabs").and_then(Value::as_array) {
@@ -403,9 +403,12 @@ impl RunHost {
 
     async fn run_sync(&self, op: &str, payload: Value) -> Result<Value, String> {
         match op {
-            "tool" => run_async(self.ctx.clone(), self.tools.clone(), op, payload)
-                .await
-                .map(|value| self.absorb(value)),
+            "tool" => {
+                let user = is_handoff(op, &payload);
+                run_async(self.ctx.clone(), self.tools.clone(), op, payload)
+                    .await
+                    .map(|value| self.absorb(value, user))
+            }
             "url" => {
                 let tab = tab_argument(&self.ctx, &payload).map_err(|e| format!("{e:#}"))?;
                 let page = async { browse_page::state::tab(&self.ctx, tab).await?.page(&self.ctx).await }
@@ -509,7 +512,7 @@ impl RunHost {
                                 };
                                 run_async(host.ctx.clone(), host.tools.clone(), &op, payload)
                                     .await
-                                    .map(|value| host.absorb(value))
+                                    .map(|value| host.absorb(value, user))
                             })
                             .await;
                         match result {
@@ -869,7 +872,12 @@ impl Host {
 }
 
 fn is_handoff(op: &str, payload: &Value) -> bool {
-    op == "tool" && matches!(payload["name"].as_str(), Some("handoff" | "demonstrate"))
+    if op != "tool" {
+        return false;
+    }
+    let Some(name) = payload["name"].as_str() else { return false };
+    let args = payload.get("args").unwrap_or(&Value::Null);
+    matches!(name, "handoff" | "demonstrate") && !browse_core::is_handoff_cancel(name, args)
 }
 
 /// The tab a tool payload names, a chosen id like `work-mail` included.
@@ -886,10 +894,17 @@ async fn run_async(ctx: ToolContext, tools: Arc<HashMap<String, Arc<dyn Tool>>>,
             let name = payload["name"].as_str().unwrap_or_default();
             let Some(tool) = tools.get(name).cloned() else { return Err(format!("browse has no tool named {name}")) };
             let mut args = payload.get("args").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+            let cancels_handoff = browse_core::is_handoff_cancel(name, &args);
             if let Some(map) = args.as_object_mut() {
-                map.retain(|_, v| !v.is_null());
+                // Keep explicit `null` for `handoff`'s `action` and `handoffId` so it fails instead of defaulting.
+                map.retain(|k, v| !v.is_null() || (name == "handoff" && matches!(k.as_str(), "action" | "handoffId")));
                 if let Some(value) = map.get_mut("tab").filter(|v| v.is_string()) {
-                    let tab = ctx.browser.resolve_tab(value).map_err(|e| format!("{e:#}"))?;
+                    let tab = if cancels_handoff {
+                        ctx.browser.resolve_tab_for_cancel(value)
+                    } else {
+                        ctx.browser.resolve_tab(value)
+                    }
+                    .map_err(|e| format!("{e:#}"))?;
                     *value = json!(tab);
                 }
                 if let Some(Value::Array(list)) = map.get_mut("tabs") {

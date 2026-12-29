@@ -456,7 +456,7 @@ pub struct Handoff {
 impl Handoff {
     /// How a tab's info shows it: what the user is asked to do, and since when.
     pub fn info(&self) -> HandoffInfo {
-        HandoffInfo { message: self.message.clone(), started_at: self.started_at.clone() }
+        HandoffInfo { handoff_id: self.id.clone(), message: self.message.clone(), started_at: self.started_at.clone() }
     }
 }
 
@@ -1015,7 +1015,7 @@ impl Relay {
             }
             st.browser_tab(tab).ok_or_else(|| RpcError::NotConnected(NOT_CONNECTED.into()))?
         };
-        self.ext_tab_on_inner(&link, tab, local, Some(close_token), None, method, params).await
+        self.ext_tab_on_inner(&link, tab, local, Some(close_token), None, method, params, |_| true).await.map(|v| v.unwrap_or(Value::Null))
     }
 
     /// Sends a tab command pinned to `link` so a replacement socket can never receive a stale call or lose its tab.
@@ -1027,7 +1027,7 @@ impl Relay {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        self.ext_tab_on_inner(link, tab, local, None, None, method, params).await
+        self.ext_tab_on_inner(link, tab, local, None, None, method, params, |_| true).await.map(|v| v.unwrap_or(Value::Null))
     }
 
     /// Sends a tab command pinned to `link` and `attachment_epoch` so neither a replacement socket nor a newer
@@ -1035,7 +1035,15 @@ impl Relay {
     pub(crate) async fn ext_tab_on_fenced(
         &self, link: &Arc<Link>, tab: i64, local: i64, attachment_epoch: u64, method: &str, params: Value,
     ) -> Result<Value, RpcError> {
-        self.ext_tab_on_inner(link, tab, local, None, Some(attachment_epoch), method, params).await
+        self.ext_tab_on_inner(link, tab, local, None, Some(attachment_epoch), method, params, |_| true).await.map(|v| v.unwrap_or(Value::Null))
+    }
+
+    /// Like [`Self::ext_tab_on_fenced`], skipping enqueue (returning `Ok(None)`) if `allow` returns `false` under the `State` lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ext_tab_on_fenced_if(
+        &self, link: &Arc<Link>, tab: i64, local: i64, attachment_epoch: u64, method: &str, params: Value, allow: impl FnOnce(&State) -> bool,
+    ) -> Result<Option<Value>, RpcError> {
+        self.ext_tab_on_inner(link, tab, local, None, Some(attachment_epoch), method, params, allow).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1048,9 +1056,10 @@ impl Relay {
         expected_epoch: Option<u64>,
         method: &str,
         mut params: Value,
-    ) -> Result<Value, RpcError> {
+        allow: impl FnOnce(&State) -> bool,
+    ) -> Result<Option<Value>, RpcError> {
         params["tabId"] = local.into();
-        // Validate the link/epoch/close fence and enqueue under one `State` lock so a replacement cannot slip in.
+        // Validate the link/epoch/close/caller fence and enqueue under one `State` lock so a replacement cannot slip in.
         let (expected_target, call) = {
             let st = self.st();
             if !st.is_current_link(link) {
@@ -1059,8 +1068,8 @@ impl Relay {
             if expected_epoch.is_some_and(|epoch| !crate::observe::same_extension_attachment(&st, link, tab, local, epoch)) {
                 return Err(RpcError::Closed { message: format!("Tab {tab} attachment changed before {method}"), cause: crate::link::CloseCause::TargetClosed, interrupted: false });
             }
-            if expected_close.is_some_and(|token| !st.tabs.is_closing_with(tab, token)) {
-                return Ok(Value::Null);
+            if expected_close.is_some_and(|token| !st.tabs.is_closing_with(tab, token)) || !allow(&st) {
+                return Ok(None);
             }
             (st.tabs.get(&tab).map(|t| t.target_id.clone()), link.enqueue(method, params, None)?)
         };
@@ -1077,7 +1086,7 @@ impl Relay {
                 self.me().forget_missing_tab_on(link, expected_close, Some(target_id), tab, method);
             }
         }
-        result
+        result.map(Some)
     }
 
     /// Best-effort `tabs.remove` for a freshly created tab that was never published, skipping it if another tab now
@@ -1172,7 +1181,7 @@ impl Relay {
             let st = self.st();
             if !st.is_current_link(link) { return Err(RpcError::NotConnected(NOT_CONNECTED.into())); }
             if block_in_handoff && st.tabs.has_handoff(tab) {
-                return Err(RpcError::remote(format!("browse blocked {method}: a handoff is waiting on the user in this tab")));
+                return Err(RpcError::remote(crate::browser::handoff_blocked_message(method)));
             }
             let epoch = match expected_epoch {
                 Some(epoch) if !crate::observe::same_extension_attachment(&st, link, tab, local, epoch) => {
