@@ -26,13 +26,15 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Installed once per document in browse's sandbox (its state lives in the sandbox, out of the page's sight). Reacts
 /// only to trusted input and only while `document.hasFocus()` is false. A synthetic `blur` is enough for `change`:
-/// Firefox fires that itself when a text field it saw focused blurs with a new value.
+/// Firefox fires that itself when a text field it saw focused blurs with a new value. `mousedown` schedules a sync via
+/// a reused `MessageChannel` so it runs right after the default action moves `activeElement` without background-tab
+/// timer throttling; `mouseup` stays as a capture-phase backstop for batched clicks.
 const WATCH: &str = r#"function () {
   if (globalThis.focusWatch) return;
-  const st = globalThis.focusWatch = { el: null, space: null, expect: null, pending: null };
+  const st = globalThis.focusWatch = { el: null, space: null, expect: null, pending: null, queued: false };
   const deep = () => { let el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; return el === document.body || el === document.documentElement ? null : el; };
   st.deep = deep;
-  const fire = (el, type, init) => el.dispatchEvent(new FocusEvent(type, init));
+  const fire = (el, type, init) => el.dispatchEvent(new FocusEvent(type, { view: document.defaultView, ...init }));
   const sync = () => {
     const cur = deep();
     if (document.hasFocus() || cur !== st.el) st.space = null;
@@ -90,7 +92,15 @@ const WATCH: &str = r#"function () {
     st.space = null;
     st.expect = null;
   });
+  const ch = typeof MessageChannel === "function" ? new MessageChannel() : null;
+  if (ch) ch.port1.onmessage = () => { st.queued = false; sync(); };
   on("blur", () => { st.space = null; });
+  on("mousedown", () => {
+    if (ch && !st.queued && !document.hasFocus()) {
+      st.queued = true;
+      ch.port2.postMessage(0);
+    }
+  });
   on("mouseup", sync);
   on("beforeinput", sync);
   sync();
