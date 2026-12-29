@@ -15,12 +15,12 @@ const SKILL: &str = concat!(include_str!("skill-plain.md"), "\n", include_str!("
 const EXECUTE_SKILL: &str = concat!(include_str!("skill-execute.md"), "\n", include_str!("skill-rules.md"));
 const OPENCODE_SKILL: &str = concat!(
     include_str!("skill-plain.md"),
-    "\n## In-app browser (OpenCode Desktop)\n\n- **When to use `in-app`.** In OpenCode Desktop, when `status` lists `in-app` (`OpenCode Desktop (in-app)`), pass `browser: \"in-app\"` for OpenCode artifacts, `file://` workspace files, remote-server `localhost` URLs, and disposable previews without logins. Omit `browser` (or pick the user's real browser) for everything else.\n\n",
+    "\n## In-app browser (OpenCode Desktop)\n\n- **When to use `in-app`.** In OpenCode Desktop, when `status` lists `in-app` (`OpenCode Desktop (in-app)`), pass `browser: \"in-app\"` for OpenCode artifacts, `file://` workspace files, remote-server `localhost` URLs, and disposable previews without logins. Omit `browser` for everything else to follow the user's default browser (their real browser unless changed in settings).\n\n",
     include_str!("skill-rules.md"),
 );
 const OPENCODE_EXECUTE_SKILL: &str = concat!(
     include_str!("skill-execute.md"),
-    "\n## In-app browser (OpenCode Desktop)\n\n- **When to use `in-app`.** In OpenCode Desktop, when `status` lists `in-app` (`OpenCode Desktop (in-app)`), pass `browser: \"in-app\"` for OpenCode artifacts, `file://` workspace files, remote-server `localhost` URLs, and disposable previews without logins. Omit `browser` (or pick the user's real browser) for everything else.\n\n",
+    "\n## In-app browser (OpenCode Desktop)\n\n- **When to use `in-app`.** In OpenCode Desktop, when `status` lists `in-app` (`OpenCode Desktop (in-app)`), pass `browser: \"in-app\"` for OpenCode artifacts, `file://` workspace files, remote-server `localhost` URLs, and disposable previews without logins. Omit `browser` for everything else to follow the user's default browser (their real browser unless changed in settings).\n\n",
     include_str!("skill-rules.md"),
 );
 const EXECUTE: &str = "execute";

@@ -177,11 +177,22 @@ pub struct DriverEntry {
     /// Targets being attached to as popups or lent tabs, not registered yet: a browser can announce a tab twice
     /// (Firefox does for a popup without an opener once it's subscribed to), and the second must not adopt it again.
     pub(crate) adopting: Mutex<HashSet<String>>,
+    /// In-memory Desktop-open session set and `preferInApp` flag (only set for the `in-app` driver).
+    pub(crate) in_app_sessions: Option<Arc<RwLock<crate::in_app::InAppSessions>>>,
 }
 
 impl DriverEntry {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(key: String, id: String, name: String, version: Option<String>, endpoint: Option<String>, local: bool, driver: Arc<dyn browse_core::BrowserDriver>) -> Self {
+    pub(crate) fn new(
+        key: String,
+        id: String,
+        name: String,
+        version: Option<String>,
+        endpoint: Option<String>,
+        local: bool,
+        driver: Arc<dyn browse_core::BrowserDriver>,
+        in_app_sessions: Option<Arc<RwLock<crate::in_app::InAppSessions>>>,
+    ) -> Self {
         let info = driver.info();
         Self {
             reg_id: NEXT_DRIVER_REG_ID.fetch_add(1, Ordering::Relaxed),
@@ -199,6 +210,7 @@ impl DriverEntry {
             windows: Mutex::new(DirectWindows::default()),
             open_lock: tokio::sync::Mutex::new(()),
             driver,
+            in_app_sessions,
         }
     }
 
@@ -231,9 +243,27 @@ impl DriverEntry {
         self.is_in_app()
     }
 
-    /// Whether the current caller may see and target this driver (`in-app` requires an OpenCode session).
+    /// Whether the current caller may see and target this driver (`in-app` requires an OpenCode
+    /// session currently synced as open in OpenCode Desktop; fails closed when empty).
     pub fn visible_to_caller(&self) -> bool {
-        !self.is_in_app() || crate::serve::caller_can_use_in_app()
+        if !self.is_in_app() {
+            return true;
+        }
+        let Some(session_id) = crate::serve::caller_session_id() else {
+            return false;
+        };
+        self.in_app_sessions
+            .as_ref()
+            .is_some_and(|state| state.read().unwrap_or_else(|p| p.into_inner()).sessions.contains(&session_id))
+    }
+
+    /// Whether OpenCode Desktop asked to prefer `in-app` as the default for its open sessions.
+    pub fn prefer_in_app(&self) -> bool {
+        self.is_in_app()
+            && self
+                .in_app_sessions
+                .as_ref()
+                .is_some_and(|state| state.read().unwrap_or_else(|p| p.into_inner()).prefer_in_app)
     }
 
     /// The tool-facing window id for a `clientWindow`, the same one every time (ids start at 1, like Chrome's).
@@ -556,11 +586,21 @@ impl State {
         self.drivers.iter().filter(|d| d.visible_to_caller())
     }
 
-    /// The configured preferred browser, omitting `in-app` for non-OpenCode callers.
+    /// Whether a live, connected `in-app` driver is visible to the current caller's session.
+    pub fn in_app_visible_to_caller(&self) -> bool {
+        self.drivers.iter().any(|d| d.is_in_app() && d.connected() && d.visible_to_caller())
+    }
+
+    /// The live `in-app` driver when visible to the current caller and Desktop set `preferInApp: true`.
+    pub fn preferred_in_app_for_caller(&self) -> Option<&Arc<DriverEntry>> {
+        self.visible_drivers().find(|d| d.connected() && d.prefer_in_app())
+    }
+
+    /// The configured preferred browser, omitting `in-app` when it is not visible to the caller.
     pub fn effective_preferred_browser(&self) -> Option<&str> {
         self.preferred_browser
             .as_deref()
-            .filter(|name| crate::serve::caller_can_use_in_app() || !crate::in_app::is_in_app_name(name))
+            .filter(|name| !crate::in_app::is_in_app_name(name) || self.in_app_visible_to_caller())
     }
 
     /// An exact id wins even while its browser is offline: another browser may use it as a display name.
@@ -602,6 +642,9 @@ impl State {
     pub fn default_browser(&self) -> Option<BrowserRef> {
         if let Some(name) = self.effective_preferred_browser() {
             return self.browser_by_name(name);
+        }
+        if let Some(in_app) = self.preferred_in_app_for_caller() {
+            return Some(BrowserRef::Direct(in_app.clone()));
         }
         self.links.iter().find(|l| l.connected()).cloned().map(BrowserRef::Extension)
             .or_else(|| self.visible_drivers().find(|d| d.connected() && !d.is_in_app()).cloned().map(BrowserRef::Direct))

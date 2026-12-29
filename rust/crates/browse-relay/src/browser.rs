@@ -458,7 +458,12 @@ impl Relay {
                 Some(target) if target.connected() => return Ok(target),
                 Some(BrowserRef::Extension(link)) if link.unresponsive() => protocol::BROWSER_UNRESPONSIVE,
                 Some(_) => "The browser isn't ready yet.",
-                None if crate::serve::caller_can_use_in_app() && crate::in_app::is_in_app_name(name) => "Open OpenCode Desktop to connect the in-app browser.",
+                None if crate::serve::caller_can_use_in_app()
+                    && crate::in_app::is_in_app_name(name)
+                    && !st.drivers.iter().any(|d| d.is_in_app() && d.connected()) =>
+                {
+                    "Open OpenCode Desktop to connect the in-app browser."
+                }
                 None if st.known_browser_keys(name).any(|key| crate::ffext::profile_key(key).is_some()) => "Open Firefox with the browse extension enabled.",
                 None if st.known_browser_keys(name).any(|key| key.starts_with("driver:")) => "Ask the user to run `browse firefox` to connect it again.",
                 None => "Check the browser id or open that browser.",
@@ -473,13 +478,23 @@ impl Relay {
 
     /// With no preference, allow a paired Chrome (or external driver, when only in-app is connected) to wake first.
     async fn wait_for_default_browser(self: &Arc<Self>) {
-        if !self.st().any_external_connected() {
+        let should_attach_firefox = {
+            let st = self.st();
+            if st.effective_preferred_browser().is_none() && st.preferred_in_app_for_caller().is_some() {
+                return;
+            }
+            !st.any_external_connected()
+        };
+        if should_attach_firefox {
             self.auto_attach_firefox().await;
         }
         let pairings = crate::pairing::read_browser_pairings(&self.paths);
         let (has_external_direct, has_any, wait) = {
             let st = self.st();
-            if st.effective_preferred_browser().is_some() || st.connected() {
+            if st.effective_preferred_browser().is_some()
+                || st.preferred_in_app_for_caller().is_some()
+                || st.connected()
+            {
                 return;
             }
             if st.any_external_connected() {
@@ -495,6 +510,7 @@ impl Relay {
         if !wait.is_zero() {
             self.wait_until(wait, |st| {
                 st.effective_preferred_browser().is_some()
+                    || st.preferred_in_app_for_caller().is_some()
                     || st.connected()
                     || (!has_external_direct && st.any_external_connected())
                     || (!has_any && st.any_connected())

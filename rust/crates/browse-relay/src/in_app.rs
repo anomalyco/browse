@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -47,6 +47,32 @@ const FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
 const BROWSER_EVENT_CAP: usize = 256;
 const TAB_EVENT_CAP: usize = 2048;
 const MAX_VERSION_LEN: usize = 128;
+pub const MAX_IN_APP_SESSIONS: usize = 16_384;
+
+/// Ephemeral, in-memory visibility and default-preference state reported by OpenCode Desktop.
+/// Never persisted; cleared on disconnect and dropped with the live `DriverEntry`.
+#[derive(Debug, Default)]
+pub(crate) struct InAppSessions {
+    pub(crate) prefer_in_app: bool,
+    pub(crate) sessions: HashSet<String>,
+}
+
+impl InAppSessions {
+    fn from_params(params: &Value) -> Self {
+        let prefer_in_app = params.get("preferInApp").and_then(Value::as_bool).unwrap_or(false);
+        let sessions = params
+            .get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| browse_core::valid_session_id(id))
+            .take(MAX_IN_APP_SESSIONS)
+            .map(str::to_string)
+            .collect();
+        Self { prefer_in_app, sessions }
+    }
+}
 
 /// Whether a browser name or id refers to the reserved in-app browser.
 pub(crate) fn is_in_app_name(name: &str) -> bool {
@@ -166,12 +192,19 @@ pub(crate) struct InAppTransport {
     browser_events: broadcast::Sender<BrowserEvent>,
     tab_events: Mutex<HashMap<String, Arc<broadcast::Sender<CdpEvent>>>>,
     capabilities: HashSet<String>,
+    sessions: Arc<RwLock<InAppSessions>>,
+    relay: Weak<Relay>,
     next_id: AtomicU64,
     reader: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl InAppTransport {
-    fn from_ws<S>(ws: WebSocketStream<S>, capabilities: HashSet<String>) -> Arc<Self>
+    fn from_ws<S>(
+        ws: WebSocketStream<S>,
+        capabilities: HashSet<String>,
+        sessions: Arc<RwLock<InAppSessions>>,
+        relay: Weak<Relay>,
+    ) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -183,6 +216,8 @@ impl InAppTransport {
             browser_events,
             tab_events: Mutex::new(HashMap::new()),
             capabilities,
+            sessions,
+            relay,
             next_id: AtomicU64::new(1),
             reader: Mutex::new(None),
         });
@@ -235,6 +270,7 @@ impl InAppTransport {
         for (_, tx) in waiters {
             let _ = tx.send(Err(InAppRpcError::disconnected(reason, true)));
         }
+        *self.sessions.write().unwrap_or_else(|p| p.into_inner()) = InAppSessions::default();
         self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let _ = self.browser_events.send(BrowserEvent::Disconnected);
     }
@@ -298,6 +334,13 @@ impl InAppTransport {
                         params: json!({}),
                         session_id: None,
                     });
+                }
+            }
+            "sessions.sync" => {
+                let next = InAppSessions::from_params(&params);
+                *self.sessions.write().unwrap_or_else(|p| p.into_inner()) = next;
+                if let Some(relay) = self.relay.upgrade() {
+                    relay.browsers_changed();
                 }
             }
             _ => {}
@@ -434,6 +477,11 @@ impl BrowserDriver for InAppBrowserDriver {
                 "browse blocked opening an in-app tab: an OpenCode session (OpenCode-Browser-Session) is required".into(),
             ));
         };
+        if !self.transport.sessions.read().unwrap_or_else(|p| p.into_inner()).sessions.contains(&session_id) {
+            return Err(DriverError::Refused(
+                "browse blocked opening an in-app tab: this session is not open in OpenCode Desktop".into(),
+            ));
+        }
         let mut params = json!({ "options": opts, "sessionId": session_id });
         if let Some(url) = url {
             params["url"] = json!(url);
@@ -617,7 +665,8 @@ where
         .map(str::to_string)
         .collect();
 
-    let transport = InAppTransport::from_ws(ws, capabilities);
+    let sessions = Arc::new(RwLock::new(InAppSessions::from_params(params)));
+    let transport = InAppTransport::from_ws(ws, capabilities, sessions, Arc::downgrade(&relay));
     if let Err(error) = register(&relay, transport.clone(), version).await {
         rlog!("in_app.register_failed", error = error.to_string());
         transport.close(1011, "Could not register in-app driver");
@@ -634,7 +683,17 @@ async fn register(relay: &Arc<Relay>, transport: Arc<InAppTransport>, version: O
 
     let driver: Arc<dyn BrowserDriver> = InAppBrowserDriver::new(transport.clone());
     let endpoint = Some(format!("ws://127.0.0.1:{}{IN_APP_ROUTE}", relay.port));
-    let entry = relay.register_driver(driver, IN_APP_KEY.into(), IN_APP_NAME.into(), version, endpoint, true).await?;
+    let entry = relay
+        .register_driver_with_sessions(
+            driver,
+            IN_APP_KEY.into(),
+            IN_APP_NAME.into(),
+            version,
+            endpoint,
+            true,
+            Some(transport.sessions.clone()),
+        )
+        .await?;
     remember_transport(relay, entry.reg_id, &transport);
 
     transport.send_raw(&json!({

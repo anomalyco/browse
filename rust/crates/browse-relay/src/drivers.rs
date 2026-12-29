@@ -174,6 +174,20 @@ impl Relay {
         endpoint: Option<String>,
         local: bool,
     ) -> anyhow::Result<Arc<DriverEntry>> {
+        self.register_driver_with_sessions(driver, key, name, version, endpoint, local, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_driver_with_sessions(
+        self: &Arc<Self>,
+        driver: Arc<dyn BrowserDriver>,
+        key: String,
+        name: String,
+        version: Option<String>,
+        endpoint: Option<String>,
+        local: bool,
+        in_app_sessions: Option<Arc<std::sync::RwLock<crate::in_app::InAppSessions>>>,
+    ) -> anyhow::Result<Arc<DriverEntry>> {
         let events = driver.events();
         let registered = {
             let mut st = self.st();
@@ -189,7 +203,7 @@ impl Relay {
                 } else {
                     st.identify(&self.paths, &key, &name, false)
                 };
-                let entry = Arc::new(DriverEntry::new(key.clone(), id, name, version, endpoint, local, driver.clone()));
+                let entry = Arc::new(DriverEntry::new(key.clone(), id, name, version, endpoint, local, driver.clone(), in_app_sessions));
                 st.drivers.push(entry.clone());
                 Ok(entry)
             }
