@@ -430,3 +430,134 @@ async fn mac_meta_a_sends_select_all_even_if_initial_platform_probe_fails() {
     let key_a = sent.iter().find(|k| k["type"] == "rawKeyDown" && k["code"] == "KeyA").expect("KeyA rawKeyDown");
     assert_eq!(key_a["commands"], json!(["selectAll"]), "{key_a}");
 }
+
+#[tokio::test]
+async fn auto_accept_dialog_answers_from_background_task_on_in_app_tab() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let token = h.handle.token().to_string();
+    h.handle.relay.tools.write().unwrap().extend(browse_page::tools());
+
+    let (socket, _) = register_in_app(port, &token, "134.0.0", &["ses_a"]).await;
+    let (desktop, events) = spawn_fake_desktop(socket);
+
+    let tab = call_json(
+        &call_as(port, &token, Some("opencode"), Some("ses_a"), "tabs", json!({ "action": "new", "browser": "in-app" })).await,
+    )["tab"]
+        .as_i64()
+        .unwrap();
+
+    let armed = call_as(port, &token, Some("opencode"), Some("ses_a"), "dialog", json!({ "tab": tab, "auto": "accept" })).await;
+    assert_ne!(armed["isError"], true, "{armed}");
+
+    events
+        .send(json!({
+            "type": "event",
+            "event": "cdp.event",
+            "params": {
+                "targetId": "cef-target-1",
+                "method": "Page.javascriptDialogOpening",
+                "params": { "url": "https://example.com/", "message": "Proceed?", "type": "confirm", "hasBrowserHandler": true }
+            }
+        }))
+        .unwrap();
+
+    eventually("Page.handleJavaScriptDialog sent", || {
+        desktop.cdp.lock().unwrap().iter().any(|p| {
+            p["targetId"] == "cef-target-1"
+                && p["method"] == "Page.handleJavaScriptDialog"
+                && p["params"]["accept"] == true
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tabs_list_preserves_scrubbed_display_url_over_oc_preview_location_href() {
+    let h = harness().await;
+    let port = h.handle.port();
+    let token = h.handle.token().to_string();
+    let relay = h.handle.relay.clone();
+
+    let (mut socket, _) = register_in_app(port, &token, "134.0.0", &["ses_a"]).await;
+    tokio::spawn(async move {
+        let mut display_url = "about:blank".to_string();
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let Some(id) = req.get("id").and_then(Value::as_u64) else { continue };
+            let params = &req["params"];
+            match req["method"].as_str().unwrap_or_default() {
+                "tabs.open" => {
+                    let _ = socket.send(Message::Text(json!({ "id": id, "result": { "targetId": "t-1" } }).to_string().into())).await;
+                }
+                "cdp.send" => match params["method"].as_str().unwrap_or_default() {
+                    "Page.getFrameTree" => {
+                        // Desktop's Post::Tree returns the scrubbed file:/// display URL.
+                        let reply = json!({
+                            "id": id,
+                            "result": { "frameTree": { "frame": { "id": "f-1", "loaderId": "l-1", "url": display_url, "securityOrigin": "", "mimeType": "text/html" } } }
+                        });
+                        let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                    }
+                    "Page.navigate" => {
+                        display_url = params["params"]["url"].as_str().unwrap_or("about:blank").to_string();
+                        let _ = socket.send(Message::Text(json!({ "id": id, "result": { "frameId": "f-1", "loaderId": "l-2" } }).to_string().into())).await;
+                        let nav = json!({
+                            "type": "event",
+                            "event": "cdp.event",
+                            "params": { "targetId": "t-1", "method": "Page.frameNavigated", "params": { "frame": { "id": "f-1", "loaderId": "l-2", "url": display_url } } }
+                        });
+                        let loaded = json!({
+                            "type": "event",
+                            "event": "cdp.event",
+                            "params": { "targetId": "t-1", "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } }
+                        });
+                        let _ = socket.send(Message::Text(nav.to_string().into())).await;
+                        let _ = socket.send(Message::Text(loaded.to_string().into())).await;
+                    }
+                    "Page.createIsolatedWorld" => {
+                        let _ = socket.send(Message::Text(json!({ "id": id, "result": { "executionContextId": 5 } }).to_string().into())).await;
+                    }
+                    "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                        // Inside the page, location.href is the raw oc-preview:// URL.
+                        let reply = json!({ "id": id, "result": { "result": { "type": "object", "value": ["oc-preview://uuid-123/index.html", "WS Index"] } } });
+                        let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                    }
+                    _ => {
+                        let _ = socket.send(Message::Text(json!({ "id": id, "result": {} }).to_string().into())).await;
+                    }
+                },
+                _ => {
+                    let _ = socket.send(Message::Text(json!({ "id": id, "result": {} }).to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let opened = call_json(
+        &call_as(
+            port,
+            &token,
+            Some("opencode"),
+            Some("ses_a"),
+            "tabs",
+            json!({ "action": "new", "browser": "in-app", "url": "file:///workspace/index.html" }),
+        )
+        .await,
+    );
+    let tab = opened["tab"].as_i64().unwrap();
+    assert_eq!(opened["url"], "file:///workspace/index.html");
+    assert_eq!(opened["title"], "WS Index");
+
+    // tabs.list keeps the scrubbed URL and updates title.
+    relay.st().tabs.get_mut(&tab).unwrap().title.clear();
+    let list = call_json(&call_as(port, &token, Some("opencode"), Some("ses_a"), "tabs", json!({ "action": "list" })).await);
+    assert_eq!(list["tabs"][0]["url"], "file:///workspace/index.html");
+    assert_eq!(list["tabs"][0]["title"], "WS Index");
+
+    // If cached entry.url was blank, refresh_title falls back to the scrubbed top.url from frames().
+    relay.st().tabs.get_mut(&tab).unwrap().url = "about:blank".into();
+    let list2 = call_json(&call_as(port, &token, Some("opencode"), Some("ses_a"), "tabs", json!({ "action": "list" })).await);
+    assert_eq!(list2["tabs"][0]["url"], "file:///workspace/index.html");
+    assert_eq!(list2["tabs"][0]["title"], "WS Index");
+}

@@ -803,7 +803,9 @@ pub(crate) fn handoff_blocked_message(action: &str) -> String {
 }
 
 fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result<(), String> {
-    if st.tabs.get(&tab).is_some_and(|t| !t.visible_to_caller()) {
+    // Relay-internal background tasks (e.g. browse-page's detached auto-dialog / beforeunload handler)
+    // run outside CALL/CLIENT_NAME/SESSION_ID; only gate incoming tool calls on caller visibility.
+    if crate::serve::in_tool_call() && st.tabs.get(&tab).is_some_and(|t| !t.visible_to_caller()) {
         return Err(format!("Tab {tab} isn't a browse tab: browse didn't open it and the user didn't lend it. Open one with navigate (without tab), or list the tabs you can use with tabs."));
     }
     if st.tabs.options(tab).is_none() {

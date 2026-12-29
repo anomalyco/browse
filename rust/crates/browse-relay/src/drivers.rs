@@ -356,7 +356,7 @@ impl Relay {
                 let _ = tokio::time::timeout(Duration::from_secs(10), raw.navigate("about:blank", None)).await;
             } else if let Some(entry) = self.st().tabs.get_mut(&tab) {
                 entry.main_frame = Some(top.id.to_string());
-                entry.set_url(top.url.clone());
+                set_direct_url(entry, top.url.clone());
             }
         }
         refresh_title(self, tab).await;
@@ -1072,11 +1072,38 @@ pub(crate) async fn direct_page_info(relay: &Relay, tab: i64) -> (Option<String>
     (values.first().and_then(Value::as_str).map(str::to_string), values.get(1).and_then(Value::as_str).map(str::to_string))
 }
 
+fn is_oc_preview(url: &str) -> bool {
+    url.get(..13).is_some_and(|prefix| prefix.eq_ignore_ascii_case("oc-preview://"))
+}
+
+/// Updates a direct tab's cached URL, keeping an in-app tab's scrubbed display URL (`file:///`,
+/// `workspace://`, `artifact://`) instead of overwriting it with `location.href`'s `oc-preview://`.
+fn set_direct_url(entry: &mut Tab, url: String) {
+    let is_in_app = entry.direct().is_some_and(|d| d.entry.is_in_app());
+    if is_in_app && is_oc_preview(&url) && real_url(&entry.url) && !is_oc_preview(&entry.url) {
+        return;
+    }
+    entry.set_url(url);
+}
+
 async fn refresh_title(relay: &Arc<Relay>, tab: i64) {
     let (url, title) = direct_page_info(relay, tab).await;
+    let mut scrubbed = None;
+    if url.as_deref().is_some_and(is_oc_preview) {
+        let raw = relay.st().tabs.get(&tab).and_then(|t| {
+            let direct = t.direct()?;
+            direct.entry.is_in_app().then(|| direct.raw_driver.clone())
+        });
+        if let Some(raw) = raw
+            && let Ok(Ok(frames)) = tokio::time::timeout(Duration::from_secs(2), raw.frames()).await
+            && let Some(top) = frames.first().filter(|f| real_url(&f.url) && !is_oc_preview(&f.url))
+        {
+            scrubbed = Some(top.url.clone());
+        }
+    }
     if let Some(entry) = relay.st().tabs.get_mut(&tab) {
-        if let Some(url) = url {
-            entry.set_url(url);
+        if let Some(url) = scrubbed.or(url) {
+            set_direct_url(entry, url);
         }
         if let Some(title) = title {
             entry.title = title;
