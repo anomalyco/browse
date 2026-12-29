@@ -30,6 +30,8 @@ mod drivers_tests;
 mod ffext_tests;
 #[path = "focus_tests.rs"]
 mod focus_tests;
+#[path = "in_app_tests.rs"]
+mod in_app_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[path = "link_tests.rs"]

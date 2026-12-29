@@ -30,6 +30,8 @@ const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+/// OpenCode's per-call session identifier, forwarded only to the in-app browser driver on tab open.
+const META_SESSION_ID: &str = "ai.opencode/sessionID";
 /// The Skills extension (SEP-2640): a client that declares it gets `skill://browse/SKILL.md` via `skills/list` /
 /// `skills/get` / `resources/read` and no `instructions`. Other clients get short pointer `instructions` and can
 /// still read `skill://browse/SKILL.md` as a standard MCP resource.
@@ -940,13 +942,22 @@ fn ensure_tool_watcher(watch: &Arc<ToolListWatch>, out: &Arc<Mutex<std::io::Stdo
     });
 }
 
+fn meta_session_id(params: &Value) -> Option<&str> {
+    params
+        .get("_meta")
+        .and_then(|meta| meta.get(META_SESSION_ID))
+        .and_then(Value::as_str)
+        .filter(|id| browse_core::valid_session_id(id))
+}
+
 fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> (ToolOutput, bool) {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
     let arguments = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !events_enabled && name == "handoff" && arguments.get("wait") == Some(&Value::Bool(false)) {
         return (ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support"), false);
     }
-    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key)) {
+    let session_id = meta_session_id(params);
+    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key), session_id) {
         Ok(output) => (output, true),
         Err(error) => (ToolOutput::error(format!("{name} failed: {error:#}")), false),
     }
@@ -966,6 +977,16 @@ fn write(out: &Mutex<std::io::Stdout>, message: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meta_session_id_validates_and_bounds() {
+        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "ses_123-abc" } })), Some("ses_123-abc"));
+        assert_eq!(meta_session_id(&json!({})), None);
+        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "" } })), None);
+        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": 42 } })), None);
+        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "ses\r\nX-Evil: 1" } })), None);
+        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "a".repeat(129) } })), None);
+    }
 
     #[test]
     fn already_cancelled_call_skips_notice_and_serialization() {

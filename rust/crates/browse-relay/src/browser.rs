@@ -94,7 +94,7 @@ impl Relay {
     /// Every tab agents can use (the agent-opened ones and the lent ones), by id.
     pub fn tab_infos(&self) -> Vec<TabInfo> {
         let st = self.st();
-        let mut ids: Vec<i64> = st.tabs.open_values().map(|t| t.id()).collect();
+        let mut ids: Vec<i64> = st.tabs.open_values().filter(|t| t.visible_to_caller()).map(|t| t.id()).collect();
         ids.sort();
         ids.into_iter().filter_map(|tab| self.tab_info(&st, tab)).collect()
     }
@@ -300,6 +300,9 @@ impl Relay {
     /// browse tab here.
     pub fn usable_tab(&self, tab: i64) -> anyhow::Result<()> {
         let st = self.st();
+        if st.tabs.get(&tab).is_some_and(|t| !t.visible_to_caller()) {
+            bail!("Tab {tab} isn't a browse tab: browse didn't open it and the user didn't lend it. Open one with navigate (without tab), or list the tabs you can use with tabs.");
+        }
         if st.tabs.is_open(tab) {
             return Ok(());
         }
@@ -418,14 +421,15 @@ impl Relay {
         loop {
             let preferred = {
                 let st = self.st();
-                if let Some(name) = explicit.or(st.preferred_browser.as_deref())
+                let effective = st.effective_preferred_browser().map(str::to_string);
+                if let Some(name) = explicit.or(effective.as_deref())
                     && let Some(target) = st.browser_by_name(name).filter(BrowserRef::connected)
                 {
                     return Ok(target);
                 }
-                st.preferred_browser.clone()
+                effective
             };
-            let changed = |st: &State| explicit.is_none() && st.preferred_browser != preferred;
+            let changed = |st: &State| explicit.is_none() && st.effective_preferred_browser() != preferred.as_deref();
             let Some(name) = explicit.or(preferred.as_deref()) else {
                 self.wait_for_default_browser().await;
                 let st = self.st();
@@ -454,6 +458,7 @@ impl Relay {
                 Some(target) if target.connected() => return Ok(target),
                 Some(BrowserRef::Extension(link)) if link.unresponsive() => protocol::BROWSER_UNRESPONSIVE,
                 Some(_) => "The browser isn't ready yet.",
+                None if crate::serve::caller_is_opencode() && crate::in_app::is_in_app_name(name) => "Open OpenCode Desktop to connect the in-app browser.",
                 None if st.known_browser_keys(name).any(|key| crate::ffext::profile_key(key).is_some()) => "Open Firefox with the browse extension enabled.",
                 None if st.known_browser_keys(name).any(|key| key.starts_with("driver:")) => "Ask the user to run `browse firefox` to connect it again.",
                 None => "Check the browser id or open that browser.",
@@ -466,26 +471,35 @@ impl Relay {
         }
     }
 
-    /// With no preference, allow a paired Chrome to wake before using a direct driver.
+    /// With no preference, allow a paired Chrome (or external driver, when only in-app is connected) to wake first.
     async fn wait_for_default_browser(self: &Arc<Self>) {
-        if !self.st().any_connected() {
+        if !self.st().any_external_connected() {
             self.auto_attach_firefox().await;
         }
         let pairings = crate::pairing::read_browser_pairings(&self.paths);
-        let (has_direct, wait) = {
+        let (has_external_direct, has_any, wait) = {
             let st = self.st();
-            if st.preferred_browser.is_some() || st.connected() {
+            if st.effective_preferred_browser().is_some() || st.connected() {
                 return;
             }
-            if st.any_connected() {
+            if st.any_external_connected() {
                 let chrome_paired = pairings.iter().any(|(k, p)| !Self::is_ffext_pairing(&st, k, p));
-                (true, self.extension_wait_window(&st, chrome_paired, Duration::ZERO))
+                (true, true, self.extension_wait_window(&st, chrome_paired, Duration::ZERO))
+            } else if st.any_connected() {
+                // Only in-app is connected: give any paired external browser a chance to reconnect before falling back.
+                (false, true, self.extension_wait_window(&st, !pairings.is_empty(), Duration::ZERO))
             } else {
-                (false, self.extension_wait_window(&st, !pairings.is_empty(), FIRST_CONNECTION_WAIT))
+                (false, false, self.extension_wait_window(&st, !pairings.is_empty(), FIRST_CONNECTION_WAIT))
             }
         };
         if !wait.is_zero() {
-            self.wait_until(wait, |st| st.preferred_browser.is_some() || st.connected() || (!has_direct && st.any_connected())).await;
+            self.wait_until(wait, |st| {
+                st.effective_preferred_browser().is_some()
+                    || st.connected()
+                    || (!has_external_direct && st.any_external_connected())
+                    || (!has_any && st.any_connected())
+            })
+            .await;
         }
     }
 
@@ -563,7 +577,7 @@ impl Relay {
 
     pub fn tab_summaries(&self) -> Vec<Value> {
         let st = self.st();
-        let mut tabs: Vec<&crate::relay::Tab> = st.tabs.values().collect();
+        let mut tabs: Vec<&crate::relay::Tab> = st.tabs.values().filter(|t| t.visible_to_caller()).collect();
         tabs.sort_by_key(|t| t.id());
         tabs.iter()
             .map(|t| {
@@ -699,7 +713,7 @@ impl Relay {
                     "version": link.version,
                     "tabs": st.tabs.values().filter(|t| t.link_key() == link.key).count(),
                 });
-                if selected && st.preferred_browser.is_some() {
+                if selected && st.effective_preferred_browser().is_some() {
                     value["preferred"] = true.into();
                 }
                 if link.unresponsive() {
@@ -708,7 +722,7 @@ impl Relay {
                 value
             })
             .collect();
-        browsers.extend(st.drivers.iter().map(|entry| {
+        browsers.extend(st.visible_drivers().map(|entry| {
             let selected = matches!(&default_browser, Some(BrowserRef::Direct(d)) if Arc::ptr_eq(d, entry));
             let mut value = json!({
                 "id": entry.id,
@@ -724,7 +738,7 @@ impl Relay {
                 "version": entry.version,
                 "tabs": st.tabs.values().filter(|t| t.link_key() == entry.key).count(),
             });
-            if selected && st.preferred_browser.is_some() {
+            if selected && st.effective_preferred_browser().is_some() {
                 value["preferred"] = true.into();
             }
             value
@@ -743,10 +757,10 @@ impl Relay {
             "reconnecting": reconnecting,
             "browsers": browsers,
             "pairingFailures": st.handshake.pairing_failures,
-            "activeTargets": st.tabs.active_count(),
+            "activeTargets": st.tabs.values().filter(|t| t.visible_to_caller()).count(),
         });
-        if let Some(preferred) = &st.preferred_browser {
-            status["preferredBrowser"] = preferred.clone().into();
+        if let Some(preferred) = st.effective_preferred_browser() {
+            status["preferredBrowser"] = preferred.into();
         }
         if let Some(next) = next.filter(|_| !any) {
             status["nextStep"] = format!("{next}{}", hint.unwrap_or_default()).into();
@@ -796,7 +810,8 @@ impl TabPolicy for RelayTabPolicy {
     }
 
     async fn check_navigation(&self, url: &str) -> Result<(), String> {
-        if let Some(refusal) = crate::guardrails::guard("Page.navigate", &json!({ "url": url }), false, &Vec::new) {
+        let allow_file_urls = self.relay.st().tabs.get(&self.tab).and_then(|t| t.direct()).is_some_and(|d| d.entry.allows_file_urls());
+        if let Some(refusal) = crate::guardrails::guard_for_driver("Page.navigate", &json!({ "url": url }), false, allow_file_urls, &Vec::new) {
             return Err(refusal);
         }
         if crate::drivers::is_javascript(url) {
@@ -884,7 +899,7 @@ impl Browser for RelayBrowser {
         self.0.await_tab(tab).await;
         {
             let st = self.0.st();
-            if let Some(entry) = st.tabs.get(&tab) {
+            if let Some(entry) = st.tabs.get(&tab).filter(|t| t.visible_to_caller()) {
                 let (state, live) = (entry.state.clone(), !st.tabs.is_closing(tab));
                 drop(st);
                 // A call that starts by reading the tab's state (execute with `tab`) works in it from here on, so
@@ -1002,7 +1017,10 @@ impl Relay {
         }
         let st = self.st();
         if let Some(tab) = st.tabs.tab_by_chosen(chosen) {
-            return Ok(tab);
+            if st.tabs.get(&tab).is_some_and(|t| t.visible_to_caller()) {
+                return Ok(tab);
+            }
+            bail!("No tab has the id `{chosen}`. Open it with tabs {{ action: \"new\", id: \"{chosen}\", url }}; tabs lists the tabs you can use.");
         }
         if let Some(tab) = st.tabs.away_tab_by_chosen(chosen) {
             if allow_away {

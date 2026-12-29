@@ -1251,7 +1251,14 @@ impl Relay {
             let detached = entry.and_then(crate::relay::Tab::extension).is_some_and(|e| e.attach.is_detached());
             (tab, url, handoff, detached)
         };
-        if self.is_direct_tab(tab) {
+        if let Some((entry, target_id)) = {
+            let st = self.st();
+            st.tabs.get(&tab).and_then(|t| t.direct().map(|d| (d.entry.clone(), t.target_id().to_string())))
+        } {
+            if entry.is_in_app() {
+                crate::in_app::focus_tab(self, &entry, &target_id).await?;
+                return Ok(json!({ "tab": tab, "url": url, "handoff": handoff }));
+            }
             return Err((422, format!("Tab {tab} is in a browser browse drives directly, which can't be brought to the front from here; switch to it in that browser")));
         }
         // The relay's own command, not an agent's: the guardrail on agents' Page.bringToFront doesn't apply.

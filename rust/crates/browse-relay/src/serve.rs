@@ -497,7 +497,10 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     if relay.is_stopping() {
         return untouched(json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({ "error": "browse relay is restarting; try again in a moment", "code": "relay-restarting" })));
     }
-    let mut authorized = header(request, "authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))).map(str::trim).map(str::to_string);
+    if path == crate::in_app::IN_APP_ROUTE {
+        return untouched(upgrade_in_app(relay, peer, request));
+    }
+    let mut authorized = bearer_token(request);
     // The TypeScript relay's /json/version handed connectOverCDP clients a WebSocket URL with the token in its query.
     if authorized.is_none() && path.starts_with("/devtools/") {
         authorized = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()).find(|(k, _)| k == LEGACY_TOKEN_PARAM).map(|(_, v)| v.into_owned());
@@ -511,6 +514,9 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     let client = header(request, &browse_core::CLIENT_HEADER.to_ascii_lowercase()).map(str::to_string);
     let requested = header(request, &browse_core::TOOLS_HEADER.to_ascii_lowercase()).map(str::to_string);
     let call_key = header(request, &browse_core::CALL_HEADER.to_ascii_lowercase()).filter(|k| !k.is_empty() && k.len() <= 128).map(str::to_string);
+    let session_id = header(request, &browse_core::SESSION_HEADER.to_ascii_lowercase())
+        .filter(|s| browse_core::valid_session_id(s))
+        .map(str::to_string);
     // The TypeScript client's HTTP client (Effect's) sends trace headers on every request; this build's never does.
     let typescript_client = header(request, "b3").is_some();
     // A route that reads the body takes it here, under the size limit; anything else is discarded before the answer
@@ -554,7 +560,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 Ok(Err(error)) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("Invalid tool call: {error}"), "code": "invalid-request" }))),
                 Err(response) => return finish(*response),
             };
-            match call_tool_keyed(&relay, request, client_pid, call_key).await {
+            match call_tool_for(&relay, request, client_pid, call_key, client, session_id).await {
                 Ok(output) => json_response(StatusCode::OK, &serde_json::to_value(output).unwrap_or_default()),
                 Err((status, message)) => json_response(status, &json!({ "error": message })),
             }
@@ -606,8 +612,11 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             if waiting {
                 relay.st().install_waiting_until = Some(Instant::now() + Duration::from_secs(5));
             }
-            let mut status = relay.extension_status();
-            status["targets"] = Value::Array(relay.tab_summaries());
+            let status = CLIENT_NAME.sync_scope(client, || {
+                let mut status = relay.extension_status();
+                status["targets"] = Value::Array(relay.tab_summaries());
+                status
+            });
             json_response(StatusCode::OK, &status)
         }
         ("POST", "/extension/revoke") => {
@@ -724,6 +733,53 @@ fn upgrade_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<
     finish_ws_upgrade(relay, peer, request, origin, crate::handshake::Route::Chromium)
 }
 
+fn bearer_token(request: &Request<Incoming>) -> Option<String> {
+    header(request, "authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .map(str::to_string)
+}
+
+fn upgrade_in_app(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incoming>) -> Response<Full<Bytes>> {
+    if !crate::origins::is_local_peer(&peer) {
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": "In-app driver connections must be local" }));
+    }
+    if request.method() != hyper::Method::GET {
+        return json_response(StatusCode::METHOD_NOT_ALLOWED, &json!({ "error": "Method not allowed" }));
+    }
+    let origin = header(request, "origin");
+    if let Err(error) = crate::origins::validate_in_app_origin(origin) {
+        rlog!("in_app.rejected", reason = error, origin = origin.map(str::to_string));
+        return json_response(StatusCode::FORBIDDEN, &json!({ "error": error }));
+    }
+    let authorized = bearer_token(request);
+    if !secrets_equal(&relay.token, authorized.as_deref()) {
+        return json_response(StatusCode::UNAUTHORIZED, &json!({ "error": "Missing or invalid browse relay token", "code": "unauthorized" }));
+    }
+    let websocket = header(request, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let Some(key) = header(request, "sec-websocket-key").filter(|_| websocket).map(|k| derive_accept_key(k.as_bytes())) else {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "Expected a WebSocket upgrade" }));
+    };
+    let upgrade = hyper::upgrade::on(request);
+    tokio::spawn(async move {
+        let Ok(upgraded) = upgrade.await else { return };
+        let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+        let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
+        crate::in_app::run(relay, ws).await;
+    });
+    ws_upgrade_response(&key)
+}
+
+fn ws_upgrade_response(accept_key: &str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert("connection", HeaderValue::from_static("Upgrade"));
+    headers.insert("sec-websocket-accept", HeaderValue::from_str(accept_key).expect("base64 is a valid header"));
+    response
+}
+
 fn upgrade_firefox_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incoming>) -> Response<Full<Bytes>> {
     if !crate::origins::is_local_peer(&peer) {
         return json_response(StatusCode::FORBIDDEN, &json!({ "error": "Firefox extension connections must be local" }));
@@ -754,13 +810,7 @@ fn finish_ws_upgrade(
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
         crate::handshake::run(relay, ws, peer, origin, route).await;
     });
-    let mut response = Response::new(Full::new(Bytes::new()));
-    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    let headers = response.headers_mut();
-    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
-    headers.insert("connection", HeaderValue::from_static("Upgrade"));
-    headers.insert("sec-websocket-accept", HeaderValue::from_str(&key).expect("base64 is a valid header"));
-    response
+    ws_upgrade_response(&key)
 }
 
 tokio::task_local! {
@@ -772,6 +822,25 @@ tokio::task_local! {
     pub static TOOL: String;
     /// The process that made the running call (OpenCode-Browser-Client-Pid).
     pub static CLIENT: Option<u32>;
+    /// The MCP client's name for the running call (OpenCode-Browser-Client).
+    pub static CLIENT_NAME: Option<String>;
+    /// The OpenCode session ID for the running call (OpenCode-Browser-Session), forwarded only to `in-app`.
+    pub static SESSION_ID: Option<String>;
+}
+
+/// Whether the running request or tool call came from an OpenCode client.
+pub(crate) fn caller_is_opencode() -> bool {
+    CLIENT_NAME
+        .try_with(|name| name.as_deref().is_some_and(crate::surface::is_opencode))
+        .unwrap_or(false)
+}
+
+/// The validated OpenCode session ID for the running tool call, if any (only for OpenCode callers).
+pub(crate) fn caller_session_id() -> Option<String> {
+    if !caller_is_opencode() {
+        return None;
+    }
+    SESSION_ID.try_with(Clone::clone).ok().flatten()
 }
 
 /// Runs one tool call. The tabs it uses (named in its arguments, or opened by it) count as busy until it ends, and
@@ -819,6 +888,18 @@ async fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value, allow_
 
 /// [call_tool], with the caller's key for the call (CALL_HEADER) so POST /tools/cancel can stop it.
 pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, client_pid: Option<u32>, key: Option<String>) -> Result<ToolOutput, (StatusCode, String)> {
+    call_tool_for(relay, request, client_pid, key, None, None).await
+}
+
+/// [call_tool_keyed], with the MCP client's name (CLIENT_HEADER) and optional OpenCode session ID (SESSION_HEADER).
+pub(crate) async fn call_tool_for(
+    relay: &Arc<Relay>,
+    request: ToolCallRequest,
+    client_pid: Option<u32>,
+    key: Option<String>,
+    client_name: Option<String>,
+    session_id: Option<String>,
+) -> Result<ToolOutput, (StatusCode, String)> {
     let tool = relay.tools.read().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|t| t.spec().name == request.name).cloned();
     let Some(tool) = tool else { return Err((StatusCode::NOT_FOUND, format!("Unknown tool: {}", request.name))) };
     relay.note_activity();
@@ -849,7 +930,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let task_name = name.clone();
     // Resolve chosen ids inside the registered task so POST /tools/cancel and client disconnects interrupt any
     // reconnect wait, while keeping the chosen-id reservation atomic under the state lock afterward.
-    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
+    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, CLIENT_NAME.scope(client_name, SESSION_ID.scope(session_id, async move {
         let Ok(()) = start_rx.await else {
             return CallOutcome::Ran(Err(anyhow::anyhow!("call cancelled before start")));
         };
@@ -904,7 +985,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
             entry.tab = resolved_tab;
         }
         CallOutcome::Ran(tool.call(context, arguments).await)
-    })))));
+    })))))));
     let abort = task.abort_handle();
     relay.call_started(id, abort.clone(), client_pid, key, !waits_on_user);
     let _ = start_tx.send(());

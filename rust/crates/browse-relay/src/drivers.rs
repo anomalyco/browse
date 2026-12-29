@@ -184,7 +184,11 @@ impl Relay {
             } else if st.drivers.len() >= MAX_DRIVERS {
                 Err("browse already drives as many browsers as it can")
             } else {
-                let (id, name) = st.identify(&self.paths, &key, &name, false);
+                let (id, name) = if key == crate::in_app::IN_APP_KEY {
+                    (crate::in_app::IN_APP_ID.to_string(), crate::in_app::IN_APP_NAME.to_string())
+                } else {
+                    st.identify(&self.paths, &key, &name, false)
+                };
                 let entry = Arc::new(DriverEntry::new(key.clone(), id, name, version, endpoint, local, driver.clone()));
                 st.drivers.push(entry.clone());
                 Ok(entry)
@@ -251,7 +255,7 @@ impl Relay {
         options.new_window = false;
         options.window_of = None;
         if let Some(url) = url {
-            if let Some(refusal) = crate::guardrails::guard("Target.createTarget", &json!({ "url": url }), false, &Vec::new) {
+            if let Some(refusal) = crate::guardrails::guard_for_driver("Target.createTarget", &json!({ "url": url }), false, entry.allows_file_urls(), &Vec::new) {
                 bail!(refusal);
             }
             if is_javascript(url) {
@@ -338,7 +342,7 @@ impl Relay {
     /// A tab's direct browser and target id, when it is attached and driven directly.
     pub(crate) fn direct_tab_of(&self, tab: i64) -> Option<(Arc<DriverEntry>, String)> {
         let st = self.st();
-        let entry = st.tabs.get_open(tab)?;
+        let entry = st.tabs.get_open(tab).filter(|t| t.visible_to_caller())?;
         let direct = entry.direct()?;
         Some((direct.entry.clone(), entry.target_id().to_string()))
     }
@@ -773,6 +777,8 @@ impl Relay {
             let _ = tokio::time::timeout(Duration::from_secs(5), futures_util::future::join_all(closes)).await;
             if close_ffext_user && entry.protocol == "firefox-webext" {
                 crate::ffext::close_for_user_disconnect(self, entry).await;
+            } else if close_ffext_user && entry.is_in_app() {
+                crate::in_app::close_for_user_disconnect(self, entry).await;
             }
             let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
         }
@@ -1006,7 +1012,7 @@ pub(crate) async fn refresh_direct_titles(relay: &Arc<Relay>, browser_key: Optio
         .st()
         .tabs
         .values()
-        .filter(|t| t.is_direct() && browser_key.is_none_or(|key| t.link_key() == key))
+        .filter(|t| t.is_direct() && t.visible_to_caller() && browser_key.is_none_or(|key| t.link_key() == key))
         .map(Tab::id)
         .collect();
     futures_util::future::join_all(tabs.into_iter().map(|tab| refresh_title(relay, tab))).await;
@@ -1056,6 +1062,9 @@ pub(crate) async fn connect(relay: &Arc<Relay>, body: &Value) -> (StatusCode, Va
         }
         Some(_) => return failure(StatusCode::BAD_REQUEST, "invalid-request", "key must be a non-empty string of at most 512 characters".into()),
     };
+    if key == crate::in_app::IN_APP_KEY {
+        return failure(StatusCode::BAD_REQUEST, "invalid-request", format!("key {key:?} is reserved for the in-app driver"));
+    }
     let name = body.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let allow_remote = crate::guardrails::env_on("OPENCODE_BROWSER_ALLOW_REMOTE_DRIVERS");
     {

@@ -728,7 +728,15 @@ impl Relay {
     pub(crate) async fn create_tab_reserved(self: &Arc<Self>, url: Option<&str>, options: &TabOptions, opener: Option<i64>, chosen: Option<ChosenId>) -> anyhow::Result<i64> {
         let url = url.filter(|u| !u.is_empty()).unwrap_or("about:blank");
         let mut options = Self::normalize_options(options)?;
-        if let Some(refusal) = crate::guardrails::guard("Target.createTarget", &json!({ "url": url }), false, &Vec::new) {
+        // OpenCode callers may target the in-app driver, which confines file:// URLs itself; defer the
+        // file:// check until the target browser is chosen, while still rejecting all other restricted schemes.
+        if let Some(refusal) = crate::guardrails::guard_for_driver(
+            "Target.createTarget",
+            &json!({ "url": url }),
+            false,
+            crate::serve::caller_is_opencode(),
+            &Vec::new,
+        ) {
             bail!(refusal);
         }
         if let Some(refusal) = self.navigation_refusal(&options, None, "Target.createTarget", url).await {
@@ -820,6 +828,9 @@ impl Relay {
                 }
             },
         };
+        if let Some(refusal) = crate::guardrails::guard("Target.createTarget", &json!({ "url": url }), false, &Vec::new) {
+            bail!(refusal);
+        }
         options.browser = None;
         let windows = link.supports(CAPABILITY_TAB_WINDOWS);
         if placed && !windows {

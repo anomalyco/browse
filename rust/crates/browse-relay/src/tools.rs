@@ -120,6 +120,9 @@ impl Tool for TabsTool {
                     let outcome = relay.st().tabs.reserve_chosen(id);
                     match outcome {
                         ReserveChosen::Live(tab) => {
+                            if relay.st().tabs.get(&tab).is_some_and(|t| !t.visible_to_caller()) {
+                                bail!("Tab id `{id}` is already in use; choose a different id.");
+                            }
                             let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab, options.keep_open);
                             if changed {
                                 // The call touched the tab: a warning from changing keepOpen comes back in its result.
@@ -339,7 +342,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     {
         let mut st = relay.st();
         if let Some(group) = &group {
-            let mut members: Vec<i64> = st.tabs.values().filter(|t| t.owner == Owner::Relay && t.options.group.as_ref() == Some(group)).map(|t| t.id()).collect();
+            let mut members: Vec<i64> = st.tabs.values().filter(|t| t.owner == Owner::Relay && t.visible_to_caller() && t.options.group.as_ref() == Some(group)).map(|t| t.id()).collect();
             members.sort();
             picked.extend(members);
             // Tabs of the group whose browser is away close when it comes back. Skip them when narrowing by
@@ -635,7 +638,7 @@ impl Tool for SettingsTool {
             let st = relay.st();
             if let Some(link) = st.default_link().filter(|l| l.connected()) {
                 link
-            } else if let Some(name) = &st.preferred_browser {
+            } else if let Some(name) = st.effective_preferred_browser() {
                 bail!("Can't read or change settings for preferred browser \"{name}\". It needs a connected browse Chrome extension. {}", st.connected_browsers());
             } else if st.any_connected() {
                 bail!(

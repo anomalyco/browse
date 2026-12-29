@@ -538,6 +538,15 @@ pub const CLIENT_HEADER: &str = "OpenCode-Browser-Client";
 /// The tools an MCP client asked for (`browse mcp --tools plain|execute|all`); OPENCODE_BROWSER_TOOLS on the relay wins.
 pub const TOOLS_HEADER: &str = "OpenCode-Browser-Tools";
 pub const CALL_HEADER: &str = "OpenCode-Browser-Call";
+/// The OpenCode session ID from MCP `_meta["ai.opencode/sessionID"]`, forwarded only to the in-app driver.
+pub const SESSION_HEADER: &str = "OpenCode-Browser-Session";
+
+/// Whether a caller-supplied session ID is safe to pass in an HTTP header and forward to the in-app driver.
+pub fn valid_session_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
 
 #[cfg(test)]
 mod tests {
