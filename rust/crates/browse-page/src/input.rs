@@ -1271,14 +1271,20 @@ impl<'a> Input<'a> {
     /// Performs a drag from `from` to `to`, delegating HTML5 drag interception to the driver.
     pub async fn drag(&mut self, from: Point, to: Point, steps: usize) -> Result<DragOutcome> {
         self.release_abandoned().await?;
-        let approached = if self.human {
+        let settled = if self.human {
             // Approach short of `from` without calling `move_to`'s final `Move` or re-aiming, so `sync_target_frame`
             // (for an OOPIF) or `driver.drag` issues the single arrival move to the already-located `from`.
-            self.approach(from).await?
+            self.approach(from).await?;
+            // Settle before revalidating so a hover menu opening during the pause cannot receive the press.
+            self.state.before_press().await;
+            if self.page.blocking_dialog().is_some() {
+                return Err(Interrupted.into());
+            }
+            true
         } else {
             false
         };
-        let synced = self.sync_target_frame_inner(from, from, approached).await?;
+        let synced = self.sync_target_frame_inner(from, from, settled).await?;
         let path: Vec<PointerStep> = if self.human {
             let bounds = self.viewport().await;
             human::trajectory(from, to)
@@ -3241,6 +3247,30 @@ mod tests {
         let err = input.drag(from, to, 1).await.unwrap_err();
         assert!(err.to_string().contains("menu"), "{err}");
         assert!(tab.drag_arrived.lock().unwrap().is_empty());
+
+        // Source covered mid-settle (before_press) is rejected without pressing for both unsynced and synced drags.
+        for synced in [false, true] {
+            let (page, tab) = recording_page().await;
+            let mut input = Input::new(&page, true).await;
+            input.state.pointer = Some(from);
+            if synced {
+                *tab.sync_result.lock().unwrap() = Some(Ok(true));
+                input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+            } else {
+                input.expect_hit_target(top_element(), "Card".into(), from, from);
+            }
+            let mut drag = std::pin::pin!(input.drag(from, to, 1));
+            tokio::select! {
+                biased;
+                res = &mut drag => panic!("drag finished before settle completed (synced={synced}): {res:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+            assert!(tab.hit_calls.lock().unwrap().is_empty(), "revalidation must run after settle (synced={synced})");
+            *tab.hit_results.lock().unwrap() = vec!["<div>hover menu</div>"].into();
+            let err = drag.await.unwrap_err();
+            assert!(err.to_string().contains("hover menu"), "expected cover rejection (synced={synced}), got {err}");
+            assert!(tab.drag_arrived.lock().unwrap().is_empty(), "must not press when covered during settle (synced={synced})");
+        }
 
         // Non-human drag skips approach and therefore does not issue an extra hit-test.
         let (page, tab) = recording_page().await;

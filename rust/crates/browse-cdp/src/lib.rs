@@ -108,6 +108,7 @@ pub(crate) struct Shared {
     pub(crate) state: Mutex<DriverState>,
     pub(crate) events: Mutex<Option<broadcast::Sender<PageEvent>>>,
     pub(crate) drag_watch: watch::Sender<u64>,
+    pub(crate) drag_intercept: Arc<tokio::sync::Mutex<Option<u64>>>,
     pub(crate) file_chooser_watch: watch::Sender<u64>,
     /// Serializes file chooser interception transitions across the tab and its child sessions.
     pub(crate) file_chooser_lock: tokio::sync::Mutex<()>,
@@ -979,6 +980,7 @@ impl CdpTabDriver {
             state: Mutex::new(DriverState::default()),
             events: Mutex::new(Some(events)),
             drag_watch,
+            drag_intercept: Arc::new(tokio::sync::Mutex::new(None)),
             file_chooser_watch,
             file_chooser_lock: tokio::sync::Mutex::new(()),
             page_init: tokio::sync::OnceCell::new(),
