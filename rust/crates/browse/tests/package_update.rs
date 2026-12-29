@@ -171,9 +171,19 @@ impl Scene {
         std::fs::read_to_string(&self.started).is_ok_and(|text| text.ends_with('\n'))
     }
 
-    /// The new release's binary as a shell script: answers --version, and records how it was started.
+    /// The new release's binary as a shell script: answers --version, and records how it was started atomically.
+    /// On Linux with `systemd-run`, `start_from` checks `/proc/<pid>/exe` by inode, sees `/bin/sh` exit for this
+    /// script stub, and spawns it a second time directly; writing via a per-PID temp file and rename avoids
+    /// truncating `started` while the test reads it.
     fn next_binary(&self) -> String {
-        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {NEXT}; exit 0; fi\necho \"$*\" > '{}'\n", self.started.display())
+        let sh_quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+        let mv = browse_core::sys::on_path("mv")
+            .and_then(|p| std::path::absolute(p).ok())
+            .filter(|p| p.is_absolute() && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+            .unwrap_or_else(|| PathBuf::from("/bin/mv"));
+        let started = sh_quote(&self.started);
+        let mv = sh_quote(&mv);
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {NEXT}; exit 0; fi\ntmp={started}.$$\necho \"$*\" > \"$tmp\" && {mv} -f \"$tmp\" {started}\n")
     }
 
     /// A shell snippet that installs the new release's binary at `binary` and `package`'s package.json, as a package
