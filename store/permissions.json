@@ -11,7 +11,7 @@
     "webNavigation",
     "webRequest"
   ],
-  "optional_permissions": [],
+  "optional_permissions": ["clipboardWrite", "contextMenus", "offscreen"],
   "host_permissions": ["<all_urls>"],
   "optional_host_permissions": [],
   "content_scripts": [],

@@ -348,6 +348,11 @@ extension from your browser to finish.
   human-like `fill` types short Cyrillic and Greek input values key by key. Accented letters are still inserted text.
   **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
   instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
+  **Copy setup prompt from the toolbar menu** adds **Copy agent setup prompt** to the menu you get by right-clicking the
+  browse button (Chromium): it copies the prompt from the setup guide, to paste into another agent on this computer,
+  and leaves the current tab alone. Turning it on makes your browser ask to let browse change what you copy and paste;
+  decline and it stays off. If copying fails, the setup guide opens with the prompt. It's turned on only on the
+  options page, not with `OPENCODE_BROWSER_LABS`.
   Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options
   page isn't practical (headless, Docker, systemd), `OPENCODE_BROWSER_LABS` on the relay turns them on instead.
 
@@ -418,7 +423,9 @@ the relay over a WebSocket and runs its commands in your browser through `chrome
 Permissions: `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `scripting` (to add the handoff card only to tabs
 agents use), `webNavigation` (to keep popups agents open with their other tabs), `webRequest` (observe only: to see
 when a page an agent just opened has finished loading), `notifications` (to tell you an agent needs you while it
-records a tab), and access to all sites so agents can work wherever you ask. Nothing leaves your
+records a tab), and access to all sites so agents can work wherever you ask. Optional, asked for only
+when you turn on **Copy setup prompt from the toolbar menu** in Labs and given back when you turn it off:
+`contextMenus`, `offscreen` and `clipboardWrite`. Nothing leaves your
 computer except what your agent sends to its model provider; see the [privacy policy](store/privacy-policy.md).
 
 ## Security

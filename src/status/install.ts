@@ -33,3 +33,6 @@ export const remoteInstallMethod = remoteInstallMethods[0]!
 
 /** Installs browse on this computer. */
 export const installCommand = installMethod.command
+
+/** What to paste into an agent on this computer so it installs browse and adds it to itself. */
+export const agentPrompt = `Set up browse so you can use my Chrome: run ${installCommand}`

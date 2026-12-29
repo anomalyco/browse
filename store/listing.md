@@ -39,6 +39,9 @@ Let the user's AI coding agent (through browse running on their computer) use th
 - `webNavigation`: Notice when an agent's click opens a new tab or popup, so it joins the agent's tab group (and the agent's own window, if the user chose one), the user's current tab stays in front, and it closes with the agent's other tabs.
 - `webRequest`: Observe only (never block or change requests): for the first few seconds after a page loads in a tab an agent uses, count that tab's page and script requests still in flight, so the agent reads the page once it has finished loading instead of an empty one. Nothing about requests is stored or sent anywhere, and other tabs aren't watched.
 - `notifications`: Tell the user an agent needs them while it records a tab (a recording must not show the in-page card), or on every handoff if the user chose that in browse's settings. Clicking the notification shows the tab. When notifications are turned off, the card is shown instead. Used for nothing else.
+- `contextMenus` (optional): Only if the user turns on "Copy setup prompt from the toolbar menu" in browse's settings: add one item, "Copy agent setup prompt", to the toolbar button's right-click menu.
+- `offscreen` (optional): Asked for with it. The service worker can't reach the clipboard, so a hidden page of the extension opens for a moment to copy the prompt when the user picks that item.
+- `clipboardWrite` (optional): Asked for with it. Copy that fixed setup prompt when the user picks the item. The clipboard is never read.
 - Host permission `<all_urls>`: Agents work on whatever site the user asks for, and the page shows a card when an agent waits for the user there.
 
 **Remote code:** No. All extension code ships in the package.
