@@ -108,13 +108,13 @@ pub(crate) async fn webmcp(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
 async fn webmcp_main_world(page: &Arc<TabPage>, frame: &str, method: &str, args: Vec<Value>) -> Result<Value> {
     let source = page.call_value(frame, "methodSource", vec![v(method)], false).await?;
     let source = source.as_str().ok_or_else(|| anyhow!("browse could not read its WebMCP helper"))?;
-    let declaration = format!("function (spec) {{ return ({{ {source} }}).{method}(...JSON.parse(spec)) }}");
+    let (declaration, arguments) = encode_main_world_call(source, method, args);
     let realm = Realm { frame: FrameId::from(frame), world: World::Main };
     let outcome = page
         .call_driver(
             &Receiver::Global(realm),
             &declaration,
-            &[DriverArg::Json(Value::String(Value::Array(args).to_string()))],
+            &arguments,
             CallOptions { returns: Returns::Json, await_promise: true, user_activation: false },
         )
         .await?;
@@ -122,5 +122,43 @@ async fn webmcp_main_world(page: &Arc<TabPage>, frame: &str, method: &str, args:
         Err(details) => bail!("{}", details.message),
         Ok(Evaluated::Json(value)) => Ok(value),
         Ok(_) => Ok(Value::Null),
+    }
+}
+
+/// Builds the main-world wrapper and direct JSON arguments for a WebMCP helper method without calling
+/// `JSON.parse` or spreading through `Array.prototype[Symbol.iterator]` in the page's world.
+fn encode_main_world_call(source: &str, method: &str, args: Vec<Value>) -> (String, Vec<DriverArg>) {
+    let params = (0..args.len()).map(|i| format!("a{i}")).collect::<Vec<_>>().join(", ");
+    let declaration = format!("function ({params}) {{ return ({{ {source} }}).{method}({params}) }}");
+    let arguments = args.into_iter().map(DriverArg::Json).collect();
+    (declaration, arguments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_world_call_passes_json_args_without_json_parse() {
+        let (list_decl, list_args) = encode_main_world_call("webmcpList() { return null }", "webmcpList", vec![]);
+        assert_eq!(list_decl, "function () { return ({ webmcpList() { return null } }).webmcpList() }");
+        assert!(!list_decl.contains("JSON.parse"));
+        assert!(!list_decl.contains("..."));
+        assert!(list_args.is_empty());
+
+        let (call_decl, call_args) = encode_main_world_call(
+            "webmcpCall(name, inputJson) { return name }",
+            "webmcpCall",
+            vec![json!("search"), json!(r#"{"q":"hi"}"#)],
+        );
+        assert_eq!(
+            call_decl,
+            "function (a0, a1) { return ({ webmcpCall(name, inputJson) { return name } }).webmcpCall(a0, a1) }"
+        );
+        assert!(!call_decl.contains("JSON.parse"));
+        assert!(!call_decl.contains("..."));
+        assert_eq!(call_args.len(), 2);
+        assert!(matches!(&call_args[0], DriverArg::Json(Value::String(s)) if s == "search"));
+        assert!(matches!(&call_args[1], DriverArg::Json(Value::String(s)) if s == r#"{"q":"hi"}"#));
     }
 }
