@@ -20,6 +20,10 @@ pub struct RunningCall {
     /// Whether this call blocks later calls naming the same tab by chosen id. `handoff` and `demonstrate` wait on the
     /// user rather than the page, so they still check on entry without holding up calls after them.
     pub holds_chosen: bool,
+    /// The OpenCode session that made the call.
+    pub session: Option<browse_core::SessionId>,
+    /// One entry per tab the call is opening in a pane, until that tab is handed over.
+    pub(crate) opening_panes: Vec<crate::relay::PaneId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +94,7 @@ mod tests {
             target_id: "T7".into(),
             browser_key: "k1".into(),
             opener: Some(3),
-            options: TabOptions { group: Some("orw-x".into()), allowed_origins: Some(vec!["example.com".into()]), read_only: true, keep_visible: false, keep_open: false, browser: None, new_window: false, window_of: None },
+            options: TabOptions { group: Some("orw-x".into()), allowed_origins: Some(vec!["example.com".into()]), read_only: true, keep_visible: false, keep_open: false, browser: None, new_window: false, window_of: None, initial_url: None },
             created_at: "now".into(),
             chosen: Some("work-mail".into()),
             lent: false,

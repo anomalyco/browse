@@ -4,6 +4,8 @@
 
 mod attach;
 mod calls;
+mod driver_entry;
+mod panes;
 mod tab_ids;
 mod tab_table;
 
@@ -34,6 +36,10 @@ pub use attach::{
     navigate_detached_message, protected_ui_message, resolve_ext_id, step_attach, unattachable_message,
 };
 pub use calls::CallTracker;
+pub use driver_entry::DriverEntry;
+#[allow(unused_imports)]
+pub use panes::{Caller, HandoffRing, PANE_TAB_BASE, PANE_TAB_MAX, PANE_TAB_STRIDE, Pane, PaneChanges, PaneDriver, PaneHost, PaneId, PaneRegistry, TabOwner};
+pub(crate) use panes::{IN_APP_UNAVAILABLE, LATE_SESSION_WAIT, OpeningInPane};
 pub use tab_ids::TabIdMap;
 pub use tab_table::{ChosenClaim, ChosenId, CloseToken, PublishError, ReserveChosen, StartHandoffError, TabInit, TabKey, TabTable};
 
@@ -139,117 +145,6 @@ pub struct DirectTab {
 pub enum TabTransport {
     Extension(Box<ExtensionTab>),
     Direct(DirectTab),
-}
-
-/// Window ids for a directly driven browser's tabs: each protocol window id (WebDriver BiDi's `clientWindow`) gets a
-/// stable positive integer, like the extension's own window ids, for `tabs` to show.
-#[derive(Default)]
-pub struct DirectWindows {
-    ids: HashMap<String, i64>,
-    next_id: i64,
-    /// The remembered agent window's `clientWindow` (OPENCODE_BROWSER_AGENT_WINDOW=separate).
-    agent_window: Option<String>,
-}
-
-static NEXT_DRIVER_REG_ID: AtomicU64 = AtomicU64::new(1);
-
-/// A browser the relay drives directly (`POST /drivers/connect`), next to the extension's links.
-pub struct DriverEntry {
-    /// Unique registration identity distinguishing replacement connections that share the same profile `key`.
-    pub(crate) reg_id: u64,
-    /// Stable key (`driver:bidi:127.0.0.1:<port>`, or the caller's), which browsers.json and tabs' `link_key` use.
-    pub key: String,
-    /// The browser's id agents pass as `browser` (a slug of its base name, so an update doesn't rename it).
-    pub id: String,
-    pub name: String,
-    pub version: Option<String>,
-    pub protocol: String,
-    pub transport: String,
-    pub endpoint: Option<String>,
-    pub local: bool,
-    pub driver: Arc<dyn browse_core::BrowserDriver>,
-    /// The window ids `tabs` shows for its tabs, and the window agent tabs were put in (the "separate" setting).
-    pub(crate) windows: Mutex<DirectWindows>,
-    /// Serializes choosing and making the separate agent window, so two tabs opened at once share one window.
-    pub(crate) open_lock: tokio::sync::Mutex<()>,
-    pub(crate) connected: AtomicBool,
-    pub(crate) pump: Mutex<Option<tokio::task::AbortHandle>>,
-    /// Targets being attached to as popups or lent tabs, not registered yet: a browser can announce a tab twice
-    /// (Firefox does for a popup without an opener once it's subscribed to), and the second must not adopt it again.
-    pub(crate) adopting: Mutex<HashSet<String>>,
-}
-
-impl DriverEntry {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(key: String, id: String, name: String, version: Option<String>, endpoint: Option<String>, local: bool, driver: Arc<dyn browse_core::BrowserDriver>) -> Self {
-        let info = driver.info();
-        Self {
-            reg_id: NEXT_DRIVER_REG_ID.fetch_add(1, Ordering::Relaxed),
-            key,
-            id,
-            name,
-            version,
-            protocol: info.protocol.clone(),
-            transport: info.transport.clone(),
-            endpoint,
-            local,
-            connected: AtomicBool::new(true),
-            pump: Mutex::new(None),
-            adopting: Mutex::default(),
-            windows: Mutex::new(DirectWindows::default()),
-            open_lock: tokio::sync::Mutex::new(()),
-            driver,
-        }
-    }
-
-    /// Claims `target` for adoption; false when it's already being adopted.
-    pub(crate) fn begin_adopt(&self, target: &str) -> bool {
-        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(target.to_string())
-    }
-
-    /// Whether `target` is being adopted.
-    pub(crate) fn adopting_has(&self, target: &str) -> bool {
-        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(target)
-    }
-
-    /// Ends `target`'s adoption, once it's registered or given up.
-    pub(crate) fn end_adopt(&self, target: &str) {
-        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(target);
-    }
-
-    pub fn connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
-    }
-
-    /// The tool-facing window id for a `clientWindow`, the same one every time (ids start at 1, like Chrome's).
-    pub(crate) fn window_id(&self, client_window: &str) -> i64 {
-        let mut windows = self.windows.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(id) = windows.ids.get(client_window) {
-            return *id;
-        }
-        windows.next_id += 1;
-        let id = windows.next_id;
-        windows.ids.insert(client_window.to_string(), id);
-        id
-    }
-
-    /// The window agent tabs were put in, while it is the one to keep using.
-    pub(crate) fn agent_window(&self) -> Option<String> {
-        self.windows.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).agent_window.clone()
-    }
-
-    /// Remembers (or forgets) the window agent tabs go in when the browser opens agent tabs separately.
-    pub(crate) fn set_agent_window(&self, window: Option<String>) {
-        self.windows.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).agent_window = window;
-    }
-
-    /// Marks the driver gone and stops its event pump.
-    pub(crate) fn disconnect(&self) {
-        self.connected.store(false, Ordering::SeqCst);
-        if let Some(pump) = self.pump.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-            pump.abort();
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -498,10 +393,13 @@ pub struct State {
     pub known: BTreeMap<String, KnownBrowser>,
     pub tabs: TabTable,
     pub calls: CallTracker,
-    /// Monotonic sequence number for finished handoff events (0 = none emitted yet).
-    pub handoff_event_seq: u64,
-    /// Bounded ring buffer of finished handoff events (cap HANDOFF_EVENT_CAP).
-    pub handoff_events: VecDeque<HandoffEvent>,
+    /// In-app panes, each with tabs of its own; never in `drivers` or `tabs`.
+    pub panes: HashMap<PaneId, Pane>,
+    pub pane_registry: PaneRegistry,
+    /// Finished handoff events of shared tabs.
+    pub handoffs: HandoffRing,
+    /// The latest finished handoffs of every pane, kept after the pane is gone (cap HANDOFF_EVENT_CAP).
+    pub pane_handoff_index: VecDeque<HandoffEvent>,
     pub handshake: HandshakeStats,
     pub last_activity: Instant,
     pub last_connected: Option<Instant>,
@@ -533,6 +431,9 @@ impl State {
 
     /// An exact id wins even while its browser is offline: another browser may use it as a display name.
     pub fn browser_by_name(&self, wanted: &str) -> Option<BrowserRef> {
+        if crate::config::is_reserved_name(wanted) {
+            return None;
+        }
         let lower = wanted.trim().to_lowercase();
         if let Some(link) = self.links.iter().find(|l| l.id == lower) {
             return Some(BrowserRef::Extension(link.clone()));
@@ -552,6 +453,9 @@ impl State {
 
     /// Only ids and keys are unique. Revoked profiles can share a name with their replacements.
     pub fn exact_browser_key(&self, name: &str) -> Option<&str> {
+        if crate::config::is_reserved_name(name) {
+            return None;
+        }
         let lower = name.to_lowercase();
         self.known.iter().find(|(_, k)| k.id == lower)
             .or_else(|| self.known.get_key_value(name))
@@ -561,8 +465,9 @@ impl State {
     pub fn known_browser_keys(&self, name: &str) -> impl Iterator<Item = &str> {
         let exact = self.exact_browser_key(name);
         let lower = name.to_lowercase();
+        let reserved = crate::config::is_reserved_name(name);
         self.known.iter().filter_map(move |(key, browser)| {
-            let matches = exact.map_or_else(|| browser.name.to_lowercase() == lower, |wanted| wanted == key);
+            let matches = !reserved && exact.map_or_else(|| browser.name.to_lowercase() == lower, |wanted| wanted == key);
             matches.then_some(key.as_str())
         })
     }
@@ -591,6 +496,9 @@ impl State {
 
     pub fn link_by_name(&self, wanted: &str) -> Option<Arc<Link>> {
         let wanted = wanted.trim().to_lowercase();
+        if crate::config::is_reserved_name(&wanted) {
+            return None;
+        }
         self.links.iter().find(|l| l.id == wanted).or_else(|| self.links.iter().find(|l| l.name.to_lowercase() == wanted)).cloned()
     }
 
@@ -601,6 +509,9 @@ impl State {
     /// A connected browser driven directly, by id, name, endpoint or key.
     pub fn driver_by_name(&self, wanted: &str) -> Option<Arc<DriverEntry>> {
         let wanted = wanted.trim();
+        if crate::config::is_reserved_name(wanted) {
+            return None;
+        }
         let lower = wanted.to_lowercase();
         self.drivers
             .iter()
@@ -657,7 +568,7 @@ impl State {
     /// Loads tabs saved by a previous relay, pre-seeding `(browser_key, local_tab) <-> relay_tab` mappings so
     /// multiple browsers with colliding Chrome tab ids keep their original relay ids regardless of reconnect order.
     pub fn load_restorable(&mut self, entries: Vec<PersistedTab>) {
-        for entry in entries {
+        for entry in entries.into_iter().filter(|entry| entry.tab < DIRECT_TAB_BASE) {
             let local = Self::persisted_local_tab(&entry);
             self.ids.seed(entry.tab, &entry.browser_key, local);
             self.tabs.insert_restorable(entry);
@@ -693,10 +604,10 @@ impl State {
     /// browsers. A `fallback` name (the computer's address, when its name couldn't be looked up) never replaces the
     /// one the browser already has.
     pub fn identify(&mut self, paths: &Paths, key: &str, name: &str, fallback: bool) -> (String, String) {
-        if let Some(previous) = self.known.get(key).filter(|k| k.name == name || fallback) {
+        if let Some(previous) = self.known.get(key).filter(|k| (k.name == name || fallback) && !crate::config::is_reserved_name(&k.id)) {
             return (previous.id.clone(), previous.name.clone());
         }
-        let taken: HashSet<String> = self.known.iter().filter(|(k, _)| *k != key).map(|(_, v)| v.id.clone()).collect();
+        let taken: HashSet<String> = self.known.iter().filter(|(k, _)| *k != key).map(|(_, v)| v.id.clone()).chain([crate::config::IN_APP.to_string()]).collect();
         let base = browser_slug(name);
         let mut id = base.clone();
         let mut n = 2;
@@ -833,6 +744,10 @@ pub struct Relay {
     pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Wakes long-polling `GET /events/handoff` readers to inspect the ordered ring buffer.
     pub handoff_events_notify: Notify,
+    /// Serializes in-app hosts taking over from one another.
+    pub(crate) in_app_lock: tokio::sync::Mutex<()>,
+    /// Wakes calls waiting for the in-app host to announce their session.
+    pub(crate) sessions_notify: Notify,
 }
 
 pub struct RelayConfig {
@@ -872,7 +787,8 @@ impl Relay {
     pub fn new(config: RelayConfig) -> anyhow::Result<Arc<Self>> {
         crate::paths::ensure_private_dir(&config.paths.data)?;
         let token = crate::secrets::relay_token(&config.paths)?;
-        let known = crate::paths::read_json(&config.paths.browsers()).unwrap_or_default();
+        let mut known = crate::paths::read_json(&config.paths.browsers()).unwrap_or_default();
+        State::remap_reserved_ids(&mut known);
         let preferred_browser = crate::config::read_preferred_browser(&config.paths);
         let file_roots = file_roots();
         Ok(Arc::new_cyclic(|me| Relay {
@@ -905,8 +821,10 @@ impl Relay {
                 known,
                 tabs: TabTable::new(),
                 calls: CallTracker::default(),
-                handoff_event_seq: 0,
-                handoff_events: VecDeque::new(),
+                panes: HashMap::new(),
+                pane_registry: PaneRegistry::default(),
+                handoffs: HandoffRing::default(),
+                pane_handoff_index: VecDeque::new(),
                 handshake: HandshakeStats::default(),
                 last_activity: Instant::now(),
                 last_connected: None,
@@ -936,6 +854,8 @@ impl Relay {
             ffext_transports: Mutex::new(HashMap::new()),
             ffext_profile_locks: Mutex::new(HashMap::new()),
             handoff_events_notify: Notify::new(),
+            in_app_lock: tokio::sync::Mutex::new(()),
+            sessions_notify: Notify::new(),
         }))
     }
 
@@ -1458,7 +1378,7 @@ impl Relay {
     pub fn protected_ui_message_for(&self, tab: i64, next: NextStep) -> String {
         let (url, ext_id) = self
             .st()
-            .tabs
+            .table_of(tab)
             .get(&tab)
             .map(|entry| (entry.url.clone(), entry.extension().and_then(|e| e.attach.blocking_ext_id().map(str::to_string))))
             .unwrap_or_default();

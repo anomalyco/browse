@@ -1,6 +1,7 @@
 //! What browse-page keeps in a tab's state (`ToolContext::state`): its page model and its snapshot refs.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -95,9 +96,31 @@ impl RefRegistry {
     }
 }
 
+/// How many times one slot asks for the platform before leaving it unknown.
+const MAX_PLATFORM_ATTEMPTS: u8 = 3;
+
 struct Slot {
     driver: Arc<dyn browse_core::TabDriver>,
     page: tokio::sync::OnceCell<Arc<TabPage>>,
+    platform_attempts: AtomicU8,
+}
+
+impl Slot {
+    /// Reads the platform until it is known. A failed or blank read is tried again by a later call; an open dialog
+    /// pauses the page, so it is skipped without using up an attempt.
+    async fn read_platform(&self, page: &TabPage) {
+        if page.platform().is_some() || page.dialog().is_some() {
+            return;
+        }
+        let claimed = self.platform_attempts.try_update(Ordering::SeqCst, Ordering::SeqCst, |attempts| {
+            (attempts < MAX_PLATFORM_ATTEMPTS).then_some(attempts + 1)
+        });
+        if claimed.is_ok()
+            && let Some(platform) = platform(page).await
+        {
+            page.set_platform(platform);
+        }
+    }
 }
 
 pub struct PageTab {
@@ -122,7 +145,7 @@ async fn platform(page: &TabPage) -> Option<String> {
     let options = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
     let read = page.driver().evaluate(&realm, "navigator.platform", options);
     match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
-        Ok(Ok(Ok(Evaluated::Json(serde_json::Value::String(platform))))) => Some(platform),
+        Ok(Ok(Ok(Evaluated::Json(serde_json::Value::String(platform))))) => Some(platform).filter(|platform| !platform.trim().is_empty()),
         _ => None,
     }
 }
@@ -159,33 +182,20 @@ impl PageTab {
             match usable {
                 Some(slot) => slot,
                 None => {
-                    let slot = Arc::new(Slot { driver: driver.clone(), page: tokio::sync::OnceCell::new() });
+                    let slot = Arc::new(Slot { driver: driver.clone(), page: tokio::sync::OnceCell::new(), platform_attempts: AtomicU8::new(0) });
                     *current = Some(slot.clone());
                     slot
                 }
             }
         };
-        let page = slot
-            .page
-            .get_or_try_init(|| async {
-                let page = TabPage::attach_with_eviction(tab, slot.driver.clone(), eviction).await?;
-                if page.platform().is_none() {
-                    let probe = match eviction {
-                        Some(budget) => page.with_eviction(budget.clone()),
-                        None => page.clone(),
-                    };
-                    if let Some(platform) = platform(&probe).await {
-                        page.set_platform(platform);
-                    }
-                }
-                Ok::<_, anyhow::Error>(page)
-            })
-            .await?;
+        let page = slot.page.get_or_try_init(|| TabPage::attach_with_eviction(tab, slot.driver.clone(), eviction)).await?;
         let scoped = page.scoped();
-        Ok(match eviction {
+        let view = match eviction {
             Some(budget) => scoped.with_eviction(budget.clone()),
             None => scoped,
-        })
+        };
+        slot.read_platform(&view).await;
+        Ok(view)
     }
 }
 
@@ -201,6 +211,7 @@ mod tests {
     struct BlankTab {
         sent: Mutex<Vec<(String, Value)>>,
         events: broadcast::Sender<CdpEvent>,
+        platform: Mutex<&'static str>,
     }
 
     #[async_trait::async_trait]
@@ -211,7 +222,7 @@ mod tests {
                 "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank", "loaderId": "l1" } } }),
                 "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
                 "Runtime.evaluate" => match self.sent.lock().unwrap().last().and_then(|(_, p)| p["expression"].as_str().map(str::to_string)).as_deref() {
-                    Some("navigator.platform") => json!({ "result": { "type": "string", "value": "MacIntel" } }),
+                    Some("navigator.platform") => json!({ "result": { "type": "string", "value": *self.platform.lock().unwrap() } }),
                     Some(id) => json!({ "result": { "type": "object", "objectId": id } }),
                     None => json!({}),
                 },
@@ -225,9 +236,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_tab_reads_the_platform_without_the_helpers() {
-        let cdp = Arc::new(BlankTab { sent: Mutex::new(Vec::new()), events: broadcast::channel(16).0 });
-        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: Vec::new() };
-        let tab = PageTab { tab: 1, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) };
+        let (cdp, ctx, tab) = blank("MacIntel");
         assert_eq!(tab.page(&ctx).await.unwrap().platform().as_deref(), Some("MacIntel"));
         let scripts: Vec<String> = cdp
             .sent
@@ -240,11 +249,57 @@ mod tests {
         assert_eq!(scripts, ["Runtime.evaluate navigator.platform"]);
     }
 
+    fn blank(platform: &'static str) -> (Arc<BlankTab>, ToolContext, PageTab) {
+        let cdp = Arc::new(BlankTab { sent: Mutex::new(Vec::new()), events: broadcast::channel(16).0, platform: Mutex::new(platform) });
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: Vec::new() };
+        (cdp, ctx, PageTab { tab: 1, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) })
+    }
+
+    impl BlankTab {
+        fn probes(&self) -> usize {
+            self.sent.lock().unwrap().iter().filter(|(_, p)| p["expression"] == "navigator.platform").count()
+        }
+
+        async fn dialog(&self, page: &TabPage, open: bool) {
+            let (method, params) = if open {
+                ("Page.javascriptDialogOpening", json!({ "type": "alert", "message": "Hi", "url": "about:blank" }))
+            } else {
+                ("Page.javascriptDialogClosed", json!({ "result": true }))
+            };
+            self.events.send(CdpEvent { session_id: None, method: method.into(), params }).unwrap();
+            let wait = std::time::Duration::from_secs(2);
+            assert!(page.wait_until(wait, std::time::Duration::from_millis(5), |page| page.dialog().is_some() == open).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_platform_is_read_again_but_not_behind_a_dialog() {
+        let (cdp, ctx, tab) = blank("  ");
+        let page = tab.page(&ctx).await.unwrap();
+        assert_eq!((page.platform(), cdp.probes()), (None, 1));
+        *cdp.platform.lock().unwrap() = "MacIntel";
+        cdp.dialog(&page, true).await;
+        for _ in 0..MAX_PLATFORM_ATTEMPTS {
+            assert_eq!((tab.page(&ctx).await.unwrap().platform(), cdp.probes()), (None, 1));
+        }
+        cdp.dialog(&page, false).await;
+        assert_eq!(tab.page(&ctx).await.unwrap().platform().as_deref(), Some("MacIntel"));
+        tab.page(&ctx).await.unwrap();
+        assert_eq!(cdp.probes(), 2, "a known platform isn't read again");
+    }
+
+    #[tokio::test]
+    async fn reading_the_platform_gives_up_after_three_attempts() {
+        let (cdp, ctx, tab) = blank("");
+        for _ in 0..5 {
+            assert_eq!(tab.page(&ctx).await.unwrap().platform(), None);
+        }
+        assert_eq!(cdp.probes(), 3);
+    }
+
     #[tokio::test]
     async fn concurrent_page_views_keep_transient_handles_separate_and_reap_dropped_ones() {
-        let cdp = Arc::new(BlankTab { sent: Mutex::new(Vec::new()), events: broadcast::channel(16).0 });
-        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: Vec::new() };
-        let tab = PageTab { tab: 1, slot: Mutex::new(None), refs: Mutex::new(RefRegistry::default()) };
+        let (cdp, ctx, tab) = blank("MacIntel");
         let first = tab.page(&ctx).await.unwrap();
         let second = tab.page(&ctx).await.unwrap();
         let realm = Realm { frame: FrameId::from(first.main_frame()), world: World::Isolated };

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use browse_core::{Delivery, DragOutcome, EvictionBudget, SideEffect, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Browser, Delivery, DragOutcome, EvictionBudget, SideEffect, TabId, TabInfo, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Map, Value, json};
 
 use crate::actions::{self, PointerOptions};
@@ -52,7 +52,7 @@ impl Tool for PageTool {
         let args = if args.is_null() { json!({}) } else { args };
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
         // timeout (each tool's own waits finish well inside this; `type` and `press` also get time for every key).
-        let limit = overall_limit(self.name, &args);
+        let limit = overall_limit(self.name, &args).saturating_add(open_grace(&*ctx.browser, self.name, &args).await);
         let (hint_ctx, tab, call_args) = (ctx.clone(), args.get("tab").cloned(), args.clone());
         match tokio::time::timeout(limit, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
@@ -123,6 +123,19 @@ fn overall_limit(name: &str, args: &Value) -> Duration {
     }
     ms = ms.saturating_add(actions::keys_ms(name, args));
     Duration::from_millis(ms.min(600_000) + 10_000)
+}
+
+/// For a `navigate` without `tab`, which opens one: lets the browser get ready, then asks how much extra time
+/// opening that tab may take.
+async fn open_grace(browser: &dyn Browser, name: &str, args: &Value) -> Duration {
+    if name != "navigate" || args.get("tab").is_some_and(|tab| !tab.is_null()) {
+        return Duration::ZERO;
+    }
+    let wanted = str_arg(args, "browser").map(str::trim).filter(|wanted| !wanted.is_empty());
+    // As given: normalizing it can depend on what getting ready brings (see `Browser::accepts_scheme`).
+    browser.prepare_open(wanted, str_arg(args, "url")).await;
+    let url = str_arg(args, "url").and_then(|url| navigation::normalize_url(url, browser).ok());
+    browser.open_grace(wanted, url.as_deref())
 }
 
 pub(crate) fn timeout_arg(args: &Value, default_ms: u64) -> Duration {
@@ -254,6 +267,36 @@ pub(crate) fn target_label(spec: &Spec, label: &str) -> Value {
 
 // navigate
 
+/// Closes a tab `navigate` just opened when the call is dropped (cancelled or out of time) before it hands the tab
+/// over: nobody would learn its id. Whatever outcome the call returns instead disarms it.
+struct NewTabGuard {
+    browser: Arc<dyn Browser>,
+    tab: Option<TabId>,
+}
+
+impl NewTabGuard {
+    fn disarm(&mut self) {
+        self.tab = None;
+    }
+
+    async fn abandon(&mut self) {
+        if let Some(tab) = self.tab.take() {
+            let _ = self.browser.abandon_new_tab(tab).await;
+        }
+    }
+}
+
+impl Drop for NewTabGuard {
+    fn drop(&mut self) {
+        if let Some(tab) = self.tab.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let browser = self.browser.clone();
+            runtime.spawn(async move { browser.abandon_new_tab(tab).await });
+        }
+    }
+}
+
 /// navigate with `tab` goes there in that tab; without, it opens a new agent tab for the URL and says its id.
 async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     if args.get("tab").is_some_and(|tab| !tab.is_null()) {
@@ -266,7 +309,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         return match open_tab(&ctx, tab).await {
             Ok(c) => Ok(json_output(Value::Object(navigate_in(&c, &args).await?))),
             Err(error) if action == "goto" && navigation::is_detached_or_protected(&error) => {
-                let url = navigation::normalize_url(str_arg(&args, "url").ok_or_else(|| anyhow!("navigate needs a url"))?)?;
+                let url = navigation::normalize_url(str_arg(&args, "url").ok_or_else(|| anyhow!("navigate needs a url"))?, &*ctx.browser)?;
                 let wait = WaitUntil::parse(str_arg(&args, "waitUntil"))?;
                 let out = navigation::rescue_goto(&ctx, tab, &url, wait, str_arg(&args, "referrer"), timeout_arg(&args, 30_000)).await?;
                 Ok(json_output(Value::Object(out)))
@@ -278,28 +321,36 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     if action != "goto" {
         bail!("navigate {action} needs the tab to act on (`tab`); without tab, navigate opens a new tab at `url`");
     }
-    let url = navigation::normalize_url(str_arg(&args, "url").ok_or_else(|| anyhow!("navigate needs a url (and `tab` to navigate an open tab; without it, it opens a new one)"))?)?;
-    let options = TabOptions::from_args(&args)?;
+    let url = navigation::normalize_url(str_arg(&args, "url").ok_or_else(|| anyhow!("navigate needs a url (and `tab` to navigate an open tab; without it, it opens a new one)"))?, &*ctx.browser)?;
+    let options = TabOptions { initial_url: Some(url.clone()), ..TabOptions::from_args(&args)? };
     // A read-only tab refuses navigations, so it opens straight at the URL.
     let info = ctx.browser.open_tab(options.read_only.then_some(url.as_str()), &options).await?;
+    let mut guard = NewTabGuard { browser: ctx.browser.clone(), tab: Some(info.tab) };
+    let loaded = load_new_tab(&ctx, &args, &info, options.read_only, &mut guard).await;
+    guard.disarm();
+    loaded
+}
+
+/// Loads a tab `navigate` just opened and reports it.
+async fn load_new_tab(ctx: &ToolContext, args: &Value, info: &TabInfo, read_only: bool, guard: &mut NewTabGuard) -> Result<ToolOutput> {
     let output = |mut out: Map<String, Value>| {
         if let Some(browser) = &info.options.browser {
             out.insert("browser".into(), json!(browser));
         }
         json_output(Value::Object(out))
     };
-    if options.read_only {
-        let c = open_tab(&ctx, info.tab).await?;
+    // Every failure goes through the match below, which decides whether the tab stays.
+    let opened = async {
+        let c = open_tab(ctx, info.tab).await?;
+        if !read_only {
+            return navigate_in(&c, args).await;
+        }
         let mut out = Map::new();
         out.insert("tab".into(), json!(info.tab));
         out.insert("url".into(), json!(c.page.main_url()));
         aftermath::read_title(&c.page, &mut out).await;
         c.page.release().await;
-        return Ok(output(out));
-    }
-    let opened = async {
-        let c = open_tab(&ctx, info.tab).await?;
-        navigate_in(&c, &args).await
+        Ok(out)
     }
     .await;
     match opened {
@@ -319,7 +370,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 return Err(error);
             };
             if live.url.is_empty() || live.url == "about:blank" {
-                let _ = ctx.browser.close_tab(info.tab).await;
+                guard.abandon().await;
                 return Err(error);
             }
             let mut out = Map::new();
@@ -329,8 +380,8 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             Ok(output(out))
         }
         Err(error) => {
-            // Nothing to keep: the tab only ever showed about:blank.
-            let _ = ctx.browser.close_tab(info.tab).await;
+            // Nothing to keep: nobody learned the id of a tab that failed to open.
+            guard.abandon().await;
             Err(error)
         }
     }
@@ -350,7 +401,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     let nav = match action {
         "goto" => {
             let url = str_arg(args, "url").ok_or_else(|| anyhow!("navigate needs a url"))?;
-            let url = navigation::normalize_url(url)?;
+            let url = navigation::normalize_url(url, &*c.ctx.browser)?;
             Some(navigation::goto(&c.page, &url, wait, timeout, str_arg(args, "referrer")).await?)
         }
         "back" | "forward" => {
@@ -853,8 +904,12 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             bail!("to must be top, bottom, left or right");
         }
     let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
+    let read_only = ctx.browser.read_only(c.page.tab()).await;
     run_action(&c, AfterOptions { expect_navigation: false, ..AfterOptions::default() }, move |c, input, out| {
         Box::pin(async move {
+            if read_only {
+                input.set_read_only(c.ctx.browser.clone());
+            }
             let main = c.page.main_frame();
             let element = match &spec {
                 Some(spec) => Some(target::resolve(&c.page, &c.tab_state, spec, ResolveOptions { timeout, act: true }).await?),
@@ -1290,11 +1345,15 @@ async fn dialog(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
 }
 
 #[cfg(test)]
+#[path = "navigate_tests.rs"]
+mod navigate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabState};
+    use browse_core::{HandoffResult, TabDriver, TabState};
 
     #[test]
     fn zero_timeout_means_no_limit() {

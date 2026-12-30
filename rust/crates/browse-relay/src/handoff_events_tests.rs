@@ -182,8 +182,8 @@ async fn handoff_events_endpoint_validates_auth_params_and_truncation() {
     // maxAgeMs bounds replay: backdate seq 269 beyond 10 s while keeping seq 270 fresh.
     {
         let mut st = relay.st();
-        let len = st.handoff_events.len();
-        st.handoff_events[len - 2].recorded_at_ms = st.handoff_events[len - 2].recorded_at_ms.saturating_sub(60_000);
+        let len = st.handoffs.events.len();
+        st.handoffs.events[len - 2].recorded_at_ms = st.handoffs.events[len - 2].recorded_at_ms.saturating_sub(60_000);
     }
     let (status, aged) = http(
         port,
@@ -217,7 +217,7 @@ async fn handoff_emits_at_most_one_terminal_event_under_concurrent_finish_and_ti
         let _ = finisher.await;
         eventually("handoff settles", || !relay.st().tabs.has_handoff(tab)).await;
         tokio::time::sleep(Duration::from_millis(15)).await;
-        let matching: Vec<_> = relay.st().handoff_events.iter().filter(|e| e.handoff_id == started.id).cloned().collect();
+        let matching: Vec<_> = relay.st().handoffs.events.iter().filter(|e| e.handoff_id == started.id).cloned().collect();
         assert_eq!(matching.len(), 1, "expected exactly 1 terminal event for {}, got {matching:?}", started.id);
     }
 }
@@ -352,7 +352,7 @@ async fn handoff_survives_extension_reconnect_and_re_presents_card() {
     let result = tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().unwrap().unwrap();
     assert_eq!(result.outcome, "continued");
     assert!(!relay.st().tabs.has_handoff(tab));
-    assert!(relay.st().handoff_events.iter().any(|e| e.handoff_id == handoff_id && e.outcome == "continued"));
+    assert!(relay.st().handoffs.events.iter().any(|e| e.handoff_id == handoff_id && e.outcome == "continued"));
 }
 
 #[tokio::test]
@@ -434,7 +434,7 @@ async fn handoff_cancelled_or_timed_out_while_away_does_not_re_present_card() {
     eventually("cancelled handoff cleared while Away", || !relay.st().tabs.has_handoff(tab_cancel)).await;
     eventually("timed-out handoff cleared while Away", || {
         !relay.st().tabs.has_handoff(tab_timeout)
-            && relay.st().handoff_events.iter().any(|e| e.handoff_id == timed.id && e.outcome == "timeout")
+            && relay.st().handoffs.events.iter().any(|e| e.handoff_id == timed.id && e.outcome == "timeout")
     })
     .await;
 
@@ -476,7 +476,7 @@ async fn handoff_reports_relay_stop_instead_of_closed() {
     let msg = format!("{err:#}");
     assert!(msg.contains("relay stopped"), "expected relay-stopped error, got: {msg}");
     assert!(!msg.contains("closed"), "must not report tab as closed on relay stop: {msg}");
-    let recorded: Vec<_> = relay.st().handoff_events.iter().cloned().collect();
+    let recorded: Vec<_> = relay.st().handoffs.events.iter().cloned().collect();
     assert!(
         recorded.iter().any(|e| e.handoff_id == handoff_id && e.outcome == "cancelled"),
         "expected cancelled event on relay stop, got: {recorded:?}"

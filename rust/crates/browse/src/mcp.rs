@@ -30,6 +30,7 @@ const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SESSION: &str = "ai.opencode/sessionID";
 /// The Skills extension (SEP-2640): a client that declares it gets `skill://browse/SKILL.md` via `skills/list` /
 /// `skills/get` / `resources/read` and no `instructions`. Other clients get short pointer `instructions` and can
 /// still read `skill://browse/SKILL.md` as a standard MCP resource.
@@ -392,7 +393,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             },
             "events/list" if modern && events => reply(&out, id, listed(events_list())),
             "events/stream" if modern && events => match parse_stream_params(&params) {
-                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request),
+                Ok(mut request) => {
+                    request.from = session_of(&params, &client).map(|session| (client.clone(), session));
+                    spawn_event_stream(out.clone(), running.clone(), id, request);
+                }
                 Err((code, message)) => write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
             },
             "prompts/list" => reply(&out, id, if modern { listed(json!({ "prompts": [] })) } else { json!({ "prompts": [] }) }),
@@ -470,6 +474,8 @@ struct StreamRequest {
     handoff_id: Option<String>,
     cursor: Option<String>,
     max_age_ms: Option<u64>,
+    /// The client and session a stream watches for, when it says.
+    from: Option<(String, browse_core::SessionId)>,
 }
 
 fn strip_async_handoff(specs: &mut [browse_core::ToolSpec]) {
@@ -551,7 +557,7 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
             None => return Err((-32602, format!("maxAgeMs must be a non-negative integer; got {value}"))),
         },
     };
-    Ok(StreamRequest { tab, handoff_id, cursor, max_age_ms })
+    Ok(StreamRequest { tab, handoff_id, cursor, max_age_ms, from: None })
 }
 
 fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, id: Value, req: StreamRequest) {
@@ -605,7 +611,9 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     };
 
     // 1. Immediate non-waiting snapshot for initial cursor, truncated flag, and any already-buffered matching events.
+    let from = req.from.as_ref().map(|(client, session)| (client.as_str(), session));
     let initial = match relay::poll_handoff_events(
+        from,
         req.cursor.as_deref(),
         req.handoff_id.as_deref(),
         req.tab,
@@ -647,7 +655,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     let heartbeat = Duration::from_millis(HEARTBEAT_MS);
     while !cancelled.load(Ordering::SeqCst) {
         let wait_ms = (heartbeat.saturating_sub(last_sent.elapsed()).as_millis() as u64).clamp(1, POLL_STEP_MS);
-        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
+        let poll = match relay::poll_handoff_events(from, Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
             Ok(poll) => poll,
             Err(error) => {
                 send_error(error);
@@ -940,13 +948,21 @@ fn ensure_tool_watcher(watch: &Arc<ToolListWatch>, out: &Arc<Mutex<std::io::Stdo
     });
 }
 
+/// The OpenCode session a request comes from, forwarded so the relay can show it that session's own tabs.
+fn session_of(params: &Value, client: &str) -> Option<browse_core::SessionId> {
+    if !browse_relay::surface::is_opencode(client) {
+        return None;
+    }
+    browse_core::SessionId::parse(params.get("_meta")?.get(META_SESSION)?.as_str()?.trim()).ok()
+}
+
 fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> (ToolOutput, bool) {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
     let arguments = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !events_enabled && name == "handoff" && arguments.get("wait") == Some(&Value::Bool(false)) {
         return (ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support"), false);
     }
-    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key)) {
+    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), session_of(params, client).as_ref(), Some(key)) {
         Ok(output) => (output, true),
         Err(error) => (ToolOutput::error(format!("{name} failed: {error:#}")), false),
     }

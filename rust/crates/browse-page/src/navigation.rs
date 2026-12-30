@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use browse_core::protocol_gen::{STORE_HOSTS, WEB_SCHEMES};
-use browse_core::{DriverError, LoadState, NavigationErrorKind, NavigationId, PageEvent};
+use browse_core::{Browser, DriverError, LoadState, NavigationErrorKind, NavigationId, PageEvent};
 use serde_json::{Map, Value};
 
 use crate::page::{TabEvent, TabPage, v};
@@ -55,8 +55,9 @@ impl std::fmt::Display for WaitUntil {
 }
 
 /// `example.com` → `https://example.com`, `localhost:3000` / `:3000` → `http://localhost:3000`. Anything with a
-/// scheme (`https:`, `mailto:`, `about:`, …) is left alone; only a bare host[:port][/path] gets one.
-pub fn normalize_url(url: &str) -> Result<String> {
+/// scheme (`https:`, `mailto:`, `about:`, …) is left alone; only a bare host[:port][/path] gets one. `artifact:` URLs
+/// pass only when the browser accepts that scheme.
+pub fn normalize_url(url: &str, browser: &dyn Browser) -> Result<String> {
     let url = url.trim();
     if url.is_empty() {
         bail!("navigate needs a url; got an empty string");
@@ -77,7 +78,8 @@ pub fn normalize_url(url: &str) -> Result<String> {
             }
             // Other schemes hand the URL to another app (mailto:, tel:, sms:, intent:, zoommtg:, …), which takes
             // over the tab or the user's desktop.
-            if !WEB_SCHEMES.contains(&scheme.as_str()) {
+            let hosted = scheme == "artifact" && browser.accepts_scheme("artifact");
+            if !WEB_SCHEMES.contains(&scheme.as_str()) && !hosted {
                 bail!("navigate only opens web pages (http, https, about:blank, data:, blob:, file:, view-source:); {scheme}: URLs open another app, so browse doesn't follow them");
             }
             return Ok(url.to_string());
@@ -1003,8 +1005,11 @@ mod tests {
         assert_eq!(error, format!("{original}, url \"/elsewhere\""));
     }
 
-    #[test]
-    fn urls_normalize() {
+    #[tokio::test]
+    async fn urls_normalize() {
+        let cdp = Arc::new(WaitTab { events: broadcast::channel(1).0, reply: FrameReply::Fired, probes: AtomicUsize::new(0) });
+        let browser = SingleTabBrowser::new(CdpTabDriver::new(cdp));
+        let normalize_url = |url: &str| super::normalize_url(url, &browser);
         let n = |url: &str| normalize_url(url).unwrap();
         assert_eq!(n("example.com"), "https://example.com");
         assert_eq!(n(":3000/x"), "http://localhost:3000/x");
@@ -1018,6 +1023,7 @@ mod tests {
         assert!(normalize_url("intent://x#Intent;end").is_err());
         assert!(normalize_url("").is_err());
         assert!(normalize_url("  ").is_err());
+        assert!(normalize_url("artifact://report/index.html").unwrap_err().to_string().contains("artifact: URLs open another app"));
         assert!(normalize_url("javascript:alert(1)").unwrap_err().to_string().contains("eval"));
     }
 

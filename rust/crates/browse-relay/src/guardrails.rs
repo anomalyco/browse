@@ -194,11 +194,50 @@ fn storage_origins(params: &Value) -> Vec<String> {
 
 /// A rejection message when the command must be refused, else None.
 pub fn guard(method: &str, params: &Value, read_only: bool, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
-    guard_with(method, params, read_only, env_on("OPENCODE_BROWSER_ALLOW_FOREGROUND"), page_urls)
+    guard_with(method, params, GuardPolicy { read_only, allow_file_urls: env_on("OPENCODE_BROWSER_ALLOW_FILE_URLS") }, page_urls)
 }
 
-/// [guard], with the foreground switch decided by the caller so it can be tested without the process env.
-fn guard_with(method: &str, params: &Value, read_only: bool, allow_foreground: bool, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
+/// What a guarded command may do beyond the fixed rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardPolicy {
+    pub read_only: bool,
+    /// `file:` URLs may open; every other restricted scheme stays blocked.
+    pub allow_file_urls: bool,
+}
+
+/// [guard] under an explicit policy.
+pub fn guard_with(method: &str, params: &Value, policy: GuardPolicy, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
+    guard_inner(method, params, policy, env_on("OPENCODE_BROWSER_ALLOW_FOREGROUND"), page_urls)
+}
+
+/// `file` or `artifact` when `url` has that scheme: the ones the in-app browser opens.
+pub(crate) fn local_scheme(url: &str) -> Option<&'static str> {
+    let trimmed = url.trim_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
+    let (head, _) = trimmed.split_once(':')?;
+    let head: String = head.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    ["file", "artifact"].into_iter().find(|scheme| head.eq_ignore_ascii_case(scheme))
+}
+
+/// Why an agent may not open `url` in a tab of `owner`. In-app panes open `file:` and `artifact:` URLs; `artifact:`
+/// opens nowhere else. `pane_caller`: the caller has a pane of their own, where this URL could have opened.
+pub(crate) fn navigation_guard(method: &str, url: &str, owner: crate::relay::TabOwner, pane_caller: Option<&str>) -> Option<String> {
+    let policy = GuardPolicy { read_only: false, allow_file_urls: owner.is_pane() || env_on("OPENCODE_BROWSER_ALLOW_FILE_URLS") };
+    if !owner.is_pane()
+        && let Some(scheme) = local_scheme(url).filter(|scheme| *scheme == "artifact" || !policy.allow_file_urls)
+    {
+        if let Some(name) = pane_caller {
+            return Some(format!("{scheme}: URLs can't open in \"{name}\"; omit browser or pass browser: \"in-app\"."));
+        }
+        if scheme == "artifact" {
+            return Some(format!("navigate only opens web pages (http, https, about:blank, data:, blob:, file:, view-source:); {scheme}: URLs open another app, so browse doesn't follow them"));
+        }
+    }
+    guard_with(method, &serde_json::json!({ "url": url }), policy, &Vec::new)
+}
+
+/// [guard_with], with the foreground switch decided by the caller so it can be tested without the process env.
+fn guard_inner(method: &str, params: &Value, policy: GuardPolicy, allow_foreground: bool, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
+    let read_only = policy.read_only;
     if let Some((_, reason)) = ALWAYS_BLOCKED.iter().find(|(m, _)| *m == method) {
         return Some(format!("browse blocked {method}: {reason}. This command is always blocked by the relay."));
     }
@@ -254,7 +293,7 @@ fn guard_with(method: &str, params: &Value, read_only: bool, allow_foreground: b
     }
     if matches!(method, "Page.navigate" | "Target.createTarget")
         && let Some(scheme) = params.get("url").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok()).map(|u| u.scheme().to_string())
-            && RESTRICTED_SCHEMES.contains(&scheme.as_str()) && !(scheme == "file" && env_on("OPENCODE_BROWSER_ALLOW_FILE_URLS")) {
+            && RESTRICTED_SCHEMES.contains(&scheme.as_str()) && !(scheme == "file" && policy.allow_file_urls) {
                 let hint = if scheme == "file" { " Set OPENCODE_BROWSER_ALLOW_FILE_URLS=1 on the relay to allow file: URLs." } else { "" };
                 return Some(format!(
                     "browse blocked {method} to a {scheme}: URL: agents can't open browser-internal pages, other extensions, DevTools or local files.{hint}"
@@ -340,7 +379,27 @@ mod tests {
     }
 
     #[test]
+    fn only_panes_open_local_schemes() {
+        use crate::relay::{PaneId, TabOwner};
+        let pane = TabOwner::Pane(PaneId(std::num::NonZeroU32::MIN));
+        let check = |url, owner| navigation_guard("Page.navigate", url, owner, None);
+        for url in ["file:///tmp/a.html", "artifact://report"] {
+            assert!(check(url, pane).is_none());
+            assert!(check(url, TabOwner::Shared).is_some());
+        }
+        assert!(check(" ARTIFACT://report", TabOwner::Shared).is_some());
+        for url in ["view-source:https://example.com", "filesystem:https://example.com/t", "chrome://settings"] {
+            assert!(check(url, pane).is_some(), "{url}");
+        }
+        let named = navigation_guard("Target.createTarget", "file:///tmp/a", TabOwner::Shared, Some("chrome"));
+        assert_eq!(named.as_deref(), Some("file: URLs can't open in \"chrome\"; omit browser or pass browser: \"in-app\"."));
+    }
+
+    #[test]
     fn bring_to_front_is_opt_in() {
+        let guard_with = |method, params: &Value, read_only, foreground, urls: &dyn Fn() -> Vec<String>| {
+            guard_inner(method, params, GuardPolicy { read_only, allow_file_urls: false }, foreground, urls)
+        };
         let urls = || vec!["https://app.example.com/x".to_string()];
         // Read-only is checked first, so a read-only tab never raises even when the switch allows it.
         let read_only = guard_with("Page.bringToFront", &json!({}), true, true, &urls).expect("read-only tabs refuse Page.bringToFront");

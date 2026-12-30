@@ -24,7 +24,7 @@ use browse_core::rand::{b64url, from_b64url, random_bytes};
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "drivers_tests.rs"]
-mod drivers_tests;
+pub(crate) mod drivers_tests;
 #[path = "execute_tests.rs"] mod execute_tests;
 #[path = "ffext_tests.rs"]
 mod ffext_tests;
@@ -125,7 +125,7 @@ fn origin() -> String {
 }
 
 /// Pairs with an issued token, the way the extension does on every connection.
-async fn pair_with_token(port: u16, paths: &Paths, profile: &str) -> Socket {
+pub(crate) async fn pair_with_token(port: u16, paths: &Paths, profile: &str) -> Socket {
     pair_with_capabilities(port, paths, profile, CAPABILITIES).await
 }
 
@@ -150,7 +150,7 @@ async fn pair_versioned(port: u16, paths: &Paths, profile: &str, capabilities: &
 }
 
 #[derive(Default)]
-struct Seen(Mutex<Vec<Value>>);
+pub(crate) struct Seen(pub(crate) Mutex<Vec<Value>>);
 
 impl Seen {
     fn commands(&self, method: &str) -> Vec<Value> {
@@ -188,7 +188,7 @@ struct TargetAnswers {
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
 
 /// Answers the relay's commands like the extension, records them, and sends whatever is pushed to `events`.
-fn fake_extension(socket: Socket, next_tab: i64) -> (Arc<Seen>, mpsc::UnboundedSender<Value>) {
+pub(crate) fn fake_extension(socket: Socket, next_tab: i64) -> (Arc<Seen>, mpsc::UnboundedSender<Value>) {
     fake_extension_with_urls(socket, next_tab, TargetUrls::default())
 }
 
