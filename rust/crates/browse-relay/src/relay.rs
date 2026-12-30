@@ -665,12 +665,13 @@ impl State {
     }
 
     /// Drops `restorable` entries for `browser_key` (except `keep_tabs`) and releases any pre-seeded id mappings for
-    /// `browser_key` that are not backed by a live tab, reconnect record, or `keep_tabs`.
-    pub fn drop_unrestored(&mut self, browser_key: &str, keep_tabs: &HashSet<i64>) {
+    /// `browser_key` that are not backed by a live tab, reconnect record, `keep_tabs`, or a user lend still in flight
+    /// (`lending`).
+    pub fn drop_unrestored(&mut self, browser_key: &str, keep_tabs: &HashSet<i64>, lending: &HashSet<i64>) {
         self.tabs.retain_restorable(|held| held.browser_key != browser_key || keep_tabs.contains(&held.tab));
         let tabs = &self.tabs;
         self.ids.drop_stale_seeded(browser_key, |tab| {
-            tabs.contains_key(&tab) || keep_tabs.contains(&tab) || tabs.has_reconnect_owner(tab)
+            tabs.contains_key(&tab) || keep_tabs.contains(&tab) || lending.contains(&tab) || tabs.has_reconnect_owner(tab)
         });
     }
 

@@ -337,13 +337,16 @@ impl Relay {
             }
             let still_pending: HashSet<i64> = link.inventory_pending.lock().unwrap().clone();
             let announced: HashSet<i64> = link.announced.lock().unwrap().clone();
+            // A toolbar click sent right after `ready` can be lending its tab already. That lend publishes the tab or
+            // detaches it itself, so it isn't failed inventory.
+            let lending: HashSet<i64> = announced.iter().copied().filter(|&tab| link.has_pending_lend(tab)).collect();
             let agent: HashSet<i64> = std::mem::take(&mut *link.announced_agent.lock().unwrap());
             let transient_failed: HashSet<i64> = link.inventory_transient.lock().unwrap().clone();
             let slow_tabs: Vec<i64> = still_pending.iter().copied().collect();
             let failed: Vec<(i64, Option<i64>)> = announced
                 .iter()
                 .copied()
-                .filter(|id| !st.tabs.contains_key(id) && !still_pending.contains(id))
+                .filter(|id| !st.tabs.contains_key(id) && !still_pending.contains(id) && !lending.contains(id))
                 .map(|tab| (tab, st.local_tab_for(&link, tab)))
                 .collect();
             let missing: Vec<i64> = st
@@ -400,7 +403,7 @@ impl Relay {
             keep_tabs.extend(lost.iter().map(|(_, known, _)| known.tab));
             keep_tabs.extend(transient_failed);
             // Registry tabs this browser didn't announce again are gone (the browser restarted since).
-            st.drop_unrestored(&link.key, &keep_tabs);
+            st.drop_unrestored(&link.key, &keep_tabs, &lending);
             st.last_connected = Some(Instant::now());
             let has_update_notice = st.update_notice.is_some();
             let lost = if already_ready { Vec::new() } else { lost };
@@ -1642,6 +1645,78 @@ mod tests {
         lend_task.await.unwrap();
         assert!(!link.has_pending_lend(59));
         assert_eq!(relay.prepare_toolbar_click(&link, 59, None), Some(ToolbarIntent::Lend { generation: 1 }));
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn link_ready_keeps_a_toolbar_lend_still_in_flight() {
+        let (relay, paths) = test_relay("toolbar-lend-ready");
+        let (link, _events, mut peer) = attach_link(&relay, 4096, WRITE_TIMEOUT, relay.timeouts.clone()).await;
+        // Tab 63 is new to this relay; tab 64's id was seeded from the previous relay's registry.
+        {
+            let mut st = relay.st();
+            assert_eq!(st.relay_tab_id("key-1", 63), 63);
+            st.load_restorable(vec![crate::registry::PersistedTab {
+                tab: 64,
+                local_tab: Some(64),
+                target_id: "T-64".into(),
+                browser_key: "key-1".into(),
+                opener: None,
+                options: TabOptions::default(),
+                created_at: String::new(),
+                chosen: None,
+                lent: true,
+            }]);
+        }
+
+        let lends: Vec<_> = [63, 64]
+            .into_iter()
+            .map(|tab| {
+                let intent = relay.prepare_toolbar_click(&link, tab, Some(true)).expect("intent");
+                assert_eq!(intent, ToolbarIntent::Lend { generation: 0 });
+                let relay = relay.clone();
+                let link = link.clone();
+                tokio::spawn(async move { relay.toolbar_clicked_with(Some(&link), tab, intent).await })
+            })
+            .collect();
+
+        // Hold both lends at Page.enable (attached, not published yet), reconcile, then let them finish.
+        let mut held = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        // Keep reading a little after the lends finish, so a late detach is seen too.
+        let mut settle = 3;
+        while settle > 0 && tokio::time::Instant::now() < deadline {
+            if lends.iter().all(|lend| lend.is_finished()) {
+                settle -= 1;
+            }
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(50), peer.next()).await else { continue };
+            let Message::Text(text) = next.expect("peer open").expect("ws frame") else { continue };
+            let msg: Value = serde_json::from_str(text.as_str()).expect("json rpc");
+            assert_ne!(msg.get("method").and_then(Value::as_str), Some("debugger.detach"), "the lend must not be detached: {msg}");
+            if msg.pointer("/params/method").and_then(Value::as_str) == Some("Page.enable") {
+                held.push(msg);
+                if held.len() == 2 {
+                    relay.link_ready(link.clone()).await;
+                    for msg in &held {
+                        reply_setup_rpc(&link, msg, "");
+                    }
+                }
+                continue;
+            }
+            let target = format!("T-{}", msg.pointer("/params/tabId").and_then(Value::as_i64).unwrap_or_default());
+            reply_setup_rpc(&link, &msg, &target);
+        }
+        assert_eq!(held.len(), 2, "expected Page.enable for both tabs");
+        for lend in lends {
+            lend.await.unwrap();
+        }
+        {
+            let st = relay.st();
+            for tab in [63, 64] {
+                assert_eq!(st.tabs.get(&tab).map(|t| t.owner), Some(Owner::User), "tab {tab} is lent");
+                assert_eq!(st.local_tab_for(&link, tab), Some(tab), "tab {tab} keeps its id");
+            }
+        }
         let _ = std::fs::remove_dir_all(&paths.data);
     }
 
