@@ -118,14 +118,14 @@ async fn idle_cleanup_follows_the_extension_setting() {
     let idle_for = |minutes: u64| relay.st().tabs.get_mut(&425).unwrap().last_used = std::time::Instant::now() - Duration::from_secs(minutes * 60);
 
     events.send(json!({ "method": "settings", "params": { "humanInput": "on", "labs": { "pdf": "off" }, "idleMinutes": 0 } })).unwrap();
-    eventually("pushed idle_ttl = never", || relay.st().default_link().and_then(|l| l.idle_ttl()) == Some(None)).await;
+    eventually("pushed idle_ttl = never", || relay.st().default_link(&crate::serve::Caller::anonymous()).and_then(|l| l.idle_ttl()) == Some(None)).await;
     idle_for(600);
     crate::serve::reap_idle(&relay, direct).await;
     assert!(relay.st().tabs.contains_key(&425), "never keeps the lent tab attached");
     assert!(seen.commands("settings.get").is_empty(), "pushed idleMinutes avoids polling settings.get");
 
     events.send(json!({ "method": "settings", "params": { "humanInput": "on", "labs": { "pdf": "off" }, "idleMinutes": 30 } })).unwrap();
-    eventually("pushed idle_ttl = 30m", || relay.st().default_link().and_then(|l| l.idle_ttl()) == Some(Some(Duration::from_secs(30 * 60)))).await;
+    eventually("pushed idle_ttl = 30m", || relay.st().default_link(&crate::serve::Caller::anonymous()).and_then(|l| l.idle_ttl()) == Some(Some(Duration::from_secs(30 * 60)))).await;
     idle_for(16);
     crate::serve::reap_idle(&relay, direct).await;
     assert!(relay.st().tabs.contains_key(&425), "the extension's 30 minute setting wins over the direct TTL");

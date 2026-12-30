@@ -291,6 +291,18 @@ pub enum BrowserEvent {
     Disconnected,
 }
 
+/// Which source is authoritative for a directly driven tab's displayed URL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UrlSource {
+    /// `location.href` evaluated in the page's isolated world (default for standalone browsers).
+    #[default]
+    LocationHref,
+    /// The driver's frame tree (`frames()` / `Page.frameNavigated`), for embedded hosts that
+    /// rewrite or isolate document URLs; only `document.title` is taken from page evaluation.
+    FrameTree,
+}
+
 /// Where a direct browser opens a new tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum WindowPlacement {
@@ -327,6 +339,10 @@ pub trait BrowserDriver: Send + Sync {
     /// Releases a user-lent tab back to the user without closing it in the browser.
     async fn release(&self, _target: &TargetId) -> DriverResult<()> {
         Ok(())
+    }
+    /// Brings `target` to the front for a user-requested action (e.g. a waiting handoff).
+    async fn focus(&self, _target: &TargetId) -> DriverResult<()> {
+        Err(DriverError::Unsupported("focus"))
     }
     /// Attach to `target` and return a ready-to-use `TabDriver` (no separate init step).
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>>;

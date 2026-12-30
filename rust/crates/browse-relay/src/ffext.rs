@@ -105,14 +105,17 @@ pub async fn register(
     let existing = relay.st().drivers.iter().find(|d| d.key == key).cloned();
     if let Some(existing) = existing {
         close_bound_transport(relay, existing.reg_id, CLOSE_REPLACED, "Extension replaced");
-        relay.disconnect_driver_after_ffext_close(&existing, false).await;
+        relay.disconnect_driver_after_transport_close(&existing, false).await;
     }
 
     let version = (!browser_version.is_empty()).then_some(browser_version.clone());
     let driver = FfExtBrowserDriver::from_transport(transport.clone(), HelloInfo { browser, version: browser_version });
     let driver_trait: Arc<dyn BrowserDriver> = driver;
     let endpoint = Some(format!("ws://127.0.0.1:{}{FIREFOX_EXTENSION_ROUTE}", relay.port));
-    let entry = relay.register_driver(driver_trait, key.clone(), name, version, endpoint, local).await?;
+    let events = driver_trait.events();
+    let entry = relay
+        .register_driver_inner(driver_trait, events, key.clone(), name, version, endpoint, local, crate::relay::DriverKind::FirefoxWebExt, |_| Ok(()))
+        .await?;
     remember_transport(relay, entry.reg_id, &transport);
 
     let paths = relay.paths.clone();
@@ -157,7 +160,7 @@ pub async fn revoke(relay: &Arc<Relay>, key_or_profile: &str) -> bool {
             CLOSE_PAIRING_FAILED,
             "Pairing revoked: run `pair` and enter the code to pair again",
         );
-        relay.disconnect_driver_after_ffext_close(&entry, false).await;
+        relay.disconnect_driver_after_transport_close(&entry, false).await;
     }
     true
 }
@@ -182,6 +185,6 @@ pub async fn drop_revoked(relay: &Arc<Relay>, pairings: &BTreeMap<String, Browse
             CLOSE_PAIRING_FAILED,
             "Pairing revoked: run `pair` and enter the code to pair again",
         );
-        relay.disconnect_driver_after_ffext_close(&entry, false).await;
+        relay.disconnect_driver_after_transport_close(&entry, false).await;
     }
 }

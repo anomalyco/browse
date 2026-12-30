@@ -1624,7 +1624,7 @@ mod tests {
                 transport: "ws".into(),
                 browser: "Firefox".into(),
             };
-            let entry = Arc::new(DriverEntry::new(key.into(), key.into(), key.into(), None, None, true, Arc::new(DummyBrowser(info)), None));
+            let entry = Arc::new(DriverEntry::new(key.into(), key.into(), key.into(), None, None, true, Arc::new(DummyBrowser(info)), crate::relay::DriverKind::Bidi));
             let (events, _) = broadcast::channel(1);
             let raw: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(Arc::new(crate::cdp::TabCdp {
                 relay: relay.clone(),

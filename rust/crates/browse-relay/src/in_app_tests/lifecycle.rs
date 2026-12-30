@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::relay::{KnownBrowser, TabScope};
-use crate::serve::{CALLER, Caller, as_internal};
+use browse_core::ScopeId;
+use crate::serve::{CALLER, as_internal};
 
 #[tokio::test]
 async fn sessions_sync_fails_closed_isolates_sessions_and_toggles_prefer_in_app() {
@@ -14,15 +15,15 @@ async fn sessions_sync_fails_closed_isolates_sessions_and_toggles_prefer_in_app(
     let chrome_id = relay.st().links[0].id.clone();
 
     let default_id = |session: &str| -> Option<String> {
-        CALLER.sync_scope(ext_caller(Some("opencode"), Some(session)), || {
-            relay.st().default_browser().map(|b| match b {
-                BrowserRef::Extension(l) => l.id.clone(),
-                BrowserRef::Direct(d) => d.id.clone(),
-            })
+        let caller = ext_caller(Some("opencode"), Some(session));
+        relay.st().default_browser(&caller).map(|b| match b {
+            BrowserRef::Extension(l) => l.id.clone(),
+            BrowserRef::Direct(d) => d.id.clone(),
         })
     };
     let visible = |session: &str| -> bool {
-        CALLER.sync_scope(ext_caller(Some("opencode"), Some(session)), || relay.st().in_app_visible_to_caller())
+        let caller = ext_caller(Some("opencode"), Some(session));
+        relay.st().visible_drivers(&caller).any(|d| d.is_embedded() && d.connected())
     };
     let browser_default = |status: &Value, id: &str| -> Option<bool> {
         status["browsers"].as_array()?.iter().find(|b| b["id"] == id).and_then(|b| b["default"].as_bool())
@@ -30,56 +31,40 @@ async fn sessions_sync_fails_closed_isolates_sessions_and_toggles_prefer_in_app(
 
     // Connect with no sessions and no protocolVersion (driverVersion-only): fails closed.
     let mut raw = connect_in_app(port, Some(&token), None).await.unwrap();
-    send(&mut raw, json!({ "method": "hello", "params": { "driverVersion": IN_APP_DRIVER_VERSION } })).await;
+    send(&mut raw, json!({ "method": "hello", "params": { "driverVersion": DRIVER_VERSION } })).await;
     let ready = next(&mut raw).await;
     assert_eq!(ready["event"], "relay.ready");
     assert!(ready["params"].get("protocolVersion").is_none());
     assert!(!visible("ses_a"));
     assert_eq!(default_id("ses_a").as_deref(), Some(chrome_id.as_str()));
-    assert_eq!(browser_default(&get_extension_status(port, &token, Some("opencode"), Some("ses_a")).await, IN_APP_ID), None);
+    assert_eq!(browser_default(&get_extension_status(port, &token, Some("opencode"), Some("ses_a")).await, DRIVER_ID), None);
 
     let (_desktop, events) = spawn_fake_desktop(raw);
 
-    // Malformed sessions.sync is rejected as a whole (no partial truncation/acceptance).
+    // Malformed and over-cap sessions.sync payloads are rejected as a whole at parse time.
     events
-        .send(json!({
-            "type": "event",
-            "event": "sessions.sync",
-            "params": { "preferInApp": true, "sessions": ["ses_a", "bad session!"] }
-        }))
+        .send(json!({ "type": "event", "event": "sessions.sync", "params": { "preferInApp": true, "sessions": { "ses_a": "ses_a", "bad session!": "ses_a" } } }))
         .unwrap();
-    // Over-cap sessions.sync is also rejected as a whole.
-    let over_cap: Vec<String> = (0..=crate::in_app::MAX_IN_APP_SESSIONS).map(|i| format!("ses_{i}")).collect();
+    let over_cap: serde_json::Map<String, Value> = (0..=crate::in_app::MAX_DRIVER_SESSIONS)
+        .map(|i| (format!("ses_{i}"), json!("root")))
+        .collect();
     events
-        .send(json!({
-            "type": "event",
-            "event": "sessions.sync",
-            "params": { "preferInApp": true, "sessions": over_cap }
-        }))
+        .send(json!({ "type": "event", "event": "sessions.sync", "params": { "preferInApp": true, "sessions": over_cap } }))
         .unwrap();
-    // Valid sync follows; assert previous malformed/over-cap ones did not take effect.
     events
-        .send(json!({
-            "type": "event",
-            "event": "sessions.sync",
-            "params": { "preferInApp": false, "sessions": ["ses_a"] }
-        }))
+        .send(json!({ "type": "event", "event": "sessions.sync", "params": { "preferInApp": false, "sessions": { "ses_a": "ses_a" } } }))
         .unwrap();
     eventually("ses_a sees in-app", || visible("ses_a")).await;
     {
-        let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
-        let state = entry.in_app_sessions.as_ref().unwrap().read().unwrap();
+        let entry = embedded_entry(&relay);
+        let state = entry.embedded_sessions().unwrap().read().unwrap();
         assert_eq!(state.sessions.len(), 1);
         assert!(!state.prefer_in_app);
     }
 
-    // A subsequent malformed roots map leaves the prior valid state intact.
+    // A subsequent malformed scope value leaves the prior valid state intact.
     events
-        .send(json!({
-            "type": "event",
-            "event": "sessions.sync",
-            "params": { "preferInApp": true, "sessions": ["ses_b"], "roots": { "ses_b": "bad root!" } }
-        }))
+        .send(json!({ "type": "event", "event": "sessions.sync", "params": { "preferInApp": true, "sessions": { "ses_b": "bad root!" } } }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(visible("ses_a") && !visible("ses_b"));
@@ -88,19 +73,19 @@ async fn sessions_sync_fails_closed_isolates_sessions_and_toggles_prefer_in_app(
     let opened = call_json(
         &call_as(port, &token, Some("opencode"), Some("ses_a"), "tabs", json!({ "action": "new", "browser": "in-app" })).await,
     );
-    assert_eq!(opened["browser"], IN_APP_ID);
+    assert_eq!(opened["browser"], DRIVER_ID);
     let st_a = call_json(&call_as(port, &token, Some("opencode"), Some("ses_a"), "status", json!({})).await);
-    assert_eq!(browser_default(&st_a["extension"], IN_APP_ID), Some(false));
+    assert_eq!(browser_default(&st_a["extension"], DRIVER_ID), Some(false));
     assert_eq!(browser_default(&st_a["extension"], &chrome_id), Some(true));
     assert_eq!(st_a["tabs"].as_array().unwrap().len(), 1);
 
     // Session B (same opencode client, not in sessions) never sees in-app or its tab.
     let st_b = call_json(&call_as(port, &token, Some("opencode"), Some("ses_b"), "status", json!({})).await);
-    assert_eq!(browser_default(&st_b["extension"], IN_APP_ID), None);
+    assert_eq!(browser_default(&st_b["extension"], DRIVER_ID), None);
     assert_eq!(browser_default(&st_b["extension"], &chrome_id), Some(true));
     assert_eq!(st_b["tabs"], json!([]));
     let ext_b = get_extension_status(port, &token, Some("opencode"), Some("ses_b")).await;
-    assert_eq!(browser_default(&ext_b, IN_APP_ID), None);
+    assert_eq!(browser_default(&ext_b, DRIVER_ID), None);
     assert_eq!(ext_b["targets"], json!([]));
     let refused_b = call_as(port, &token, Some("opencode"), Some("ses_b"), "tabs", json!({ "action": "new", "browser": "in-app" })).await;
     assert_eq!(refused_b["isError"], true);
@@ -113,12 +98,12 @@ async fn sessions_sync_fails_closed_isolates_sessions_and_toggles_prefer_in_app(
         .send(json!({
             "type": "event",
             "event": "sessions.sync",
-            "params": { "preferInApp": true, "sessions": ["ses_a"] }
+            "params": { "preferInApp": true, "sessions": { "ses_a": "ses_a" } }
         }))
         .unwrap();
-    eventually("ses_a defaults to in-app", || default_id("ses_a").as_deref() == Some(IN_APP_ID)).await;
+    eventually("ses_a defaults to in-app", || default_id("ses_a").as_deref() == Some(DRIVER_ID)).await;
     let st_a = call_json(&call_as(port, &token, Some("opencode"), Some("ses_a"), "status", json!({})).await);
-    assert_eq!(browser_default(&st_a["extension"], IN_APP_ID), Some(true));
+    assert_eq!(browser_default(&st_a["extension"], DRIVER_ID), Some(true));
     assert_eq!(browser_default(&st_a["extension"], &chrome_id), Some(false));
     assert!(st_a["extension"].get("preferredBrowser").is_none());
     assert_eq!(default_id("ses_b").as_deref(), Some(chrome_id.as_str()));
@@ -130,19 +115,19 @@ async fn sessions_sync_fails_closed_isolates_sessions_and_toggles_prefer_in_app(
         .send(json!({
             "type": "event",
             "event": "sessions.sync",
-            "params": { "preferInApp": true, "sessions": ["ses_b"] }
+            "params": { "preferInApp": true, "sessions": { "ses_b": "ses_b" } }
         }))
         .unwrap();
     eventually("ses_b replaces ses_a", || !visible("ses_a") && visible("ses_b")).await;
     assert_eq!(default_id("ses_a").as_deref(), Some(chrome_id.as_str()));
-    assert_eq!(default_id("ses_b").as_deref(), Some(IN_APP_ID));
+    assert_eq!(default_id("ses_b").as_deref(), Some(DRIVER_ID));
 
     // Disconnecting /in-app clears and closes sessions without touching config.json.
-    let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
+    let entry = embedded_entry(&relay);
     relay.disconnect_driver(&entry, false).await;
     assert!(relay.st().drivers.is_empty());
     {
-        let state = entry.in_app_sessions.as_ref().unwrap().read().unwrap();
+        let state = entry.embedded_sessions().unwrap().read().unwrap();
         assert!(state.closed && state.sessions.is_empty() && !state.prefer_in_app);
     }
     assert_eq!(default_id("ses_b").as_deref(), Some(chrome_id.as_str()));
@@ -155,7 +140,7 @@ async fn sessions_sync_fails_closed_isolates_sessions_and_toggles_prefer_in_app(
     // Reconnecting without sessions starts fresh (fail closed, preferInApp = false).
     let (_fresh, _) = register_in_app(port, &token, "134.0.1", &[]).await;
     assert!(!visible("ses_b"));
-    assert!(!relay.st().driver_by_name(IN_APP_ID).unwrap().prefer_in_app());
+    assert!(!embedded_entry(&relay).prefer_in_app());
 }
 
 #[tokio::test]
@@ -166,13 +151,7 @@ async fn gone_tab_handoff_events_and_idle_minutes_are_scoped_to_root() {
     let relay = h.handle.relay.clone();
     let browser = h.handle.browser();
 
-    let (socket, _) = isolation::register_with_roots(
-        port,
-        &token,
-        &["ses_a", "ses_a_sub", "ses_c"],
-        json!({ "ses_a_sub": "ses_a" }),
-    )
-    .await;
+    let (socket, _) = isolation::register_with_scopes(port, &token, json!({ "ses_a": "ses_a", "ses_a_sub": "ses_a", "ses_c": "ses_c" })).await;
     let (_desktop, _events) = spawn_fake_desktop(socket);
 
     let tab = call_json(
@@ -206,25 +185,13 @@ async fn gone_tab_handoff_events_and_idle_minutes_are_scoped_to_root() {
 
     // Record a handoff completion on Session A's in-app tab.
     let ev = relay.record_handoff_event("h-in-app-1".into(), tab, "continued");
-    assert_eq!(ev.scope, TabScope::Scoped("ses_a".into()));
+    assert_eq!(ev.scope, TabScope::Scoped(ScopeId::parse("ses_a").unwrap()));
 
     let poll = |client: Option<&str>, session: Option<&str>| {
-        let auth = format!("Bearer {token}");
-        let client = client.map(str::to_string);
-        let session = session.map(str::to_string);
+        let token = token.clone();
+        let (client, session) = (client.map(str::to_string), session.map(str::to_string));
         async move {
-            let mut headers = vec![("Authorization", auth.as_str())];
-            if let Some(c) = client.as_deref() {
-                headers.push((browse_core::CLIENT_HEADER, c));
-            }
-            if let Some(s) = session.as_deref() {
-                headers.push((browse_core::SESSION_HEADER, s));
-            }
-            crate::client::request(port, "GET", "/events/handoff?handoffId=h-in-app-1&waitMs=0", &headers, None, Duration::from_secs(5))
-                .await
-                .unwrap()
-                .json()
-                .unwrap()
+            http_as(port, &token, "GET", "/events/handoff?handoffId=h-in-app-1&waitMs=0", client.as_deref(), session.as_deref(), None).await.1
         }
     };
 
@@ -254,7 +221,7 @@ async fn gone_tab_handoff_events_and_idle_minutes_are_scoped_to_root() {
     assert!(call_text(&c_call).contains("isn't a browse tab"), "{c_call}");
 
     // Once Desktop disconnects, Scoped GoneTab and HandoffEvent fail closed for everyone.
-    let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
+    let entry = embedded_entry(&relay);
     relay.disconnect_driver(&entry, false).await;
     assert!(CALLER.scope(ext_caller(Some("opencode"), Some("ses_a")), browser.state(tab)).await.is_err());
     assert_eq!(poll(Some("opencode"), Some("ses_a")).await["events"], json!([]));
@@ -274,7 +241,7 @@ async fn unscoped_caller_fails_closed_and_guards_reject_spoofs() {
     assert!(!crate::surface::is_opencode("myopencode"));
 
     // Pre-existing browsers.json entry claiming "in-app" for another key is reassigned.
-    relay.st().known.insert("driver:bidi:legacy".into(), KnownBrowser { id: IN_APP_ID.into(), name: "In App".into() });
+    relay.st().known.insert("driver:bidi:legacy".into(), KnownBrowser { id: DRIVER_ID.into(), name: "In App".into() });
     let (reassigned, _) = relay.st().identify(&h.paths, "driver:bidi:legacy", "In App", false);
     assert_eq!(reassigned, "in-app-2");
 
@@ -282,7 +249,7 @@ async fn unscoped_caller_fails_closed_and_guards_reject_spoofs() {
     {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let mut req = format!(
-            "GET {IN_APP_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: "
+            "GET {DRIVER_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: "
         )
         .into_bytes();
         req.extend_from_slice(b"\xff\xfe\r\n\r\n");
@@ -300,7 +267,7 @@ async fn unscoped_caller_fails_closed_and_guards_reject_spoofs() {
     )["tab"]
         .as_i64()
         .unwrap();
-    let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
+    let entry = embedded_entry(&relay);
 
     // "not-opencode" cannot see in-app even with a valid open session ID.
     let spoof = call_json(&call_as(port, &token, Some("not-opencode"), Some("ses_a"), "status", json!({})).await);
@@ -311,7 +278,7 @@ async fn unscoped_caller_fails_closed_and_guards_reject_spoofs() {
     let e = entry.clone();
     let b = h.handle.browser();
     let (cdp_res, input_res, close_res) = tokio::spawn(async move {
-        let cdp_res = crate::in_app::send_cdp_for_test(&r, &e, "cef-target-1", "Page.enable", json!({}), None).await;
+        let cdp_res = crate::in_app::send_cdp_for_test(&e, &TargetId::from("cef-target-1"), "Page.enable", json!({}), None).await;
         let input_res = b.check_input(tab, "click").await;
         let close_res = r.close_or_release_why(tab, "unscoped").await;
         (cdp_res, input_res, close_res)
@@ -324,24 +291,7 @@ async fn unscoped_caller_fails_closed_and_guards_reject_spoofs() {
     assert!(relay.st().tabs.contains_key(&tab));
 
     // POST /drivers/disconnect refuses in-app even for an OpenCode caller with a valid session.
-    let auth = format!("Bearer {token}");
-    let body = serde_json::to_vec(&json!({ "browser": "in-app" })).unwrap();
-    let resp = crate::client::request(
-        port,
-        "POST",
-        "/drivers/disconnect",
-        &[
-            ("Authorization", auth.as_str()),
-            (browse_core::CLIENT_HEADER, "opencode"),
-            (browse_core::SESSION_HEADER, "ses_a"),
-        ],
-        Some(&body),
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap()
-    .json()
-    .unwrap();
+    let (_, resp) = http_as(port, &token, "POST", "/drivers/disconnect", Some("opencode"), Some("ses_a"), Some(&json!({ "browser": "in-app" }))).await;
     assert_eq!(resp["disconnected"], false);
     assert!(entry.connected());
 
@@ -358,16 +308,11 @@ async fn orphan_opens_are_closed_lent_ignored_and_https_not_pinned() {
     let relay = h.handle.relay.clone();
 
     let (mut socket, _) = register_in_app(port, &token, "134.0.0", &["ses_a"]).await;
-    let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
+    let entry = embedded_entry(&relay);
 
-    // keeps_display_url only preserves file://, workspace://, artifact:// — never http(s)://.
-    assert!(entry.keeps_display_url("file:///ws/a.html", "oc-preview://u/a.html"));
-    assert!(entry.keeps_display_url("workspace://ses/a.html", "oc-preview://u/a.html"));
-    assert!(entry.keeps_display_url("artifact://x/a.html", "oc-preview://u/a.html"));
-    assert!(!entry.keeps_display_url("https://example.com/old", "oc-preview://u/a.html"));
-    assert!(!entry.keeps_display_url("http://127.0.0.1:3000/", "oc-preview://u/a.html"));
+    assert_eq!(entry.url_source(), browse_core::UrlSource::LocationHref);
 
-    // lent: true on tabs.opened is ignored (never creates an invisible tab).
+    // lent: true on tabs.opened is rejected by the typed wire schema (popups only).
     send(&mut socket, json!({ "type": "event", "event": "tabs.opened", "params": { "targetId": "lent-1", "lent": true } })).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(relay.st().tabs.active_count(), 0);
@@ -375,8 +320,8 @@ async fn orphan_opens_are_closed_lent_ignored_and_https_not_pinned() {
     // 1. Cancelled tabs.open: late targetId reply triggers an internal tabs.close.
     let r = relay.clone();
     let open_task = tokio::spawn(CALLER.scope(
-        Caller::External { client: Some("opencode".into()), session: Some("ses_a".into()) },
-        async move { r.create_tab(None, &TabOptions { browser: Some(IN_APP_ID.into()), ..Default::default() }, None, None).await },
+        ext_caller(Some("opencode"), Some("ses_a")),
+        async move { r.create_tab(None, &TabOptions { browser: Some(DRIVER_ID.into()), ..Default::default() }, None, None).await },
     ));
     let open_req = next(&mut socket).await;
     assert_eq!(open_req["method"], "tabs.open");
@@ -393,15 +338,15 @@ async fn orphan_opens_are_closed_lent_ignored_and_https_not_pinned() {
     // 2. Session closed in Desktop while tabs.open is in flight: target is closed and not published.
     let r = relay.clone();
     let open_task2 = tokio::spawn(CALLER.scope(
-        Caller::External { client: Some("opencode".into()), session: Some("ses_a".into()) },
-        async move { r.create_tab(None, &TabOptions { browser: Some(IN_APP_ID.into()), ..Default::default() }, None, None).await },
+        ext_caller(Some("opencode"), Some("ses_a")),
+        async move { r.create_tab(None, &TabOptions { browser: Some(DRIVER_ID.into()), ..Default::default() }, None, None).await },
     ));
     let open_req2 = next(&mut socket).await;
     assert_eq!(open_req2["method"], "tabs.open");
     let open_id2 = open_req2["id"].as_u64().unwrap();
     // Desktop closes ses_a before replying to tabs.open.
-    send(&mut socket, json!({ "type": "event", "event": "sessions.sync", "params": { "preferInApp": false, "sessions": [] } })).await;
-    eventually("ses_a removed", || entry.in_app_sessions.as_ref().unwrap().read().unwrap().sessions.is_empty()).await;
+    send(&mut socket, json!({ "type": "event", "event": "sessions.sync", "params": { "preferInApp": false, "sessions": {} } })).await;
+    eventually("ses_a removed", || entry.embedded_sessions().unwrap().read().unwrap().sessions.is_empty()).await;
     send(&mut socket, json!({ "id": open_id2, "result": { "targetId": "orphan-2" } })).await;
     // Answer initial CDP attach/frames calls until tabs.close arrives.
     let mut saw_close = false;

@@ -1,275 +1,382 @@
-//! Local-token-authenticated in-app CDP driver (`GET /in-app`) for OpenCode Desktop's embedded browser.
+//! Local-token-authenticated embedded CDP driver (`GET /in-app`).
 //!
-//! Unlike the Chrome and Firefox extensions, OpenCode Desktop connects over loopback with the relay's
-//! existing local bearer token (no pairing code) and no `Origin` header. It registers under the
-//! reserved browser id `in-app` (`OpenCode Desktop (in-app)`), is visible only to OpenCode MCP clients,
-//! and reuses `browse_cdp::CdpTabDriver` over a multiplexed JSON-RPC WebSocket.
+//! Connects over loopback with the relay's existing local bearer token (no pairing code, no `Origin`
+//! header), parses every wire frame once into typed `serde` structs/enums, reuses `browse_core::ws_rpc::WsRpc`
+//! and `browse_cdp::CdpTabDriver`, and registers as `DriverKind::Embedded` using constants generated from
+//! `driver-protocol.json`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
-use browse_core::ws::{SendError, WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
+pub use browse_core::driver_protocol_gen::{
+    DRIVER_ID, DRIVER_KEY, DRIVER_NAME, DRIVER_PROTOCOL, DRIVER_ROUTE, DRIVER_TRANSPORT, DRIVER_VERSION,
+    MAX_DRIVER_SESSIONS, MAX_DRIVER_VERSION_LEN,
+};
+use browse_core::ws::{WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
+use browse_core::ws_rpc::{ReplySlot, RpcOutcome, WsRpc};
 use browse_core::{
-    BrowserDriver, BrowserEvent, CloseReason, DriverError, DriverInfo, DriverResult, TabDriver, TabOptions, TargetId,
+    BrowserDriver, BrowserEvent, CloseReason, DriverError, DriverInfo, DriverResult, ScopeId, SessionId, TabDriver,
+    TabOptions, TargetId, UrlSource,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::protocol::{
-    CLOSE_HELLO_OR_LIVENESS, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, CLOSE_USER_DISCONNECT, str_field,
-};
-use crate::relay::{DriverEntry, Relay};
+use crate::guardrails::GuardPolicy;
+use crate::protocol::{CLOSE_HELLO_OR_LIVENESS, CLOSE_INCOMPATIBLE, CLOSE_REPLACED, CLOSE_USER_DISCONNECT};
+use crate::relay::{DriverEntry, DriverKind, Relay};
 use crate::rlog;
-
-pub const IN_APP_ROUTE: &str = "/in-app";
-pub const IN_APP_ID: &str = "in-app";
-pub const IN_APP_KEY: &str = "driver:in-app";
-pub const IN_APP_NAME: &str = "OpenCode Desktop (in-app)";
-pub const IN_APP_PROTOCOL: &str = "cdp-in-app";
-pub const IN_APP_TRANSPORT: &str = "in-app";
-pub const IN_APP_DRIVER_VERSION: i64 = 1;
-pub const CAPABILITY_TABS_FOCUS: &str = "tabs.focus";
+use crate::serve::Caller;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// Opening the first tab may wake/launch CEF in OpenCode Desktop, so give it generous headroom.
+/// Opening the first tab may lazily start the host's browser engine (e.g. CEF).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
 const BROWSER_EVENT_CAP: usize = 256;
 const TAB_EVENT_CAP: usize = 2048;
-const MAX_VERSION_LEN: usize = 128;
-pub const MAX_IN_APP_SESSIONS: usize = 16_384;
 const MAX_CANCELLED_OPENS: usize = 256;
 
-/// Recognized optional capabilities advertised by OpenCode Desktop in `hello.params.capabilities`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum InAppCapability {
+/// Whether a browser name, id, or key refers to the reserved embedded browser.
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case(DRIVER_ID) || trimmed.eq_ignore_ascii_case(DRIVER_NAME) || trimmed == DRIVER_KEY
+}
+
+// ---------------------------------------------------------------------------
+// Typed wire protocol (driver-protocol.json, v1 — no legacy aliases)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum InAppCapability {
     TabsFocus,
 }
 
-impl InAppCapability {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            CAPABILITY_TABS_FOCUS => Some(Self::TabsFocus),
-            _ => None,
-        }
-    }
-}
+/// Bounded map of `sessionId -> scopeId`, validated and capped while streaming during deserialization.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SessionMap(pub(crate) HashMap<SessionId, ScopeId>);
 
-/// Ephemeral, in-memory visibility and default-preference state reported by OpenCode Desktop.
-/// Never persisted; cleared and marked `closed` on disconnect so a racing `sessions.sync` cannot
-/// repopulate it, and dropped with the live `DriverEntry`.
-#[derive(Debug, Default)]
-pub(crate) struct InAppSessions {
-    pub(crate) closed: bool,
-    pub(crate) prefer_in_app: bool,
-    /// Maps each open session/subagent ID to its resolved root session ID (defaults to itself).
-    pub(crate) sessions: HashMap<String, String>,
-}
-
-impl InAppSessions {
-    /// Parses and validates a full `sessions.sync` (or `hello`) session snapshot.
-    /// Rejects the entire payload on malformed fields, invalid IDs, or counts above `MAX_IN_APP_SESSIONS`
-    /// so `sessions` and `roots` are never truncated out of sync.
-    fn parse(params: &Value) -> Result<(bool, HashMap<String, String>), &'static str> {
-        let Some(obj) = params.as_object() else {
-            return Err("params must be an object");
-        };
-        let prefer_in_app = match obj.get("preferInApp") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(_) => return Err("preferInApp must be a boolean"),
-        };
-        let raw_sessions = match obj.get("sessions") {
-            None | Some(Value::Null) => &[][..],
-            Some(Value::Array(list)) if list.len() <= MAX_IN_APP_SESSIONS => list.as_slice(),
-            Some(Value::Array(_)) => return Err("sessions exceeds MAX_IN_APP_SESSIONS"),
-            Some(_) => return Err("sessions must be an array"),
-        };
-        let raw_roots = match obj.get("roots") {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(map)) if map.len() <= MAX_IN_APP_SESSIONS => Some(map),
-            Some(Value::Object(_)) => return Err("roots exceeds MAX_IN_APP_SESSIONS"),
-            Some(_) => return Err("roots must be an object"),
-        };
-        if let Some(roots) = raw_roots {
-            for (sid, root) in roots {
-                if !browse_core::valid_session_id(sid) {
-                    return Err("roots contains an invalid session ID key");
+impl<'de> Deserialize<'de> for SessionMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SessionMapVisitor;
+        impl<'de> Visitor<'de> for SessionMapVisitor {
+            type Value = SessionMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a map of at most {MAX_DRIVER_SESSIONS} sessionId -> scopeId entries")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+                let hint = access.size_hint().unwrap_or(0).min(MAX_DRIVER_SESSIONS);
+                let mut map = HashMap::with_capacity(hint);
+                while let Some((sid, scope)) = access.next_entry::<SessionId, ScopeId>()? {
+                    if map.len() >= MAX_DRIVER_SESSIONS && !map.contains_key(&sid) {
+                        return Err(serde::de::Error::custom("sessions exceeds MAX_DRIVER_SESSIONS"));
+                    }
+                    map.insert(sid, scope);
                 }
-                let Some(root) = root.as_str() else {
-                    return Err("roots values must be strings");
-                };
-                if !browse_core::valid_session_id(root) {
-                    return Err("roots contains an invalid root session ID");
-                }
+                Ok(SessionMap(map))
             }
         }
-        let mut sessions = HashMap::with_capacity(raw_sessions.len());
-        for item in raw_sessions {
-            let Some(sid) = item.as_str() else {
-                return Err("sessions entries must be strings");
-            };
-            if !browse_core::valid_session_id(sid) {
-                return Err("sessions contains an invalid session ID");
-            }
-            let root = raw_roots
-                .and_then(|roots| roots.get(sid))
-                .and_then(Value::as_str)
-                .unwrap_or(sid);
-            sessions.insert(sid.to_string(), root.to_string());
-        }
-        Ok((prefer_in_app, sessions))
+        deserializer.deserialize_map(SessionMapVisitor)
     }
 }
 
-/// Whether a browser name or id refers to the reserved in-app browser.
-pub(crate) fn is_in_app_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    trimmed.eq_ignore_ascii_case(IN_APP_ID)
-        || trimmed.eq_ignore_ascii_case(IN_APP_NAME)
-        || trimmed == IN_APP_KEY
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionSnapshot {
+    #[serde(default)]
+    prefer_in_app: bool,
+    #[serde(default)]
+    sessions: SessionMap,
 }
 
-#[derive(Debug, Clone)]
-struct InAppRpcError {
-    code: String,
-    message: String,
-    interrupted: bool,
-    timeout_ms: Option<u64>,
+#[derive(Debug, Deserialize)]
+#[serde(tag = "method", content = "params")]
+enum HelloFrame {
+    #[serde(rename = "hello")]
+    Hello(HelloParams),
 }
 
-impl InAppRpcError {
-    fn from_reply(err: &Value) -> Self {
-        if let Some(message) = err.as_str() {
-            return Self { code: "protocol".into(), message: message.to_string(), interrupted: false, timeout_ms: None };
-        }
-        let code = err.get("code").and_then(Value::as_str).unwrap_or("protocol").to_string();
-        let message = err.get("message").and_then(Value::as_str).unwrap_or("in-app driver error").to_string();
-        let interrupted = err.get("interrupted").and_then(Value::as_bool).unwrap_or(false);
-        let timeout_ms = err.get("ms").and_then(Value::as_u64);
-        Self { code, message, interrupted, timeout_ms }
-    }
+#[derive(Debug, Deserialize)]
+struct MethodProbe {
+    method: String,
+}
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HelloParams {
+    driver_version: u32,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    capabilities: HashSet<InAppCapability>,
+    #[serde(default)]
+    url_source: UrlSource,
+    #[serde(default)]
+    prefer_in_app: bool,
+    #[serde(default)]
+    sessions: SessionMap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ErrorCode {
+    MissingTab,
+    Unattachable,
+    Detached,
+    Timeout,
+    Crashed,
+    Disconnected,
+    Overloaded,
+    Unsupported,
+    Refused,
+    Protocol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DriverRpcError {
+    pub(crate) code: ErrorCode,
+    pub(crate) message: String,
+    #[serde(default)]
+    pub(crate) interrupted: bool,
+    #[serde(default)]
+    pub(crate) ms: Option<u64>,
+}
+
+impl DriverRpcError {
     fn disconnected(message: impl Into<String>, interrupted: bool) -> Self {
-        Self { code: "disconnected".into(), message: message.into(), interrupted, timeout_ms: None }
-    }
-
-    fn timeout(timeout: Duration, method: &str) -> Self {
-        let ms = timeout.as_millis() as u64;
-        Self {
-            code: "timeout".into(),
-            message: format!("{method} did not answer within {ms} ms"),
-            interrupted: false,
-            timeout_ms: Some(ms),
-        }
+        Self { code: ErrorCode::Disconnected, message: message.into(), interrupted, ms: None }
     }
 
     fn into_driver_error(self) -> DriverError {
-        match self.code.as_str() {
-            "missing_tab" | "closed" => DriverError::Closed(CloseReason::Closed),
-            "crashed" => DriverError::Closed(CloseReason::Crashed),
-            "disconnected" if self.interrupted => DriverError::Interrupted {
+        match self.code {
+            ErrorCode::MissingTab => DriverError::Closed(CloseReason::Closed),
+            ErrorCode::Crashed => DriverError::Closed(CloseReason::Crashed),
+            ErrorCode::Disconnected if self.interrupted => DriverError::Interrupted {
                 message: format!("{} while the command was in flight; it may already have run", self.message),
                 reattached: false,
             },
-            "disconnected" => DriverError::Closed(CloseReason::BrowserDisconnected),
-            "detached" | "not_attached" if self.interrupted => {
-                DriverError::Interrupted { message: self.message, reattached: false }
-            }
-            "detached" | "not_attached" => DriverError::Closed(CloseReason::Detached(self.message)),
-            "unattachable" => DriverError::Unattachable(self.message),
-            "timeout" => DriverError::Timeout(self.timeout_ms.map(Duration::from_millis).unwrap_or(RPC_TIMEOUT)),
-            "unsupported" => DriverError::Unsupported("operation"),
-            "refused" | "forbidden" => DriverError::Refused(self.message),
-            _ => DriverError::Protocol(self.message),
+            ErrorCode::Disconnected => DriverError::Closed(CloseReason::BrowserDisconnected),
+            ErrorCode::Detached if self.interrupted => DriverError::Interrupted { message: self.message, reattached: false },
+            ErrorCode::Detached => DriverError::Closed(CloseReason::Detached(self.message)),
+            ErrorCode::Unattachable => DriverError::Unattachable(self.message),
+            ErrorCode::Timeout => DriverError::Timeout(self.ms.map(Duration::from_millis).unwrap_or(RPC_TIMEOUT)),
+            ErrorCode::Unsupported => DriverError::Unsupported("operation"),
+            ErrorCode::Refused => DriverError::Refused(self.message),
+            ErrorCode::Overloaded | ErrorCode::Protocol => DriverError::Protocol(self.message),
         }
     }
 
     fn into_cdp_error(self) -> CdpError {
-        match self.code.as_str() {
-            "missing_tab" | "closed" | "crashed" => CdpError::TargetClosed,
-            "disconnected" if self.interrupted => CdpError::Interrupted {
+        match self.code {
+            ErrorCode::MissingTab | ErrorCode::Crashed => CdpError::TargetClosed,
+            ErrorCode::Disconnected if self.interrupted => CdpError::Interrupted {
                 message: format!("{} while the command was in flight; it may already have run", self.message),
                 reattached: false,
             },
-            "disconnected" => CdpError::Disconnected,
-            "detached" | "not_attached" if self.interrupted => {
-                CdpError::Interrupted { message: self.message, reattached: false }
-            }
-            "detached" | "not_attached" => CdpError::Detached(self.message),
-            "unattachable" => CdpError::Unattachable(self.message),
-            "timeout" => CdpError::Timeout(self.timeout_ms.unwrap_or(RPC_TIMEOUT.as_millis() as u64)),
-            "refused" | "forbidden" => {
+            ErrorCode::Disconnected => CdpError::Disconnected,
+            ErrorCode::Detached if self.interrupted => CdpError::Interrupted { message: self.message, reattached: false },
+            ErrorCode::Detached => CdpError::Detached(self.message),
+            ErrorCode::Unattachable => CdpError::Unattachable(self.message),
+            ErrorCode::Timeout => CdpError::Timeout(self.ms.unwrap_or(RPC_TIMEOUT.as_millis() as u64)),
+            ErrorCode::Refused => {
                 if self.message.trim_start().starts_with("browse blocked") {
                     CdpError::Protocol(self.message)
                 } else {
                     CdpError::Protocol(format!("browse blocked: {}", self.message))
                 }
             }
-            _ => CdpError::from_raw(self.message),
+            ErrorCode::Overloaded | ErrorCode::Unsupported | ErrorCode::Protocol => CdpError::from_raw(self.message),
         }
     }
 }
 
-struct PendingState {
-    closed: bool,
-    map: HashMap<u64, oneshot::Sender<Result<Value, InAppRpcError>>>,
-    /// Bounded ring of cancelled/timed-out `tabs.open` RPC IDs so a late `targetId` reply is closed.
-    cancelled_opens: VecDeque<u64>,
-}
-
-struct PendingGuard<'a> {
-    transport: &'a InAppTransport,
+#[derive(Serialize)]
+struct OutboundRequest<'a> {
     id: u64,
-    armed: bool,
-    sent: bool,
-    is_open: bool,
+    #[serde(flatten)]
+    command: OutboundCommand<'a>,
 }
 
-impl Drop for PendingGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut pending = self.transport.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.map.remove(&self.id);
-        if self.sent && self.is_open && !pending.closed {
-            if pending.cancelled_opens.len() >= MAX_CANCELLED_OPENS {
-                pending.cancelled_opens.pop_front();
-            }
-            pending.cancelled_opens.push_back(self.id);
+#[derive(Serialize)]
+#[serde(tag = "method", content = "params")]
+enum OutboundCommand<'a> {
+    #[serde(rename = "tabs.open")]
+    TabsOpen(TabsOpenParams<'a>),
+    #[serde(rename = "tabs.close")]
+    TabsClose(TabTargetParams<'a>),
+    #[serde(rename = "tabs.release")]
+    TabsRelease(TabTargetParams<'a>),
+    #[serde(rename = "tabs.focus")]
+    TabsFocus(TabTargetParams<'a>),
+    #[serde(rename = "cdp.send")]
+    CdpSend(CdpSendParams<'a>),
+}
+
+impl OutboundCommand<'_> {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::TabsOpen(_) => "tabs.open",
+            Self::TabsClose(_) => "tabs.close",
+            Self::TabsRelease(_) => "tabs.release",
+            Self::TabsFocus(_) => "tabs.focus",
+            Self::CdpSend(_) => "cdp.send",
         }
     }
 }
 
-/// Multiplexed JSON-RPC transport for one connected `/in-app` WebSocket.
-///
-/// No idle liveness timeout is enforced: OpenCode Desktop keeps CEF asleep with 0 tabs until the first
-/// `tabs.open`, and WebSocket-level ping/pong frames are handled by the underlying actor.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabsOpenParams<'a> {
+    options: &'a TabOptions,
+    session_id: &'a SessionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabTargetParams<'a> {
+    target_id: &'a TargetId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_session_id: Option<&'a SessionId>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CdpSendParams<'a> {
+    target_id: &'a TargetId,
+    method: &'a str,
+    params: &'a Value,
+    /// Flattened CDP child/OOPIF session ID (distinct from `callerSessionId`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_session_id: Option<&'a SessionId>,
+}
+
+#[derive(Serialize)]
+struct RelayReadyFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    event: &'static str,
+    params: RelayReadyParams<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayReadyParams<'a> {
+    browser_id: &'a str,
+    browser_name: &'a str,
+    driver_version: u32,
+    relay_version: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TabsOpenResult {
+    target_id: TargetId,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InboundFrame {
+    Reply(InboundReply),
+    Event(InboundEvent),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboundReply {
+    id: u64,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<DriverRpcError>,
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", content = "params")]
+enum InboundEvent {
+    #[serde(rename = "cdp.event")]
+    CdpEvent(CdpEventParams),
+    #[serde(rename = "tabs.opened")]
+    TabsOpened(TabsOpenedParams),
+    #[serde(rename = "tabs.closed")]
+    TabsClosed(TargetOnlyParams),
+    #[serde(rename = "tabs.crashed")]
+    TabsCrashed(TargetOnlyParams),
+    #[serde(rename = "sessions.sync")]
+    SessionsSync(SessionSnapshot),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CdpEventParams {
+    target_id: TargetId,
+    method: String,
+    #[serde(default = "empty_object")]
+    params: Value,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+/// Popups only: embedded drivers do not lend unscoped user tabs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TabsOpenedParams {
+    target_id: TargetId,
+    opener_target_id: TargetId,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TargetOnlyParams {
+    target_id: TargetId,
+}
+
+// ---------------------------------------------------------------------------
+// In-memory session state & transport
+// ---------------------------------------------------------------------------
+
+/// Ephemeral, in-memory visibility and default-preference state reported by the embedded host.
+/// Never persisted; cleared and marked `closed` on disconnect so a racing `sessions.sync` cannot repopulate it.
+#[derive(Debug, Default)]
+pub(crate) struct InAppSessions {
+    pub(crate) closed: bool,
+    pub(crate) prefer_in_app: bool,
+    pub(crate) sessions: HashMap<SessionId, ScopeId>,
+}
+
+/// Multiplexed JSON-RPC transport for one connected `/in-app` WebSocket (no idle 0-tab liveness kill).
 pub(crate) struct InAppTransport {
-    ws: WsHandle,
-    pending: Mutex<PendingState>,
+    rpc: WsRpc<DriverRpcError>,
     browser_events: broadcast::Sender<BrowserEvent>,
-    tab_events: Mutex<HashMap<String, Arc<broadcast::Sender<CdpEvent>>>>,
+    tab_events: Mutex<HashMap<TargetId, Arc<broadcast::Sender<CdpEvent>>>>,
     capabilities: HashSet<InAppCapability>,
     sessions: Arc<RwLock<InAppSessions>>,
     relay: Weak<Relay>,
-    next_id: AtomicU64,
     reader: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl InAppTransport {
-    /// Starts the transport and returns a `BrowserEvent` receiver subscribed **before** the reader task
-    /// starts, so an immediate disconnect can never be missed before registration.
+    /// Starts the transport and returns a `BrowserEvent` receiver subscribed before the reader task starts.
     fn from_ws<S>(
         ws: WebSocketStream<S>,
         capabilities: HashSet<InAppCapability>,
@@ -282,28 +389,24 @@ impl InAppTransport {
         let (handle, mut events) = WsActor::spawn(ws, WRITE_TIMEOUT);
         let (browser_events, initial_rx) = broadcast::channel(BROWSER_EVENT_CAP);
         let transport = Arc::new(Self {
-            ws: handle,
-            pending: Mutex::new(PendingState { closed: false, map: HashMap::new(), cancelled_opens: VecDeque::new() }),
+            rpc: WsRpc::new(handle, MAX_CANCELLED_OPENS),
             browser_events,
             tab_events: Mutex::new(HashMap::new()),
             capabilities,
             sessions,
             relay,
-            next_id: AtomicU64::new(1),
             reader: Mutex::new(None),
         });
 
-        // Hold a Weak reference so dropping the driver/transport actually runs Drop and aborts this task.
-        let read_transport = Arc::downgrade(&transport);
+        let weak = Arc::downgrade(&transport);
         let reader = tokio::spawn(async move {
             while let Some(event) = events.recv().await {
-                let Some(transport) = read_transport.upgrade() else { return };
+                let Some(transport) = weak.upgrade() else { return };
                 match event {
-                    WsEvent::Text(text) => {
-                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                            transport.handle_message(value);
-                        }
-                    }
+                    WsEvent::Text(text) => match serde_json::from_str::<InboundFrame>(&text) {
+                        Ok(frame) => transport.handle_frame(frame),
+                        Err(error) => rlog!("in_app.frame_rejected", error = error.to_string()),
+                    },
                     WsEvent::Pong => {}
                     WsEvent::Closed(_) => {
                         transport.mark_closed("In-app browser disconnected");
@@ -311,7 +414,7 @@ impl InAppTransport {
                     }
                 }
             }
-            if let Some(transport) = read_transport.upgrade() {
+            if let Some(transport) = weak.upgrade() {
                 transport.mark_closed("In-app browser disconnected");
             }
         });
@@ -319,33 +422,13 @@ impl InAppTransport {
         (transport, initial_rx)
     }
 
-    fn is_closed(&self) -> bool {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).closed || self.ws.is_closed()
-    }
-
-    fn supports(&self, capability: InAppCapability) -> bool {
-        self.capabilities.contains(&capability)
-    }
-
-    fn try_send_raw(&self, value: &Value) -> Result<(), SendError> {
-        self.ws.try_send_text(value.to_string())
-    }
-
-    fn close(&self, code: u16, reason: &str) {
-        self.ws.close(Some(WsHandle::close_frame(code, reason)));
+    pub(crate) fn close(&self, code: u16, reason: &str) {
+        self.rpc.close_ws(code, reason);
         self.mark_closed(reason);
     }
 
     fn mark_closed(&self, reason: &str) {
-        let waiters = {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            if pending.closed {
-                return;
-            }
-            pending.closed = true;
-            pending.cancelled_opens.clear();
-            std::mem::take(&mut pending.map)
-        };
+        let Some(waiters) = self.rpc.close_pending() else { return };
         {
             let mut sessions = self.sessions.write().unwrap_or_else(|p| p.into_inner());
             sessions.closed = true;
@@ -353,156 +436,124 @@ impl InAppTransport {
             sessions.sessions.clear();
         }
         for (_, tx) in waiters {
-            let _ = tx.send(Err(InAppRpcError::disconnected(reason, true)));
+            let _ = tx.send(Err(DriverRpcError::disconnected(reason, true)));
         }
         self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let _ = self.browser_events.send(BrowserEvent::Disconnected);
     }
 
-    fn tab_channel(&self, target_id: &str) -> Arc<broadcast::Sender<CdpEvent>> {
+    fn tab_channel(&self, target: &TargetId) -> Arc<broadcast::Sender<CdpEvent>> {
         let mut tabs = self.tab_events.lock().unwrap_or_else(|p| p.into_inner());
-        tabs.entry(target_id.to_string()).or_insert_with(|| Arc::new(broadcast::channel(TAB_EVENT_CAP).0)).clone()
+        tabs.entry(target.clone()).or_insert_with(|| Arc::new(broadcast::channel(TAB_EVENT_CAP).0)).clone()
     }
 
-    fn remove_tab_channel(&self, target_id: &str) {
-        self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).remove(target_id);
+    fn remove_tab_channel(&self, target: &TargetId) {
+        self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).remove(target);
     }
 
-    fn handle_message(&self, value: Value) {
-        if let Some(id) = value.get("id").and_then(Value::as_u64) {
-            let (tx, was_cancelled_open) = {
-                let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-                let tx = pending.map.remove(&id);
-                let cancelled = if tx.is_none()
-                    && let Some(pos) = pending.cancelled_opens.iter().position(|&cid| cid == id)
-                {
-                    pending.cancelled_opens.remove(pos);
-                    true
-                } else {
-                    false
-                };
-                (tx, cancelled)
-            };
-            if let Some(tx) = tx {
-                let outcome = match value.get("error").filter(|e| !e.is_null()) {
-                    Some(err) => Err(InAppRpcError::from_reply(err)),
-                    None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
-                };
-                let _ = tx.send(outcome);
-            } else if was_cancelled_open
-                && value.get("error").is_none_or(Value::is_null)
-                && let Some(target_id) = value.get("result").and_then(|r| str_field(r, "targetId")).filter(|s| !s.is_empty())
-            {
-                // Close a tab whose tabs.open timed out or was cancelled before Desktop replied.
-                rlog!("in_app.orphan_open_closed", targetId = target_id);
-                let close_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let _ = self.try_send_raw(&json!({ "id": close_id, "method": "tabs.close", "params": { "targetId": target_id } }));
-            }
-            return;
-        }
-        let Some(event) = value.get("event").and_then(Value::as_str) else { return };
-        let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
-        match event {
-            "cdp.event" => {
-                let Some(target_id) = str_field(&params, "targetId") else { return };
-                let Some(method) = str_field(&params, "method") else { return };
-                let sender = self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).get(target_id).cloned();
-                if let Some(sender) = sender {
-                    let cdp_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
-                    let session_id = str_field(&params, "sessionId").filter(|s| !s.is_empty()).map(str::to_string);
-                    let _ = sender.send(CdpEvent { method: method.to_string(), params: cdp_params, session_id });
+    fn handle_frame(&self, frame: InboundFrame) {
+        match frame {
+            InboundFrame::Reply(reply) => match self.rpc.take_reply(reply.id) {
+                ReplySlot::Waiter(tx) => {
+                    let outcome = match reply.error {
+                        Some(err) => Err(err),
+                        None => Ok(reply.result.unwrap_or(Value::Null)),
+                    };
+                    let _ = tx.send(outcome);
                 }
-            }
-            "tabs.opened" => {
-                let Some(target_id) = str_field(&params, "targetId").filter(|s| !s.is_empty()) else { return };
-                if params.get("lent").and_then(Value::as_bool).unwrap_or(false) {
-                    // In-app tabs must be scoped to a Desktop root session; lent tabs carry none and would be invisible.
-                    rlog!("in_app.lent_ignored", targetId = target_id);
-                    return;
+                ReplySlot::Cancelled if reply.error.is_none() => {
+                    if let Some(opened) = reply.result.and_then(|v| serde_json::from_value::<TabsOpenResult>(v).ok())
+                        && !opened.target_id.as_str().is_empty()
+                    {
+                        rlog!("in_app.orphan_open_closed", targetId = opened.target_id.as_str());
+                        let req = OutboundRequest {
+                            id: self.rpc.next_id(),
+                            command: OutboundCommand::TabsClose(TabTargetParams {
+                                target_id: &opened.target_id,
+                                caller_session_id: None,
+                            }),
+                        };
+                        let _ = self.rpc.try_send_json(&req);
+                    }
                 }
-                let opener = str_field(&params, "openerTargetId").filter(|s| !s.is_empty()).map(TargetId::from);
-                let url = str_field(&params, "url").unwrap_or_default().to_string();
-                let _ = self.browser_events.send(BrowserEvent::TabOpened {
-                    target: TargetId::from(target_id),
-                    opener,
-                    url,
-                    lent: false,
-                });
-            }
-            "tabs.closed" => {
-                let Some(target_id) = str_field(&params, "targetId").filter(|s| !s.is_empty()) else { return };
-                self.remove_tab_channel(target_id);
-                let _ = self.browser_events.send(BrowserEvent::TabClosed { target: TargetId::from(target_id) });
-            }
-            "tabs.crashed" => {
-                let Some(target_id) = str_field(&params, "targetId").filter(|s| !s.is_empty()) else { return };
-                let sender = self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).get(target_id).cloned();
-                if let Some(sender) = sender {
-                    let _ = sender.send(CdpEvent {
-                        method: "Inspector.targetCrashed".into(),
-                        params: json!({}),
-                        session_id: None,
+                ReplySlot::Cancelled | ReplySlot::Unknown => {}
+            },
+            InboundFrame::Event(event) => match event {
+                InboundEvent::CdpEvent(ev) => {
+                    let sender = self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).get(&ev.target_id).cloned();
+                    if let Some(sender) = sender {
+                        let session_id = ev.session_id.filter(|s| !s.is_empty());
+                        let _ = sender.send(CdpEvent { method: ev.method, params: ev.params, session_id });
+                    }
+                }
+                InboundEvent::TabsOpened(ev) => {
+                    if ev.target_id.as_str().is_empty() || ev.opener_target_id.as_str().is_empty() {
+                        return;
+                    }
+                    let _ = self.browser_events.send(BrowserEvent::TabOpened {
+                        target: ev.target_id,
+                        opener: Some(ev.opener_target_id),
+                        url: ev.url,
+                        lent: false,
                     });
                 }
-            }
-            "sessions.sync" => {
-                let (prefer_in_app, sessions) = match InAppSessions::parse(&params) {
-                    Ok(parsed) => parsed,
-                    Err(reason) => {
-                        rlog!("in_app.sessions_sync_rejected", reason = reason);
-                        return;
-                    }
-                };
-                {
-                    let mut state = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-                    if state.closed {
-                        return;
-                    }
-                    state.prefer_in_app = prefer_in_app;
-                    state.sessions = sessions;
+                InboundEvent::TabsClosed(ev) if !ev.target_id.as_str().is_empty() => {
+                    self.remove_tab_channel(&ev.target_id);
+                    let _ = self.browser_events.send(BrowserEvent::TabClosed { target: ev.target_id });
                 }
-                if let Some(relay) = self.relay.upgrade() {
-                    relay.browsers_changed();
+                InboundEvent::TabsCrashed(ev) if !ev.target_id.as_str().is_empty() => {
+                    let sender = self.tab_events.lock().unwrap_or_else(|p| p.into_inner()).get(&ev.target_id).cloned();
+                    if let Some(sender) = sender {
+                        let _ = sender.send(CdpEvent { method: "Inspector.targetCrashed".into(), params: json!({}), session_id: None });
+                    }
                 }
-            }
-            _ => {}
+                InboundEvent::SessionsSync(snapshot) => {
+                    {
+                        let mut state = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+                        if state.closed {
+                            return;
+                        }
+                        state.prefer_in_app = snapshot.prefer_in_app;
+                        state.sessions = snapshot.sessions.0;
+                    }
+                    if let Some(relay) = self.relay.upgrade() {
+                        relay.browsers_changed();
+                    }
+                }
+                InboundEvent::TabsClosed(_) | InboundEvent::TabsCrashed(_) => {}
+            },
         }
     }
 
-    async fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, InAppRpcError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            if pending.closed {
-                return Err(InAppRpcError::disconnected("In-app browser is not connected", false));
-            }
-            pending.map.insert(id, tx);
-        }
-        let mut guard = PendingGuard { transport: self, id, armed: true, sent: false, is_open: method == "tabs.open" };
-        let frame = json!({ "id": id, "method": method, "params": params }).to_string();
-        if let Err(err) = self.ws.try_send_text(frame) {
-            return Err(match err {
-                SendError::Closed => InAppRpcError::disconnected("In-app browser is not connected", false),
-                SendError::Full => InAppRpcError {
-                    code: "overloaded".into(),
-                    message: "in-app browser send queue is full".into(),
+    async fn call(&self, command: OutboundCommand<'_>, timeout: Duration) -> Result<Value, DriverRpcError> {
+        let name = command.name();
+        let track_cancel = matches!(command, OutboundCommand::TabsOpen(_));
+        let outcome = self
+            .rpc
+            .call(
+                |id| serde_json::to_string(&OutboundRequest { id, command }).expect("RPC request serializes"),
+                timeout,
+                track_cancel,
+            )
+            .await;
+        match outcome {
+            RpcOutcome::Reply(result) => result,
+            RpcOutcome::Closed { interrupted } => Err(DriverRpcError::disconnected("In-app browser is not connected", interrupted)),
+            RpcOutcome::Overloaded => Err(DriverRpcError {
+                code: ErrorCode::Overloaded,
+                message: "in-app browser send queue is full".into(),
+                interrupted: false,
+                ms: None,
+            }),
+            RpcOutcome::Timeout => {
+                let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                Err(DriverRpcError {
+                    code: ErrorCode::Timeout,
+                    message: format!("{name} did not answer within {ms} ms"),
                     interrupted: false,
-                    timeout_ms: None,
-                },
-            });
-        }
-        guard.sent = true;
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => {
-                guard.armed = false;
-                result
+                    ms: Some(ms),
+                })
             }
-            Ok(Err(_)) => {
-                guard.armed = false;
-                Err(InAppRpcError::disconnected("In-app browser disconnected", true))
-            }
-            Err(_) => Err(InAppRpcError::timeout(timeout, method)),
         }
     }
 }
@@ -515,54 +566,49 @@ impl Drop for InAppTransport {
     }
 }
 
-/// Attaches `callerSessionId` when a validated OpenCode session is in scope. Only tasks explicitly
-/// scoped as `Caller::Internal` may omit it; an unset task-local fails closed.
-fn attach_caller_session(params: &mut Value) -> Result<(), &'static str> {
-    if let Some(session_id) = crate::serve::caller_session_id() {
-        params["callerSessionId"] = json!(session_id);
-        return Ok(());
+/// Resolves the caller session to forward on an embedded-driver command.
+/// Only `Caller::Internal` may omit it; any other caller without a valid OpenCode session fails closed.
+fn require_caller_session(caller: &Caller) -> Result<Option<SessionId>, &'static str> {
+    match caller {
+        Caller::Internal => Ok(None),
+        Caller::External { .. } => caller
+            .session_id()
+            .cloned()
+            .map(Some)
+            .ok_or("browse blocked in-app operation: an OpenCode session (OpenCode-Browser-Session) is required"),
     }
-    if crate::serve::caller_is_internal() {
-        return Ok(());
-    }
-    Err("browse blocked in-app operation: an OpenCode session (OpenCode-Browser-Session) is required")
 }
+
+// ---------------------------------------------------------------------------
+// Cdp + BrowserDriver implementations
+// ---------------------------------------------------------------------------
 
 struct InAppTabCdp {
     transport: Arc<InAppTransport>,
-    target_id: String,
+    target: TargetId,
     events: Weak<broadcast::Sender<CdpEvent>>,
 }
 
 impl InAppTabCdp {
-    /// Looks up the tab's effective `read_only` flag for CDP guardrails. Internal tasks (e.g.
-    /// allowlist blanking) and a brand-new read-only tab's initial `Page.navigate` from
-    /// `create_tab_direct_reserved` are exempted; `GuardedTabDriver` enforces read-only on all tool calls.
-    fn is_read_only_for(&self, method: &str) -> bool {
-        if crate::serve::caller_is_internal() {
+    fn is_read_only_for(&self, caller: &Caller, method: &str) -> bool {
+        if caller.is_internal() {
             return false;
         }
         let Some(relay) = self.transport.relay.upgrade() else { return true };
         let st = relay.st();
-        let Some(tab) = st.tabs.values().find(|t| t.link_key() == IN_APP_KEY && t.target_id() == self.target_id) else {
+        let Some(tab) = st.tabs.values().find(|t| t.link_key() == DRIVER_KEY && t.target_id() == self.target.as_str()) else {
             return false;
         };
-        if !tab.options.read_only {
-            return false;
-        }
-        !(method == "Page.navigate" && tab.nav_seq == 0 && !crate::tabs::real_url(&tab.url))
+        tab.options.read_only && !(method == "Page.navigate" && tab.nav_seq == 0 && !crate::tabs::real_url(&tab.url))
     }
 
-    /// URLs of pages in the same tab/opener/group **and** same `TabScope`, for cookie/storage scoping.
     fn page_urls(&self) -> Vec<String> {
         let Some(relay) = self.transport.relay.upgrade() else { return Vec::new() };
         let st = relay.st();
-        let Some(me) = st.tabs.values().find(|t| t.link_key() == IN_APP_KEY && t.target_id() == self.target_id) else {
+        let Some(me) = st.tabs.values().find(|t| t.link_key() == DRIVER_KEY && t.target_id() == self.target.as_str()) else {
             return Vec::new();
         };
-        let scope = me.scope();
-        let group = me.options.group.clone();
-        let my_id = me.id();
+        let (scope, group, my_id) = (me.scope(), me.options.group.clone(), me.id());
         st.tabs
             .values()
             .filter(|t| {
@@ -580,31 +626,26 @@ impl InAppTabCdp {
 #[async_trait]
 impl Cdp for InAppTabCdp {
     async fn send(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Value, CdpError> {
+        let caller = crate::serve::caller();
+        let caller_session = require_caller_session(&caller).map_err(|msg| CdpError::Protocol(msg.to_string()))?;
         let params = if params.is_null() { json!({}) } else { params };
-        let read_only = self.is_read_only_for(method);
-        if let Some(refusal) = crate::guardrails::guard_for_driver(method, &params, read_only, true, &|| self.page_urls()) {
+        let policy = GuardPolicy::from_env(self.is_read_only_for(&caller, method), true);
+        if let Some(refusal) = crate::guardrails::guard_with(method, &params, policy, &|| self.page_urls()) {
             return Err(CdpError::Protocol(refusal));
         }
-        let mut payload = json!({
-            "targetId": self.target_id,
-            "method": method,
-            "params": params,
+        let cmd = OutboundCommand::CdpSend(CdpSendParams {
+            target_id: &self.target,
+            method,
+            params: &params,
+            session_id,
+            caller_session_id: caller_session.as_ref(),
         });
-        // `sessionId` is strictly the flattened CDP child/OOPIF session ID; the OpenCode caller
-        // session travels separately in `callerSessionId`.
-        if let Some(session_id) = session_id {
-            payload["sessionId"] = json!(session_id);
-        }
-        attach_caller_session(&mut payload).map_err(|msg| CdpError::Protocol(msg.to_string()))?;
-        let result = self.transport.call("cdp.send", payload, RPC_TIMEOUT).await.map_err(InAppRpcError::into_cdp_error)?;
+        let result = self.transport.call(cmd, RPC_TIMEOUT).await.map_err(DriverRpcError::into_cdp_error)?;
         Ok(crate::guardrails::scope_result(method, result, &|| self.page_urls()))
     }
 
     fn events(&self) -> broadcast::Receiver<CdpEvent> {
-        match self.events.upgrade() {
-            Some(sender) => sender.subscribe(),
-            None => broadcast::channel(1).1,
-        }
+        self.events.upgrade().map_or_else(|| broadcast::channel(1).1, |sender| sender.subscribe())
     }
 }
 
@@ -617,10 +658,10 @@ impl InAppBrowserDriver {
     fn new(transport: Arc<InAppTransport>) -> Arc<Self> {
         Arc::new(Self {
             info: DriverInfo {
-                id: IN_APP_ID.into(),
-                name: IN_APP_NAME.into(),
-                protocol: IN_APP_PROTOCOL.into(),
-                transport: IN_APP_TRANSPORT.into(),
+                id: DRIVER_ID.into(),
+                name: DRIVER_NAME.into(),
+                protocol: DRIVER_PROTOCOL.into(),
+                transport: DRIVER_TRANSPORT.into(),
                 browser: "OpenCode Desktop".into(),
             },
             transport,
@@ -639,75 +680,82 @@ impl BrowserDriver for InAppBrowserDriver {
     }
 
     async fn open(&self, url: Option<&str>, opts: &TabOptions) -> DriverResult<TargetId> {
-        let Some(session_id) = crate::serve::caller_session_id() else {
+        let caller = crate::serve::caller();
+        let Some(session_id) = caller.session_id() else {
             return Err(DriverError::Refused(
                 "browse blocked opening an in-app tab: an OpenCode session (OpenCode-Browser-Session) is required".into(),
             ));
         };
         let allowed = {
             let state = self.transport.sessions.read().unwrap_or_else(|p| p.into_inner());
-            !state.closed && state.sessions.contains_key(&session_id)
+            !state.closed && state.sessions.contains_key(session_id)
         };
         if !allowed {
             return Err(DriverError::Refused(
                 "browse blocked opening an in-app tab: this session is not open in OpenCode Desktop".into(),
             ));
         }
-        let mut params = json!({ "options": opts, "sessionId": session_id });
-        if let Some(url) = url {
-            params["url"] = json!(url);
+        let cmd = OutboundCommand::TabsOpen(TabsOpenParams { options: opts, session_id, url });
+        let raw = self.transport.call(cmd, OPEN_TIMEOUT).await.map_err(DriverRpcError::into_driver_error)?;
+        let opened: TabsOpenResult = serde_json::from_value(raw)
+            .map_err(|_| DriverError::Protocol("tabs.open did not return a valid targetId".into()))?;
+        if opened.target_id.as_str().is_empty() {
+            return Err(DriverError::Protocol("tabs.open returned an empty targetId".into()));
         }
-        let result = self.transport.call("tabs.open", params, OPEN_TIMEOUT).await.map_err(InAppRpcError::into_driver_error)?;
-        let target_id = str_field(&result, "targetId")
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| DriverError::Protocol("tabs.open did not return a targetId".into()))?;
-        let _ = self.transport.tab_channel(target_id);
-        Ok(TargetId::from(target_id))
+        let _ = self.transport.tab_channel(&opened.target_id);
+        Ok(opened.target_id)
     }
 
     async fn close(&self, target: &TargetId) -> DriverResult<()> {
-        let mut params = json!({ "targetId": target.as_str() });
-        attach_caller_session(&mut params).map_err(|msg| DriverError::Refused(msg.to_string()))?;
-        let result = self.transport.call("tabs.close", params, RPC_TIMEOUT).await;
-        match result {
+        let caller_session = require_caller_session(&crate::serve::caller()).map_err(|m| DriverError::Refused(m.into()))?;
+        let cmd = OutboundCommand::TabsClose(TabTargetParams { target_id: target, caller_session_id: caller_session.as_ref() });
+        match self.transport.call(cmd, RPC_TIMEOUT).await {
             Ok(_) => {
-                self.transport.remove_tab_channel(target.as_str());
+                self.transport.remove_tab_channel(target);
                 Ok(())
             }
-            Err(err) if matches!(err.code.as_str(), "missing_tab" | "closed") => {
-                self.transport.remove_tab_channel(target.as_str());
+            Err(err) if err.code == ErrorCode::MissingTab => {
+                self.transport.remove_tab_channel(target);
                 Ok(())
             }
-            // Keep the tab's CDP event channel intact if Desktop refused the close (e.g. wrong session).
+            // Keep the tab's CDP event channel intact if the host refused the close (e.g. wrong session).
             Err(err) => Err(err.into_driver_error()),
         }
     }
 
     async fn release(&self, target: &TargetId) -> DriverResult<()> {
-        let mut params = json!({ "targetId": target.as_str() });
-        attach_caller_session(&mut params).map_err(|msg| DriverError::Refused(msg.to_string()))?;
-        let result = self.transport.call("tabs.release", params, RPC_TIMEOUT).await;
-        match result {
+        let caller_session = require_caller_session(&crate::serve::caller()).map_err(|m| DriverError::Refused(m.into()))?;
+        let cmd = OutboundCommand::TabsRelease(TabTargetParams { target_id: target, caller_session_id: caller_session.as_ref() });
+        match self.transport.call(cmd, RPC_TIMEOUT).await {
             Ok(_) => {
-                self.transport.remove_tab_channel(target.as_str());
+                self.transport.remove_tab_channel(target);
                 Ok(())
             }
-            Err(err) if matches!(err.code.as_str(), "unsupported" | "missing_tab" | "closed") => {
-                self.transport.remove_tab_channel(target.as_str());
+            Err(err) if matches!(err.code, ErrorCode::Unsupported | ErrorCode::MissingTab) => {
+                self.transport.remove_tab_channel(target);
                 Ok(())
             }
             Err(err) => Err(err.into_driver_error()),
         }
     }
 
+    async fn focus(&self, target: &TargetId) -> DriverResult<()> {
+        if !self.transport.capabilities.contains(&InAppCapability::TabsFocus) {
+            return Err(DriverError::Unsupported("focus"));
+        }
+        let caller_session = require_caller_session(&crate::serve::caller()).map_err(|m| DriverError::Refused(m.into()))?;
+        let cmd = OutboundCommand::TabsFocus(TabTargetParams { target_id: target, caller_session_id: caller_session.as_ref() });
+        self.transport.call(cmd, FOCUS_TIMEOUT).await.map(|_| ()).map_err(DriverRpcError::into_driver_error)
+    }
+
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>> {
-        if self.transport.is_closed() {
+        if self.transport.rpc.is_closed() {
             return Err(DriverError::Closed(CloseReason::BrowserDisconnected));
         }
-        let sender = self.transport.tab_channel(target.as_str());
+        let sender = self.transport.tab_channel(target);
         let cdp: Arc<dyn Cdp> = Arc::new(InAppTabCdp {
             transport: self.transport.clone(),
-            target_id: target.to_string(),
+            target: target.clone(),
             events: Arc::downgrade(&sender),
         });
         Ok(CdpTabDriver::new(cdp))
@@ -718,67 +766,31 @@ impl BrowserDriver for InAppBrowserDriver {
     }
 }
 
-fn remember_transport(relay: &Relay, reg_id: u64, transport: &Arc<InAppTransport>) {
-    let mut map = relay.in_app_transports.lock().unwrap_or_else(|p| p.into_inner());
-    map.retain(|_, weak| weak.strong_count() > 0);
-    map.insert(reg_id, Arc::downgrade(transport));
-}
-
-fn bound_transport(relay: &Relay, reg_id: u64) -> Option<Arc<InAppTransport>> {
-    relay.in_app_transports.lock().unwrap_or_else(|p| p.into_inner()).get(&reg_id).and_then(Weak::upgrade)
-}
-
-fn close_bound_transport(relay: &Relay, reg_id: u64, code: u16, reason: &str) {
-    let transport = relay.in_app_transports.lock().unwrap_or_else(|p| p.into_inner()).remove(&reg_id).and_then(|w| w.upgrade());
-    if let Some(transport) = transport {
-        transport.close(code, reason);
-    }
-}
-
-/// Closes only the transport bound to this exact `DriverEntry` with close code 4007.
+/// Closes only the transport bound to `entry` with close code 4007 under `in_app_lock`.
 pub(crate) async fn close_for_user_disconnect(relay: &Relay, entry: &DriverEntry) {
     let _guard = relay.in_app_lock.lock().await;
-    close_bound_transport(relay, entry.reg_id, CLOSE_USER_DISCONNECT, "Disconnected by user");
+    entry.close_embedded(CLOSE_USER_DISCONNECT, "Disconnected by user");
 }
 
 #[cfg(test)]
 pub(crate) async fn send_cdp_for_test(
-    relay: &Relay,
     entry: &DriverEntry,
-    target_id: &str,
+    target: &TargetId,
     method: &str,
     params: Value,
     cdp_session_id: Option<&str>,
 ) -> Result<Value, CdpError> {
-    let transport = bound_transport(relay, entry.reg_id).ok_or(CdpError::Disconnected)?;
-    let sender = transport.tab_channel(target_id);
-    let cdp = InAppTabCdp { transport, target_id: target_id.to_string(), events: Arc::downgrade(&sender) };
+    let transport = entry.embedded_transport().ok_or(CdpError::Disconnected)?;
+    let sender = transport.tab_channel(target);
+    let cdp = InAppTabCdp { transport, target: target.clone(), events: Arc::downgrade(&sender) };
     cdp.send(method, params, cdp_session_id).await
 }
 
-/// Brings an in-app tab with a waiting handoff to the front when Desktop supports `tabs.focus`.
-pub(crate) async fn focus_tab(relay: &Relay, entry: &DriverEntry, target_id: &str) -> Result<(), (u16, String)> {
-    let Some(transport) = bound_transport(relay, entry.reg_id) else {
-        return Err((502, "In-app browser is not connected".into()));
-    };
-    if !transport.supports(InAppCapability::TabsFocus) {
-        return Err((422, "OpenCode Desktop did not advertise tabs.focus; switch to the tab in OpenCode Desktop".into()));
-    }
-    let mut params = json!({ "targetId": target_id });
-    attach_caller_session(&mut params).map_err(|msg| (403, msg.to_string()))?;
-    match transport.call("tabs.focus", params, FOCUS_TIMEOUT).await {
-        Ok(_) => Ok(()),
-        Err(err) if err.code == "unsupported" => {
-            Err((422, "OpenCode Desktop does not support bringing this tab to the front; switch to it in OpenCode Desktop".into()))
-        }
-        Err(err) => Err((502, format!("Couldn't bring in-app tab to the front: {}", err.message))),
-    }
-}
+// ---------------------------------------------------------------------------
+// Handshake & registration
+// ---------------------------------------------------------------------------
 
-async fn close_raw<S>(ws: &mut WebSocketStream<S>, code: u16, reason: &str)
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+async fn close_raw<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, code: u16, reason: &str) {
     let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(Some(WsHandle::close_frame(code, reason)))).await;
     let _ = tokio::time::timeout(Duration::from_millis(500), ws.flush()).await;
 }
@@ -788,10 +800,10 @@ pub(crate) async fn run<S>(relay: Arc<Relay>, mut ws: WebSocketStream<S>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, async {
+    let first = tokio::time::timeout(HELLO_TIMEOUT, async {
         while let Some(frame) = ws.next().await {
             match frame {
-                Ok(Message::Text(text)) => return serde_json::from_str::<Value>(&text).ok(),
+                Ok(Message::Text(text)) => return Some(text),
                 Ok(Message::Ping(_) | Message::Pong(_)) => continue,
                 _ => return None,
             }
@@ -802,47 +814,41 @@ where
     .ok()
     .flatten();
 
-    let Some(hello) = hello.filter(|msg| str_field(msg, "method") == Some("hello")) else {
+    let Some(text) = first else {
         close_raw(&mut ws, CLOSE_HELLO_OR_LIVENESS, "Expected hello message").await;
         return;
     };
-    let params = &hello["params"];
-    // /in-app is versioned strictly and independently via driverVersion (ignore any legacy protocolVersion field).
-    let driver_version = params.get("driverVersion").and_then(Value::as_i64);
-    if driver_version != Some(IN_APP_DRIVER_VERSION) {
-        close_raw(
-            &mut ws,
-            CLOSE_INCOMPATIBLE,
-            &format!("Incompatible driverVersion (relay speaks {IN_APP_DRIVER_VERSION})"),
-        )
-        .await;
-        return;
-    }
-
-    let version = str_field(params, "browserVersion")
-        .or_else(|| str_field(params, "version"))
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && v.len() <= MAX_VERSION_LEN && !v.chars().any(char::is_control))
-        .map(str::to_string);
-    let capabilities: HashSet<InAppCapability> = params
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter_map(InAppCapability::parse)
-        .collect();
-
-    let initial_sessions = match InAppSessions::parse(params) {
-        Ok((prefer_in_app, sessions)) => InAppSessions { closed: false, prefer_in_app, sessions },
-        Err(reason) => {
-            rlog!("in_app.hello_sessions_rejected", reason = reason);
-            InAppSessions::default()
+    let params = match serde_json::from_str::<HelloFrame>(&text) {
+        Ok(HelloFrame::Hello(params)) if params.driver_version == DRIVER_VERSION => params,
+        Ok(HelloFrame::Hello(_)) => {
+            close_raw(&mut ws, CLOSE_INCOMPATIBLE, &format!("Incompatible driverVersion (relay speaks {DRIVER_VERSION})")).await;
+            return;
+        }
+        Err(error) => {
+            let is_hello = serde_json::from_str::<MethodProbe>(&text).is_ok_and(|p| p.method == "hello");
+            if is_hello {
+                rlog!("in_app.hello_rejected", error = error.to_string());
+                close_raw(&mut ws, CLOSE_INCOMPATIBLE, &format!("Invalid or incompatible hello (relay speaks driverVersion {DRIVER_VERSION})")).await;
+            } else {
+                close_raw(&mut ws, CLOSE_HELLO_OR_LIVENESS, "Expected hello message").await;
+            }
+            return;
         }
     };
-    let sessions = Arc::new(RwLock::new(initial_sessions));
-    let (transport, events) = InAppTransport::from_ws(ws, capabilities, sessions, Arc::downgrade(&relay));
-    if let Err(error) = register(&relay, transport.clone(), events, version).await {
+
+    let version = params
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= MAX_DRIVER_VERSION_LEN && !v.chars().any(char::is_control))
+        .map(str::to_string);
+    let sessions = Arc::new(RwLock::new(InAppSessions {
+        closed: false,
+        prefer_in_app: params.prefer_in_app,
+        sessions: params.sessions.0,
+    }));
+    let (transport, events) = InAppTransport::from_ws(ws, params.capabilities, sessions, Arc::downgrade(&relay));
+    if let Err(error) = register(&relay, transport.clone(), events, version, params.url_source).await {
         rlog!("in_app.register_failed", error = error.to_string());
         transport.close(1011, "Could not register in-app driver");
     }
@@ -853,58 +859,88 @@ async fn register(
     transport: Arc<InAppTransport>,
     events: broadcast::Receiver<BrowserEvent>,
     version: Option<String>,
+    url_source: UrlSource,
 ) -> anyhow::Result<Arc<DriverEntry>> {
     let _guard = relay.in_app_lock.lock().await;
     if relay.is_stopping() {
         anyhow::bail!("the relay is stopping");
     }
-    // Never let a socket that died while waiting on in_app_lock replace a healthy driver.
-    if transport.is_closed() {
+    if transport.rpc.is_closed() {
         anyhow::bail!("in-app socket closed before registration");
     }
-    let existing = relay.st().drivers.iter().find(|d| d.key == IN_APP_KEY).cloned();
+    let existing = relay.st().drivers.iter().find(|d| d.is_embedded()).cloned();
     if let Some(existing) = existing {
-        close_bound_transport(relay, existing.reg_id, CLOSE_REPLACED, "In-app driver replaced");
-        relay.disconnect_driver_after_ffext_close(&existing, false).await;
+        existing.close_embedded(CLOSE_REPLACED, "In-app driver replaced");
+        relay.disconnect_driver_after_transport_close(&existing, false).await;
     }
-    if transport.is_closed() {
+    if transport.rpc.is_closed() {
         anyhow::bail!("in-app socket closed while replacing previous driver");
     }
 
     let driver: Arc<dyn BrowserDriver> = InAppBrowserDriver::new(transport.clone());
-    let endpoint = Some(format!("ws://127.0.0.1:{}{IN_APP_ROUTE}", relay.port));
+    let endpoint = Some(format!("ws://127.0.0.1:{}{DRIVER_ROUTE}", relay.port));
+    let kind = DriverKind::Embedded {
+        transport: Arc::downgrade(&transport),
+        sessions: transport.sessions.clone(),
+        url_source,
+        allow_file_urls: true,
+    };
     let relay_version = relay.version.clone();
     relay
         .register_driver_inner(
             driver,
             events,
-            IN_APP_KEY.into(),
-            IN_APP_NAME.into(),
+            DRIVER_KEY.into(),
+            DRIVER_NAME.into(),
             version,
             endpoint,
             true,
-            Some(transport.sessions.clone()),
+            kind,
             |entry| {
-                if transport.is_closed() {
+                if transport.rpc.is_closed() {
                     return Err("in-app socket closed before publish");
                 }
-                remember_transport(relay, entry.reg_id, &transport);
-                let ready = json!({
-                    "type": "event",
-                    "event": "relay.ready",
-                    "params": {
-                        "browserId": entry.id,
-                        "browserName": entry.name,
-                        "driverVersion": IN_APP_DRIVER_VERSION,
-                        "relayVersion": relay_version,
-                    }
-                });
-                if transport.try_send_raw(&ready).is_err() {
-                    relay.in_app_transports.lock().unwrap_or_else(|p| p.into_inner()).remove(&entry.reg_id);
-                    return Err("could not send relay.ready");
-                }
-                Ok(())
+                let ready = RelayReadyFrame {
+                    kind: "event",
+                    event: "relay.ready",
+                    params: RelayReadyParams {
+                        browser_id: &entry.id,
+                        browser_name: &entry.name,
+                        driver_version: DRIVER_VERSION,
+                        relay_version: &relay_version,
+                    },
+                };
+                transport.rpc.try_send_json(&ready).map_err(|_| "could not send relay.ready")
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browse_core::driver_protocol_gen::{DRIVER_CAPABILITIES, DRIVER_ERROR_CODES, DRIVER_URL_SOURCES};
+
+    fn names<T: Serialize>(items: &[T]) -> Vec<String> {
+        items.iter().map(|i| serde_json::to_value(i).unwrap().as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn wire_enums_match_driver_protocol_json() {
+        let errors = [
+            ErrorCode::MissingTab,
+            ErrorCode::Unattachable,
+            ErrorCode::Detached,
+            ErrorCode::Timeout,
+            ErrorCode::Crashed,
+            ErrorCode::Disconnected,
+            ErrorCode::Overloaded,
+            ErrorCode::Unsupported,
+            ErrorCode::Refused,
+            ErrorCode::Protocol,
+        ];
+        assert_eq!(names(&errors).iter().map(String::as_str).collect::<Vec<_>>(), DRIVER_ERROR_CODES);
+        assert_eq!(names(&[InAppCapability::TabsFocus]).iter().map(String::as_str).collect::<Vec<_>>(), DRIVER_CAPABILITIES);
+        assert_eq!(names(&[UrlSource::LocationHref, UrlSource::FrameTree]).iter().map(String::as_str).collect::<Vec<_>>(), DRIVER_URL_SOURCES);
+    }
 }

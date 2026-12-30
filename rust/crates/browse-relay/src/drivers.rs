@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail};
 use browse_core::{
     BrowserDriver, BrowserEvent, CallOptions, CloseReason, DriverError, Evaluated, FrameId, GuardedTabDriver, LoadState, PageEvent, Realm,
-    Returns, TabDriver, TabOptions, TargetId, WindowPlacement, World,
+    Returns, TabDriver, TabOptions, TargetId, UrlSource, WindowPlacement, World,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::browser::RelayTabPolicy;
 use crate::relay::{
-    ChosenId, DirectTab, DriverEntry, Owner, PublishError, Relay, State, Tab, TabInit, TabKey, TabScope, TabTransport, is_oc_preview_url,
+    ChosenId, DirectTab, DriverEntry, DriverKind, Owner, PublishError, Relay, State, Tab, TabInit, TabKey, TabScope, TabTransport,
 };
 use crate::rlog;
 use crate::observe::url_allowed;
@@ -177,7 +177,7 @@ impl Relay {
         local: bool,
     ) -> anyhow::Result<Arc<DriverEntry>> {
         let events = driver.events();
-        self.register_driver_inner(driver, events, key, name, version, endpoint, local, None, |_| Ok(())).await
+        self.register_driver_inner(driver, events, key, name, version, endpoint, local, DriverKind::Bidi, |_| Ok(())).await
     }
 
     /// Registers a driver using a pre-subscribed `events` receiver and runs `before_publish` under the
@@ -193,7 +193,7 @@ impl Relay {
         version: Option<String>,
         endpoint: Option<String>,
         local: bool,
-        in_app_sessions: Option<Arc<std::sync::RwLock<crate::in_app::InAppSessions>>>,
+        kind: DriverKind,
         before_publish: impl FnOnce(&Arc<DriverEntry>) -> Result<(), &'static str>,
     ) -> anyhow::Result<Arc<DriverEntry>> {
         let registered = {
@@ -205,12 +205,12 @@ impl Relay {
             } else if st.drivers.len() >= MAX_DRIVERS {
                 Err("browse already drives as many browsers as it can")
             } else {
-                let (id, name) = if key == crate::in_app::IN_APP_KEY {
-                    (crate::in_app::IN_APP_ID.to_string(), crate::in_app::IN_APP_NAME.to_string())
+                let (id, name) = if matches!(kind, DriverKind::Embedded { .. }) {
+                    (crate::in_app::DRIVER_ID.to_string(), crate::in_app::DRIVER_NAME.to_string())
                 } else {
                     st.identify(&self.paths, &key, &name, false)
                 };
-                let entry = Arc::new(DriverEntry::new(key.clone(), id, name, version, endpoint, local, driver.clone(), in_app_sessions));
+                let entry = Arc::new(DriverEntry::new(key.clone(), id, name, version, endpoint, local, driver.clone(), kind));
                 before_publish(&entry).map(|()| {
                     st.drivers.push(entry.clone());
                     entry
@@ -278,7 +278,8 @@ impl Relay {
         options.new_window = false;
         options.window_of = None;
         if let Some(url) = url {
-            if let Some(refusal) = crate::guardrails::guard_for_driver("Target.createTarget", &json!({ "url": url }), false, entry.allows_file_urls(), &Vec::new) {
+            let policy = crate::guardrails::GuardPolicy::from_env(false, entry.allows_file_urls());
+            if let Some(refusal) = crate::guardrails::guard_with("Target.createTarget", &json!({ "url": url }), policy, &Vec::new) {
                 bail!(refusal);
             }
             if is_javascript(url) {
@@ -293,13 +294,14 @@ impl Relay {
         }
         // Capture and require the owning root scope BEFORE opening or attaching (so a missing or
         // closing session never wakes CEF or creates an invisible tab).
-        let scope = if entry.is_in_app() {
+        let caller = crate::serve::caller();
+        let scope = if entry.is_embedded() {
             let root = opener
                 .and_then(|o| match self.st().tabs.get(&o).and_then(Tab::direct).map(|d| &d.scope) {
                     Some(TabScope::Scoped(root)) => Some(root.clone()),
                     _ => None,
                 })
-                .or_else(|| entry.caller_root())
+                .or_else(|| entry.caller_scope(&caller))
                 .ok_or_else(|| anyhow!("browse blocked opening an in-app tab: this session is not open in OpenCode Desktop"))?;
             TabScope::Scoped(root)
         } else {
@@ -397,7 +399,7 @@ impl Relay {
                 let _ = tokio::time::timeout(Duration::from_secs(10), raw.navigate("about:blank", None)).await;
             } else if let Some(entry) = self.st().tabs.get_mut(&tab) {
                 entry.main_frame = Some(top.id.to_string());
-                set_direct_url(entry, top.url.clone());
+                entry.set_url(top.url.clone());
             }
         }
         refresh_title(self, tab).await;
@@ -407,7 +409,8 @@ impl Relay {
     /// A tab's direct browser and target id, when it is attached and driven directly.
     pub(crate) fn direct_tab_of(&self, tab: i64) -> Option<(Arc<DriverEntry>, String)> {
         let st = self.st();
-        let entry = st.tabs.get_open(tab).filter(|t| t.visible_to_caller())?;
+        let caller = crate::serve::caller();
+        let entry = st.tabs.get_open(tab).filter(|t| t.visible_to(&caller))?;
         let direct = entry.direct()?;
         Some((direct.entry.clone(), entry.target_id().to_string()))
     }
@@ -598,7 +601,8 @@ impl Relay {
         let tab = {
             let mut st = self.st();
             // Re-check that the caller's Desktop session is still open after CEF wakeup / attach.
-            if entry.is_in_app() && !crate::serve::caller_is_internal() && !entry.tab_visible_to_caller(&scope) {
+            let caller = crate::serve::caller();
+            if entry.is_embedded() && !caller.is_internal() && !entry.tab_visible_to(&caller, &scope) {
                 bail!("The OpenCode Desktop session closed while opening the in-app tab.");
             }
             let tab = st.alloc_direct_tab_id(&entry.key);
@@ -761,7 +765,7 @@ impl Relay {
                         let closing = st.tabs.is_closing(tab);
                         let Some(popup) = st.tabs.get_mut(&tab) else { return };
                         if real_url(&current) {
-                            set_direct_url(popup, current.clone());
+                            popup.set_url(current.clone());
                         }
                         popup.fresh_popup && !closing
                     };
@@ -827,13 +831,13 @@ impl Relay {
         self.disconnect_driver_inner(entry, quit, true).await;
     }
 
-    /// Variant called from `ffext::*` while the per-profile lock is already held and the entry's bound
-    /// WebSocket has already been closed with its specific close code (4001/4006).
-    pub(crate) async fn disconnect_driver_after_ffext_close(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool) {
+    /// Variant called while the driver's registration lock is already held and its bound WebSocket
+    /// has already been closed with a specific close code (e.g. 4001/4006).
+    pub(crate) async fn disconnect_driver_after_transport_close(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool) {
         self.disconnect_driver_inner(entry, quit, false).await;
     }
 
-    async fn disconnect_driver_inner(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool, close_ffext_user: bool) {
+    async fn disconnect_driver_inner(self: &Arc<Self>, entry: &Arc<DriverEntry>, quit: bool, close_transport_user: bool) {
         entry.disconnect();
         let tabs: HashSet<i64> = self.st().tabs.values().filter(|t| is_entry(t, entry)).map(Tab::id).collect();
         self.stop_calls_where(&format!("{} was disconnected from browse while this ran, so it was stopped.", entry.name), |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
@@ -847,10 +851,12 @@ impl Relay {
         } else {
             let closes = tabs.iter().map(|tab| crate::serve::as_internal(self.close_or_release_why(*tab, "driver-disconnected")));
             let _ = tokio::time::timeout(Duration::from_secs(5), futures_util::future::join_all(closes)).await;
-            if close_ffext_user && entry.protocol == "firefox-webext" {
-                crate::ffext::close_for_user_disconnect(self, entry).await;
-            } else if close_ffext_user && entry.is_in_app() {
-                crate::in_app::close_for_user_disconnect(self, entry).await;
+            if close_transport_user {
+                match entry.kind {
+                    DriverKind::FirefoxWebExt => crate::ffext::close_for_user_disconnect(self, entry).await,
+                    DriverKind::Embedded { .. } => crate::in_app::close_for_user_disconnect(self, entry).await,
+                    DriverKind::Bidi => {}
+                }
             }
             let _ = tokio::time::timeout(Duration::from_secs(3), entry.driver.shutdown()).await;
         }
@@ -1057,7 +1063,8 @@ async fn observe(
                     if matched {
                         entry.main_frame = Some(frame.to_string());
                         main = Some(frame);
-                        record_direct_nav_url(entry, url.clone());
+                        entry.nav_seq += 1;
+                        entry.url = url.clone();
                     }
                     matched
                 };
@@ -1070,7 +1077,8 @@ async fn observe(
                     && (main.as_ref() == Some(&frame) || entry.main_frame.as_deref() == Some(frame.as_str()))
                 {
                     main = Some(frame);
-                    record_direct_nav_url(entry, url);
+                    entry.nav_seq += 1;
+                    entry.url = url;
                 }
             }
             PageEvent::Closed(reason) => {
@@ -1095,7 +1103,8 @@ async fn resync(relay: &Arc<Relay>, tab: i64) -> Option<(FrameId, HashSet<FrameI
                 let mut st = relay.st();
                 let entry = st.tabs.get_mut(&tab)?;
                 entry.main_frame = Some(id.to_string());
-                record_direct_nav_url(entry, url.clone());
+                entry.nav_seq += 1;
+                entry.url = url.clone();
             }
             relay.check_committed_url(tab, &url);
             Some((id, children))
@@ -1168,41 +1177,23 @@ pub(crate) async fn direct_page_info(relay: &Relay, tab: i64) -> (Option<String>
     (values.first().and_then(Value::as_str).map(str::to_string), values.get(1).and_then(Value::as_str).map(str::to_string))
 }
 
-/// Updates a direct tab's cached URL on refresh, keeping an in-app tab's scrubbed preview display URL
-/// (`file://`, `workspace://`, `artifact://`) instead of overwriting it with `oc-preview://`.
-fn set_direct_url(entry: &mut Tab, url: String) {
-    if entry.direct().is_some_and(|d| d.entry.keeps_display_url(&entry.url, &url)) {
-        return;
-    }
-    entry.set_url(url);
-}
-
-/// Like [`set_direct_url`], but always increments `nav_seq` (for navigation events, including reloads).
-fn record_direct_nav_url(entry: &mut Tab, url: String) {
-    entry.nav_seq += 1;
-    if !entry.direct().is_some_and(|d| d.entry.keeps_display_url(&entry.url, &url)) {
-        entry.url = url;
-    }
-}
-
 async fn refresh_title(relay: &Arc<Relay>, tab: i64) {
     let (url, title) = direct_page_info(relay, tab).await;
-    let mut scrubbed = None;
-    if url.as_deref().is_some_and(is_oc_preview_url) {
-        let raw = relay.st().tabs.get(&tab).and_then(|t| {
-            let direct = t.direct()?;
-            direct.entry.is_in_app().then(|| direct.raw_driver.clone())
-        });
-        if let Some(raw) = raw
-            && let Ok(Ok(frames)) = tokio::time::timeout(Duration::from_secs(2), raw.frames()).await
-            && let Some(top) = frames.first().filter(|f| real_url(&f.url) && !is_oc_preview_url(&f.url))
-        {
-            scrubbed = Some(top.url.clone());
-        }
-    }
+    let Some((url_source, raw)) = relay.st().tabs.get(&tab).and_then(Tab::direct).map(|d| (d.entry.url_source(), d.raw_driver.clone())) else {
+        return;
+    };
+    let next_url = match url_source {
+        UrlSource::LocationHref => url,
+        UrlSource::FrameTree => tokio::time::timeout(Duration::from_secs(2), raw.frames())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|frames| frames.into_iter().next().map(|f| f.url))
+            .filter(|u| real_url(u)),
+    };
     if let Some(entry) = relay.st().tabs.get_mut(&tab) {
-        if let Some(url) = scrubbed.or(url) {
-            set_direct_url(entry, url);
+        if let Some(url) = next_url {
+            entry.set_url(url);
         }
         if let Some(title) = title {
             entry.title = title;
@@ -1212,11 +1203,12 @@ async fn refresh_title(relay: &Arc<Relay>, tab: i64) {
 
 /// The `tabs` list's refresh for direct tabs.
 pub(crate) async fn refresh_direct_titles(relay: &Arc<Relay>, browser_key: Option<&str>) {
+    let caller = crate::serve::caller();
     let tabs: Vec<i64> = relay
         .st()
         .tabs
         .values()
-        .filter(|t| t.is_direct() && t.visible_to_caller() && browser_key.is_none_or(|key| t.link_key() == key))
+        .filter(|t| t.is_direct() && t.visible_to(&caller) && browser_key.is_none_or(|key| t.link_key() == key))
         .map(Tab::id)
         .collect();
     futures_util::future::join_all(tabs.into_iter().map(|tab| refresh_title(relay, tab))).await;
@@ -1266,7 +1258,7 @@ pub(crate) async fn connect(relay: &Arc<Relay>, body: &Value) -> (StatusCode, Va
         }
         Some(_) => return failure(StatusCode::BAD_REQUEST, "invalid-request", "key must be a non-empty string of at most 512 characters".into()),
     };
-    if key == crate::in_app::IN_APP_KEY {
+    if key == crate::in_app::DRIVER_KEY {
         return failure(StatusCode::BAD_REQUEST, "invalid-request", format!("key {key:?} is reserved for the in-app driver"));
     }
     let name = body.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
@@ -1353,13 +1345,13 @@ async fn connect_now(relay: &Arc<Relay>, url: &str, host: &str, port: u16, key: 
 }
 
 /// `POST /drivers/disconnect`: `{ "browser": "<id | name | endpoint>", "quit"?: true }`.
-pub(crate) async fn disconnect(relay: &Arc<Relay>, body: &Value) -> (StatusCode, Value) {
+pub(crate) async fn disconnect(relay: &Arc<Relay>, caller: &crate::serve::Caller, body: &Value) -> (StatusCode, Value) {
     let Some(browser) = body.get("browser").and_then(Value::as_str).map(str::trim).filter(|b| !b.is_empty()) else {
         return failure(StatusCode::BAD_REQUEST, "invalid-request", "browser is required".into());
     };
     let quit = body.get("quit").and_then(Value::as_bool).unwrap_or(false);
     // OpenCode Desktop owns its own /in-app WebSocket lifecycle; never let POST /drivers/disconnect drop it.
-    let entry = relay.st().driver_by_name(browser).filter(|entry| !entry.is_in_app());
+    let entry = relay.st().driver_by_name(caller, browser).filter(|entry| !entry.is_embedded());
     match entry {
         Some(entry) => {
             relay.disconnect_driver(&entry, quit).await;

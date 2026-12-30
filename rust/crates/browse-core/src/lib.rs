@@ -4,6 +4,7 @@
 //! of them; and the binary wires everything together.
 
 pub mod driver;
+pub mod driver_protocol_gen;
 pub mod features_gen;
 pub mod files;
 pub mod image;
@@ -16,6 +17,8 @@ pub mod time;
 pub mod wire_error;
 #[cfg(feature = "ws")]
 pub mod ws;
+#[cfg(feature = "ws")]
+pub mod ws_rpc;
 
 pub use wire_error::{Delivery, SideEffect, WireError};
 
@@ -27,7 +30,7 @@ pub use driver::{
     NetQuiet, NetQuietDisarm, NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,
     RequestId,
     ResponseHead, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription,
-    TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, WindowPlacement, World, is_fragment_change, order_frames,
+    TabDriver, TabPolicy, TargetId, UrlSource, Viewport, ViewportOverride, WindowPlacement, World, is_fragment_change, order_frames,
     scoped_driver,
 };
 
@@ -541,12 +544,89 @@ pub const CALL_HEADER: &str = "OpenCode-Browser-Call";
 /// The OpenCode session ID from MCP `_meta["ai.opencode/sessionID"]`, forwarded only to the in-app driver.
 pub const SESSION_HEADER: &str = "OpenCode-Browser-Session";
 
-/// Whether a caller-supplied session ID is safe to pass in an HTTP header and forward to the in-app driver.
-pub fn valid_session_id(value: &str) -> bool {
+/// Error returned when a caller-supplied session or scope identifier fails boundary parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid identifier: expected 1..=128 ASCII [A-Za-z0-9_.:-] bytes")]
+pub struct InvalidId;
+
+fn is_valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
+
+macro_rules! bounded_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(Arc<str>);
+
+        impl $name {
+            pub fn parse(value: &str) -> Result<Self, InvalidId> {
+                is_valid_id(value).then(|| Self(Arc::from(value))).ok_or(InvalidId)
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = InvalidId;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = InvalidId;
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::parse(value)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = InvalidId;
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                is_valid_id(&value).then(|| Self(Arc::from(value))).ok_or(InvalidId)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                Self::try_from(raw).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+bounded_id!(
+    /// A validated caller session identifier (`1..=128` ASCII `[A-Za-z0-9_.:-]`), parsed once at the boundary.
+    SessionId
+);
+bounded_id!(
+    /// A validated tab-isolation scope identifier (e.g. a root session ID), parsed once at the boundary.
+    ScopeId
+);
 
 tokio::task_local! {
     /// Marks a detached background task spawned by the harness itself (e.g. auto-dialog, driver

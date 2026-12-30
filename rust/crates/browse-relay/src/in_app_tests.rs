@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 
 use super::*;
 use crate::browser::BrowserRef;
-use crate::in_app::{IN_APP_DRIVER_VERSION, IN_APP_ID, IN_APP_KEY, IN_APP_NAME, IN_APP_PROTOCOL, IN_APP_ROUTE};
+use crate::in_app::{DRIVER_ID, DRIVER_KEY, DRIVER_NAME, DRIVER_PROTOCOL, DRIVER_ROUTE, DRIVER_VERSION};
 use crate::protocol::{CLOSE_HELLO_OR_LIVENESS, CLOSE_INCOMPATIBLE, CLOSE_REPLACED};
 
 #[path = "in_app_tests/isolation.rs"]
@@ -20,7 +20,46 @@ mod isolation;
 mod lifecycle;
 
 fn ext_caller(client: Option<&str>, session: Option<&str>) -> crate::serve::Caller {
-    crate::serve::Caller::External { client: client.map(str::to_string), session: session.map(str::to_string) }
+    crate::serve::Caller::External {
+        client: client.map(str::to_string),
+        session: session.and_then(|s| browse_core::SessionId::parse(s).ok()),
+    }
+}
+
+fn embedded_entry(relay: &crate::relay::Relay) -> Arc<crate::relay::DriverEntry> {
+    relay.st().drivers.iter().find(|d| d.is_embedded()).cloned().expect("embedded driver registered")
+}
+
+fn sessions_map(sids: &[&str]) -> Value {
+    let mut map = serde_json::Map::new();
+    for sid in sids {
+        map.insert((*sid).to_string(), json!(sid));
+    }
+    Value::Object(map)
+}
+
+async fn http_as(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    client: Option<&str>,
+    session: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let auth = format!("Bearer {token}");
+    let mut headers = vec![("Authorization", auth.as_str())];
+    if let Some(client) = client {
+        headers.push((browse_core::CLIENT_HEADER, client));
+    }
+    if let Some(session) = session {
+        headers.push((browse_core::SESSION_HEADER, session));
+    }
+    let bytes = body.map(|b| serde_json::to_vec(b).unwrap());
+    let resp = crate::client::request(port, method, path, &headers, bytes.as_deref(), Duration::from_secs(10))
+        .await
+        .unwrap();
+    (resp.status, resp.json().unwrap_or(Value::Null))
 }
 
 struct DummyDriver {
@@ -63,7 +102,7 @@ impl BrowserDriver for DummyDriver {
 }
 
 async fn connect_in_app(port: u16, token: Option<&str>, origin: Option<&str>) -> Result<Socket, u16> {
-    let mut request = format!("ws://127.0.0.1:{port}{IN_APP_ROUTE}").into_client_request().unwrap();
+    let mut request = format!("ws://127.0.0.1:{port}{DRIVER_ROUTE}").into_client_request().unwrap();
     if let Some(token) = token {
         request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
     }
@@ -77,32 +116,19 @@ async fn connect_in_app(port: u16, token: Option<&str>, origin: Option<&str>) ->
     }
 }
 
-fn in_app_hello(version: &str, sessions: &[&str], prefer_in_app: bool) -> Value {
-    json!({
-        "method": "hello",
-        "params": {
-            "driverVersion": IN_APP_DRIVER_VERSION,
-            "browserVersion": version,
-            "capabilities": ["tabs.focus"],
-            "sessions": sessions,
-            "preferInApp": prefer_in_app,
-        }
-    })
-}
-
 async fn register_in_app(port: u16, token: &str, version: &str, sessions: &[&str]) -> (Socket, Value) {
-    register_in_app_with(port, token, version, sessions, false).await
+    register_in_app_params(port, token, json!({
+        "driverVersion": DRIVER_VERSION,
+        "version": version,
+        "capabilities": ["tabs-focus"],
+        "sessions": sessions_map(sessions),
+    }))
+    .await
 }
 
-async fn register_in_app_with(
-    port: u16,
-    token: &str,
-    version: &str,
-    sessions: &[&str],
-    prefer_in_app: bool,
-) -> (Socket, Value) {
+async fn register_in_app_params(port: u16, token: &str, params: Value) -> (Socket, Value) {
     let mut socket = connect_in_app(port, Some(token), None).await.expect("in-app upgrade accepted");
-    send(&mut socket, in_app_hello(version, sessions, prefer_in_app)).await;
+    send(&mut socket, json!({ "method": "hello", "params": params })).await;
     let ready = next(&mut socket).await;
     assert_eq!(ready["type"], "event");
     assert_eq!(ready["event"], "relay.ready");
@@ -110,19 +136,7 @@ async fn register_in_app_with(
 }
 
 async fn get_extension_status(port: u16, token: &str, client: Option<&str>, session: Option<&str>) -> Value {
-    let auth = format!("Bearer {token}");
-    let mut headers = vec![("Authorization", auth.as_str())];
-    if let Some(client) = client {
-        headers.push((browse_core::CLIENT_HEADER, client));
-    }
-    if let Some(session) = session {
-        headers.push((browse_core::SESSION_HEADER, session));
-    }
-    crate::client::request(port, "GET", "/extension/status", &headers, None, Duration::from_secs(5))
-        .await
-        .unwrap()
-        .json()
-        .unwrap()
+    http_as(port, token, "GET", "/extension/status", client, session, None).await.1
 }
 
 async fn recv_close_code(socket: &mut Socket) -> Option<u16> {
@@ -148,20 +162,10 @@ async fn call_as(
     name: &str,
     arguments: Value,
 ) -> Value {
-    let auth = format!("Bearer {token}");
-    let mut headers = vec![("Authorization", auth.as_str())];
-    if let Some(client) = client {
-        headers.push((browse_core::CLIENT_HEADER, client));
-    }
-    if let Some(session_id) = session_id {
-        headers.push((browse_core::SESSION_HEADER, session_id));
-    }
-    let body = serde_json::to_vec(&json!({ "name": name, "arguments": arguments })).unwrap();
-    let resp = crate::client::request(port, "POST", "/tools/call", &headers, Some(&body), Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
-    resp.json().unwrap()
+    let body = json!({ "name": name, "arguments": arguments });
+    let (status, value) = http_as(port, token, "POST", "/tools/call", client, session_id, Some(&body)).await;
+    assert_eq!(status, 200, "body: {value}");
+    value
 }
 
 fn call_text(output: &Value) -> String {
@@ -302,7 +306,7 @@ async fn rejects_missing_or_invalid_token_origin_and_non_get() {
     assert_eq!(connect_in_app(port, Some("wrong-token"), None).await.unwrap_err(), 401);
 
     // Query-string token is not accepted on /in-app.
-    let query_req = format!("ws://127.0.0.1:{port}{IN_APP_ROUTE}?opencodeBrowserToken={token}")
+    let query_req = format!("ws://127.0.0.1:{port}{DRIVER_ROUTE}?opencodeBrowserToken={token}")
         .into_client_request()
         .unwrap();
     let Err(tokio_tungstenite::tungstenite::Error::Http(resp)) = tokio_tungstenite::connect_async(query_req).await else {
@@ -315,9 +319,9 @@ async fn rejects_missing_or_invalid_token_origin_and_non_get() {
     assert_eq!(connect_in_app(port, None, Some("http://localhost:3000")).await.unwrap_err(), 403);
 
     // Non-GET and non-upgrade requests are rejected.
-    let (post_status, _) = http(port, "POST", IN_APP_ROUTE, Some(&token), Some(json!({}))).await;
+    let (post_status, _) = http(port, "POST", DRIVER_ROUTE, Some(&token), Some(json!({}))).await;
     assert_eq!(post_status, 405);
-    let (get_status, _) = http(port, "GET", IN_APP_ROUTE, Some(&token), None).await;
+    let (get_status, _) = http(port, "GET", DRIVER_ROUTE, Some(&token), None).await;
     assert_eq!(get_status, 400);
 
     // Loopback helper rejects non-loopback peers and accepts IPv4/IPv6 loopback.
@@ -340,23 +344,21 @@ async fn rejects_bad_hello_and_incompatible_versions() {
 
     for params in [
         json!({}),
-        json!({ "protocolVersion": 3 }),
         json!({ "driverVersion": 0 }),
         json!({ "driverVersion": 2 }),
         json!({ "driverVersion": "1" }),
+        // Duplicate/removed v1 aliases and unknown fields are rejected at parse time.
+        json!({ "driverVersion": DRIVER_VERSION, "protocolVersion": 3 }),
+        json!({ "driverVersion": DRIVER_VERSION, "browserVersion": "134" }),
+        json!({ "driverVersion": DRIVER_VERSION, "capabilities": ["tabs.focus"] }),
+        json!({ "driverVersion": DRIVER_VERSION, "sessions": ["ses_1"] }),
+        json!({ "driverVersion": DRIVER_VERSION, "roots": { "ses_1": "ses_1" } }),
     ] {
         let mut ws = connect_in_app(port, Some(&token), None).await.unwrap();
         send(&mut ws, json!({ "method": "hello", "params": params })).await;
         assert_eq!(recv_close_code(&mut ws).await, Some(CLOSE_INCOMPATIBLE), "params: {params}");
     }
     assert!(h.handle.relay.st().drivers.is_empty());
-
-    // Legacy protocolVersion sent by existing Desktop clients is ignored when driverVersion matches.
-    let mut compat = connect_in_app(port, Some(&token), None).await.unwrap();
-    send(&mut compat, json!({ "method": "hello", "params": { "protocolVersion": 3, "driverVersion": IN_APP_DRIVER_VERSION } })).await;
-    let ready = next(&mut compat).await;
-    assert_eq!(ready["event"], "relay.ready");
-    assert!(ready["params"].get("protocolVersion").is_none());
 }
 
 #[tokio::test]
@@ -380,19 +382,19 @@ async fn registers_reserved_id_replaces_cleanly_and_keeps_extension_status_exten
         "POST",
         "/drivers/connect",
         Some(&token),
-        Some(json!({ "protocol": "webdriver-bidi", "url": "ws://127.0.0.1:9222", "key": IN_APP_KEY })),
+        Some(json!({ "protocol": "webdriver-bidi", "url": "ws://127.0.0.1:9222", "key": DRIVER_KEY })),
     )
     .await;
     assert_eq!(status, 400);
 
     let (mut first, ready) = register_in_app(port, &token, "134.0.1", &["ses_status"]).await;
-    assert_eq!(ready["params"]["browserId"], IN_APP_ID);
-    assert_eq!(ready["params"]["browserName"], IN_APP_NAME);
+    assert_eq!(ready["params"]["browserId"], DRIVER_ID);
+    assert_eq!(ready["params"]["browserName"], DRIVER_NAME);
     assert!(ready["params"].get("protocolVersion").is_none());
-    assert_eq!(ready["params"]["driverVersion"], IN_APP_DRIVER_VERSION);
+    assert_eq!(ready["params"]["driverVersion"], DRIVER_VERSION);
 
     // Not persisted to browsers.json.
-    assert!(!relay.st().known.contains_key(IN_APP_KEY));
+    assert!(!relay.st().known.contains_key(DRIVER_KEY));
 
     // extension_status stays extension-only (browse install polls `connected` and `pairingState`).
     let (_, ext_cli) = http(port, "GET", "/extension/status", Some(&token), None).await;
@@ -401,57 +403,28 @@ async fn registers_reserved_id_replaces_cleanly_and_keeps_extension_status_exten
     assert_eq!(ext_cli["pairingState"], "not-seen");
     assert_eq!(ext_cli["browsers"], json!([]));
 
-    let auth = format!("Bearer {token}");
-    // OpenCode without a session ID also cannot see in-app.
-    let ext_oc_no_session = crate::client::request(
-        port,
-        "GET",
-        "/extension/status",
-        &[("Authorization", auth.as_str()), (browse_core::CLIENT_HEADER, "opencode")],
-        None,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap()
-    .json()
-    .unwrap();
+    let ext_oc_no_session = get_extension_status(port, &token, Some("opencode"), None).await;
     assert_eq!(ext_oc_no_session["browserConnected"], false);
     assert_eq!(ext_oc_no_session["browsers"], json!([]));
-
-    let ext_oc = crate::client::request(
-        port,
-        "GET",
-        "/extension/status",
-        &[
-            ("Authorization", auth.as_str()),
-            (browse_core::CLIENT_HEADER, "opencode"),
-            (browse_core::SESSION_HEADER, "ses_status"),
-        ],
-        None,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap()
-    .json()
-    .unwrap();
+    let ext_oc = get_extension_status(port, &token, Some("opencode"), Some("ses_status")).await;
     assert_eq!(ext_oc["connected"], false);
     assert_eq!(ext_oc["pairingState"], "not-seen");
     assert_eq!(ext_oc["browserConnected"], true);
     let browsers = ext_oc["browsers"].as_array().unwrap();
     assert_eq!(browsers.len(), 1);
-    assert_eq!(browsers[0]["id"], IN_APP_ID);
-    assert_eq!(browsers[0]["name"], IN_APP_NAME);
-    assert_eq!(browsers[0]["protocol"], IN_APP_PROTOCOL);
+    assert_eq!(browsers[0]["id"], DRIVER_ID);
+    assert_eq!(browsers[0]["name"], DRIVER_NAME);
+    assert_eq!(browsers[0]["protocol"], DRIVER_PROTOCOL);
     assert_eq!(browsers[0]["local"], true);
     assert_eq!(browsers[0]["version"], "134.0.1");
 
     // Reconnect replaces the previous connection cleanly with CLOSE_REPLACED (4001).
     let (_second, ready2) = register_in_app(port, &token, "134.0.2", &["ses_status"]).await;
-    assert_eq!(ready2["params"]["browserId"], IN_APP_ID);
+    assert_eq!(ready2["params"]["browserId"], DRIVER_ID);
     assert_eq!(recv_close_code(&mut first).await, Some(CLOSE_REPLACED));
     let st = relay.st();
     assert_eq!(st.drivers.len(), 1);
-    assert_eq!(st.drivers[0].id, IN_APP_ID);
+    assert_eq!(st.drivers[0].id, DRIVER_ID);
     assert_eq!(st.drivers[0].version.as_deref(), Some("134.0.2"));
     assert!(st.drivers[0].connected());
 }
@@ -480,7 +453,7 @@ async fn forwards_session_id_allows_file_urls_and_handles_tab_events() {
         .await,
     );
     let tab = opened["tab"].as_i64().unwrap();
-    assert_eq!(opened["browser"], IN_APP_ID);
+    assert_eq!(opened["browser"], DRIVER_ID);
     assert_eq!(opened["url"], "oc-preview://preview/workspace/index.html");
     assert!(opened.get("sessionId").is_none(), "sessionId must not leak into TabInfo");
 
@@ -674,7 +647,7 @@ async fn scopes_in_app_and_its_tabs_to_opencode_clients() {
     // Skill documents in-app only for OpenCode clients.
     let oc_skill = crate::surface::skill("opencode", None);
     assert!(oc_skill.contains("browser: \"in-app\""));
-    assert!(oc_skill.contains("Omit `browser` for everything else to follow the user's default browser (their real browser unless changed in settings)."));
+    assert!(oc_skill.contains("Omit `browser` otherwise to use the user's default."));
     assert!(crate::surface::skill("opencode", Some("execute")).contains("browser: \"in-app\""));
     assert!(!crate::surface::skill("claude-code", None).contains("in-app"));
     assert!(!crate::surface::skill("cursor", Some("plain")).contains("in-app"));
@@ -688,17 +661,16 @@ async fn ranks_in_app_after_extensions_and_external_drivers_for_default() {
     let relay = h.handle.relay.clone();
 
     let default_id = |client: Option<&str>, session: Option<&str>| -> Option<String> {
-        crate::serve::CALLER.sync_scope(ext_caller(client, session), || {
-            relay.st().default_browser().map(|b| match b {
-                BrowserRef::Extension(l) => l.id.clone(),
-                BrowserRef::Direct(d) => d.id.clone(),
-            })
+        let caller = ext_caller(client, session);
+        relay.st().default_browser(&caller).map(|b| match b {
+            BrowserRef::Extension(l) => l.id.clone(),
+            BrowserRef::Direct(d) => d.id.clone(),
         })
     };
 
     // Connect in-app FIRST.
     let (_in_app, _) = register_in_app(port, &token, "134.0.0", &["ses_1"]).await;
-    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(IN_APP_ID));
+    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(DRIVER_ID));
     assert_eq!(default_id(Some("opencode"), None), None);
     assert_eq!(default_id(Some("claude-code"), Some("ses_1")), None);
 
@@ -719,8 +691,8 @@ async fn ranks_in_app_after_extensions_and_external_drivers_for_default() {
     assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(chrome_id.as_str()));
 
     // Explicit preferredBrowser = "in-app" selects in-app only for OpenCode with a session.
-    relay.set_preferred_browser(Some(IN_APP_ID.into())).unwrap();
-    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(IN_APP_ID));
+    relay.set_preferred_browser(Some(DRIVER_ID.into())).unwrap();
+    assert_eq!(default_id(Some("opencode"), Some("ses_1")).as_deref(), Some(DRIVER_ID));
     assert_eq!(default_id(Some("opencode"), None).as_deref(), Some(chrome_id.as_str()));
     assert_eq!(default_id(Some("claude-code"), None).as_deref(), Some(chrome_id.as_str()));
 }
@@ -733,7 +705,13 @@ async fn forwards_caller_session_id_and_allows_relay_internal_close() {
     let relay = h.handle.relay.clone();
     relay.tools.write().unwrap().extend(browse_page::tools());
 
-    let (socket, _) = isolation::register_with_roots(port, &token, &["ses_owner", "ses_subagent"], json!({ "ses_subagent": "ses_owner" })).await;
+    let (socket, _) = register_in_app_params(port, &token, json!({
+        "driverVersion": DRIVER_VERSION,
+        "version": "134.0.0",
+        "capabilities": ["tabs-focus"],
+        "sessions": { "ses_owner": "ses_owner", "ses_subagent": "ses_owner" },
+    }))
+    .await;
     let (desktop, _events) = spawn_fake_desktop(socket);
 
     let tab1 = call_json(
@@ -775,13 +753,12 @@ async fn forwards_caller_session_id_and_allows_relay_internal_close() {
     }
 
     // Flattened CDP child/OOPIF sessionId does not collide with callerSessionId.
-    let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
+    let entry = embedded_entry(&relay);
+    let target1 = TargetId::from("cef-target-1");
     crate::serve::CALLER
         .scope(ext_caller(Some("opencode"), Some("ses_subagent")), async {
-            crate::in_app::send_cdp_for_test(&relay, &entry, "cef-target-1", "Page.enable", json!({}), Some("oopif-42"))
-                .await
-                .unwrap();
-            crate::in_app::focus_tab(&relay, &entry, "cef-target-1").await.unwrap();
+            crate::in_app::send_cdp_for_test(&entry, &target1, "Page.enable", json!({}), Some("oopif-42")).await.unwrap();
+            entry.driver.focus(&target1).await.unwrap();
         })
         .await;
     {
@@ -797,7 +774,7 @@ async fn forwards_caller_session_id_and_allows_relay_internal_close() {
     // Inside a tool call without a session ID, the wire boundary itself refuses cdp.send.
     let refused = crate::serve::CALLER
         .scope(ext_caller(Some("opencode"), None), async {
-            crate::in_app::send_cdp_for_test(&relay, &entry, "cef-target-1", "Page.enable", json!({}), None).await
+            crate::in_app::send_cdp_for_test(&entry, &target1, "Page.enable", json!({}), None).await
         })
         .await;
     assert!(refused.is_err());

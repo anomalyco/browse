@@ -3,52 +3,14 @@
 
 use super::*;
 
-pub(super) async fn register_with_roots(
-    port: u16,
-    token: &str,
-    sessions: &[&str],
-    roots: Value,
-) -> (Socket, Value) {
-    let mut socket = connect_in_app(port, Some(token), None).await.expect("in-app upgrade accepted");
-    send(
-        &mut socket,
-        json!({
-            "method": "hello",
-            "params": {
-                "driverVersion": IN_APP_DRIVER_VERSION,
-                "browserVersion": "134.0.0",
-                "capabilities": ["tabs.focus"],
-                "sessions": sessions,
-                "roots": roots,
-            }
-        }),
-    )
-    .await;
-    let ready = next(&mut socket).await;
-    assert_eq!(ready["event"], "relay.ready");
-    (socket, ready)
-}
-
-async fn post_tabs_show(
-    port: u16,
-    token: &str,
-    client: Option<&str>,
-    session: Option<&str>,
-    body: Value,
-) -> (u16, Value) {
-    let auth = format!("Bearer {token}");
-    let mut headers = vec![("Authorization", auth.as_str())];
-    if let Some(client) = client {
-        headers.push((browse_core::CLIENT_HEADER, client));
-    }
-    if let Some(session) = session {
-        headers.push((browse_core::SESSION_HEADER, session));
-    }
-    let bytes = serde_json::to_vec(&body).unwrap();
-    let resp = crate::client::request(port, "POST", "/tabs/show", &headers, Some(&bytes), Duration::from_secs(5))
-        .await
-        .unwrap();
-    (resp.status, resp.json().unwrap_or(Value::Null))
+pub(super) async fn register_with_scopes(port: u16, token: &str, sessions: Value) -> (Socket, Value) {
+    register_in_app_params(port, token, json!({
+        "driverVersion": DRIVER_VERSION,
+        "version": "134.0.0",
+        "capabilities": ["tabs-focus"],
+        "sessions": sessions,
+    }))
+    .await
 }
 
 #[tokio::test]
@@ -59,27 +21,14 @@ async fn roots_isolate_tabs_across_open_desktop_sessions_and_share_with_subagent
     let relay = h.handle.relay.clone();
     relay.tools.write().unwrap().extend(browse_page::tools());
 
-    let (socket, _) = register_with_roots(
-        port,
-        &token,
-        &["ses_a", "ses_a_sub", "ses_c"],
-        json!({
-            "ses_a": "ses_a",
-            "ses_a_sub": "ses_a",
-            "ses_c": "ses_c",
-        }),
-    )
-    .await;
+    let (socket, _) = register_with_scopes(port, &token, json!({ "ses_a": "ses_a", "ses_a_sub": "ses_a", "ses_c": "ses_c" })).await;
     let (_desktop, events) = spawn_fake_desktop(socket);
 
-    // Sessions map directly to their resolved root; TabScope::Shared fails closed on in-app.
+    // Sessions map directly to their resolved scope; TabScope::Shared fails closed on embedded drivers.
     {
-        let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
-        assert_eq!(entry.in_app_sessions.as_ref().unwrap().read().unwrap().sessions.len(), 3);
-        let shared_visible = crate::serve::CALLER.sync_scope(ext_caller(Some("opencode"), Some("ses_a")), || {
-            entry.tab_visible_to_caller(&crate::relay::TabScope::Shared)
-        });
-        assert!(!shared_visible);
+        let entry = embedded_entry(&relay);
+        assert_eq!(entry.embedded_sessions().unwrap().read().unwrap().sessions.len(), 3);
+        assert!(!entry.tab_visible_to(&ext_caller(Some("opencode"), Some("ses_a")), &crate::relay::TabScope::Shared));
     }
 
     // Session A opens a tab (keepOpen: false, chosen id, shared group).
@@ -124,7 +73,7 @@ async fn roots_isolate_tabs_across_open_desktop_sessions_and_share_with_subagent
     // Open Desktop Session C (different root) sees the in-app driver, but zero of Session A's tabs.
     let c_status = call_json(&call_as(port, &token, Some("opencode"), Some("ses_c"), "status", json!({})).await);
     assert_eq!(c_status["connected"], true);
-    assert_eq!(c_status["extension"]["browsers"][0]["id"], IN_APP_ID);
+    assert_eq!(c_status["extension"]["browsers"][0]["id"], DRIVER_ID);
     assert_eq!(c_status["extension"]["browsers"][0]["tabs"], 0);
     assert_eq!(c_status["extension"]["activeTargets"], 0);
     assert_eq!(c_status["tabs"], json!([]));
@@ -176,13 +125,7 @@ async fn tabs_show_returns_404_without_leaking_for_unauthorized_callers() {
     let token = h.handle.token().to_string();
     let relay = h.handle.relay.clone();
 
-    let (socket, _) = register_with_roots(
-        port,
-        &token,
-        &["ses_a", "ses_a_sub", "ses_c"],
-        json!({ "ses_a": "ses_a", "ses_a_sub": "ses_a", "ses_c": "ses_c" }),
-    )
-    .await;
+    let (socket, _) = register_with_scopes(port, &token, json!({ "ses_a": "ses_a", "ses_a_sub": "ses_a", "ses_c": "ses_c" })).await;
     let (desktop, _events) = spawn_fake_desktop(socket);
 
     let tab = call_json(
@@ -203,7 +146,7 @@ async fn tabs_show_returns_404_without_leaking_for_unauthorized_callers() {
         (Some("claude-code"), Some("ses_a")),
     ] {
         for body in [json!({ "tab": tab }), json!({})] {
-            let (status, resp) = post_tabs_show(port, &token, client, session, body.clone()).await;
+            let (status, resp) = http_as(port, &token, "POST", "/tabs/show", client, session, Some(&body)).await;
             assert_eq!(status, 404, "client={client:?} session={session:?} body={body}: {resp}");
             let text = resp.to_string();
             assert!(!text.contains("in-app") && !text.contains("OpenCode Desktop"), "{text}");
@@ -212,7 +155,7 @@ async fn tabs_show_returns_404_without_leaking_for_unauthorized_callers() {
     assert!(desktop.focuses.lock().unwrap().is_empty(), "tabs.focus must not be sent");
 
     // Owning root's subagent succeeds and forwards callerSessionId.
-    let (status, resp) = post_tabs_show(port, &token, Some("opencode"), Some("ses_a_sub"), json!({ "tab": tab })).await;
+    let (status, resp) = http_as(port, &token, "POST", "/tabs/show", Some("opencode"), Some("ses_a_sub"), Some(&json!({ "tab": tab }))).await;
     assert_eq!(status, 200, "{resp}");
     let focuses = desktop.focuses.lock().unwrap();
     assert_eq!(focuses.len(), 1);
@@ -475,7 +418,13 @@ async fn tabs_list_preserves_scrubbed_display_url_over_oc_preview_location_href(
     let token = h.handle.token().to_string();
     let relay = h.handle.relay.clone();
 
-    let (mut socket, _) = register_in_app(port, &token, "134.0.0", &["ses_a"]).await;
+    let (mut socket, _) = register_in_app_params(port, &token, json!({
+        "driverVersion": DRIVER_VERSION,
+        "version": "134.0.0",
+        "urlSource": "frame-tree",
+        "sessions": { "ses_a": "ses_a" },
+    }))
+    .await;
     tokio::spawn(async move {
         let mut display_url = "about:blank".to_string();
         while let Some(Ok(Message::Text(text))) = socket.next().await {

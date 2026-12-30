@@ -394,7 +394,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             },
             "events/list" if modern && events => reply(&out, id, listed(events_list())),
             "events/stream" if modern && events => match parse_stream_params(&params) {
-                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request, client.clone(), meta_session_id(&params).map(str::to_owned)),
+                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request, client.clone(), meta_session_id(&params)),
                 Err((code, message)) => write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
             },
             "prompts/list" => reply(&out, id, if modern { listed(json!({ "prompts": [] })) } else { json!({ "prompts": [] }) }),
@@ -562,7 +562,7 @@ fn spawn_event_stream(
     id: Value,
     req: StreamRequest,
     client: String,
-    session_id: Option<String>,
+    session_id: Option<browse_core::SessionId>,
 ) {
     let key = id.to_string();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -570,7 +570,7 @@ fn spawn_event_stream(
         previous.store(true, Ordering::SeqCst);
     }
     std::thread::spawn(move || {
-        run_event_stream(&out, &cancelled, &id, req, &client, session_id.as_deref());
+        run_event_stream(&out, &cancelled, &id, req, &client, session_id.as_ref());
         let mut streams = running.streams.lock().unwrap();
         if streams.get(&key).is_some_and(|current| Arc::ptr_eq(current, &cancelled)) {
             streams.remove(&key);
@@ -584,7 +584,7 @@ fn run_event_stream(
     id: &Value,
     req: StreamRequest,
     client: &str,
-    session_id: Option<&str>,
+    session_id: Option<&browse_core::SessionId>,
 ) {
     let send_error = |error: anyhow::Error| {
         if !cancelled.load(Ordering::SeqCst) {
@@ -958,12 +958,12 @@ fn ensure_tool_watcher(watch: &Arc<ToolListWatch>, out: &Arc<Mutex<std::io::Stdo
     });
 }
 
-fn meta_session_id(params: &Value) -> Option<&str> {
+fn meta_session_id(params: &Value) -> Option<browse_core::SessionId> {
     params
         .get("_meta")
         .and_then(|meta| meta.get(META_SESSION_ID))
         .and_then(Value::as_str)
-        .filter(|id| browse_core::valid_session_id(id))
+        .and_then(|id| browse_core::SessionId::parse(id).ok())
 }
 
 fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> (ToolOutput, bool) {
@@ -973,7 +973,7 @@ fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> (ToolO
         return (ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support"), false);
     }
     let session_id = meta_session_id(params);
-    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key), session_id) {
+    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key), session_id.as_ref()) {
         Ok(output) => (output, true),
         Err(error) => (ToolOutput::error(format!("{name} failed: {error:#}")), false),
     }
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn meta_session_id_validates_and_bounds() {
-        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "ses_123-abc" } })), Some("ses_123-abc"));
+        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "ses_123-abc" } })).as_ref().map(browse_core::SessionId::as_str), Some("ses_123-abc"));
         assert_eq!(meta_session_id(&json!({})), None);
         assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "" } })), None);
         assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": 42 } })), None);

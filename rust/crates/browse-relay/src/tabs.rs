@@ -728,11 +728,6 @@ impl Relay {
     pub(crate) async fn create_tab_reserved(self: &Arc<Self>, url: Option<&str>, options: &TabOptions, opener: Option<i64>, chosen: Option<ChosenId>) -> anyhow::Result<i64> {
         let url = url.filter(|u| !u.is_empty()).unwrap_or("about:blank");
         let mut options = Self::normalize_options(options)?;
-        // OpenCode callers may target the in-app driver, which confines file:// URLs itself; defer the
-        // file:// check until the target browser is chosen, while still rejecting all other restricted schemes.
-        if let Some(refusal) = crate::guardrails::guard_for_driver("Target.createTarget", &json!({ "url": url }), false, self.st().in_app_visible_to_caller(), &Vec::new) {
-            bail!(refusal);
-        }
         if let Some(refusal) = self.navigation_refusal(&options, None, "Target.createTarget", url).await {
             bail!(refusal);
         }
@@ -780,7 +775,7 @@ impl Relay {
             match self.direct_tab_of(*tab) {
                 Some((entry, target)) => {
                     if let Some(wanted) = options.browser.as_deref()
-                        && self.st().driver_by_name(wanted).is_none_or(|named| named.key != entry.key)
+                        && self.st().driver_by_name(&crate::serve::caller(), wanted).is_none_or(|named| named.key != entry.key)
                     {
                         bail!("windowOf: tab {named} is in another browser than {wanted}.");
                     }

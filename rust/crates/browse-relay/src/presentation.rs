@@ -825,8 +825,9 @@ impl Relay {
 
     /// Polls finished handoff events matching the optional `handoff_id` / `tab` / `max_age_ms` filters after `cursor`,
     /// optionally long-polling up to `wait_ms` (clamped to 25 s) until an event arrives or the relay stops.
-    pub async fn poll_handoff_events(
+    pub(crate) async fn poll_handoff_events(
         &self,
+        caller: &crate::serve::Caller,
         cursor: Option<(&str, u64)>,
         handoff_id: Option<&str>,
         tab: Option<i64>,
@@ -861,7 +862,7 @@ impl Relay {
             let matched = st
                 .handoff_events
                 .iter()
-                .filter(|e| st.scope_visible_to_caller(&e.scope) && matches(e) && within_age(e, now_ms))
+                .filter(|e| e.visible_to(&st, caller) && matches(e) && within_age(e, now_ms))
                 .cloned()
                 .collect();
             return reply(st.handoff_event_seq, true, matched);
@@ -887,7 +888,7 @@ impl Relay {
                 let mut matched = Vec::new();
                 // Without a cursor, only replay an explicit handoffId so a 0 ms race after handoff(wait: false) never misses.
                 if after.is_some_and(|c| c <= latest) || (after.is_none() && handoff_id.is_some()) {
-                    for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && st.scope_visible_to_caller(&e.scope) && matches(e)) {
+                    for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && e.visible_to(&st, caller) && matches(e)) {
                         if !apply_age || within_age(event, now_ms) {
                             matched.push(event.clone());
                         } else if after.is_some() {
@@ -1247,10 +1248,10 @@ impl Relay {
     /// tab: the agent already asked for the user there, so this doesn't let an agent take the user's focus.
     /// Errors are for the user, with an HTTP status (404 nothing waiting there, 409 more than one waiting, 422 a
     /// tab browse can't raise).
-    pub async fn show_handoff_tab(self: &Arc<Self>, tab: Option<i64>) -> Result<Value, (u16, String)> {
+    pub(crate) async fn show_handoff_tab(self: &Arc<Self>, caller: &crate::serve::Caller, tab: Option<i64>) -> Result<Value, (u16, String)> {
         let (tab, url, handoff, detached) = {
             let st = self.st();
-            let visible_handoff = |id: i64| st.tabs.has_handoff(id) && st.tabs.get(&id).is_none_or(|t| t.visible_to_caller());
+            let visible_handoff = |id: i64| st.tabs.has_handoff(id) && st.tabs.get(&id).is_none_or(|t| t.visible_to(caller));
             let tab = match tab {
                 Some(tab) if visible_handoff(tab) => tab,
                 Some(tab) => return Err((404, format!("Tab {tab} isn't waiting on you: only a tab with a handoff waiting can be brought to the front"))),
@@ -1277,11 +1278,14 @@ impl Relay {
             let st = self.st();
             st.tabs.get(&tab).and_then(|t| t.direct().map(|d| (d.entry.clone(), t.target_id().to_string())))
         } {
-            if entry.is_in_app() {
-                crate::in_app::focus_tab(self, &entry, &target_id).await?;
-                return Ok(json!({ "tab": tab, "url": url, "handoff": handoff }));
-            }
-            return Err((422, format!("Tab {tab} is in a browser browse drives directly, which can't be brought to the front from here; switch to it in that browser")));
+            return match entry.driver.focus(&browse_core::TargetId::from(target_id)).await {
+                Ok(()) => Ok(json!({ "tab": tab, "url": url, "handoff": handoff })),
+                Err(browse_core::DriverError::Unsupported(_)) => Err((
+                    422,
+                    format!("Tab {tab} is in a browser browse drives directly, which can't be brought to the front from here; switch to it in that browser"),
+                )),
+                Err(error) => Err((502, format!("Couldn't bring tab {tab} to the front: {error}"))),
+            };
         }
         // The relay's own command, not an agent's: the guardrail on agents' Page.bringToFront doesn't apply.
         // A detached passkey handoff can't answer CDP, so fall back to the extension's waiting-gated `tabs.focus`.

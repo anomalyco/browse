@@ -192,38 +192,33 @@ fn storage_origins(params: &Value) -> Vec<String> {
     values
 }
 
+/// Per-call guardrail switches passed to [`guard_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuardPolicy {
+    pub read_only: bool,
+    pub allow_foreground: bool,
+    pub allow_file_urls: bool,
+}
+
+impl GuardPolicy {
+    /// Combines per-tab/per-driver flags with the relay's environment-variable overrides.
+    pub fn from_env(read_only: bool, allow_file_urls: bool) -> Self {
+        Self {
+            read_only,
+            allow_foreground: env_on("OPENCODE_BROWSER_ALLOW_FOREGROUND"),
+            allow_file_urls: allow_file_urls || env_on("OPENCODE_BROWSER_ALLOW_FILE_URLS"),
+        }
+    }
+}
+
 /// A rejection message when the command must be refused, else None.
 pub fn guard(method: &str, params: &Value, read_only: bool, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
-    guard_for_driver(method, params, read_only, false, page_urls)
+    guard_with(method, params, GuardPolicy::from_env(read_only, false), page_urls)
 }
 
-/// [guard], allowing `file://` URLs when the target driver confines them itself (the in-app driver).
-pub fn guard_for_driver(
-    method: &str,
-    params: &Value,
-    read_only: bool,
-    allow_file_urls: bool,
-    page_urls: &dyn Fn() -> Vec<String>,
-) -> Option<String> {
-    guard_with(
-        method,
-        params,
-        read_only,
-        env_on("OPENCODE_BROWSER_ALLOW_FOREGROUND"),
-        allow_file_urls || env_on("OPENCODE_BROWSER_ALLOW_FILE_URLS"),
-        page_urls,
-    )
-}
-
-/// [guard], with the foreground and file-URL switches decided by the caller so it can be tested without the process env.
-fn guard_with(
-    method: &str,
-    params: &Value,
-    read_only: bool,
-    allow_foreground: bool,
-    allow_file_urls: bool,
-    page_urls: &dyn Fn() -> Vec<String>,
-) -> Option<String> {
+/// [guard], with an explicit [`GuardPolicy`] (no positional booleans, testable without the process env).
+pub fn guard_with(method: &str, params: &Value, policy: GuardPolicy, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
+    let GuardPolicy { read_only, allow_foreground, allow_file_urls } = policy;
     if let Some((_, reason)) = ALWAYS_BLOCKED.iter().find(|(m, _)| *m == method) {
         return Some(format!("browse blocked {method}: {reason}. This command is always blocked by the relay."));
     }
@@ -368,25 +363,27 @@ mod tests {
     fn bring_to_front_is_opt_in() {
         let urls = || vec!["https://app.example.com/x".to_string()];
         // Read-only is checked first, so a read-only tab never raises even when the switch allows it.
-        let read_only = guard_with("Page.bringToFront", &json!({}), true, true, false, &urls).expect("read-only tabs refuse Page.bringToFront");
+        let read_only = guard_with("Page.bringToFront", &json!({}), GuardPolicy { read_only: true, allow_foreground: true, ..Default::default() }, &urls)
+            .expect("read-only tabs refuse Page.bringToFront");
         assert!(read_only.contains("read-only"), "{read_only}");
-        let refused = guard_with("Page.bringToFront", &json!({}), false, false, false, &urls).expect("Page.bringToFront is refused without the switch");
+        let refused = guard_with("Page.bringToFront", &json!({}), GuardPolicy::default(), &urls)
+            .expect("Page.bringToFront is refused without the switch");
         assert!(refused.contains("OPENCODE_BROWSER_ALLOW_FOREGROUND=1"), "{refused}");
-        assert!(guard_with("Page.bringToFront", &json!({}), false, true, false, &urls).is_none());
+        assert!(guard_with("Page.bringToFront", &json!({}), GuardPolicy { allow_foreground: true, ..Default::default() }, &urls).is_none());
     }
 
     #[test]
     fn file_urls_are_per_driver_opt_in() {
         let urls = || vec!["https://app.example.com/x".to_string()];
-        assert!(guard_with("Target.createTarget", &json!({"url": "file:///tmp/index.html"}), false, false, false, &urls).is_some());
-        assert!(guard_with("Page.navigate", &json!({"url": "file:///tmp/index.html"}), false, false, false, &urls).is_some());
-        assert!(guard_with("Target.createTarget", &json!({"url": "file:///tmp/index.html"}), false, false, true, &urls).is_none());
-        assert!(guard_with("Page.navigate", &json!({"url": "file:///tmp/index.html"}), false, false, true, &urls).is_none());
+        let deny = GuardPolicy::default();
+        let allow = GuardPolicy { allow_file_urls: true, ..Default::default() };
+        assert!(guard_with("Target.createTarget", &json!({"url": "file:///tmp/index.html"}), deny, &urls).is_some());
+        assert!(guard_with("Page.navigate", &json!({"url": "file:///tmp/index.html"}), deny, &urls).is_some());
+        assert!(guard_with("Target.createTarget", &json!({"url": "file:///tmp/index.html"}), allow, &urls).is_none());
+        assert!(guard_with("Page.navigate", &json!({"url": "file:///tmp/index.html"}), allow, &urls).is_none());
         // Other restricted schemes stay blocked even when file:// is allowed.
-        assert!(guard_with("Page.navigate", &json!({"url": "chrome://settings"}), false, false, true, &urls).is_some());
-        assert!(guard_with("Page.navigate", &json!({"url": "view-source:https://example.com"}), false, false, true, &urls).is_some());
-        // Desktop's isolated preview scheme is not a browser-internal scheme for CDP observation.
-        assert!(!is_restricted_url("oc-preview://workspace/index.html"));
+        assert!(guard_with("Page.navigate", &json!({"url": "chrome://settings"}), allow, &urls).is_some());
+        assert!(guard_with("Page.navigate", &json!({"url": "view-source:https://example.com"}), allow, &urls).is_some());
     }
 
     #[test]

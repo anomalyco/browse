@@ -36,7 +36,7 @@ pub use attach::{
 };
 pub use calls::CallTracker;
 pub use driver_entry::{DriverEntry, TabScope};
-pub(crate) use driver_entry::is_oc_preview_url;
+pub(crate) use driver_entry::{BrowserTier, DriverKind};
 pub use tab_ids::TabIdMap;
 pub use tab_table::{ChosenClaim, ChosenId, CloseToken, PublishError, ReserveChosen, StartHandoffError, TabInit, TabKey, TabTable};
 
@@ -240,9 +240,9 @@ impl Tab {
         self.direct().map_or(TabScope::Shared, |d| d.scope.clone())
     }
 
-    /// Whether the current caller may see and use this tab (`in-app` tabs are scoped to their owning root session).
-    pub fn visible_to_caller(&self) -> bool {
-        self.direct().is_none_or(|d| d.entry.tab_visible_to_caller(&d.scope))
+    /// Whether `caller` may see and use this tab (embedded tabs are scoped to their owning root).
+    pub(crate) fn visible_to(&self, caller: &crate::serve::Caller) -> bool {
+        self.direct().is_none_or(|d| d.entry.tab_visible_to(caller, &d.scope))
     }
 
     pub fn extension(&self) -> Option<&ExtensionTab> {
@@ -314,6 +314,12 @@ pub struct GoneTab {
     pub(crate) scope: TabScope,
 }
 
+impl GoneTab {
+    pub(crate) fn visible_to(&self, st: &State, caller: &crate::serve::Caller) -> bool {
+        st.scope_visible_to(caller, &self.scope)
+    }
+}
+
 /// How many finished-handoff events are retained for cursor/replay queries.
 pub(crate) const HANDOFF_EVENT_CAP: usize = 256;
 
@@ -332,6 +338,10 @@ pub struct HandoffEvent {
 }
 
 impl HandoffEvent {
+    pub(crate) fn visible_to(&self, st: &State, caller: &crate::serve::Caller) -> bool {
+        st.scope_visible_to(caller, &self.scope)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "eventId": self.event_id,
@@ -438,57 +448,70 @@ impl State {
         (key == link.key).then_some(local)
     }
 
-    /// Direct drivers visible to the current caller (`in-app` is hidden from non-OpenCode clients).
-    pub fn visible_drivers(&self) -> impl Iterator<Item = &Arc<DriverEntry>> {
-        self.drivers.iter().filter(|d| d.visible_to_caller())
+    /// Direct drivers visible to `caller` (embedded drivers require a live synced session).
+    pub(crate) fn visible_drivers<'a, 'c>(&'a self, caller: &'c crate::serve::Caller) -> impl Iterator<Item = &'a Arc<DriverEntry>> + use<'a, 'c> {
+        self.drivers.iter().filter(move |d| d.visible_to(caller))
     }
 
-    /// Whether a live, connected `in-app` driver is visible to the current caller's session.
-    pub fn in_app_visible_to_caller(&self) -> bool {
-        self.drivers.iter().any(|d| d.is_in_app() && d.connected() && d.visible_to_caller())
-    }
-
-    /// Whether a `TabScope` is visible to the current caller. `Scoped` fails closed when `in-app` is disconnected.
-    pub fn scope_visible_to_caller(&self, scope: &TabScope) -> bool {
+    /// Whether a `TabScope` is visible to `caller`. `Scoped` fails closed when no embedded driver is connected.
+    pub(crate) fn scope_visible_to(&self, caller: &crate::serve::Caller, scope: &TabScope) -> bool {
         match scope {
             TabScope::Shared => true,
-            TabScope::Scoped(root) => self
+            TabScope::Scoped(expected) => self
                 .drivers
                 .iter()
-                .find(|d| d.is_in_app() && d.connected())
-                .is_some_and(|d| d.caller_root().as_deref() == Some(root.as_str())),
+                .find(|d| d.is_embedded() && d.connected())
+                .is_some_and(|d| d.caller_scope(caller).as_ref() == Some(expected)),
         }
     }
 
-    /// The live `in-app` driver when visible to the current caller and Desktop set `preferInApp: true`.
-    pub fn preferred_in_app_for_caller(&self) -> Option<&Arc<DriverEntry>> {
-        self.visible_drivers().find(|d| d.connected() && d.prefer_in_app())
+    /// The live embedded driver when visible to `caller` and its host set `preferInApp: true`.
+    fn preferred_embedded(&self, caller: &crate::serve::Caller) -> Option<&Arc<DriverEntry>> {
+        self.visible_drivers(caller).find(|d| d.connected() && d.prefer_in_app())
     }
 
-    /// The configured preferred browser, omitting `in-app` when it is not visible to the caller.
-    pub fn effective_preferred_browser(&self) -> Option<&str> {
+    /// The configured preferred browser, omitting the reserved embedded browser when hidden from `caller`.
+    pub(crate) fn effective_preferred_browser(&self, caller: &crate::serve::Caller) -> Option<&str> {
+        let embedded_visible = || self.visible_drivers(caller).any(|d| d.is_embedded() && d.connected());
         self.preferred_browser
             .as_deref()
-            .filter(|name| !crate::in_app::is_in_app_name(name) || self.in_app_visible_to_caller())
+            .filter(|name| !crate::in_app::is_reserved_name(name) || embedded_visible())
+    }
+
+    /// Priority tier of the best browser currently available to `caller`.
+    pub(crate) fn browser_tier(&self, caller: &crate::serve::Caller) -> BrowserTier {
+        if self.effective_preferred_browser(caller).is_some() || self.preferred_embedded(caller).is_some() {
+            return BrowserTier::Preferred;
+        }
+        if self.connected() {
+            return BrowserTier::Extension;
+        }
+        if self.drivers.iter().any(|d| d.connected() && !d.is_embedded()) {
+            return BrowserTier::ExternalDirect;
+        }
+        if self.visible_drivers(caller).any(|d| d.connected()) {
+            return BrowserTier::EmbeddedFallback;
+        }
+        BrowserTier::None
     }
 
     /// An exact id wins even while its browser is offline: another browser may use it as a display name.
-    pub fn browser_by_name(&self, wanted: &str) -> Option<BrowserRef> {
+    pub(crate) fn browser_by_name(&self, caller: &crate::serve::Caller, wanted: &str) -> Option<BrowserRef> {
         let lower = wanted.trim().to_lowercase();
         if let Some(link) = self.links.iter().find(|l| l.id == lower) {
             return Some(BrowserRef::Extension(link.clone()));
         }
-        if let Some(driver) = self.visible_drivers().find(|d| d.id == lower) {
+        if let Some(driver) = self.visible_drivers(caller).find(|d| d.id == lower) {
             return Some(BrowserRef::Direct(driver.clone()));
         }
         if let Some(key) = self.exact_browser_key(wanted) {
             return self.link(key).map(BrowserRef::Extension)
-                .or_else(|| self.visible_drivers().find(|d| d.key == key).cloned().map(BrowserRef::Direct));
+                .or_else(|| self.visible_drivers(caller).find(|d| d.key == key).cloned().map(BrowserRef::Direct));
         }
         self.links.iter().filter(|l| l.name.to_lowercase() == lower).cloned().map(BrowserRef::Extension)
-            .chain(self.visible_drivers().filter(|d| d.name.to_lowercase() == lower).cloned().map(BrowserRef::Direct))
+            .chain(self.visible_drivers(caller).filter(|d| d.name.to_lowercase() == lower).cloned().map(BrowserRef::Direct))
             .min_by_key(|browser| !browser.connected())
-            .or_else(|| self.visible_drivers().find(|d| d.endpoint.as_deref() == Some(wanted)).cloned().map(BrowserRef::Direct))
+            .or_else(|| self.visible_drivers(caller).find(|d| d.endpoint.as_deref() == Some(wanted)).cloned().map(BrowserRef::Direct))
     }
 
     /// Only ids and keys are unique. Revoked profiles can share a name with their replacements.
@@ -508,28 +531,28 @@ impl State {
         })
     }
 
-    pub fn default_browser(&self) -> Option<BrowserRef> {
-        if let Some(name) = self.effective_preferred_browser() {
-            return self.browser_by_name(name);
+    pub(crate) fn default_browser(&self, caller: &crate::serve::Caller) -> Option<BrowserRef> {
+        if let Some(name) = self.effective_preferred_browser(caller) {
+            return self.browser_by_name(caller, name);
         }
-        if let Some(in_app) = self.preferred_in_app_for_caller() {
-            return Some(BrowserRef::Direct(in_app.clone()));
+        if let Some(embedded) = self.preferred_embedded(caller) {
+            return Some(BrowserRef::Direct(embedded.clone()));
         }
         self.links.iter().find(|l| l.connected()).cloned().map(BrowserRef::Extension)
-            .or_else(|| self.visible_drivers().find(|d| d.connected() && !d.is_in_app()).cloned().map(BrowserRef::Direct))
-            .or_else(|| self.visible_drivers().find(|d| d.connected() && d.is_in_app()).cloned().map(BrowserRef::Direct))
+            .or_else(|| self.visible_drivers(caller).find(|d| d.connected() && !d.is_embedded()).cloned().map(BrowserRef::Direct))
+            .or_else(|| self.visible_drivers(caller).find(|d| d.connected() && d.is_embedded()).cloned().map(BrowserRef::Direct))
     }
 
-    pub fn default_link(&self) -> Option<Arc<Link>> {
-        match self.default_browser() {
+    pub(crate) fn default_link(&self, caller: &crate::serve::Caller) -> Option<Arc<Link>> {
+        match self.default_browser(caller) {
             Some(BrowserRef::Extension(link)) => Some(link),
             _ => None,
         }
     }
 
-    pub fn connected_browsers(&self) -> String {
+    pub(crate) fn connected_browsers(&self, caller: &crate::serve::Caller) -> String {
         let browsers = self.links.iter().filter(|l| l.connected()).map(|l| format!("{} ({})", l.id, l.name))
-            .chain(self.visible_drivers().filter(|d| d.connected()).map(|d| format!("{} ({})", d.id, d.name)))
+            .chain(self.visible_drivers(caller).filter(|d| d.connected()).map(|d| format!("{} ({})", d.id, d.name)))
             .collect::<Vec<_>>();
         if browsers.is_empty() { "No browser is connected.".into() } else { format!("Connected: {}.", browsers.join(", ")) }
     }
@@ -543,27 +566,21 @@ impl State {
         self.links.iter().any(|l| l.connected())
     }
 
-    /// A connected browser driven directly, by id, name, endpoint or key.
-    pub fn driver_by_name(&self, wanted: &str) -> Option<Arc<DriverEntry>> {
+    /// A connected direct browser visible to `caller`, by id, name, endpoint or key.
+    pub(crate) fn driver_by_name(&self, caller: &crate::serve::Caller, wanted: &str) -> Option<Arc<DriverEntry>> {
         let wanted = wanted.trim();
         let lower = wanted.to_lowercase();
-        self.drivers
-            .iter()
+        self.visible_drivers(caller)
             .find(|d| d.id == lower)
-            .or_else(|| self.drivers.iter().find(|d| d.name.to_lowercase() == lower))
-            .or_else(|| self.drivers.iter().find(|d| d.endpoint.as_deref() == Some(wanted) || d.key == wanted))
+            .or_else(|| self.visible_drivers(caller).find(|d| d.name.to_lowercase() == lower))
+            .or_else(|| self.visible_drivers(caller).find(|d| d.endpoint.as_deref() == Some(wanted) || d.key == wanted))
             .cloned()
     }
 
-    /// Any browser visible to the current caller is connected: an extension link or a direct driver.
+    /// Any browser visible to `caller` is connected: an extension link or a direct driver.
     /// (`connected` is the extension's alone.)
-    pub fn any_connected(&self) -> bool {
-        self.connected() || self.visible_drivers().any(|d| d.connected())
-    }
-
-    /// Any external browser (Chrome extension, Firefox extension, or BiDi driver — excluding `in-app`) is connected.
-    pub fn any_external_connected(&self) -> bool {
-        self.connected() || self.drivers.iter().any(|d| d.connected() && !d.is_in_app())
+    pub(crate) fn any_connected(&self, caller: &crate::serve::Caller) -> bool {
+        self.connected() || self.visible_drivers(caller).any(|d| d.connected())
     }
 
     /// A new id for a direct tab, never one a Chrome tab has or will be given, nor one an earlier relay handed out.
@@ -646,13 +663,13 @@ impl State {
         if let Some(previous) = self
             .known
             .get(key)
-            .filter(|k| (k.name == name || fallback) && (key == crate::in_app::IN_APP_KEY || k.id != crate::in_app::IN_APP_ID))
+            .filter(|k| (k.name == name || fallback) && (key == crate::in_app::DRIVER_KEY || k.id != crate::in_app::DRIVER_ID))
         {
             return (previous.id.clone(), previous.name.clone());
         }
         let mut taken: HashSet<String> = self.known.iter().filter(|(k, _)| *k != key).map(|(_, v)| v.id.clone()).collect();
-        if key != crate::in_app::IN_APP_KEY {
-            taken.insert(crate::in_app::IN_APP_ID.to_string());
+        if key != crate::in_app::DRIVER_KEY {
+            taken.insert(crate::in_app::DRIVER_ID.to_string());
         }
         let base = browser_slug(name);
         let mut id = base.clone();
@@ -788,8 +805,6 @@ pub struct Relay {
     pub(crate) ffext_transports: Mutex<HashMap<u64, Weak<browse_ffext::FfExtTransport>>>,
     /// Per-profile async lock serializing Firefox WebExtension replacement and revocation.
     pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Active in-app driver transports bound strictly to their `DriverEntry::reg_id`.
-    pub(crate) in_app_transports: Mutex<HashMap<u64, Weak<crate::in_app::InAppTransport>>>,
     /// Serializes in-app driver registration, replacement, and user disconnect.
     pub(crate) in_app_lock: tokio::sync::Mutex<()>,
     /// Wakes long-polling `GET /events/handoff` readers to inspect the ordered ring buffer.
@@ -896,7 +911,6 @@ impl Relay {
             firefox_busy: Mutex::new(Vec::new()),
             ffext_transports: Mutex::new(HashMap::new()),
             ffext_profile_locks: Mutex::new(HashMap::new()),
-            in_app_transports: Mutex::new(HashMap::new()),
             in_app_lock: tokio::sync::Mutex::new(()),
             handoff_events_notify: Notify::new(),
         }))
