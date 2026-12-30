@@ -683,6 +683,43 @@ async fn cleanup_that_cannot_be_queued_ends_the_connection() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cleanup_retry_skips_a_closed_or_reused_target() {
+    let mut w = Wire::new().await;
+    let other = PaneId(std::num::NonZeroU32::new(2).unwrap());
+    let (other_tx, _other_rx) = tokio::sync::broadcast::channel(8);
+    w.t.with_panes(|panes| {
+        panes.insert(other, PaneLink { events: other_tx, revoked: Default::default(), fallback: None });
+    });
+    let sid = SessionId::parse("b").unwrap();
+    let opts = TabOptions::default();
+    let t = w.t.clone();
+    let (opener_res, ()) = tokio::join!(t.open(other, &sid, &opts, Duration::from_secs(1)), async {
+        let req = next(&mut w.peer).await;
+        w.reply(&req["id"], json!({ "targetId": "b-root" })).await;
+    });
+    assert_eq!(opener_res.unwrap().as_str(), "b-root");
+
+    let target = w.open("t").await;
+    w.saturate("null");
+    assert_eq!(Opening::start(&w.t).0.await.unwrap_err().code, ErrorCode::Overloaded);
+    let began = Instant::now();
+    w.t.discard(pane(), Some(&target), Rpc::Close);
+    assert!(!w.t.owns(pane(), &target));
+
+    // Before the first 50 ms retry fires, the host closes `t` and reuses its ID in `other`.
+    w.emit("tabs.closed", json!({ "targetId": "t" })).await;
+    w.emit("tabs.opened", json!({ "targetId": "t", "openerTargetId": "b-root" })).await;
+    eventually("reused popup", || w.t.owns(other, &target)).await;
+    assert!(began.elapsed() < Duration::from_millis(50), "reuse must beat first retry: {:?}", began.elapsed());
+
+    // Drain the filler and let all retry windows pass: no `tabs.close` may arrive.
+    let drained = timeout(Duration::from_millis(400), w.after_filler()).await;
+    assert!(drained.is_err(), "unexpected frame after reuse: {drained:?}");
+    assert!(w.t.owns(other, &target));
+    assert!(!w.ws.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_probe_behind_a_full_queue_retries_or_trusts_any_frame() {
     let mut w = Wire::new().await;
     w.saturate("null");

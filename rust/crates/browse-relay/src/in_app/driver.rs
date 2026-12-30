@@ -138,8 +138,8 @@ impl PaneDriver for InAppPane {
     }
 
     fn detach(&self) {
-        self.revoke();
         self.transport.detach(self.pane);
+        self.revoke();
     }
 
     async fn focus(&self, target: &TargetId) -> DriverResult<()> {

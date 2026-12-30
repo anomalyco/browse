@@ -473,8 +473,9 @@ impl State {
     /// Ends a pane already out of `panes`. Its tabs stay in its table, which goes with the result.
     fn take_pane(&mut self, instance: &str, mut pane: Pane, close_remote: bool) -> RevokedPane {
         pane.entry.disconnect();
-        pane.driver.revoke();
-        if !close_remote {
+        if close_remote {
+            pane.driver.revoke();
+        } else {
             pane.driver.detach();
         }
         let mut close = Vec::new();

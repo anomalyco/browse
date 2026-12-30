@@ -69,6 +69,8 @@ struct Inner {
     panes: HashMap<PaneId, PaneLink>,
     /// Targets that closed before the reply naming them arrived.
     early_closed: VecDeque<TargetId>,
+    /// Cleanup frames waiting to retry after a full queue, keyed by target so a close or reuse cancels them.
+    pending_closes: HashMap<TargetId, (PaneId, u64)>,
 }
 
 impl Inner {
@@ -81,6 +83,7 @@ impl Inner {
     }
 
     fn insert(&mut self, pane: PaneId, target: TargetId) {
+        self.pending_closes.remove(&target);
         self.targets.insert(target, TargetSlot::Pending { pane, events: broadcast::channel(1024).0 });
     }
 
@@ -142,7 +145,8 @@ impl Inner {
                 }
             }
             Event::Closed(target) => {
-                if self.end(&target, "target_closed").is_none() && self.opens() > 0 && !self.early_closed.contains(&target) {
+                let was_closing = self.pending_closes.remove(&target).is_some();
+                if self.end(&target, "target_closed").is_none() && !was_closing && self.opens() > 0 && !self.early_closed.contains(&target) {
                     if self.early_closed.len() >= EARLY_CLOSED_CAP {
                         self.early_closed.pop_front();
                     }
@@ -151,6 +155,7 @@ impl Inner {
             }
             // This protocol never attaches a detached tab again.
             Event::Detached(target) => {
+                self.pending_closes.remove(&target);
                 self.end(&target, "detached");
             },
         }
@@ -173,7 +178,7 @@ pub(super) struct Transport {
 
 impl Transport {
     pub(super) fn new(ws: WsHandle, initial: SessionSync) -> Arc<Self> {
-        let inner = Inner { phase: Phase::Handshaking(initial), pending: HashMap::new(), targets: HashMap::new(), panes: HashMap::new(), early_closed: VecDeque::new() };
+        let inner = Inner { phase: Phase::Handshaking(initial), pending: HashMap::new(), targets: HashMap::new(), panes: HashMap::new(), early_closed: VecDeque::new(), pending_closes: HashMap::new() };
         let (pong_seq, inbound_seq, closed) = (watch::channel(0).0, watch::channel(0).0, watch::channel(false).0);
         Arc::new(Self { ws, inner: Mutex::new(inner), next_id: AtomicU64::new(1), pong_seq, inbound_seq, closed })
     }
@@ -281,14 +286,17 @@ impl Transport {
                 if let Some(target) = &unclaimed {
                     inner.end(target, "target_closed");
                 }
-                unclaimed.or(orphan)
+                unclaimed.or(orphan).and_then(|target| {
+                    let rpc = Rpc::Close(target.clone());
+                    self.enqueue_cleanup(&mut inner, pane, target, &rpc).map(|retry| (pane, retry))
+                })
             }
             // A late answer, or one to a call nobody waits on.
             None => None,
         };
         drop(inner);
-        if let Some(target) = orphan {
-            self.close_orphan(target);
+        if let Some((pane, (target, token, frame))) = orphan {
+            self.retry_cleanup(pane, target, token, frame);
         }
     }
 
@@ -338,20 +346,23 @@ impl Transport {
         answer.unwrap_or_else(|_| Err(RpcError::disconnected(true)))
     }
 
-    fn close_orphan(self: &Arc<Self>, target: TargetId) {
-        self.fire_and_forget_or_close(&Rpc::Close(target));
-    }
-
     /// Ends one of `pane`'s targets, or all of them, here at once and tells the host without waiting.
     pub(super) fn discard(self: &Arc<Self>, pane: PaneId, which: Option<&TargetId>, rpc: fn(TargetId) -> Rpc<'static>) {
         let mut inner = self.lock();
         let mine = |(target, slot): &(&TargetId, &TargetSlot)| slot.get().0 == pane && which.is_none_or(|w| w == *target);
         let gone: Vec<TargetId> = inner.targets.iter().filter(mine).map(|(target, _)| target.clone()).collect();
-        for target in &gone {
-            inner.end(target, "target_closed");
+        let mut retries = Vec::new();
+        for target in gone {
+            inner.end(&target, "target_closed");
+            let call = rpc(target.clone());
+            if let Some(retry) = self.enqueue_cleanup(&mut inner, pane, target, &call) {
+                retries.push(retry);
+            }
         }
         drop(inner);
-        gone.into_iter().for_each(|target| self.fire_and_forget_or_close(&rpc(target)));
+        for (target, token, frame) in retries {
+            self.retry_cleanup(pane, target, token, frame);
+        }
     }
 
     fn expire_later(self: &Arc<Self>, id: u64) {
@@ -369,23 +380,51 @@ impl Transport {
         });
     }
 
-    /// Cleanup that must not be lost: retried briefly on a full queue, else the connection ends, and every tab of
-    /// it with the connection.
-    fn fire_and_forget_or_close(self: &Arc<Self>, rpc: &Rpc<'_>) {
-        let frame = rpc.encode(self.next_id.fetch_add(1, Ordering::Relaxed));
-        if self.ws.try_send_text(frame.clone()) != Err(SendError::Full) {
-            return;
+    /// Enqueues target cleanup under `inner` so a concurrent close or ID reuse cannot slip between removing the slot
+    /// and sending the frame. Returns the retry tuple only when the outbound queue is full.
+    fn enqueue_cleanup(&self, inner: &mut Inner, pane: PaneId, target: TargetId, rpc: &Rpc<'_>) -> Option<(TargetId, u64, String)> {
+        if matches!(inner.phase, Phase::Closed) {
+            return None;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return self.close(INTERNAL_ERROR, SATURATED) };
+        let token = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = rpc.encode(token);
+        if self.ws.try_send_text(frame.clone()) != Err(SendError::Full) {
+            return None;
+        }
+        inner.pending_closes.insert(target.clone(), (pane, token));
+        Some((target, token, frame))
+    }
+
+    /// Retries cleanup that hit a full queue unless the host already closed/reused the target or the pane detached.
+    /// If the queue stays full, closes the connection and every tab with it.
+    fn retry_cleanup(self: &Arc<Self>, pane: PaneId, target: TargetId, token: u64, frame: String) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.close(INTERNAL_ERROR, SATURATED);
+        };
         let transport = self.clone();
         runtime.spawn(async move {
             for ms in [50, 100, 150] {
                 sleep(Duration::from_millis(ms)).await;
+                let mut inner = transport.lock();
+                if inner.pending_closes.get(&target) != Some(&(pane, token)) {
+                    return;
+                }
                 if transport.ws.try_send_text(frame.clone()) != Err(SendError::Full) {
+                    inner.pending_closes.remove(&target);
                     return;
                 }
             }
-            transport.close(INTERNAL_ERROR, SATURATED);
+            let still_needed = {
+                let mut inner = transport.lock();
+                let current = inner.pending_closes.get(&target) == Some(&(pane, token));
+                if current {
+                    inner.pending_closes.remove(&target);
+                }
+                current
+            };
+            if still_needed {
+                transport.close(INTERNAL_ERROR, SATURATED);
+            }
         });
     }
 
@@ -408,7 +447,11 @@ impl Transport {
     /// Ends `pane`, its targets and its unfinished opens here alone, telling the host nothing.
     pub(super) fn detach(&self, pane: PaneId) {
         let mut inner = self.lock();
-        inner.panes.remove(&pane);
+        // Publish revocation under `inner` so a concurrent reply cannot see a revoked pane before its opens are dropped.
+        if let Some(link) = inner.panes.remove(&pane) {
+            link.revoked.store(true, Ordering::SeqCst);
+        }
+        inner.pending_closes.retain(|_, (owner, _)| *owner != pane);
         let opens: Vec<u64> = inner.pending.iter().filter(|(_, rpc)| matches!(rpc, PendingRpc::Open { pane: owner, .. } if *owner == pane)).map(|(id, _)| *id).collect();
         for id in opens {
             if let Some(PendingRpc::Open { tx, .. }) = inner.pending.remove(&id) {
@@ -454,6 +497,7 @@ impl Transport {
         inner.targets.drain().for_each(|(_, slot)| emit(slot.get().1, cdp::detached("disconnected")));
         // Dropped senders tell their waiters the connection is gone.
         inner.pending.clear();
+        inner.pending_closes.clear();
         self.closed.send_replace(true);
     }
 }
