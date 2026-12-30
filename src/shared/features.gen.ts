@@ -11,6 +11,7 @@ export const labs = [
   { id: "keyLayouts", key: "labsKeyLayouts", scope: "relay", label: "Type Cyrillic and Greek as keys", description: "Experimental. When agents type Russian, Ukrainian, Belarusian, Kazakh or Greek letters, each one is a key press on the key it has on that language's standard keyboard, like the English letters are, instead of text pasted in without key presses. Accented letters are still pasted in." },
   { id: "shiftEnter", key: "labsShiftEnter", scope: "relay", label: "Shift+Enter for new lines", description: "Experimental. Agents can ask to type each line break as Shift+Enter instead of Enter, so a message with several lines or paragraphs goes into a web chat as one draft instead of being sent at the first line." },
   { id: "copyPrompt", key: "labsCopyPrompt", scope: "extension", label: "Copy setup prompt from the toolbar menu", description: "Experimental. Adds “Copy agent setup prompt” to the menu you get by right-clicking the browse button, to set up another agent on this computer. Your browser asks to let browse change what you copy and paste; browse only uses that to copy the prompt." },
+  { id: "groupsAtEnd", key: "labsGroupsAtEnd", scope: "extension", label: "Agent tab groups at the end", description: "Experimental. Keeps agent tab groups at the end of the tab strip, after your own tabs, instead of at the start. Groups that are already open move when you turn it on or off." },
 ] as const
 
 export type Lab = (typeof labs)[number]
