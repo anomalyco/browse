@@ -48,7 +48,7 @@ impl Screencast {
                         }
                     }
                 }
-                sub.stop().await;
+                browse_core::run_internal(sub.stop()).await;
             })
         } else {
             let interval = Duration::from_millis(1_000 / frame_rate.clamp(1, 10) as u64);
@@ -67,7 +67,7 @@ impl Screencast {
                             // A screenshot that never answers must not keep the task alive past stop.
                             let image = tokio::select! {
                                 _ = &mut stopped => break,
-                                image = driver.screenshot(shot) => image,
+                                image = browse_core::run_internal(driver.screenshot(shot)) => image,
                             };
                             if let Ok(image) = image {
                                 // The screenshot is at device resolution, like a screencast frame's surface.

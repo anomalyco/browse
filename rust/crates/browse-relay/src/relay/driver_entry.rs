@@ -4,6 +4,30 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+/// In-memory visibility scope for a tab, its `GoneTab` tombstone, and its `HandoffEvent`s.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TabScope {
+    /// Visible to every caller (Chrome extension, Firefox, WebDriver BiDi).
+    #[default]
+    Shared,
+    /// Visible only to an OpenCode caller whose live Desktop-synced session resolves to this root ID.
+    Scoped(String),
+}
+
+fn has_scheme_prefix(url: &str, prefix: &str) -> bool {
+    url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether `url` uses OpenCode Desktop's internal isolated preview scheme (`oc-preview://`).
+pub(crate) fn is_oc_preview_url(url: &str) -> bool {
+    has_scheme_prefix(url, "oc-preview://")
+}
+
+/// Whether `url` is a scrubbed display URL for an in-app preview (`file://`, `workspace://`, `artifact://`).
+fn is_scrubbed_preview_url(url: &str) -> bool {
+    has_scheme_prefix(url, "file://") || has_scheme_prefix(url, "workspace://") || has_scheme_prefix(url, "artifact://")
+}
+
 /// Window ids for a directly driven browser's tabs: each protocol window id (WebDriver BiDi's `clientWindow`) gets a
 /// stable positive integer, like the extension's own window ids, for `tabs` to show.
 #[derive(Default)]
@@ -115,7 +139,10 @@ impl DriverEntry {
         }
         let session_id = crate::serve::caller_session_id()?;
         let state = self.in_app_sessions.as_ref()?.read().unwrap_or_else(|p| p.into_inner());
-        state.sessions.contains(&session_id).then(|| state.root_of(&session_id))
+        if state.closed {
+            return None;
+        }
+        state.sessions.get(&session_id).cloned()
     }
 
     /// Whether the current caller may see and target this driver (`in-app` requires an OpenCode
@@ -124,17 +151,22 @@ impl DriverEntry {
         !self.is_in_app() || self.caller_root().is_some()
     }
 
-    /// Whether the current caller may see and use a tab owned by `owner_root` on this driver.
-    /// For `in-app`, requires the caller's session to be open in Desktop and share `owner_root`
-    /// (fails closed when `owner_root` is `None`).
-    pub(crate) fn tab_visible_to_caller(&self, owner_root: Option<&str>) -> bool {
+    /// Whether the current caller may see and use a tab with `scope` on this driver.
+    /// For `in-app`, requires `TabScope::Scoped(root)` matching the caller's live root (fails closed on `Shared`).
+    pub(crate) fn tab_visible_to_caller(&self, scope: &TabScope) -> bool {
         if !self.is_in_app() {
-            return true;
+            return matches!(scope, TabScope::Shared);
         }
-        let (Some(caller_root), Some(owner_root)) = (self.caller_root(), owner_root) else {
-            return false;
-        };
-        caller_root == owner_root
+        match scope {
+            TabScope::Shared => false,
+            TabScope::Scoped(root) => self.caller_root().as_deref() == Some(root.as_str()),
+        }
+    }
+
+    /// Whether an in-app tab should keep its current scrubbed preview display URL (`file://`,
+    /// `workspace://`, `artifact://`) instead of replacing it with `oc-preview://`. Never pins `http(s)://`.
+    pub(crate) fn keeps_display_url(&self, current: &str, incoming: &str) -> bool {
+        self.is_in_app() && is_oc_preview_url(incoming) && is_scrubbed_preview_url(current)
     }
 
     /// Whether OpenCode Desktop asked to prefer `in-app` as the default for its open sessions.

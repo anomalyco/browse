@@ -95,9 +95,36 @@ impl RefRegistry {
     }
 }
 
+const MAX_PLATFORM_ATTEMPTS: u8 = 3;
+
 struct Slot {
     driver: Arc<dyn browse_core::TabDriver>,
     page: tokio::sync::OnceCell<Arc<TabPage>>,
+    platform_lock: tokio::sync::Mutex<()>,
+    platform_attempts: std::sync::atomic::AtomicU8,
+}
+
+impl Slot {
+    async fn probe_platform(&self, page: &TabPage, probe: &TabPage) {
+        use std::sync::atomic::Ordering;
+        if page.platform().is_some()
+            || page.dialog().is_some()
+            || self.platform_attempts.load(Ordering::Relaxed) >= MAX_PLATFORM_ATTEMPTS
+        {
+            return;
+        }
+        let _guard = self.platform_lock.lock().await;
+        if page.platform().is_some()
+            || page.dialog().is_some()
+            || self.platform_attempts.load(Ordering::Relaxed) >= MAX_PLATFORM_ATTEMPTS
+        {
+            return;
+        }
+        self.platform_attempts.fetch_add(1, Ordering::Relaxed);
+        if let Some(platform) = platform(probe).await {
+            page.set_platform(platform);
+        }
+    }
 }
 
 pub struct PageTab {
@@ -159,7 +186,12 @@ impl PageTab {
             match usable {
                 Some(slot) => slot,
                 None => {
-                    let slot = Arc::new(Slot { driver: driver.clone(), page: tokio::sync::OnceCell::new() });
+                    let slot = Arc::new(Slot {
+                        driver: driver.clone(),
+                        page: tokio::sync::OnceCell::new(),
+                        platform_lock: tokio::sync::Mutex::new(()),
+                        platform_attempts: std::sync::atomic::AtomicU8::new(0),
+                    });
                     *current = Some(slot.clone());
                     slot
                 }
@@ -170,16 +202,12 @@ impl PageTab {
             .page
             .get_or_try_init(|| async {
                 let page = TabPage::attach_with_eviction(tab, slot.driver.clone(), eviction).await?;
-                if page.platform().is_none() && page.dialog().is_none() {
-                    probed = true;
-                    let probe = match eviction {
-                        Some(budget) => page.with_eviction(budget.clone()),
-                        None => page.clone(),
-                    };
-                    if let Some(platform) = platform(&probe).await {
-                        page.set_platform(platform);
-                    }
-                }
+                probed = true;
+                let probe = match eviction {
+                    Some(budget) => page.with_eviction(budget.clone()),
+                    None => page.clone(),
+                };
+                slot.probe_platform(&page, &probe).await;
                 Ok::<_, anyhow::Error>(page)
             })
             .await?;
@@ -188,13 +216,9 @@ impl PageTab {
             Some(budget) => scoped.with_eviction(budget.clone()),
             None => scoped,
         };
-        // Retry on a later call if the initial attach probe (e.g. on an unready about:blank) returned nothing.
-        if !probed
-            && page.platform().is_none()
-            && page.dialog().is_none()
-            && let Some(platform) = platform(&scoped).await
-        {
-            page.set_platform(platform);
+        // Bounded, coalesced retry if the initial attach probe (e.g. on an unready about:blank) returned nothing.
+        if !probed {
+            slot.probe_platform(page, &scoped).await;
         }
         Ok(scoped)
     }

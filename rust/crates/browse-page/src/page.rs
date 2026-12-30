@@ -1328,14 +1328,14 @@ impl Shared {
                 self.state.lock().unwrap().answering_auto = auto.is_some();
                 if let Some(accept) = auto {
                     let shared = self.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(browse_core::run_internal(async move {
                         let prompt = (accept && dialog.kind == DialogKind::Prompt).then_some(prompt_text.as_str());
                         match shared.driver.answer_dialog(accept, prompt).await {
                             Ok(()) => shared.answered(seq, accept, true),
                             Err(DriverError::NoDialog) => shared.vanished(seq),
                             Err(_) => {}
                         }
-                    });
+                    }));
                 }
             }
             PageEvent::DialogClosed { accepted } => {

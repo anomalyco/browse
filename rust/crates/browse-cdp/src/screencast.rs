@@ -33,7 +33,7 @@ pub(crate) async fn start(
     let frame_rate = options.frame_rate;
     let quality = options.quality;
     let task_cdp = cdp.clone();
-    let task = tokio::spawn(async move {
+    let task = tokio::spawn(browse_core::run_internal(async move {
         let interval = Duration::from_millis(1_000 / frame_rate.clamp(1, MAX_FALLBACK_FRAME_RATE) as u64);
         let mut next_fallback = tokio::time::Instant::now() + FALLBACK_GRACE;
         let mut backoff = interval;
@@ -47,9 +47,9 @@ pub(crate) async fn start(
                         backoff = interval;
                         if let Some(id) = event.params.get("sessionId").cloned() {
                             let ack = task_cdp.clone();
-                            tokio::spawn(async move {
+                            tokio::spawn(browse_core::run_internal(async move {
                                 let _ = ack.send("Page.screencastFrameAck", json!({ "sessionId": id }), None).await;
-                            });
+                            }));
                         }
                         if let Some(frame) = decode_frame(&event.params, false) {
                             previous = Some(frame.jpeg.clone());
@@ -87,7 +87,7 @@ pub(crate) async fn start(
             }
         }
         let _ = task_cdp.send("Page.stopScreencast", json!({}), None).await;
-    });
+    }));
     let cleanup = Box::new(move || {
         Box::pin(async move {
             let _ = stop_tx.send(());

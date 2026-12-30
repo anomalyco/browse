@@ -175,9 +175,9 @@ impl CdpTabDriver {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let cdp = cdp.clone();
                 let nudge = nudge.clone();
-                tasks.spawn(async move {
+                tasks.spawn(browse_core::run_internal(async move {
                     let _ = cdp.send("Page.captureScreenshot", nudge, None).await;
-                });
+                }));
                 while tasks.try_join_next().is_some() {}
             }
             std::future::pending::<()>().await;

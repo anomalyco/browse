@@ -13,16 +13,8 @@ const INSTRUCTIONS: &str = "browse drives the user's real browser. Read `skill:/
 const EXECUTE_INSTRUCTIONS: &str = "browse drives the user's real browser via `execute` (`page`, `snapshot()`, `ref()`, `handoff()`, `state`, `browse.<tool>()`). Read `skill://browse/SKILL.md` before calling it. Pass the returned `tab` between calls, try a visible page check once before `handoff()`, complete logins and 2FA yourself when you have credentials or codes, and close tabs you opened when done.";
 const SKILL: &str = concat!(include_str!("skill-plain.md"), "\n", include_str!("skill-rules.md"));
 const EXECUTE_SKILL: &str = concat!(include_str!("skill-execute.md"), "\n", include_str!("skill-rules.md"));
-const OPENCODE_SKILL: &str = concat!(
-    include_str!("skill-plain.md"),
-    "\n## In-app browser (OpenCode Desktop)\n\n- **When to use `in-app`.** In OpenCode Desktop, when `status` lists `in-app` (`OpenCode Desktop (in-app)`), pass `browser: \"in-app\"` for OpenCode artifacts, `file://` workspace files, remote-server `localhost` URLs, and disposable previews without logins. Omit `browser` for everything else to follow the user's default browser (their real browser unless changed in settings).\n\n",
-    include_str!("skill-rules.md"),
-);
-const OPENCODE_EXECUTE_SKILL: &str = concat!(
-    include_str!("skill-execute.md"),
-    "\n## In-app browser (OpenCode Desktop)\n\n- **When to use `in-app`.** In OpenCode Desktop, when `status` lists `in-app` (`OpenCode Desktop (in-app)`), pass `browser: \"in-app\"` for OpenCode artifacts, `file://` workspace files, remote-server `localhost` URLs, and disposable previews without logins. Omit `browser` for everything else to follow the user's default browser (their real browser unless changed in settings).\n\n",
-    include_str!("skill-rules.md"),
-);
+const OPENCODE_SKILL: &str = concat!(include_str!("skill-plain.md"), "\n", include_str!("skill-in-app.md"), "\n", include_str!("skill-rules.md"));
+const OPENCODE_EXECUTE_SKILL: &str = concat!(include_str!("skill-execute.md"), "\n", include_str!("skill-in-app.md"), "\n", include_str!("skill-rules.md"));
 const EXECUTE: &str = "execute";
 /// What clients without a code mode see: `execute` for the browser work, and the tools to look around and clean up.
 const EXECUTE_SURFACE: &[&str] = &[EXECUTE, "status", "tabs"];
@@ -62,9 +54,10 @@ fn choose(global: Option<&str>, requested: Option<&str>, client: &str) -> Surfac
     if is_opencode(client) { Surface::Plain } else { Surface::Execute }
 }
 
-/// Whether an MCP client's `clientInfo.name` identifies OpenCode.
+/// Whether an MCP client's `clientInfo.name` identifies OpenCode (`"opencode"` or `"opencode-*"`, case-insensitive).
 pub fn is_opencode(client: &str) -> bool {
-    client.to_ascii_lowercase().contains("opencode")
+    let lower = client.trim().to_ascii_lowercase();
+    lower == "opencode" || lower.starts_with("opencode-")
 }
 
 /// The tools a client sees; `client` None (the CLI, a health check) sees them all.

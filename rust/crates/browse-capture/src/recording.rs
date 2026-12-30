@@ -344,7 +344,7 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
         let mut state = state.lock().await;
         let Some(mut recording) = state.active.take() else { return };
         recording.timer.disarm();
-        let mut result = finish(recording).await.unwrap_or_else(|error| json!({ "recording": false, "error": format!("{error:#}") }));
+        let mut result = browse_core::run_internal(finish(recording)).await.unwrap_or_else(|error| json!({ "recording": false, "error": format!("{error:#}") }));
         result["endedBecause"] = json!(reason);
         state.ended = Some(result);
     });

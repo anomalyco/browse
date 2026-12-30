@@ -394,7 +394,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             },
             "events/list" if modern && events => reply(&out, id, listed(events_list())),
             "events/stream" if modern && events => match parse_stream_params(&params) {
-                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request),
+                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request, client.clone(), meta_session_id(&params).map(str::to_owned)),
                 Err((code, message)) => write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
             },
             "prompts/list" => reply(&out, id, if modern { listed(json!({ "prompts": [] })) } else { json!({ "prompts": [] }) }),
@@ -556,14 +556,21 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
     Ok(StreamRequest { tab, handoff_id, cursor, max_age_ms })
 }
 
-fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, id: Value, req: StreamRequest) {
+fn spawn_event_stream(
+    out: Arc<Mutex<std::io::Stdout>>,
+    running: Arc<Running>,
+    id: Value,
+    req: StreamRequest,
+    client: String,
+    session_id: Option<String>,
+) {
     let key = id.to_string();
     let cancelled = Arc::new(AtomicBool::new(false));
     if let Some(previous) = running.streams.lock().unwrap().insert(key.clone(), cancelled.clone()) {
         previous.store(true, Ordering::SeqCst);
     }
     std::thread::spawn(move || {
-        run_event_stream(&out, &cancelled, &id, req);
+        run_event_stream(&out, &cancelled, &id, req, &client, session_id.as_deref());
         let mut streams = running.streams.lock().unwrap();
         if streams.get(&key).is_some_and(|current| Arc::ptr_eq(current, &cancelled)) {
             streams.remove(&key);
@@ -571,7 +578,14 @@ fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, i
     });
 }
 
-fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &Value, req: StreamRequest) {
+fn run_event_stream(
+    out: &Mutex<std::io::Stdout>,
+    cancelled: &AtomicBool,
+    id: &Value,
+    req: StreamRequest,
+    client: &str,
+    session_id: Option<&str>,
+) {
     let send_error = |error: anyhow::Error| {
         if !cancelled.load(Ordering::SeqCst) {
             write_stream(
@@ -613,6 +627,8 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
         req.tab,
         req.max_age_ms,
         0,
+        Some(client),
+        session_id,
     ) {
         Ok(poll) => poll,
         Err(error) => {
@@ -649,7 +665,7 @@ fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &V
     let heartbeat = Duration::from_millis(HEARTBEAT_MS);
     while !cancelled.load(Ordering::SeqCst) {
         let wait_ms = (heartbeat.saturating_sub(last_sent.elapsed()).as_millis() as u64).clamp(1, POLL_STEP_MS);
-        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
+        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms, Some(client), session_id) {
             Ok(poll) => poll,
             Err(error) => {
                 send_error(error);

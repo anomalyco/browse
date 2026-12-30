@@ -264,9 +264,9 @@ impl Drop for CardGuard {
         let driver = self.driver.clone();
         let id = self.id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
+            handle.spawn(crate::serve::as_internal(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(2), crate::handoff_card::remove(driver, &id)).await;
-            });
+            }));
         }
     }
 }
@@ -750,8 +750,22 @@ impl Relay {
 
     /// Records a finished handoff event in the bounded ring buffer and wakes long-polling readers to inspect it in order.
     pub(crate) fn record_handoff_event(&self, handoff_id: String, tab: i64, outcome: &str) -> crate::relay::HandoffEvent {
+        self.record_handoff_event_scoped(handoff_id, tab, outcome, None)
+    }
+
+    pub(crate) fn record_handoff_event_scoped(
+        &self,
+        handoff_id: String,
+        tab: i64,
+        outcome: &str,
+        scope: Option<crate::relay::TabScope>,
+    ) -> crate::relay::HandoffEvent {
         let event = {
             let mut st = self.st();
+            let scope = scope
+                .or_else(|| st.tabs.get(&tab).map(crate::relay::Tab::scope))
+                .or_else(|| st.tabs.gone_tab(tab).map(|g| g.scope.clone()))
+                .unwrap_or(crate::relay::TabScope::Shared);
             st.handoff_event_seq += 1;
             let seq = st.handoff_event_seq;
             let recorded_at_ms = browse_core::time::now_ms();
@@ -764,6 +778,7 @@ impl Relay {
                 outcome: outcome.to_string(),
                 recorded_at_ms,
                 timestamp: browse_core::time::iso(recorded_at_ms),
+                scope,
             };
             if st.handoff_events.len() >= crate::relay::HANDOFF_EVENT_CAP {
                 st.handoff_events.pop_front();
@@ -843,7 +858,12 @@ impl Relay {
         {
             let st = self.st();
             let now_ms = browse_core::time::now_ms();
-            let matched = st.handoff_events.iter().filter(|e| matches(e) && within_age(e, now_ms)).cloned().collect();
+            let matched = st
+                .handoff_events
+                .iter()
+                .filter(|e| st.scope_visible_to_caller(&e.scope) && matches(e) && within_age(e, now_ms))
+                .cloned()
+                .collect();
             return reply(st.handoff_event_seq, true, matched);
         }
 
@@ -867,7 +887,7 @@ impl Relay {
                 let mut matched = Vec::new();
                 // Without a cursor, only replay an explicit handoffId so a 0 ms race after handoff(wait: false) never misses.
                 if after.is_some_and(|c| c <= latest) || (after.is_none() && handoff_id.is_some()) {
-                    for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && matches(e)) {
+                    for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && st.scope_visible_to_caller(&e.scope) && matches(e)) {
                         if !apply_age || within_age(event, now_ms) {
                             matched.push(event.clone());
                         } else if after.is_some() {
@@ -1022,8 +1042,9 @@ impl Relay {
         let outcome_rx = start_guard.disarm();
         let relay = self.clone();
         let task_id = id.clone();
+        let task_scope = self.st().tabs.get(&tab).map(crate::relay::Tab::scope);
         let message = message.to_string();
-        tokio::spawn(async move {
+        tokio::spawn(crate::serve::as_internal(async move {
             let stopped = relay.stopped.notified();
             tokio::pin!(stopped);
             stopped.as_mut().enable();
@@ -1073,14 +1094,14 @@ impl Relay {
                 relay.reattach_after_handoff(tab).await;
             }
             if won {
-                relay.record_handoff_event(task_id, tab, outcome);
+                relay.record_handoff_event_scoped(task_id, tab, outcome, task_scope);
             }
             let result = match show_err {
                 Some(error) if won => Err(error),
                 _ => Ok(HandoffResult { outcome: outcome.to_string(), note: None }),
             };
             let _ = finished_tx.send(result);
-        });
+        }));
         Ok(StartedHandoff { id, tab, cursor, relay: self.clone(), finished: finished_rx })
     }
 

@@ -399,13 +399,13 @@ impl Relay {
                 return;
             }
             if popup {
-                let _ = relay.close_or_release(tab).await;
+                let _ = crate::serve::as_internal(relay.close_or_release(tab)).await;
                 return;
             }
             // A direct tab is blanked through its unguarded driver, so even a read-only tab leaves the page.
             let raw = relay.st().tabs.get(&tab).and_then(Tab::direct).map(|d| d.raw_driver.clone());
             if let Some(raw) = raw {
-                let _ = tokio::time::timeout(Duration::from_secs(10), raw.navigate("about:blank", None)).await;
+                let _ = crate::serve::as_internal(tokio::time::timeout(Duration::from_secs(10), raw.navigate("about:blank", None))).await;
                 return;
             }
             let _ = relay.debugger(tab, None, "Page.stopLoading", json!({}), Some(Duration::from_secs(3))).await;
@@ -487,9 +487,9 @@ impl Relay {
         }
         rlog!("allowlist.popup-unverified", tabId = tab, error = error);
         let relay = self.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::serve::as_internal(async move {
             let _ = relay.close_or_release(tab).await;
-        });
+        }));
     }
 }
 

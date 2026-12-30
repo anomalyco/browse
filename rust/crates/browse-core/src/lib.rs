@@ -548,6 +548,22 @@ pub fn valid_session_id(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
+tokio::task_local! {
+    /// Marks a detached background task spawned by the harness itself (e.g. auto-dialog, driver
+    /// child-session/cleanup tasks, capture pumps) as explicitly internal. Unset fails closed.
+    static INTERNAL_TASK: bool;
+}
+
+/// Runs `fut` explicitly marked as a harness-internal background task.
+pub async fn run_internal<F: std::future::Future>(fut: F) -> F::Output {
+    INTERNAL_TASK.scope(true, fut).await
+}
+
+/// Whether the current task was explicitly scoped with [`run_internal`].
+pub fn is_internal_task() -> bool {
+    INTERNAL_TASK.try_with(|flag| *flag).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

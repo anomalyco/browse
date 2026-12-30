@@ -354,7 +354,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
         if let Some(minutes) = idle {
             let limit = Duration::from_secs_f64(minutes * 60.0);
             picked.retain(|tab| {
-                st.tabs.get(tab).is_some_and(|t| !t.options.keep_open && t.last_used.elapsed() >= limit) && !st.tabs.has_handoff(*tab) && !st.tab_work_busy(*tab)
+                st.tabs.get(tab).is_some_and(|t| t.visible_to_caller() && !t.options.keep_open && t.last_used.elapsed() >= limit) && !st.tabs.has_handoff(*tab) && !st.tab_work_busy(*tab)
             });
         }
     }

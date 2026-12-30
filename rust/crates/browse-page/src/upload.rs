@@ -193,10 +193,10 @@ impl Drop for ChooserInterception {
         let driver = self.driver.clone();
         let arm = self.arm;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
+            handle.spawn(browse_core::run_internal(async move {
                 driver.disarm_file_chooser_interception(arm).await;
                 drop(lock);
-            });
+            }));
         }
     }
 }

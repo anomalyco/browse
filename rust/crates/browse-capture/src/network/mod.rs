@@ -296,7 +296,7 @@ impl Shared {
         shared.in_flight.send_modify(|count| *count += 1);
         tokio::spawn(async move {
             let permit = shared.finalizers.acquire().await;
-            let entry = shared.build_entry(pending).await;
+            let entry = browse_core::run_internal(shared.build_entry(pending)).await;
             shared.inner.lock().unwrap().entries.push(entry);
             drop(permit);
             shared.in_flight.send_modify(|count| *count -= 1);

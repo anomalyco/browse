@@ -385,9 +385,8 @@ mod tests {
         // Other restricted schemes stay blocked even when file:// is allowed.
         assert!(guard_with("Page.navigate", &json!({"url": "chrome://settings"}), false, false, true, &urls).is_some());
         assert!(guard_with("Page.navigate", &json!({"url": "view-source:https://example.com"}), false, false, true, &urls).is_some());
-        // Desktop's isolated preview scheme is not treated as restricted.
+        // Desktop's isolated preview scheme is not a browser-internal scheme for CDP observation.
         assert!(!is_restricted_url("oc-preview://workspace/index.html"));
-        assert!(guard_with("Page.navigate", &json!({"url": "oc-preview://workspace/index.html"}), false, false, true, &urls).is_none());
     }
 
     #[test]

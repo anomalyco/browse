@@ -35,7 +35,8 @@ pub use attach::{
     navigate_detached_message, protected_ui_message, resolve_ext_id, step_attach, unattachable_message,
 };
 pub use calls::CallTracker;
-pub use driver_entry::DriverEntry;
+pub use driver_entry::{DriverEntry, TabScope};
+pub(crate) use driver_entry::is_oc_preview_url;
 pub use tab_ids::TabIdMap;
 pub use tab_table::{ChosenClaim, ChosenId, CloseToken, PublishError, ReserveChosen, StartHandoffError, TabInit, TabKey, TabTable};
 
@@ -135,8 +136,8 @@ pub struct DirectTab {
     pub raw_driver: Arc<dyn browse_core::TabDriver>,
     /// Page-event observer task for this tab.
     pub observer: Option<tokio::task::AbortHandle>,
-    /// In-memory owning root OpenCode session ID for `in-app` tabs (never persisted to `tabs.json`).
-    pub(crate) owner_root: Option<String>,
+    /// In-memory visibility scope (`Scoped(root)` for `in-app` tabs; never persisted to `tabs.json`).
+    pub(crate) scope: TabScope,
 }
 
 /// How browse reaches a tab: through the Chrome extension's link, or a direct protocol driver (WebDriver BiDi).
@@ -234,9 +235,14 @@ impl Tab {
         matches!(self.transport, TabTransport::Direct(_))
     }
 
+    /// This tab's in-memory visibility scope.
+    pub fn scope(&self) -> TabScope {
+        self.direct().map_or(TabScope::Shared, |d| d.scope.clone())
+    }
+
     /// Whether the current caller may see and use this tab (`in-app` tabs are scoped to their owning root session).
     pub fn visible_to_caller(&self) -> bool {
-        self.direct().is_none_or(|d| d.entry.tab_visible_to_caller(d.owner_root.as_deref()))
+        self.direct().is_none_or(|d| d.entry.tab_visible_to_caller(&d.scope))
     }
 
     pub fn extension(&self) -> Option<&ExtensionTab> {
@@ -305,6 +311,7 @@ pub struct GoneTab {
     pub chosen: Option<String>,
     pub why: String,
     pub state: Arc<TabState>,
+    pub(crate) scope: TabScope,
 }
 
 /// How many finished-handoff events are retained for cursor/replay queries.
@@ -320,6 +327,8 @@ pub struct HandoffEvent {
     pub outcome: String,
     pub recorded_at_ms: u64,
     pub timestamp: String,
+    #[serde(skip)]
+    pub(crate) scope: TabScope,
 }
 
 impl HandoffEvent {
@@ -437,6 +446,18 @@ impl State {
     /// Whether a live, connected `in-app` driver is visible to the current caller's session.
     pub fn in_app_visible_to_caller(&self) -> bool {
         self.drivers.iter().any(|d| d.is_in_app() && d.connected() && d.visible_to_caller())
+    }
+
+    /// Whether a `TabScope` is visible to the current caller. `Scoped` fails closed when `in-app` is disconnected.
+    pub fn scope_visible_to_caller(&self, scope: &TabScope) -> bool {
+        match scope {
+            TabScope::Shared => true,
+            TabScope::Scoped(root) => self
+                .drivers
+                .iter()
+                .find(|d| d.is_in_app() && d.connected())
+                .is_some_and(|d| d.caller_root().as_deref() == Some(root.as_str())),
+        }
     }
 
     /// The live `in-app` driver when visible to the current caller and Desktop set `preferInApp: true`.
@@ -622,7 +643,11 @@ impl State {
     /// browsers. A `fallback` name (the computer's address, when its name couldn't be looked up) never replaces the
     /// one the browser already has.
     pub fn identify(&mut self, paths: &Paths, key: &str, name: &str, fallback: bool) -> (String, String) {
-        if let Some(previous) = self.known.get(key).filter(|k| k.name == name || fallback) {
+        if let Some(previous) = self
+            .known
+            .get(key)
+            .filter(|k| (k.name == name || fallback) && (key == crate::in_app::IN_APP_KEY || k.id != crate::in_app::IN_APP_ID))
+        {
             return (previous.id.clone(), previous.name.clone());
         }
         let mut taken: HashSet<String> = self.known.iter().filter(|(k, _)| *k != key).map(|(_, v)| v.id.clone()).collect();

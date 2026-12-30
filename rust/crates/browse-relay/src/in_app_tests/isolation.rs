@@ -15,7 +15,6 @@ pub(super) async fn register_with_roots(
         json!({
             "method": "hello",
             "params": {
-                "protocolVersion": EXTENSION_PROTOCOL_VERSION,
                 "driverVersion": IN_APP_DRIVER_VERSION,
                 "browserVersion": "134.0.0",
                 "capabilities": ["tabs.focus"],
@@ -68,22 +67,19 @@ async fn roots_isolate_tabs_across_open_desktop_sessions_and_share_with_subagent
             "ses_a": "ses_a",
             "ses_a_sub": "ses_a",
             "ses_c": "ses_c",
-            "bad key": "ses_a",
-            "ses_x": "bad val",
-            "ses_num": 42,
         }),
     )
     .await;
     let (_desktop, events) = spawn_fake_desktop(socket);
 
-    // Invalid roots entries are ignored; owner_root: None fails closed.
+    // Sessions map directly to their resolved root; TabScope::Shared fails closed on in-app.
     {
         let entry = relay.st().driver_by_name(IN_APP_ID).unwrap();
-        assert_eq!(entry.in_app_sessions.as_ref().unwrap().read().unwrap().roots.len(), 3);
-        let none_visible = crate::serve::CLIENT_NAME.sync_scope(Some("opencode".into()), || {
-            crate::serve::SESSION_ID.sync_scope(Some("ses_a".into()), || entry.tab_visible_to_caller(None))
+        assert_eq!(entry.in_app_sessions.as_ref().unwrap().read().unwrap().sessions.len(), 3);
+        let shared_visible = crate::serve::CALLER.sync_scope(ext_caller(Some("opencode"), Some("ses_a")), || {
+            entry.tab_visible_to_caller(&crate::relay::TabScope::Shared)
         });
-        assert!(!none_visible);
+        assert!(!shared_visible);
     }
 
     // Session A opens a tab (keepOpen: false, chosen id, shared group).

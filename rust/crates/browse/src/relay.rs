@@ -452,6 +452,8 @@ pub fn poll_handoff_events(
     tab: Option<i64>,
     max_age_ms: Option<u64>,
     wait_ms: u64,
+    client: Option<&str>,
+    session_id: Option<&str>,
 ) -> anyhow::Result<Value> {
     let mut query = Vec::new();
     if let Some(cursor) = cursor {
@@ -469,7 +471,11 @@ pub fn poll_handoff_events(
     query.push(format!("waitMs={wait_ms}"));
     let path = format!("/events/handoff?{}", query.join("&"));
     let timeout = Duration::from_millis(wait_ms.saturating_add(10_000));
-    authorized("GET", &path, &[], None, Some(timeout))
+    let mut headers = client_header(client, None);
+    if let Some(session_id) = session_id.filter(|id| browse_core::valid_session_id(id)) {
+        headers.push((browse_core::SESSION_HEADER, session_id));
+    }
+    authorized("GET", &path, &headers, None, Some(timeout))
 }
 
 fn percent_encode(input: &str) -> String {

@@ -763,7 +763,7 @@ impl TabTable {
         }
         let active = self.remove_slot_unindexed(tab)?.into_active()?;
         let (removed, handoff) = (active.tab, active.state.into_handoff());
-        self.push_gone(tab, removed.chosen.clone(), why.to_string(), removed.state.clone());
+        self.push_gone(tab, removed.chosen.clone(), why.to_string(), removed.state.clone(), removed.scope());
         self.debug_assert_invariants();
         Some(RemovedTab { tab: removed, handoff })
     }
@@ -997,7 +997,7 @@ impl TabTable {
             }
             AwayTab::Restorable(held) => (held.chosen, Arc::new(TabState::default())),
         };
-        self.push_gone(tab, chosen, why.to_string(), state);
+        self.push_gone(tab, chosen, why.to_string(), state, super::TabScope::Shared);
         self.debug_assert_invariants();
         true
     }
@@ -1008,10 +1008,11 @@ impl TabTable {
         if self.slots.contains_key(&tab) {
             return;
         }
-        let (chosen, state) = self
-            .gone_tab(tab)
-            .map_or_else(|| (None, Arc::new(TabState::default())), |g| (g.chosen.clone(), g.state.clone()));
-        self.push_gone(tab, chosen, why.to_string(), state);
+        let (chosen, state, scope) = self.gone_tab(tab).map_or_else(
+            || (None, Arc::new(TabState::default()), super::TabScope::Shared),
+            |g| (g.chosen.clone(), g.state.clone(), g.scope.clone()),
+        );
+        self.push_gone(tab, chosen, why.to_string(), state, scope);
         self.debug_assert_invariants();
     }
 
@@ -1131,9 +1132,9 @@ impl TabTable {
 
     // --- Gone history ---
 
-    fn push_gone(&mut self, tab: i64, chosen: Option<String>, why: String, state: Arc<TabState>) {
+    fn push_gone(&mut self, tab: i64, chosen: Option<String>, why: String, state: Arc<TabState>, scope: super::TabScope) {
         self.gone.retain(|g| g.tab != tab);
-        self.gone.push_back(GoneTab { tab, chosen, why, state });
+        self.gone.push_back(GoneTab { tab, chosen, why, state, scope });
         while self.gone.len() > GONE_KEPT {
             self.gone.pop_front();
         }
@@ -1632,7 +1633,7 @@ mod tests {
                 eviction: None,
             }));
             let mut init = TabInit::test_extension(target, 1);
-            init.transport = TabTransport::Direct(DirectTab { entry, raw_driver: raw, observer: None, owner_root: None });
+            init.transport = TabTransport::Direct(DirectTab { entry, raw_driver: raw, observer: None, scope: crate::relay::TabScope::Shared });
             table.publish(ext_key(id, key, target, None), init);
         };
 

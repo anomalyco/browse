@@ -309,7 +309,7 @@ impl Relay {
         if st.tabs.contains_key(&tab) {
             bail!("Tab {tab} is closing.");
         }
-        if let Some(gone) = st.tabs.gone_tab(tab) {
+        if let Some(gone) = st.tabs.gone_tab(tab).filter(|g| st.scope_visible_to_caller(&g.scope)) {
             bail!("Tab {tab} is gone ({}). Open another with navigate (without tab), or list the tabs you can use with tabs.", gone.why);
         }
         if st.tabs.is_away(tab) {
@@ -458,12 +458,6 @@ impl Relay {
                 Some(target) if target.connected() => return Ok(target),
                 Some(BrowserRef::Extension(link)) if link.unresponsive() => protocol::BROWSER_UNRESPONSIVE,
                 Some(_) => "The browser isn't ready yet.",
-                None if crate::serve::caller_can_use_in_app()
-                    && crate::in_app::is_in_app_name(name)
-                    && !st.drivers.iter().any(|d| d.is_in_app() && d.connected()) =>
-                {
-                    "Open OpenCode Desktop to connect the in-app browser."
-                }
                 None if st.known_browser_keys(name).any(|key| crate::ffext::profile_key(key).is_some()) => "Open Firefox with the browse extension enabled.",
                 None if st.known_browser_keys(name).any(|key| key.starts_with("driver:")) => "Ask the user to run `browse firefox` to connect it again.",
                 None => "Check the browser id or open that browser.",
@@ -803,9 +797,9 @@ pub(crate) fn handoff_blocked_message(action: &str) -> String {
 }
 
 fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result<(), String> {
-    // Relay-internal background tasks (e.g. browse-page's detached auto-dialog / beforeunload handler)
-    // run outside CALL/CLIENT_NAME/SESSION_ID; only gate incoming tool calls on caller visibility.
-    if crate::serve::in_tool_call() && st.tabs.get(&tab).is_some_and(|t| !t.visible_to_caller()) {
+    // Only tasks explicitly scoped as Caller::Internal (e.g. auto-dialog, beforeunload) bypass
+    // caller visibility; an unset task-local fails closed.
+    if !crate::serve::caller_is_internal() && st.tabs.get(&tab).is_some_and(|t| !t.visible_to_caller()) {
         return Err(format!("Tab {tab} isn't a browse tab: browse didn't open it and the user didn't lend it. Open one with navigate (without tab), or list the tabs you can use with tabs."));
     }
     if st.tabs.options(tab).is_none() {
@@ -933,7 +927,7 @@ impl Browser for RelayBrowser {
             if let Some(known) = st.tabs.reconnect_owner_by_tab(tab) {
                 return Ok(known.state.clone());
             }
-            if let Some(gone) = st.tabs.gone_tab(tab) {
+            if let Some(gone) = st.tabs.gone_tab(tab).filter(|g| st.scope_visible_to_caller(&g.scope)) {
                 return Ok(gone.state.clone());
             }
         }
@@ -1049,7 +1043,7 @@ impl Relay {
             }
             bail!("`{chosen}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
         }
-        if let Some(gone) = st.tabs.gone_tab_by_chosen(chosen) {
+        if let Some(gone) = st.tabs.gone_tab_by_chosen(chosen).filter(|g| st.scope_visible_to_caller(&g.scope)) {
             bail!("`{chosen}` is gone ({}). Open it again with tabs {{ action: \"new\", id: \"{chosen}\", url }}, or list the tabs you can use with tabs.", gone.why);
         }
         bail!("No tab has the id `{chosen}`. Open it with tabs {{ action: \"new\", id: \"{chosen}\", url }}; tabs lists the tabs you can use.")
