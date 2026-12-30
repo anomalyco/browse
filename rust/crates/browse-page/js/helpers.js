@@ -740,29 +740,55 @@
         getAttribute: Object.getOwnPropertyDescriptor(Element.prototype, "getAttribute"),
       }
       const getAttribute = (element, name) => saved.getAttribute.value.call(element, name)
+      // The DOM holds still while redaction is on, so each node's answers are worked out once per redact().
+      const explicitStates = new WeakMap()
       const explicitEditableState = (element) => {
+        if (explicitStates.has(element)) return explicitStates.get(element)
+        let state
         const value = getAttribute(element, "contenteditable")
-        if (value === null) return undefined
-        const normalized = value.trim().toLowerCase()
-        if (normalized === "false") return false
-        return normalized === "" || normalized === "true" || normalized === "plaintext-only" ? true : undefined
+        if (value !== null) {
+          const normalized = value.trim().toLowerCase()
+          if (normalized === "false") state = false
+          else if (normalized === "" || normalized === "true" || normalized === "plaintext-only") state = true
+        }
+        explicitStates.set(element, state)
+        return state
       }
       const composedParent = (node) => {
         if (node.parentNode) return node.parentNode
         const treeRoot = node.getRootNode?.()
         return treeRoot instanceof ShadowRoot ? treeRoot.host : null
       }
+      const editableSubtrees = new WeakMap()
       const isInEditableSubtree = (node) => {
         let current = node.nodeType === Node.TEXT_NODE ? node.parentNode : node
+        if (!current) return false
+        const known = editableSubtrees.get(current)
+        if (known !== undefined) return known
+        const walked = []
+        let editable = false
         while (current) {
+          const cached = editableSubtrees.get(current)
+          if (cached !== undefined) {
+            editable = cached
+            break
+          }
+          walked.push(current)
           if (current instanceof Element) {
             const explicit = explicitEditableState(current)
-            if (explicit !== undefined) return explicit
-            if (current instanceof HTMLElement && current.isContentEditable) return true
+            if (explicit !== undefined) {
+              editable = explicit
+              break
+            }
+            if (current instanceof HTMLElement && current.isContentEditable) {
+              editable = true
+              break
+            }
           }
           current = composedParent(current)
         }
-        return false
+        for (const visited of walked) editableSubtrees.set(visited, editable)
+        return editable
       }
       const isEditableDescendant = (element) => explicitEditableState(element) !== true && isInEditableSubtree(element)
       const isNativeTextControl = (element) => element instanceof HTMLTextAreaElement
