@@ -30,8 +30,6 @@ const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
-/// OpenCode's per-call session identifier, forwarded only to the in-app browser driver on tab open.
-const META_SESSION_ID: &str = "ai.opencode/sessionID";
 /// The Skills extension (SEP-2640): a client that declares it gets `skill://browse/SKILL.md` via `skills/list` /
 /// `skills/get` / `resources/read` and no `instructions`. Other clients get short pointer `instructions` and can
 /// still read `skill://browse/SKILL.md` as a standard MCP resource.
@@ -394,7 +392,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             },
             "events/list" if modern && events => reply(&out, id, listed(events_list())),
             "events/stream" if modern && events => match parse_stream_params(&params) {
-                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request, client.clone(), meta_session_id(&params)),
+                Ok(request) => spawn_event_stream(out.clone(), running.clone(), id, request),
                 Err((code, message)) => write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
             },
             "prompts/list" => reply(&out, id, if modern { listed(json!({ "prompts": [] })) } else { json!({ "prompts": [] }) }),
@@ -556,21 +554,14 @@ fn parse_stream_params(params: &Value) -> Result<StreamRequest, (i64, String)> {
     Ok(StreamRequest { tab, handoff_id, cursor, max_age_ms })
 }
 
-fn spawn_event_stream(
-    out: Arc<Mutex<std::io::Stdout>>,
-    running: Arc<Running>,
-    id: Value,
-    req: StreamRequest,
-    client: String,
-    session_id: Option<browse_core::SessionId>,
-) {
+fn spawn_event_stream(out: Arc<Mutex<std::io::Stdout>>, running: Arc<Running>, id: Value, req: StreamRequest) {
     let key = id.to_string();
     let cancelled = Arc::new(AtomicBool::new(false));
     if let Some(previous) = running.streams.lock().unwrap().insert(key.clone(), cancelled.clone()) {
         previous.store(true, Ordering::SeqCst);
     }
     std::thread::spawn(move || {
-        run_event_stream(&out, &cancelled, &id, req, &client, session_id.as_ref());
+        run_event_stream(&out, &cancelled, &id, req);
         let mut streams = running.streams.lock().unwrap();
         if streams.get(&key).is_some_and(|current| Arc::ptr_eq(current, &cancelled)) {
             streams.remove(&key);
@@ -578,14 +569,7 @@ fn spawn_event_stream(
     });
 }
 
-fn run_event_stream(
-    out: &Mutex<std::io::Stdout>,
-    cancelled: &AtomicBool,
-    id: &Value,
-    req: StreamRequest,
-    client: &str,
-    session_id: Option<&browse_core::SessionId>,
-) {
+fn run_event_stream(out: &Mutex<std::io::Stdout>, cancelled: &AtomicBool, id: &Value, req: StreamRequest) {
     let send_error = |error: anyhow::Error| {
         if !cancelled.load(Ordering::SeqCst) {
             write_stream(
@@ -627,8 +611,6 @@ fn run_event_stream(
         req.tab,
         req.max_age_ms,
         0,
-        Some(client),
-        session_id,
     ) {
         Ok(poll) => poll,
         Err(error) => {
@@ -665,7 +647,7 @@ fn run_event_stream(
     let heartbeat = Duration::from_millis(HEARTBEAT_MS);
     while !cancelled.load(Ordering::SeqCst) {
         let wait_ms = (heartbeat.saturating_sub(last_sent.elapsed()).as_millis() as u64).clamp(1, POLL_STEP_MS);
-        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms, Some(client), session_id) {
+        let poll = match relay::poll_handoff_events(Some(&cursor), req.handoff_id.as_deref(), req.tab, None, wait_ms) {
             Ok(poll) => poll,
             Err(error) => {
                 send_error(error);
@@ -958,22 +940,13 @@ fn ensure_tool_watcher(watch: &Arc<ToolListWatch>, out: &Arc<Mutex<std::io::Stdo
     });
 }
 
-fn meta_session_id(params: &Value) -> Option<browse_core::SessionId> {
-    params
-        .get("_meta")
-        .and_then(|meta| meta.get(META_SESSION_ID))
-        .and_then(Value::as_str)
-        .and_then(|id| browse_core::SessionId::parse(id).ok())
-}
-
 fn call(params: &Value, client: &str, key: &str, events_enabled: bool) -> (ToolOutput, bool) {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
     let arguments = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !events_enabled && name == "handoff" && arguments.get("wait") == Some(&Value::Bool(false)) {
         return (ToolOutput::error("handoff(wait: false) requires MCP Events (io.modelcontextprotocol/events) support"), false);
     }
-    let session_id = meta_session_id(params);
-    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key), session_id.as_ref()) {
+    match relay::call_keyed(&ToolCallRequest { name: name.clone(), arguments }, Some(client), Some(key)) {
         Ok(output) => (output, true),
         Err(error) => (ToolOutput::error(format!("{name} failed: {error:#}")), false),
     }
@@ -993,16 +966,6 @@ fn write(out: &Mutex<std::io::Stdout>, message: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn meta_session_id_validates_and_bounds() {
-        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "ses_123-abc" } })).as_ref().map(browse_core::SessionId::as_str), Some("ses_123-abc"));
-        assert_eq!(meta_session_id(&json!({})), None);
-        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "" } })), None);
-        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": 42 } })), None);
-        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "ses\r\nX-Evil: 1" } })), None);
-        assert_eq!(meta_session_id(&json!({ "_meta": { "ai.opencode/sessionID": "a".repeat(129) } })), None);
-    }
 
     #[test]
     fn already_cancelled_call_skips_notice_and_serialization() {

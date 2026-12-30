@@ -192,33 +192,13 @@ fn storage_origins(params: &Value) -> Vec<String> {
     values
 }
 
-/// Per-call guardrail switches passed to [`guard_with`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GuardPolicy {
-    pub read_only: bool,
-    pub allow_foreground: bool,
-    pub allow_file_urls: bool,
-}
-
-impl GuardPolicy {
-    /// Combines per-tab/per-driver flags with the relay's environment-variable overrides.
-    pub fn from_env(read_only: bool, allow_file_urls: bool) -> Self {
-        Self {
-            read_only,
-            allow_foreground: env_on("OPENCODE_BROWSER_ALLOW_FOREGROUND"),
-            allow_file_urls: allow_file_urls || env_on("OPENCODE_BROWSER_ALLOW_FILE_URLS"),
-        }
-    }
-}
-
 /// A rejection message when the command must be refused, else None.
 pub fn guard(method: &str, params: &Value, read_only: bool, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
-    guard_with(method, params, GuardPolicy::from_env(read_only, false), page_urls)
+    guard_with(method, params, read_only, env_on("OPENCODE_BROWSER_ALLOW_FOREGROUND"), page_urls)
 }
 
-/// [guard], with an explicit [`GuardPolicy`] (no positional booleans, testable without the process env).
-pub fn guard_with(method: &str, params: &Value, policy: GuardPolicy, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
-    let GuardPolicy { read_only, allow_foreground, allow_file_urls } = policy;
+/// [guard], with the foreground switch decided by the caller so it can be tested without the process env.
+fn guard_with(method: &str, params: &Value, read_only: bool, allow_foreground: bool, page_urls: &dyn Fn() -> Vec<String>) -> Option<String> {
     if let Some((_, reason)) = ALWAYS_BLOCKED.iter().find(|(m, _)| *m == method) {
         return Some(format!("browse blocked {method}: {reason}. This command is always blocked by the relay."));
     }
@@ -274,7 +254,7 @@ pub fn guard_with(method: &str, params: &Value, policy: GuardPolicy, page_urls: 
     }
     if matches!(method, "Page.navigate" | "Target.createTarget")
         && let Some(scheme) = params.get("url").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok()).map(|u| u.scheme().to_string())
-            && RESTRICTED_SCHEMES.contains(&scheme.as_str()) && !(scheme == "file" && allow_file_urls) {
+            && RESTRICTED_SCHEMES.contains(&scheme.as_str()) && !(scheme == "file" && env_on("OPENCODE_BROWSER_ALLOW_FILE_URLS")) {
                 let hint = if scheme == "file" { " Set OPENCODE_BROWSER_ALLOW_FILE_URLS=1 on the relay to allow file: URLs." } else { "" };
                 return Some(format!(
                     "browse blocked {method} to a {scheme}: URL: agents can't open browser-internal pages, other extensions, DevTools or local files.{hint}"
@@ -363,27 +343,11 @@ mod tests {
     fn bring_to_front_is_opt_in() {
         let urls = || vec!["https://app.example.com/x".to_string()];
         // Read-only is checked first, so a read-only tab never raises even when the switch allows it.
-        let read_only = guard_with("Page.bringToFront", &json!({}), GuardPolicy { read_only: true, allow_foreground: true, ..Default::default() }, &urls)
-            .expect("read-only tabs refuse Page.bringToFront");
+        let read_only = guard_with("Page.bringToFront", &json!({}), true, true, &urls).expect("read-only tabs refuse Page.bringToFront");
         assert!(read_only.contains("read-only"), "{read_only}");
-        let refused = guard_with("Page.bringToFront", &json!({}), GuardPolicy::default(), &urls)
-            .expect("Page.bringToFront is refused without the switch");
+        let refused = guard_with("Page.bringToFront", &json!({}), false, false, &urls).expect("Page.bringToFront is refused without the switch");
         assert!(refused.contains("OPENCODE_BROWSER_ALLOW_FOREGROUND=1"), "{refused}");
-        assert!(guard_with("Page.bringToFront", &json!({}), GuardPolicy { allow_foreground: true, ..Default::default() }, &urls).is_none());
-    }
-
-    #[test]
-    fn file_urls_are_per_driver_opt_in() {
-        let urls = || vec!["https://app.example.com/x".to_string()];
-        let deny = GuardPolicy::default();
-        let allow = GuardPolicy { allow_file_urls: true, ..Default::default() };
-        assert!(guard_with("Target.createTarget", &json!({"url": "file:///tmp/index.html"}), deny, &urls).is_some());
-        assert!(guard_with("Page.navigate", &json!({"url": "file:///tmp/index.html"}), deny, &urls).is_some());
-        assert!(guard_with("Target.createTarget", &json!({"url": "file:///tmp/index.html"}), allow, &urls).is_none());
-        assert!(guard_with("Page.navigate", &json!({"url": "file:///tmp/index.html"}), allow, &urls).is_none());
-        // Other restricted schemes stay blocked even when file:// is allowed.
-        assert!(guard_with("Page.navigate", &json!({"url": "chrome://settings"}), allow, &urls).is_some());
-        assert!(guard_with("Page.navigate", &json!({"url": "view-source:https://example.com"}), allow, &urls).is_some());
+        assert!(guard_with("Page.bringToFront", &json!({}), false, true, &urls).is_none());
     }
 
     #[test]

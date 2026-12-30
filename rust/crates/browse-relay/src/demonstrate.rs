@@ -69,8 +69,7 @@ impl Recorder {
         }
         self.frames.lock().unwrap().insert(frame);
         let recorder = self.clone();
-        let caller = crate::serve::caller();
-        let pump = tokio::spawn(crate::serve::CALLER.scope(caller, async move {
+        let pump = tokio::spawn(async move {
             let take_opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
             loop {
                 let take = packaged::DEMONSTRATE_TAKE.call(&[json!(recorder.id), json!(15000)]);
@@ -83,7 +82,7 @@ impl Recorder {
                     append_step(&mut recorded, step.clone());
                 }
             }
-        }));
+        });
         self.pumps.lock().unwrap().push(pump);
     }
 
@@ -123,8 +122,7 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
     }
     let watcher = {
         let recorder = recorder.clone();
-        let caller = crate::serve::caller();
-        tokio::spawn(crate::serve::CALLER.scope(caller, async move {
+        tokio::spawn(async move {
             while let Ok(event) = events.recv().await {
                 let PageEvent::Committed { frame, url, .. } = event else {
                     continue;
@@ -134,7 +132,7 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
                 }
                 recorder.install(frame).await;
             }
-        }))
+        })
     };
     let message = if message.trim().is_empty() { "Demonstrate the browser flow, then click Continue" } else { message };
     let outcome = relay.run_handoff(tab, message, timeout).await;

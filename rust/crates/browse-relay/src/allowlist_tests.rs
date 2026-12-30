@@ -44,7 +44,7 @@ async fn a_lent_tab_can_be_narrowed_never_widened_and_drops_the_list_when_releas
     assert!(tool_text(&unknown().await).ends_with("use list, new or close"), "the action stays hidden while the lab is off");
 
     events.send(json!({ "method": "settings", "params": { "humanInput": "on", "labs": { "restrictTabs": "on" }, "idleMinutes": 10 } })).unwrap();
-    eventually("the lab", || relay.st().default_link(&crate::serve::Caller::anonymous()).is_some_and(|l| l.lab_enabled("restrictTabs"))).await;
+    eventually("the lab", || relay.st().default_link().is_some_and(|l| l.lab_enabled("restrictTabs"))).await;
     assert!(tool_text(&unknown().await).ends_with("use list, new, close or restrict"));
 
     let away = restrict(json!(["github.com"])).await;
@@ -80,7 +80,7 @@ async fn tab_to_restrict(urls: &TargetUrls) -> (Harness, Arc<Seen>, mpsc::Unboun
     let relay = h.handle.relay.clone();
     events.send(json!({ "method": "settings", "params": { "labs": { "restrictTabs": "on" } } })).unwrap();
     events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 720 } })).unwrap();
-    eventually("the lent tab and the lab", || relay.st().tabs.contains_key(&720) && relay.st().default_link(&crate::serve::Caller::anonymous()).is_some_and(|l| l.lab_enabled("restrictTabs"))).await;
+    eventually("the lent tab and the lab", || relay.st().tabs.contains_key(&720) && relay.st().default_link().is_some_and(|l| l.lab_enabled("restrictTabs"))).await;
     assert_eq!(relay.st().tabs[&720].url, "https://example.com/form");
     (h, seen, events)
 }
@@ -292,7 +292,7 @@ async fn restart_with_a_narrowed_lent_tab(profile: &str, urls: TargetUrls) -> (H
     events.send(json!({ "method": "settings", "params": { "humanInput": "on", "labs": { "restrictTabs": "on" }, "idleMinutes": 10 } })).unwrap();
     events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 710 } })).unwrap();
     let relay = first.handle.relay.clone();
-    eventually("the lent tab and the lab", || relay.st().tabs.contains_key(&710) && relay.st().default_link(&crate::serve::Caller::anonymous()).is_some_and(|l| l.lab_enabled("restrictTabs"))).await;
+    eventually("the lent tab and the lab", || relay.st().tabs.contains_key(&710) && relay.st().default_link().is_some_and(|l| l.lab_enabled("restrictTabs"))).await;
     let narrowed = tool(&relay, "tabs", json!({ "action": "restrict", "tab": 710, "allowedOrigins": ["example.com"] })).await;
     assert!(!narrowed.is_error, "{}", tool_text(&narrowed));
     relay.persist_now();

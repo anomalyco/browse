@@ -323,7 +323,7 @@ impl Shared {
             st.frame_refresh.request(id).then_some(st.reattach_generation)
         };
         if let Some(generation) = spawn_generation {
-            tokio::spawn(browse_core::run_internal(self.clone().refresh_unannounced_frames(generation)));
+            tokio::spawn(self.clone().refresh_unannounced_frames(generation));
         }
     }
 
@@ -535,7 +535,7 @@ impl Shared {
                     unreachable
                 };
                 let name = str_of(frame_obj, "name");
-                let parent = frame_obj.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()).map(FrameId::from);
+                let parent = frame_obj.get("parentId").and_then(Value::as_str).map(FrameId::from);
                 let loader = str_of(frame_obj, "loaderId");
                 let is_main = parent.is_none() && session.is_none();
 
@@ -779,21 +779,21 @@ impl Shared {
                             st.sessions.insert(child.clone(), target_id.clone());
                             st.emulation.register_session(child.clone(), ChildKind::Iframe);
                         }
-                        tokio::spawn(browse_core::run_internal(async move {
+                        tokio::spawn(async move {
                             shared.attach_child(child, target_id, parent_frame, waiting).await;
-                        }));
+                        });
                     }
                     Some(kind @ (ChildKind::DedicatedWorker | ChildKind::SharedOrServiceWorker)) if !child.is_empty() => {
                         self.state.lock().unwrap().emulation.register_session(child.clone(), kind);
-                        tokio::spawn(browse_core::run_internal(async move {
+                        tokio::spawn(async move {
                             shared.attach_worker(child, kind, waiting).await;
-                        }));
+                        });
                     }
                     _ if waiting => {
-                        tokio::spawn(browse_core::run_internal(async move {
+                        tokio::spawn(async move {
                             shared.wait_for_network_session(&child).await;
                             shared.resume_if_waiting(&child, None).await;
-                        }));
+                        });
                     }
                     _ => {}
                 }

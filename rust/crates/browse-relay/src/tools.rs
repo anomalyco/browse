@@ -78,8 +78,7 @@ impl Tool for TabsTool {
                 relay.await_tabs_list(browser.as_deref()).await;
                 let selected = match browser.as_deref() {
                     Some(name) => {
-                        let caller = crate::serve::caller();
-                        let Some(target) = relay.st().browser_by_name(&caller, name) else {
+                        let Some(target) = relay.st().browser_by_name(name) else {
                             return Ok(json_output(json!({ "tabs": [] })));
                         };
                         Some(match target {
@@ -121,10 +120,6 @@ impl Tool for TabsTool {
                     let outcome = relay.st().tabs.reserve_chosen(id);
                     match outcome {
                         ReserveChosen::Live(tab) => {
-                            let caller = crate::serve::caller();
-                            if relay.st().tabs.get(&tab).is_some_and(|t| !t.visible_to(&caller)) {
-                                bail!("Tab id `{id}` is already in use; choose a different id.");
-                            }
                             let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab, options.keep_open);
                             if changed {
                                 // The call touched the tab: a warning from changing keepOpen comes back in its result.
@@ -344,8 +339,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     {
         let mut st = relay.st();
         if let Some(group) = &group {
-            let caller = crate::serve::caller();
-            let mut members: Vec<i64> = st.tabs.values().filter(|t| t.owner == Owner::Relay && t.visible_to(&caller) && t.options.group.as_ref() == Some(group)).map(|t| t.id()).collect();
+            let mut members: Vec<i64> = st.tabs.values().filter(|t| t.owner == Owner::Relay && t.options.group.as_ref() == Some(group)).map(|t| t.id()).collect();
             members.sort();
             picked.extend(members);
             // Tabs of the group whose browser is away close when it comes back. Skip them when narrowing by
@@ -357,8 +351,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
         if let Some(minutes) = idle {
             let limit = Duration::from_secs_f64(minutes * 60.0);
             picked.retain(|tab| {
-                let caller = crate::serve::caller();
-                st.tabs.get(tab).is_some_and(|t| t.visible_to(&caller) && !t.options.keep_open && t.last_used.elapsed() >= limit) && !st.tabs.has_handoff(*tab) && !st.tab_work_busy(*tab)
+                st.tabs.get(tab).is_some_and(|t| !t.options.keep_open && t.last_used.elapsed() >= limit) && !st.tabs.has_handoff(*tab) && !st.tab_work_busy(*tab)
             });
         }
     }
@@ -640,15 +633,14 @@ impl Tool for SettingsTool {
         let relay = relay()?;
         let link = {
             let st = relay.st();
-            let caller = crate::serve::caller();
-            if let Some(link) = st.default_link(&caller).filter(|l| l.connected()) {
+            if let Some(link) = st.default_link().filter(|l| l.connected()) {
                 link
-            } else if let Some(name) = st.effective_preferred_browser(&caller) {
-                bail!("Can't read or change settings for preferred browser \"{name}\". It needs a connected browse Chrome extension. {}", st.connected_browsers(&caller));
-            } else if st.any_connected(&caller) {
+            } else if let Some(name) = &st.preferred_browser {
+                bail!("Can't read or change settings for preferred browser \"{name}\". It needs a connected browse Chrome extension. {}", st.connected_browsers());
+            } else if st.any_connected() {
                 bail!(
                     "These settings belong to the browse Chrome extension, which isn't connected. {} For directly driven browsers, set the relay's environment instead: OPENCODE_BROWSER_HUMAN_INPUT (human-like input on/off), OPENCODE_BROWSER_IDLE_TAB_TTL_MS (idle tab cleanup), and the security switches ({}).",
-                    st.connected_browsers(&caller),
+                    st.connected_browsers(),
                     crate::settings::SECURITY_VARIABLES.join(", ")
                 );
             } else {

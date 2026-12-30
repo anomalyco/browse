@@ -264,9 +264,9 @@ impl Drop for CardGuard {
         let driver = self.driver.clone();
         let id = self.id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(crate::serve::as_internal(async move {
+            handle.spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(2), crate::handoff_card::remove(driver, &id)).await;
-            }));
+            });
         }
     }
 }
@@ -750,22 +750,8 @@ impl Relay {
 
     /// Records a finished handoff event in the bounded ring buffer and wakes long-polling readers to inspect it in order.
     pub(crate) fn record_handoff_event(&self, handoff_id: String, tab: i64, outcome: &str) -> crate::relay::HandoffEvent {
-        self.record_handoff_event_scoped(handoff_id, tab, outcome, None)
-    }
-
-    pub(crate) fn record_handoff_event_scoped(
-        &self,
-        handoff_id: String,
-        tab: i64,
-        outcome: &str,
-        scope: Option<crate::relay::TabScope>,
-    ) -> crate::relay::HandoffEvent {
         let event = {
             let mut st = self.st();
-            let scope = scope
-                .or_else(|| st.tabs.get(&tab).map(crate::relay::Tab::scope))
-                .or_else(|| st.tabs.gone_tab(tab).map(|g| g.scope.clone()))
-                .unwrap_or(crate::relay::TabScope::Shared);
             st.handoff_event_seq += 1;
             let seq = st.handoff_event_seq;
             let recorded_at_ms = browse_core::time::now_ms();
@@ -778,7 +764,6 @@ impl Relay {
                 outcome: outcome.to_string(),
                 recorded_at_ms,
                 timestamp: browse_core::time::iso(recorded_at_ms),
-                scope,
             };
             if st.handoff_events.len() >= crate::relay::HANDOFF_EVENT_CAP {
                 st.handoff_events.pop_front();
@@ -825,9 +810,8 @@ impl Relay {
 
     /// Polls finished handoff events matching the optional `handoff_id` / `tab` / `max_age_ms` filters after `cursor`,
     /// optionally long-polling up to `wait_ms` (clamped to 25 s) until an event arrives or the relay stops.
-    pub(crate) async fn poll_handoff_events(
+    pub async fn poll_handoff_events(
         &self,
-        caller: &crate::serve::Caller,
         cursor: Option<(&str, u64)>,
         handoff_id: Option<&str>,
         tab: Option<i64>,
@@ -859,12 +843,7 @@ impl Relay {
         {
             let st = self.st();
             let now_ms = browse_core::time::now_ms();
-            let matched = st
-                .handoff_events
-                .iter()
-                .filter(|e| e.visible_to(&st, caller) && matches(e) && within_age(e, now_ms))
-                .cloned()
-                .collect();
+            let matched = st.handoff_events.iter().filter(|e| matches(e) && within_age(e, now_ms)).cloned().collect();
             return reply(st.handoff_event_seq, true, matched);
         }
 
@@ -888,7 +867,7 @@ impl Relay {
                 let mut matched = Vec::new();
                 // Without a cursor, only replay an explicit handoffId so a 0 ms race after handoff(wait: false) never misses.
                 if after.is_some_and(|c| c <= latest) || (after.is_none() && handoff_id.is_some()) {
-                    for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && e.visible_to(&st, caller) && matches(e)) {
+                    for event in st.handoff_events.iter().filter(|e| e.seq > min_seq && matches(e)) {
                         if !apply_age || within_age(event, now_ms) {
                             matched.push(event.clone());
                         } else if after.is_some() {
@@ -1043,9 +1022,8 @@ impl Relay {
         let outcome_rx = start_guard.disarm();
         let relay = self.clone();
         let task_id = id.clone();
-        let task_scope = self.st().tabs.get(&tab).map(crate::relay::Tab::scope);
         let message = message.to_string();
-        tokio::spawn(crate::serve::as_internal(async move {
+        tokio::spawn(async move {
             let stopped = relay.stopped.notified();
             tokio::pin!(stopped);
             stopped.as_mut().enable();
@@ -1095,14 +1073,14 @@ impl Relay {
                 relay.reattach_after_handoff(tab).await;
             }
             if won {
-                relay.record_handoff_event_scoped(task_id, tab, outcome, task_scope);
+                relay.record_handoff_event(task_id, tab, outcome);
             }
             let result = match show_err {
                 Some(error) if won => Err(error),
                 _ => Ok(HandoffResult { outcome: outcome.to_string(), note: None }),
             };
             let _ = finished_tx.send(result);
-        }));
+        });
         Ok(StartedHandoff { id, tab, cursor, relay: self.clone(), finished: finished_rx })
     }
 
@@ -1248,15 +1226,14 @@ impl Relay {
     /// tab: the agent already asked for the user there, so this doesn't let an agent take the user's focus.
     /// Errors are for the user, with an HTTP status (404 nothing waiting there, 409 more than one waiting, 422 a
     /// tab browse can't raise).
-    pub(crate) async fn show_handoff_tab(self: &Arc<Self>, caller: &crate::serve::Caller, tab: Option<i64>) -> Result<Value, (u16, String)> {
+    pub async fn show_handoff_tab(self: &Arc<Self>, tab: Option<i64>) -> Result<Value, (u16, String)> {
         let (tab, url, handoff, detached) = {
             let st = self.st();
-            let visible_handoff = |id: i64| st.tabs.has_handoff(id) && st.tabs.get(&id).is_none_or(|t| t.visible_to(caller));
             let tab = match tab {
-                Some(tab) if visible_handoff(tab) => tab,
+                Some(tab) if st.tabs.has_handoff(tab) => tab,
                 Some(tab) => return Err((404, format!("Tab {tab} isn't waiting on you: only a tab with a handoff waiting can be brought to the front"))),
                 None => {
-                    let mut waiting: Vec<i64> = st.tabs.handoffs().map(|h| h.tab).filter(|id| visible_handoff(*id)).collect();
+                    let mut waiting: Vec<i64> = st.tabs.handoffs().map(|h| h.tab).collect();
                     waiting.sort_unstable();
                     match waiting.as_slice() {
                         [] => return Err((404, "No tab is waiting on you".into())),
@@ -1274,18 +1251,8 @@ impl Relay {
             let detached = entry.and_then(crate::relay::Tab::extension).is_some_and(|e| e.attach.is_detached());
             (tab, url, handoff, detached)
         };
-        if let Some((entry, target_id)) = {
-            let st = self.st();
-            st.tabs.get(&tab).and_then(|t| t.direct().map(|d| (d.entry.clone(), t.target_id().to_string())))
-        } {
-            return match entry.driver.focus(&browse_core::TargetId::from(target_id)).await {
-                Ok(()) => Ok(json!({ "tab": tab, "url": url, "handoff": handoff })),
-                Err(browse_core::DriverError::Unsupported(_)) => Err((
-                    422,
-                    format!("Tab {tab} is in a browser browse drives directly, which can't be brought to the front from here; switch to it in that browser"),
-                )),
-                Err(error) => Err((502, format!("Couldn't bring tab {tab} to the front: {error}"))),
-            };
+        if self.is_direct_tab(tab) {
+            return Err((422, format!("Tab {tab} is in a browser browse drives directly, which can't be brought to the front from here; switch to it in that browser")));
         }
         // The relay's own command, not an agent's: the guardrail on agents' Page.bringToFront doesn't apply.
         // A detached passkey handoff can't answer CDP, so fall back to the extension's waiting-gated `tabs.focus`.

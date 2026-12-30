@@ -145,7 +145,7 @@ pub(crate) async fn start(
                     let task_child = child.clone();
                     let id = tracker.next_enable_id;
                     tracker.next_enable_id += 1;
-                    let handle = tokio::spawn(browse_core::run_internal(async move {
+                    let handle = tokio::spawn(async move {
                         if done_tracker.lock().unwrap().stopped {
                             return;
                         }
@@ -153,7 +153,7 @@ pub(crate) async fn start(
                         // entries buffered between attach and Runtime.enable instead of discarding them.
                         let _ = enable(cdp.as_ref(), Some(&task_child), false).await;
                         done_tracker.lock().unwrap().finish_child_enable(&task_child, id);
-                    }));
+                    });
                     if let Some((_, prev)) = tracker.child_enables.insert(child, (id, handle)) {
                         prev.abort();
                     }

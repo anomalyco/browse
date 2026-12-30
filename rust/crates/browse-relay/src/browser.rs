@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 
 use crate::link::Link;
 use crate::protocol;
-use crate::relay::{BrowserTier, DIRECT_TAB_BASE, DriverEntry, Owner, Relay, State};
-use crate::serve::Caller;
+use crate::relay::{DIRECT_TAB_BASE, DriverEntry, Owner, Relay, State};
 
 /// The browser a new tab opens in: an extension link, or a directly driven browser.
 #[derive(Clone)]
@@ -95,8 +94,7 @@ impl Relay {
     /// Every tab agents can use (the agent-opened ones and the lent ones), by id.
     pub fn tab_infos(&self) -> Vec<TabInfo> {
         let st = self.st();
-        let caller = crate::serve::caller();
-        let mut ids: Vec<i64> = st.tabs.open_values().filter(|t| t.visible_to(&caller)).map(|t| t.id()).collect();
+        let mut ids: Vec<i64> = st.tabs.open_values().map(|t| t.id()).collect();
         ids.sort();
         ids.into_iter().filter_map(|tab| self.tab_info(&st, tab)).collect()
     }
@@ -176,10 +174,10 @@ impl Relay {
 
     /// Waits briefly before `tabs list` for one named browser when it is reconnecting or still restoring its tabs,
     /// without waiting on unrelated browsers.
-    async fn await_named_tabs_list(&self, caller: &Caller, name: &str) {
+    async fn await_named_tabs_list(&self, name: &str) {
         {
             let st = self.st();
-            match st.browser_by_name(caller, name) {
+            match st.browser_by_name(name) {
                 Some(BrowserRef::Direct(_)) => return,
                 Some(BrowserRef::Extension(link)) if Self::link_settled(&link) => return,
                 Some(BrowserRef::Extension(_)) | None => {}
@@ -188,7 +186,7 @@ impl Relay {
         let pairings = crate::pairing::read_browser_pairings(&self.paths);
         let (keys, away_only) = {
             let st = self.st();
-            match st.browser_by_name(caller, name) {
+            match st.browser_by_name(name) {
                 Some(BrowserRef::Direct(_)) => return,
                 Some(BrowserRef::Extension(link)) if Self::link_settled(&link) => return,
                 Some(BrowserRef::Extension(link)) => (vec![link.key.clone()], false),
@@ -229,7 +227,7 @@ impl Relay {
             return;
         }
         self.wait_until(TAB_WAIT, |st| {
-            if matches!(st.browser_by_name(caller, name), Some(BrowserRef::Direct(_))) {
+            if matches!(st.browser_by_name(name), Some(BrowserRef::Direct(_))) {
                 return true;
             }
             if st.links.iter().any(|l| keys.iter().any(|k| k == &l.key) && Self::link_settled(l)) {
@@ -246,9 +244,8 @@ impl Relay {
     /// relay or worker restart, so callers don't mistake a reconnect gap for an empty list. When `browser` is set,
     /// waits only on that browser.
     pub async fn await_tabs_list(&self, browser: Option<&str>) {
-        let caller = crate::serve::caller();
         if let Some(name) = browser.map(str::trim).filter(|n| !n.is_empty()) {
-            self.await_named_tabs_list(&caller, name).await;
+            self.await_named_tabs_list(name).await;
             return;
         }
         let (away_keys, need_pairings) = {
@@ -257,10 +254,10 @@ impl Relay {
             let mut away_keys: Vec<String> = st.tabs.away_browser_keys().map(str::to_string).collect();
             away_keys.sort();
             away_keys.dedup();
-            if !any_unsettled && away_keys.is_empty() && st.any_connected(&caller) {
+            if !any_unsettled && away_keys.is_empty() && st.any_connected() {
                 return;
             }
-            let need_pairings = !away_keys.is_empty() || (!any_unsettled && st.links.is_empty() && !st.any_connected(&caller));
+            let need_pairings = !away_keys.is_empty() || (!any_unsettled && st.links.is_empty() && !st.any_connected());
             (away_keys, need_pairings)
         };
         let pairings = if need_pairings { crate::pairing::read_browser_pairings(&self.paths) } else { Default::default() };
@@ -277,7 +274,7 @@ impl Relay {
             let wait_for_any = pending_keys.is_empty()
                 && !any_unsettled
                 && st.links.is_empty()
-                && !st.any_connected(&caller)
+                && !st.any_connected()
                 && pairings.iter().any(|(key, p)| !Self::is_ffext_pairing(&st, key, p) && self.extension_key_reconnecting(&st, key, true));
             (pending_keys, wait_for_any, any_unsettled)
         };
@@ -302,18 +299,14 @@ impl Relay {
     /// Whether calls can use the tab, or why not. A tab the user didn't lend is not attached at all, so it is not a
     /// browse tab here.
     pub fn usable_tab(&self, tab: i64) -> anyhow::Result<()> {
-        let caller = crate::serve::caller();
         let st = self.st();
-        if st.tabs.get(&tab).is_some_and(|t| !t.visible_to(&caller)) {
-            bail!("Tab {tab} isn't a browse tab: browse didn't open it and the user didn't lend it. Open one with navigate (without tab), or list the tabs you can use with tabs.");
-        }
         if st.tabs.is_open(tab) {
             return Ok(());
         }
         if st.tabs.contains_key(&tab) {
             bail!("Tab {tab} is closing.");
         }
-        if let Some(gone) = st.tabs.gone_tab(tab).filter(|g| g.visible_to(&st, &caller)) {
+        if let Some(gone) = st.tabs.gone_tab(tab) {
             bail!("Tab {tab} is gone ({}). Open another with navigate (without tab), or list the tabs you can use with tabs.", gone.why);
         }
         if st.tabs.is_away(tab) {
@@ -421,27 +414,25 @@ impl Relay {
 
     /// A preference supplies the omitted `browser` argument. Only an unpinned call may use connection order.
     pub async fn target_for(self: &Arc<Self>, browser: Option<&str>) -> anyhow::Result<BrowserRef> {
-        let caller = crate::serve::caller();
         let explicit = browser.map(str::trim).filter(|n| !n.is_empty());
         loop {
             let preferred = {
                 let st = self.st();
-                let effective = st.effective_preferred_browser(&caller).map(str::to_string);
-                if let Some(name) = explicit.or(effective.as_deref())
-                    && let Some(target) = st.browser_by_name(&caller, name).filter(BrowserRef::connected)
+                if let Some(name) = explicit.or(st.preferred_browser.as_deref())
+                    && let Some(target) = st.browser_by_name(name).filter(BrowserRef::connected)
                 {
                     return Ok(target);
                 }
-                effective
+                st.preferred_browser.clone()
             };
-            let changed = |st: &State| explicit.is_none() && st.effective_preferred_browser(&caller) != preferred.as_deref();
+            let changed = |st: &State| explicit.is_none() && st.preferred_browser != preferred;
             let Some(name) = explicit.or(preferred.as_deref()) else {
-                self.wait_for_default_browser(&caller).await;
+                self.wait_for_default_browser().await;
                 let st = self.st();
                 if changed(&st) {
                     continue;
                 }
-                if let Some(browser) = st.default_browser(&caller).filter(BrowserRef::connected) {
+                if let Some(browser) = st.default_browser().filter(BrowserRef::connected) {
                     return Ok(browser);
                 }
                 drop(st);
@@ -449,17 +440,17 @@ impl Relay {
             };
 
             self.auto_attach_firefox_for(Some(name)).await;
-            let (wait, pending) = self.named_wait(&caller, name);
+            let (wait, pending) = self.named_wait(name);
             if !wait.is_zero() {
                 self.wait_until(wait, |st| {
-                    changed(st) || st.browser_by_name(&caller, name).is_some_and(|b| b.connected()) || (pending && !st.driver_pending(name))
+                    changed(st) || st.browser_by_name(name).is_some_and(|b| b.connected()) || (pending && !st.driver_pending(name))
                 }).await;
             }
             let st = self.st();
             if changed(&st) {
                 continue;
             }
-            let reason = match st.browser_by_name(&caller, name) {
+            let reason = match st.browser_by_name(name) {
                 Some(target) if target.connected() => return Ok(target),
                 Some(BrowserRef::Extension(link)) if link.unresponsive() => protocol::BROWSER_UNRESPONSIVE,
                 Some(_) => "The browser isn't ready yet.",
@@ -467,7 +458,7 @@ impl Relay {
                 None if st.known_browser_keys(name).any(|key| key.starts_with("driver:")) => "Ask the user to run `browse firefox` to connect it again.",
                 None => "Check the browser id or open that browser.",
             };
-            let connected = st.connected_browsers(&caller);
+            let connected = st.connected_browsers();
             if explicit.is_none() {
                 bail!("Preferred browser \"{name}\" is offline. {reason} {connected} Wait for it to reconnect or pass browser: \"<id>\" to choose another browser.");
             }
@@ -475,32 +466,26 @@ impl Relay {
         }
     }
 
-    /// With no preference, wait briefly for a higher [`BrowserTier`] (e.g. a paired extension) to wake.
-    async fn wait_for_default_browser(self: &Arc<Self>, caller: &Caller) {
-        let initial = self.st().browser_tier(caller);
-        if initial >= BrowserTier::Extension {
-            return;
-        }
-        if initial < BrowserTier::ExternalDirect {
+    /// With no preference, allow a paired Chrome to wake before using a direct driver.
+    async fn wait_for_default_browser(self: &Arc<Self>) {
+        if !self.st().any_connected() {
             self.auto_attach_firefox().await;
         }
         let pairings = crate::pairing::read_browser_pairings(&self.paths);
-        let (tier, wait) = {
+        let (has_direct, wait) = {
             let st = self.st();
-            let tier = st.browser_tier(caller);
-            let wait = match tier {
-                BrowserTier::Preferred | BrowserTier::Extension => return,
-                BrowserTier::ExternalDirect => {
-                    let chrome_paired = pairings.iter().any(|(k, p)| !Self::is_ffext_pairing(&st, k, p));
-                    self.extension_wait_window(&st, chrome_paired, Duration::ZERO)
-                }
-                BrowserTier::EmbeddedFallback => self.extension_wait_window(&st, !pairings.is_empty(), Duration::ZERO),
-                BrowserTier::None => self.extension_wait_window(&st, !pairings.is_empty(), FIRST_CONNECTION_WAIT),
-            };
-            (tier, wait)
+            if st.preferred_browser.is_some() || st.connected() {
+                return;
+            }
+            if st.any_connected() {
+                let chrome_paired = pairings.iter().any(|(k, p)| !Self::is_ffext_pairing(&st, k, p));
+                (true, self.extension_wait_window(&st, chrome_paired, Duration::ZERO))
+            } else {
+                (false, self.extension_wait_window(&st, !pairings.is_empty(), FIRST_CONNECTION_WAIT))
+            }
         };
         if !wait.is_zero() {
-            self.wait_until(wait, |st| st.browser_tier(caller) > tier).await;
+            self.wait_until(wait, |st| st.preferred_browser.is_some() || st.connected() || (!has_direct && st.any_connected())).await;
         }
     }
 
@@ -523,7 +508,7 @@ impl Relay {
     }
 
     /// Only end the wait on driver failure if there is no independent reconnect or startup wait.
-    fn named_wait(&self, caller: &Caller, name: &str) -> (Duration, bool) {
+    fn named_wait(&self, name: &str) -> (Duration, bool) {
         let pairings = crate::pairing::read_browser_pairings(&self.paths);
         let st = self.st();
         let recent = |key: &str| st.last_disconnected.get(key).is_some_and(|at| at.elapsed() < RECENT_CONNECTION);
@@ -544,7 +529,7 @@ impl Relay {
         }
         let wait = if paired && self.age() < COLD_START_WAIT {
             self.cold_start_wait()
-        } else if reconnecting || (paired && st.browser_by_name(caller, name).is_some()) {
+        } else if reconnecting || (paired && st.browser_by_name(name).is_some()) {
             RECONNECT_WAIT
         } else {
             Duration::ZERO
@@ -577,12 +562,8 @@ impl Relay {
     }
 
     pub fn tab_summaries(&self) -> Vec<Value> {
-        self.tab_summaries_for(&crate::serve::caller())
-    }
-
-    pub(crate) fn tab_summaries_for(&self, caller: &Caller) -> Vec<Value> {
         let st = self.st();
-        let mut tabs: Vec<&crate::relay::Tab> = st.tabs.values().filter(|t| t.visible_to(caller)).collect();
+        let mut tabs: Vec<&crate::relay::Tab> = st.tabs.values().collect();
         tabs.sort_by_key(|t| t.id());
         tabs.iter()
             .map(|t| {
@@ -640,12 +621,8 @@ impl Relay {
     }
 
     pub fn extension_status(&self) -> Value {
-        self.extension_status_for(&crate::serve::caller())
-    }
-
-    pub(crate) fn extension_status_for(&self, caller: &Caller) -> Value {
         // Firefox's part of `nextStep`, read from disk before the state lock is taken.
-        let hint = if self.st().any_connected(caller) {
+        let hint = if self.st().any_connected() {
             None
         } else {
             self.me().auto_attach_soon();
@@ -655,7 +632,7 @@ impl Relay {
             crate::firefox::next_step_hint(self.firefox.as_ref().filter(|_| unpaired), &recorded, &busy)
         };
         let st = self.st();
-        let default_browser = st.default_browser(caller);
+        let default_browser = st.default_browser();
         let default = match &default_browser {
             Some(BrowserRef::Extension(link)) => Some(link),
             _ => st.links.iter().find(|l| l.connected()).or_else(|| st.links.first()),
@@ -665,7 +642,7 @@ impl Relay {
         let unpaired = st.handshake.last_unpaired.is_some_and(|at| now - at < crate::handshake::UNPAIRED_PRESENCE_TTL);
         let mismatch = if default.is_none() { st.handshake.mismatch.clone() } else { None };
         let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
-        let any = st.any_connected(caller);
+        let any = st.any_connected();
         let ffext_connected = st.drivers.iter().any(|d| d.protocol == "firefox-webext" && d.connected());
         let state = if st.connected() || ffext_connected {
             "connected"
@@ -722,7 +699,7 @@ impl Relay {
                     "version": link.version,
                     "tabs": st.tabs.values().filter(|t| t.link_key() == link.key).count(),
                 });
-                if selected && st.effective_preferred_browser(caller).is_some() {
+                if selected && st.preferred_browser.is_some() {
                     value["preferred"] = true.into();
                 }
                 if link.unresponsive() {
@@ -731,7 +708,7 @@ impl Relay {
                 value
             })
             .collect();
-        browsers.extend(st.visible_drivers(caller).map(|entry| {
+        browsers.extend(st.drivers.iter().map(|entry| {
             let selected = matches!(&default_browser, Some(BrowserRef::Direct(d)) if Arc::ptr_eq(d, entry));
             let mut value = json!({
                 "id": entry.id,
@@ -745,9 +722,9 @@ impl Relay {
                 "default": selected && entry.connected(),
                 "connected": entry.connected(),
                 "version": entry.version,
-                "tabs": st.tabs.values().filter(|t| t.link_key() == entry.key && t.visible_to(caller)).count(),
+                "tabs": st.tabs.values().filter(|t| t.link_key() == entry.key).count(),
             });
-            if selected && st.effective_preferred_browser(caller).is_some() {
+            if selected && st.preferred_browser.is_some() {
                 value["preferred"] = true.into();
             }
             value
@@ -766,10 +743,10 @@ impl Relay {
             "reconnecting": reconnecting,
             "browsers": browsers,
             "pairingFailures": st.handshake.pairing_failures,
-            "activeTargets": st.tabs.values().filter(|t| t.visible_to(caller)).count(),
+            "activeTargets": st.tabs.active_count(),
         });
-        if let Some(preferred) = st.effective_preferred_browser(caller) {
-            status["preferredBrowser"] = preferred.into();
+        if let Some(preferred) = &st.preferred_browser {
+            status["preferredBrowser"] = preferred.clone().into();
         }
         if let Some(next) = next.filter(|_| !any) {
             status["nextStep"] = format!("{next}{}", hint.unwrap_or_default()).into();
@@ -795,12 +772,7 @@ pub(crate) fn handoff_blocked_message(action: &str) -> String {
     format!("browse blocked {action}: a handoff is waiting on the user in this tab; wait for them to click Continue, or call handoff with action \"cancel\" to take the tab back if they already replied in chat or no longer need it")
 }
 
-fn check_tab_input(st: &crate::relay::State, caller: &Caller, tab: TabId, action: &str) -> Result<(), String> {
-    // Only tasks explicitly scoped as Caller::Internal (e.g. auto-dialog, beforeunload) bypass
-    // caller visibility; an unset task-local fails closed.
-    if !caller.is_internal() && st.tabs.get(&tab).is_some_and(|t| !t.visible_to(caller)) {
-        return Err(format!("Tab {tab} isn't a browse tab: browse didn't open it and the user didn't lend it. Open one with navigate (without tab), or list the tabs you can use with tabs."));
-    }
+fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result<(), String> {
     if st.tabs.options(tab).is_none() {
         return Err(format!("Tab {tab} is closed"));
     }
@@ -824,9 +796,7 @@ impl TabPolicy for RelayTabPolicy {
     }
 
     async fn check_navigation(&self, url: &str) -> Result<(), String> {
-        let allow_file_urls = self.relay.st().tabs.get(&self.tab).and_then(|t| t.direct()).is_some_and(|d| d.entry.allows_file_urls());
-        let policy = crate::guardrails::GuardPolicy::from_env(false, allow_file_urls);
-        if let Some(refusal) = crate::guardrails::guard_with("Page.navigate", &json!({ "url": url }), policy, &Vec::new) {
+        if let Some(refusal) = crate::guardrails::guard("Page.navigate", &json!({ "url": url }), false, &Vec::new) {
             return Err(refusal);
         }
         if crate::drivers::is_javascript(url) {
@@ -840,7 +810,7 @@ impl TabPolicy for RelayTabPolicy {
     }
 
     fn check_input(&self, action: &str) -> Result<(), String> {
-        check_tab_input(&self.relay.st(), &crate::serve::caller(), self.tab, action)
+        check_tab_input(&self.relay.st(), self.tab, action)
     }
 }
 
@@ -914,8 +884,7 @@ impl Browser for RelayBrowser {
         self.0.await_tab(tab).await;
         {
             let st = self.0.st();
-            let caller = crate::serve::caller();
-            if let Some(entry) = st.tabs.get(&tab).filter(|t| t.visible_to(&caller)) {
+            if let Some(entry) = st.tabs.get(&tab) {
                 let (state, live) = (entry.state.clone(), !st.tabs.is_closing(tab));
                 drop(st);
                 // A call that starts by reading the tab's state (execute with `tab`) works in it from here on, so
@@ -928,7 +897,7 @@ impl Browser for RelayBrowser {
             if let Some(known) = st.tabs.reconnect_owner_by_tab(tab) {
                 return Ok(known.state.clone());
             }
-            if let Some(gone) = st.tabs.gone_tab(tab).filter(|g| g.visible_to(&st, &caller)) {
+            if let Some(gone) = st.tabs.gone_tab(tab) {
                 return Ok(gone.state.clone());
             }
         }
@@ -993,7 +962,7 @@ impl Browser for RelayBrowser {
         if self.0.st().tabs.is_away(tab) {
             self.0.await_tab(tab).await;
         }
-        check_tab_input(&self.0.st(), &crate::serve::caller(), tab, action)?;
+        check_tab_input(&self.0.st(), tab, action)?;
         if crate::cdp::is_interactive_tool(action) {
             self.0.note_interactive_tab(tab);
         }
@@ -1019,28 +988,21 @@ impl Browser for RelayBrowser {
 impl Relay {
     /// The tab a caller-chosen id like `work-mail` stands for, or why it can't be used.
     pub fn resolve_chosen_tab(&self, chosen: &str) -> anyhow::Result<TabId> {
-        self.resolve_chosen_tab_for(&crate::serve::caller(), chosen)
-    }
-
-    pub(crate) fn resolve_chosen_tab_for(&self, caller: &Caller, chosen: &str) -> anyhow::Result<TabId> {
-        self.resolve_chosen_tab_inner(caller, chosen, false)
+        self.resolve_chosen_tab_inner(chosen, false)
     }
 
     /// Atomically resolves an active or `Away` caller-chosen id under one state lock without waiting for reconnect.
     pub fn resolve_chosen_tab_including_away(&self, chosen: &str) -> anyhow::Result<TabId> {
-        self.resolve_chosen_tab_inner(&crate::serve::caller(), chosen, true)
+        self.resolve_chosen_tab_inner(chosen, true)
     }
 
-    fn resolve_chosen_tab_inner(&self, caller: &Caller, chosen: &str, allow_away: bool) -> anyhow::Result<TabId> {
+    fn resolve_chosen_tab_inner(&self, chosen: &str, allow_away: bool) -> anyhow::Result<TabId> {
         if !browse_core::valid_chosen_id(chosen) {
             bail!("tab must be a numeric tab id (from navigate or tabs) or a chosen id like `work-mail` (lowercase letters, digits and dashes, starting with a letter), not {chosen:?}");
         }
         let st = self.st();
         if let Some(tab) = st.tabs.tab_by_chosen(chosen) {
-            if st.tabs.get(&tab).is_some_and(|t| t.visible_to(caller)) {
-                return Ok(tab);
-            }
-            bail!("No tab has the id `{chosen}`. Open it with tabs {{ action: \"new\", id: \"{chosen}\", url }}; tabs lists the tabs you can use.");
+            return Ok(tab);
         }
         if let Some(tab) = st.tabs.away_tab_by_chosen(chosen) {
             if allow_away {
@@ -1048,7 +1010,7 @@ impl Relay {
             }
             bail!("`{chosen}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
         }
-        if let Some(gone) = st.tabs.gone_tab_by_chosen(chosen).filter(|g| g.visible_to(&st, caller)) {
+        if let Some(gone) = st.tabs.gone_tab_by_chosen(chosen) {
             bail!("`{chosen}` is gone ({}). Open it again with tabs {{ action: \"new\", id: \"{chosen}\", url }}, or list the tabs you can use with tabs.", gone.why);
         }
         bail!("No tab has the id `{chosen}`. Open it with tabs {{ action: \"new\", id: \"{chosen}\", url }}; tabs lists the tabs you can use.")

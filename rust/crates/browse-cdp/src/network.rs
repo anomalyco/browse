@@ -1297,7 +1297,7 @@ fn spawn_child_enable(
     let cdp = cdp.clone();
     let task_domain = domain.clone();
     let task_session = session.clone();
-    let handle = tokio::spawn(browse_core::run_internal(async move {
+    let handle = tokio::spawn(async move {
         let _ = cdp.send("Network.enable", enable_params(), Some(&task_session)).await;
         {
             let mut guard = task_domain.lock().unwrap();
@@ -1312,7 +1312,7 @@ fn spawn_child_enable(
             tokio::time::sleep(CHILD_DOCUMENT_GRACE).await;
             complete_child_documents(&state, &tx, &target_id);
         }
-    }));
+    });
     if let Some(prev) = guard.child_enables.insert(session, handle) {
         prev.abort();
     }

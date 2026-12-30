@@ -906,7 +906,7 @@ async fn show_handoff_tab_focuses_detached_passkey_handoff() {
     eventually("handoff waiting", || relay.st().tabs.has_handoff(tab)).await;
     let hid = relay.st().tabs.handoff(tab).unwrap().id.clone();
 
-    let shown = relay.show_handoff_tab(&crate::serve::Caller::anonymous(), Some(tab)).await.expect("show_handoff_tab must succeed while detached");
+    let shown = relay.show_handoff_tab(Some(tab)).await.expect("show_handoff_tab must succeed while detached");
     assert_eq!(shown["tab"], tab);
     assert!(seen.commands("tabs.focus").iter().any(|c| c["params"]["tabId"] == tab), "expected tabs.focus command");
     assert!(seen.cdp("Page.bringToFront").is_empty(), "detached tab should skip CDP Page.bringToFront");

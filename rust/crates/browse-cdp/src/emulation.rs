@@ -473,13 +473,13 @@ impl Shared {
         let mut tasks = JoinSet::new();
         for (session, kind) in sessions {
             let shared = Arc::clone(self);
-            tasks.spawn(browse_core::run_internal(async move {
+            tasks.spawn(async move {
                 if toggled && kind == ChildKind::Iframe {
                     let wait = shared.wait_for_debugger_on_start();
                     let _ = shared.cdp.send("Target.setAutoAttach", auto_attach_params(wait), Some(&session)).await;
                 }
                 shared.sync_child_emulation(&session).await;
-            }));
+            });
         }
         while tasks.join_next().await.is_some() {}
     }

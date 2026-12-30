@@ -416,24 +416,15 @@ pub fn tools_if_running(client: Option<&str>, requested: Option<&str>) -> Option
 }
 
 pub fn call(request: &ToolCallRequest, client: Option<&str>) -> anyhow::Result<ToolOutput> {
-    call_keyed(request, client, None, None)
+    call_keyed(request, client, None)
 }
 
-/// [call], with a key for the call (browse_core::CALL_HEADER) that [cancel] can stop it by, and an optional
-/// OpenCode session ID (browse_core::SESSION_HEADER) forwarded only to the in-app driver.
-pub fn call_keyed(
-    request: &ToolCallRequest,
-    client: Option<&str>,
-    key: Option<&str>,
-    session_id: Option<&browse_core::SessionId>,
-) -> anyhow::Result<ToolOutput> {
+/// [call], with a key for the call (browse_core::CALL_HEADER) that [cancel] can stop it by.
+pub fn call_keyed(request: &ToolCallRequest, client: Option<&str>, key: Option<&str>) -> anyhow::Result<ToolOutput> {
     let body = serde_json::to_vec(request)?;
     let mut headers = client_header(client, None);
     if let Some(key) = key {
         headers.push((browse_core::CALL_HEADER, key));
-    }
-    if let Some(session_id) = session_id {
-        headers.push((browse_core::SESSION_HEADER, session_id.as_str()));
     }
     Ok(serde_json::from_value(authorized("POST", "/tools/call", &headers, Some(&body), None)?)?)
 }
@@ -452,8 +443,6 @@ pub fn poll_handoff_events(
     tab: Option<i64>,
     max_age_ms: Option<u64>,
     wait_ms: u64,
-    client: Option<&str>,
-    session_id: Option<&browse_core::SessionId>,
 ) -> anyhow::Result<Value> {
     let mut query = Vec::new();
     if let Some(cursor) = cursor {
@@ -471,11 +460,7 @@ pub fn poll_handoff_events(
     query.push(format!("waitMs={wait_ms}"));
     let path = format!("/events/handoff?{}", query.join("&"));
     let timeout = Duration::from_millis(wait_ms.saturating_add(10_000));
-    let mut headers = client_header(client, None);
-    if let Some(session_id) = session_id {
-        headers.push((browse_core::SESSION_HEADER, session_id.as_str()));
-    }
-    authorized("GET", &path, &headers, None, Some(timeout))
+    authorized("GET", &path, &[], None, Some(timeout))
 }
 
 fn percent_encode(input: &str) -> String {

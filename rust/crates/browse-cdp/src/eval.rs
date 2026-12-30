@@ -150,13 +150,13 @@ impl Shared {
 
     fn release_object_in_background(&self, object_id: String, session: Option<String>) {
         let cdp = self.cdp.clone();
-        tokio::spawn(browse_core::run_internal(async move {
+        tokio::spawn(async move {
             let _ = tokio::time::timeout(
                 Duration::from_millis(400),
                 cdp.send("Runtime.releaseObject", json!({ "objectId": object_id }), session.as_deref()),
             )
             .await;
-        }));
+        });
     }
 
     pub(crate) async fn main_world_document_object(&self, cdp: &dyn Cdp, frame: &FrameId) -> DriverResult<(String, DocumentId, Option<String>)> {

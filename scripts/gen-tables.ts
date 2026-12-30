@@ -62,54 +62,6 @@ export type FeaturesSpec = {
   readonly settings: readonly SettingEntry[]
 }
 
-type DriverProtocolSpec = {
-  readonly driverVersion: number
-  readonly route: string
-  readonly id: string
-  readonly key: string
-  readonly name: string
-  readonly protocol: string
-  readonly transport: string
-  readonly maxSessions: number
-  readonly maxVersionLen: number
-  readonly capabilities: readonly string[]
-  readonly urlSources: readonly string[]
-  readonly errors: readonly string[]
-  readonly closeCodes: readonly string[]
-}
-
-function renderDriverProtocolRust(spec: DriverProtocolSpec, protocol: ProtocolSpec): string {
-  const closeByName = new Map(protocol.closeCodes.map((entry) => [entry.name, entry.code]))
-  const closeCodes = spec.closeCodes.map((name) => {
-    const code = closeByName.get(name)
-    if (code === undefined) throw new Error(`driver-protocol.json: unknown closeCode ${JSON.stringify(name)}`)
-    return code
-  })
-  const capLines = spec.capabilities.map(
-    (cap) => `pub const DRIVER_CAPABILITY_${cap.replaceAll("-", "_").toUpperCase()}: &str = ${rsStr(cap)};`,
-  )
-  return [
-    header("driver-protocol.json"),
-    "",
-    `pub const DRIVER_VERSION: u32 = ${spec.driverVersion};`,
-    `pub const DRIVER_ROUTE: &str = ${rsStr(spec.route)};`,
-    `pub const DRIVER_ID: &str = ${rsStr(spec.id)};`,
-    `pub const DRIVER_KEY: &str = ${rsStr(spec.key)};`,
-    `pub const DRIVER_NAME: &str = ${rsStr(spec.name)};`,
-    `pub const DRIVER_PROTOCOL: &str = ${rsStr(spec.protocol)};`,
-    `pub const DRIVER_TRANSPORT: &str = ${rsStr(spec.transport)};`,
-    `pub const MAX_DRIVER_SESSIONS: usize = ${spec.maxSessions};`,
-    `pub const MAX_DRIVER_VERSION_LEN: usize = ${spec.maxVersionLen};`,
-    "",
-    ...capLines,
-    `pub const DRIVER_CAPABILITIES: &[&str] = &[${rsStrList(spec.capabilities)}];`,
-    `pub const DRIVER_URL_SOURCES: &[&str] = &[${rsStrList(spec.urlSources)}];`,
-    `pub const DRIVER_ERROR_CODES: &[&str] = &[${rsStrList(spec.errors)}];`,
-    `pub const DRIVER_CLOSE_CODES: &[u16] = &[${closeCodes.join(", ")}];`,
-    "",
-  ].join("\n")
-}
-
 export type TableTarget = {
   readonly rel: string
   readonly source: string
@@ -433,18 +385,15 @@ function renderFeaturesTs(spec: FeaturesSpec): string {
 }
 
 export async function protocolTargets(): Promise<ReadonlyArray<TableTarget>> {
-  const [protocolRaw, featuresRaw, driverRaw] = await Promise.all([
+  const [protocolRaw, featuresRaw] = await Promise.all([
     readFile(path.join(root, "protocol.json"), "utf8"),
     readFile(path.join(root, "features.json"), "utf8"),
-    readFile(path.join(root, "driver-protocol.json"), "utf8"),
   ])
   const protocol = JSON.parse(protocolRaw) as ProtocolSpec
   const features = parseFeatures(JSON.parse(featuresRaw))
-  const driver = JSON.parse(driverRaw) as DriverProtocolSpec
   return [
     { rel: "rust/crates/browse-core/src/protocol_gen.rs", source: "protocol.json", content: renderRust(protocol) },
     { rel: "src/shared/protocol.gen.ts", source: "protocol.json", content: renderTs(protocol) },
-    { rel: "rust/crates/browse-core/src/driver_protocol_gen.rs", source: "driver-protocol.json", content: renderDriverProtocolRust(driver, protocol) },
     { rel: "rust/crates/browse-core/src/features_gen.rs", source: "features.json", content: renderFeaturesRust(features) },
     { rel: "src/shared/features.gen.ts", source: "features.json", content: renderFeaturesTs(features) },
   ]

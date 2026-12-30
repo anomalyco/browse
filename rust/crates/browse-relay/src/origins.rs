@@ -115,15 +115,6 @@ fn is_uuid(value: &str) -> bool {
     true
 }
 
-/// The in-app driver WebSocket is opened only by native OpenCode Desktop, never a browser page: reject any
-/// request carrying an `Origin` header.
-pub fn validate_in_app_origin(origin: Option<&str>) -> Result<(), &'static str> {
-    match origin {
-        None => Ok(()),
-        Some(_) => Err("In-app driver WebSocket must not include an Origin header"),
-    }
-}
-
 pub fn is_local_peer(address: &std::net::SocketAddr) -> bool {
     match address.ip() {
         std::net::IpAddr::V4(ip) => ip.is_loopback(),

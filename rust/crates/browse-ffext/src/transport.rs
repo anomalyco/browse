@@ -9,11 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use browse_core::ws::{SendError, WRITE_TIMEOUT, WsActor, WsEvent, WsHandle};
-use browse_core::ws_rpc::{ReplySlot, RpcOutcome, WsRpc};
 use browse_core::{CloseReason, DriverError, JsError, WireError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_tungstenite::WebSocketStream;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -148,6 +147,25 @@ pub struct HelloInfo {
     pub version: String,
 }
 
+struct PendingState {
+    closed: bool,
+    map: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
+}
+
+struct PendingGuard<'a> {
+    transport: &'a FfExtTransport,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.transport.pending.lock().unwrap_or_else(|p| p.into_inner()).map.remove(&self.id);
+        }
+    }
+}
+
 fn is_capture_event(event: &str) -> bool {
     matches!(event, "net.request" | "net.sendHeaders" | "net.response" | "net.finished" | "net.failed")
 }
@@ -155,10 +173,12 @@ fn is_capture_event(event: &str) -> bool {
 pub(crate) type ControlObserver = Arc<dyn Fn(&ExtEvent) + Send + Sync>;
 
 pub struct FfExtTransport {
-    rpc: WsRpc<RpcError>,
+    ws: WsHandle,
+    pending: Mutex<PendingState>,
     control_observers: Mutex<HashMap<u64, ControlObserver>>,
     control_events: broadcast::Sender<ExtEvent>,
     capture_events: broadcast::Sender<ExtEvent>,
+    next_id: AtomicU64,
     next_lease: AtomicU64,
     next_observer: AtomicU64,
     control_seq: AtomicU64,
@@ -171,10 +191,12 @@ impl FfExtTransport {
         let (control_tx, _) = broadcast::channel(CONTROL_CHANNEL_CAP);
         let (capture_tx, _) = broadcast::channel(CAPTURE_CHANNEL_CAP);
         Arc::new(Self {
-            rpc: WsRpc::new(ws, 0),
+            ws,
+            pending: Mutex::new(PendingState { closed: false, map: HashMap::new() }),
             control_observers: Mutex::new(HashMap::new()),
             control_events: control_tx,
             capture_events: capture_tx,
+            next_id: AtomicU64::new(1),
             next_lease: AtomicU64::new(1),
             next_observer: AtomicU64::new(1),
             control_seq: AtomicU64::new(0),
@@ -201,7 +223,8 @@ impl FfExtTransport {
                 };
                 let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
                 if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                    if let ReplySlot::Waiter(tx) = read_transport.rpc.take_reply(id) {
+                    let waiter = read_transport.pending.lock().unwrap_or_else(|p| p.into_inner()).map.remove(&id);
+                    if let Some(tx) = waiter {
                         if let Some(err) = value.get("error") {
                             let _ = tx.send(Err(RpcError::from_reply(&value, err)));
                         } else {
@@ -281,12 +304,15 @@ impl FfExtTransport {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.rpc.is_closed()
+        self.ws.is_closed() || self.pending.lock().unwrap_or_else(|p| p.into_inner()).closed
     }
 
     /// Sends a JSON message directly over the authenticated socket without expecting an RPC response.
     pub fn send_raw(&self, value: &Value) {
-        let _ = self.rpc.try_send_text(value.to_string());
+        if self.is_closed() {
+            return;
+        }
+        let _ = self.ws.try_send_text(value.to_string());
     }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -294,11 +320,33 @@ impl FfExtTransport {
     }
 
     pub async fn send_with_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
-        match self.rpc.call(|id| json!({ "id": id, "method": method, "params": params }).to_string(), timeout, false).await {
-            RpcOutcome::Reply(result) => result,
-            RpcOutcome::Closed { interrupted } => Err(disconnected_error(interrupted)),
-            RpcOutcome::Overloaded => Err(overloaded_error()),
-            RpcOutcome::Timeout => Err(RpcError {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || self.ws.is_closed() {
+                return Err(disconnected_error(false));
+            }
+            st.map.insert(id, tx);
+        }
+        let mut guard = PendingGuard { transport: self, id, armed: true };
+        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
+        if let Err(err) = self.ws.try_send_text(payload) {
+            return Err(match err {
+                SendError::Closed => disconnected_error(false),
+                SendError::Full => overloaded_error(),
+            });
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => {
+                guard.armed = false;
+                result
+            }
+            Ok(Err(_)) => {
+                guard.armed = false;
+                Err(disconnected_error(true))
+            }
+            Err(_) => Err(RpcError {
                 code: "timeout".into(),
                 message: format!("Firefox extension RPC '{method}' timed out"),
                 name: None,
@@ -313,8 +361,12 @@ impl FfExtTransport {
     }
 
     fn try_fire_and_forget(&self, method: &str, params: &Value) -> Result<(), SendError> {
-        let id = self.rpc.next_id();
-        self.rpc.try_send_text(json!({ "id": id, "method": method, "params": params }).to_string())
+        if self.is_closed() {
+            return Err(SendError::Closed);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
+        self.ws.try_send_text(payload)
     }
 
     pub fn fire_and_forget(&self, method: &str, params: Value) {
@@ -346,7 +398,7 @@ impl FfExtTransport {
     /// Sends a WebSocket Close frame with the given code and reason, fails pending RPCs, and stops reading.
     /// Queues Close before aborting the reader so the actor flushes a specific 4001/4006/4007 frame before exiting.
     pub fn close(&self, code: u16, reason: &str) {
-        self.rpc.close_ws(code, reason);
+        self.ws.close(Some(WsHandle::close_frame(code, reason)));
         self.mark_closed();
         if let Some(reader) = self.reader.lock().unwrap_or_else(|p| p.into_inner()).take() {
             reader.abort();
@@ -354,7 +406,14 @@ impl FfExtTransport {
     }
 
     fn mark_closed(&self) {
-        let Some(pending) = self.rpc.close_pending() else { return };
+        let pending = {
+            let mut st = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed {
+                return;
+            }
+            st.closed = true;
+            std::mem::take(&mut st.map)
+        };
         let cseq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let closed_event = ExtEvent { seq: cseq, event: "transport.closed".into(), params: Value::Null };
         // Apply transport close synchronously to all tabs BEFORE failing pending RPC waiters.
@@ -374,7 +433,7 @@ impl FfExtTransport {
     /// Closes the transport and waits briefly for the actor to finish flushing the Close frame.
     pub async fn shutdown_and_wait(&self) {
         self.close(1000, "");
-        let _ = tokio::time::timeout(WRITE_TIMEOUT, self.rpc.ws().closed()).await;
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, self.ws.closed()).await;
     }
 }
 
@@ -430,7 +489,7 @@ mod tests {
         );
         let mut live_events = live_driver.events();
         drop(client);
-        tokio::time::timeout(Duration::from_secs(2), transport.rpc.ws().closed()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), transport.ws.closed()).await.unwrap();
         assert!(transport.is_closed());
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), live_events.recv()).await.unwrap(),
@@ -550,12 +609,12 @@ mod tests {
         let inflight_transport = transport.clone();
         let inflight = tokio::spawn(async move { inflight_transport.send("tabs.list", json!({})).await });
         for _ in 0..50 {
-            if transport.rpc.pending_len() > 0 {
+            if !transport.pending.lock().unwrap().map.is_empty() {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert!(transport.rpc.pending_len() > 0);
+        assert!(!transport.pending.lock().unwrap().map.is_empty());
         drop(client);
         let err = tokio::time::timeout(Duration::from_secs(2), inflight).await.unwrap().unwrap().unwrap_err();
         assert_eq!(err.code, "disconnected");

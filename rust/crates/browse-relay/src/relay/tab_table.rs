@@ -763,7 +763,7 @@ impl TabTable {
         }
         let active = self.remove_slot_unindexed(tab)?.into_active()?;
         let (removed, handoff) = (active.tab, active.state.into_handoff());
-        self.push_gone(tab, removed.chosen.clone(), why.to_string(), removed.state.clone(), removed.scope());
+        self.push_gone(tab, removed.chosen.clone(), why.to_string(), removed.state.clone());
         self.debug_assert_invariants();
         Some(RemovedTab { tab: removed, handoff })
     }
@@ -997,7 +997,7 @@ impl TabTable {
             }
             AwayTab::Restorable(held) => (held.chosen, Arc::new(TabState::default())),
         };
-        self.push_gone(tab, chosen, why.to_string(), state, super::TabScope::Shared);
+        self.push_gone(tab, chosen, why.to_string(), state);
         self.debug_assert_invariants();
         true
     }
@@ -1008,11 +1008,10 @@ impl TabTable {
         if self.slots.contains_key(&tab) {
             return;
         }
-        let (chosen, state, scope) = self.gone_tab(tab).map_or_else(
-            || (None, Arc::new(TabState::default()), super::TabScope::Shared),
-            |g| (g.chosen.clone(), g.state.clone(), g.scope.clone()),
-        );
-        self.push_gone(tab, chosen, why.to_string(), state, scope);
+        let (chosen, state) = self
+            .gone_tab(tab)
+            .map_or_else(|| (None, Arc::new(TabState::default())), |g| (g.chosen.clone(), g.state.clone()));
+        self.push_gone(tab, chosen, why.to_string(), state);
         self.debug_assert_invariants();
     }
 
@@ -1132,9 +1131,9 @@ impl TabTable {
 
     // --- Gone history ---
 
-    fn push_gone(&mut self, tab: i64, chosen: Option<String>, why: String, state: Arc<TabState>, scope: super::TabScope) {
+    fn push_gone(&mut self, tab: i64, chosen: Option<String>, why: String, state: Arc<TabState>) {
         self.gone.retain(|g| g.tab != tab);
-        self.gone.push_back(GoneTab { tab, chosen, why, state, scope });
+        self.gone.push_back(GoneTab { tab, chosen, why, state });
         while self.gone.len() > GONE_KEPT {
             self.gone.pop_front();
         }
@@ -1624,7 +1623,7 @@ mod tests {
                 transport: "ws".into(),
                 browser: "Firefox".into(),
             };
-            let entry = Arc::new(DriverEntry::new(key.into(), key.into(), key.into(), None, None, true, Arc::new(DummyBrowser(info)), crate::relay::DriverKind::Bidi));
+            let entry = Arc::new(DriverEntry::new(key.into(), key.into(), key.into(), None, None, true, Arc::new(DummyBrowser(info))));
             let (events, _) = broadcast::channel(1);
             let raw: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(Arc::new(crate::cdp::TabCdp {
                 relay: relay.clone(),
@@ -1633,7 +1632,7 @@ mod tests {
                 eviction: None,
             }));
             let mut init = TabInit::test_extension(target, 1);
-            init.transport = TabTransport::Direct(DirectTab { entry, raw_driver: raw, observer: None, scope: crate::relay::TabScope::Shared });
+            init.transport = TabTransport::Direct(DirectTab { entry, raw_driver: raw, observer: None });
             table.publish(ext_key(id, key, target, None), init);
         };
 
