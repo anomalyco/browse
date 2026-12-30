@@ -10,6 +10,7 @@ pub const LAB_PAGE_IN_RESULTS: &str = "pageInResults";
 pub const LAB_KEY_LAYOUTS: &str = "keyLayouts";
 pub const LAB_SHIFT_ENTER: &str = "shiftEnter";
 pub const LAB_COPY_PROMPT: &str = "copyPrompt";
+pub const LAB_GROUPS_AT_END: &str = "groupsAtEnd";
 
 pub const LABS: [&str; 8] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts", "shiftEnter"];
 pub const LAB_TOOLS: &[(&str, &str)] = &[("pdf", "pdf")];

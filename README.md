@@ -353,6 +353,9 @@ extension from your browser to finish.
   and leaves the current tab alone. Turning it on makes your browser ask to let browse change what you copy and paste;
   decline and it stays off. If copying fails, the setup guide opens with the prompt. It's turned on only on the
   options page, not with `OPENCODE_BROWSER_LABS`.
+  **Agent tab groups at the end** keeps agent tab groups at the end of the tab strip, after your own tabs, instead of
+  at the start, right after pinned tabs. Groups that are already open move when you turn it on or off. It's also
+  turned on only on the options page.
   Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options
   page isn't practical (headless, Docker, systemd), `OPENCODE_BROWSER_LABS` on the relay turns them on instead.
 

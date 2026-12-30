@@ -2,8 +2,10 @@ export * as AgentGroups from "./groups"
 import {
   AGENT_GROUPING_KEY,
   AGENT_GROUP_COLLAPSE_KEY,
+  LABS_GROUPS_AT_END_KEY,
   agentGroupCollapse,
   agentGrouping,
+  labToggle,
   type AgentGroupCollapse,
   type AgentGrouping,
 } from "../../shared/protocol"
@@ -11,7 +13,7 @@ import { reconcileGroups, type ObservedTab } from "../reconcile"
 import { serialQueue } from "../serial"
 
 // Agent tab groups stay out of the way: at the start of the tab strip, right after pinned tabs (the top of a
-// vertical strip), and
+// vertical strip), or at its end with the Labs feature "Agent tab groups at the end" on, and
 // collapsed from the moment they exist, expanded only when the user needs
 // them. Chrome expands a group by itself when one of its tabs becomes active (the agent focuses a tab, or the
 // user picks it), and collapsing a group that holds the active tab would switch the user to another tab, so a
@@ -52,7 +54,7 @@ export function keepOpenWhile(check: (tabId: number) => boolean) {
   keepers.push(check)
 }
 
-/** Registers a group an agent owns, moves it to the start of the strip, and collapses it unless the user is on one of its tabs. */
+/** Registers a group an agent owns, moves it into place in the strip, and collapses it unless the user is on one of its tabs. */
 export async function adopt(groupId: number) {
   await restore()
   if (!groups.has(groupId)) {
@@ -60,23 +62,35 @@ export async function adopt(groupId: number) {
     save()
   }
   const group = await chrome.tabGroups.get(groupId).catch(() => undefined)
-  if (group) await keepFirst(group.windowId)
+  if (group) await keepPlaced(group.windowId)
   await applyGroup(groupId)
+}
+
+/** Whether browse Labs puts agent groups at the end of the tab strip. */
+async function atEnd(): Promise<boolean> {
+  return labToggle((await chrome.storage.local.get(LABS_GROUPS_AT_END_KEY))[LABS_GROUPS_AT_END_KEY]) === "on"
 }
 
 /**
  * Moves a window's agent groups to the start of the tab strip, right after pinned tabs (the top of a vertical
- * strip), keeping their order among themselves.
+ * strip), or to its end when the Labs feature is on, keeping their order among themselves.
  */
-async function keepFirst(windowId: number) {
+async function keepPlaced(windowId: number) {
+  const end = await atEnd()
   const tabs = await chrome.tabs.query({ windowId }).catch(() => [] as chrome.tabs.Tab[])
   const pinned = tabs.filter((tab) => tab.pinned).length
   const order: number[] = []
   for (const tab of tabs) if (groups.has(tab.groupId) && !order.includes(tab.groupId)) order.push(tab.groupId)
   if (!order.length) return
-  // Already in place: right after the pinned tabs come exactly these groups' tabs.
+  // Already in place: right after the pinned tabs (or last in the strip) come exactly these groups' tabs.
   const agentTabs = tabs.filter((tab) => groups.has(tab.groupId)).length
-  if (tabs.slice(pinned, pinned + agentTabs).every((tab) => groups.has(tab.groupId))) return
+  const start = end ? tabs.length - agentTabs : pinned
+  if (tabs.slice(start, start + agentTabs).every((tab) => groups.has(tab.groupId))) return
+  if (end) {
+    // Each goes last in turn, so they end up in the order they had.
+    for (const groupId of order) await chrome.tabGroups.move(groupId, { index: -1 }).catch(() => undefined)
+    return
+  }
   let index = pinned
   for (const groupId of order) {
     await chrome.tabGroups.move(groupId, { index }).catch(() => undefined)
@@ -84,15 +98,15 @@ async function keepFirst(windowId: number) {
   }
 }
 
-// A tab opened or moved into the window may land before the agent groups; put them back first.
+// A tab opened or moved into the window may land on the wrong side of the agent groups; put them back in place.
 const pending = new Map<number, ReturnType<typeof setTimeout>>()
-function scheduleKeepFirst(windowId: number) {
+function scheduleKeepPlaced(windowId: number) {
   clearTimeout(pending.get(windowId))
   pending.set(
     windowId,
     setTimeout(() => {
       pending.delete(windowId)
-      void restore().then(() => keepFirst(windowId))
+      void restore().then(() => keepPlaced(windowId))
     }, 150),
   )
 }
@@ -200,9 +214,19 @@ chrome.runtime.onStartup.addListener(() => {
   void writeSerially(() => chrome.storage.session.remove(STORAGE_KEY)).catch(() => undefined)
 })
 chrome.tabs.onCreated.addListener((tab) => {
-  if (groups.size && tab.windowId !== undefined) scheduleKeepFirst(tab.windowId)
+  if (groups.size && tab.windowId !== undefined) scheduleKeepPlaced(tab.windowId)
 })
 chrome.tabs.onAttached.addListener((_tabId, info) => {
-  if (groups.size) scheduleKeepFirst(info.newWindowId)
+  if (groups.size) scheduleKeepPlaced(info.newWindowId)
+})
+// The Labs feature was turned on or off: move the groups that are already open.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !(LABS_GROUPS_AT_END_KEY in changes)) return
+  void restore().then(async () => {
+    for (const groupId of Array.from(groups)) {
+      const group = await chrome.tabGroups.get(groupId).catch(() => undefined)
+      if (group) scheduleKeepPlaced(group.windowId)
+    }
+  })
 })
 void restore()

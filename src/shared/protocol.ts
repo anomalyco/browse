@@ -269,6 +269,8 @@ export const SETUP_PROMPT_PERMISSIONS: { permissions: ("contextMenus" | "offscre
 }
 /** The worker's message to copy-prompt.html, answered with `{ copied }`. */
 export const COPY_SETUP_PROMPT = "opencode-browser.copy-setup-prompt"
+/** browse Labs: agent tab groups sit at the end of the tab strip instead of the start. Only the extension uses it. */
+export const LABS_GROUPS_AT_END_KEY = labs.find((lab): lab is Extract<Lab, { id: "groupsAtEnd" }> => lab.id === "groupsAtEnd")!.key
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 

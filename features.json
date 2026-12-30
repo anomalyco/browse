@@ -69,6 +69,13 @@
       "scope": "extension",
       "label": "Copy setup prompt from the toolbar menu",
       "description": "Experimental. Adds “Copy agent setup prompt” to the menu you get by right-clicking the browse button, to set up another agent on this computer. Your browser asks to let browse change what you copy and paste; browse only uses that to copy the prompt."
+    },
+    {
+      "id": "groupsAtEnd",
+      "key": "labsGroupsAtEnd",
+      "scope": "extension",
+      "label": "Agent tab groups at the end",
+      "description": "Experimental. Keeps agent tab groups at the end of the tab strip, after your own tabs, instead of at the start. Groups that are already open move when you turn it on or off."
     }
   ],
   "gates": {
