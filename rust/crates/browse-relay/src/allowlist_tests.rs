@@ -241,7 +241,7 @@ async fn reject_stale_reply(h: &Harness, seen: &Seen, change: impl Future<Output
     let tabs = crate::tools().into_iter().find(|t| t.spec().name == "tabs").unwrap();
     let ctx = ToolContext { browser: Arc::new(h.handle.browser()), file_roots: Vec::new() };
     let args = json!({ "action": "restrict", "tab": 720, "allowedOrigins": ["example.com"] });
-    let mut pending = std::pin::pin!(crate::serve::RELAY.scope(relay.clone(), tabs.call(ctx, args)));
+    let mut pending = std::pin::pin!(tabs.call(ctx, args));
     assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
     link.call("ping", Value::Null, None).await.unwrap();
     assert_eq!(seen.cdp("Target.getTargetInfo").len(), lookups + 1);

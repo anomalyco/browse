@@ -20,6 +20,10 @@ pub struct RunningCall {
     /// Whether this call blocks later calls naming the same tab by chosen id. `handoff` and `demonstrate` wait on the
     /// user rather than the page, so they still check on entry without holding up calls after them.
     pub holds_chosen: bool,
+    /// The OpenCode session that made the call.
+    pub session: Option<browse_core::SessionId>,
+    /// The pane the call is opening a tab in, before that tab has an id.
+    pub(crate) opening_pane: Option<crate::relay::PaneId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

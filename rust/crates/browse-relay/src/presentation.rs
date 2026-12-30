@@ -276,7 +276,7 @@ impl Relay {
         let worker = {
             let mut st = self.st();
             // A direct tab has no extension to show a status, badge or group.
-            if st.tabs.get(&tab).is_none_or(|t| t.is_direct()) {
+            if st.table_of(tab).get(&tab).is_none_or(|t| t.is_direct()) {
                 return;
             }
             if st.tabs.presented(tab).is_some_and(|p| p.epoch == 0) {
@@ -387,6 +387,8 @@ impl Relay {
                 tabs: std::collections::HashSet::new(),
                 interactive_tabs: std::collections::HashSet::new(),
                 holds_chosen,
+                session: None,
+                opening_pane: None,
             },
         );
         if let Some(pid) = pid {
@@ -410,7 +412,7 @@ impl Relay {
             let mut idle = Vec::new();
             for tab in quiet {
                 let next_idle = st.next_epoch();
-                if let Some(entry) = st.tabs.get_mut(&tab) {
+                if let Some(entry) = st.table_of_mut(tab).get_mut(&tab) {
                     entry.touch();
                     let attachment_epoch = entry.attachment_epoch;
                     if let Some(ext) = entry.extension_mut() {
@@ -760,13 +762,13 @@ impl Relay {
         let terminal = Arc::new(std::sync::OnceLock::new());
         let (ui, cursor, replaced_orphan) = {
             let mut st = self.st();
-            let Some(entry) = st.tabs.get(&tab) else { bail!("Tab {tab} isn't attached") };
+            let Some(entry) = st.table_of(tab).get(&tab) else { bail!("Tab {tab} isn't attached") };
             let target_id = entry.target_id().to_string();
             let attachment_epoch = entry.attachment_epoch;
             let direct = entry.direct().map(|d| d.raw_driver.clone());
-            let cursor = format_handoff_cursor(&self.instance_id, st.handoff_event_seq);
+            let cursor = self.handoff_cursor(&st, tab);
             let previous = st
-                .tabs
+                .table_of_mut(tab)
                 .start_handoff(
                     tab,
                     Handoff {
@@ -931,13 +933,13 @@ impl Relay {
     }
 
     fn remove_handoff_id(&self, tab: i64, id: &str) {
-        self.st().tabs.take_handoff_if_id(tab, id);
+        self.st().table_of_mut(tab).take_handoff_if_id(tab, id);
     }
 
     /// Removes a handoff matching `id` and signals its lifecycle task. Returns its terminal cell if no task was listening.
     fn finish_handoff_id(&self, tab: i64, id: &str, outcome: &'static str) -> Option<Arc<std::sync::OnceLock<&'static str>>> {
         let mut st = self.st();
-        let mut handoff = st.tabs.take_handoff_if_id(tab, id)?;
+        let mut handoff = st.table_of_mut(tab).take_handoff_if_id(tab, id)?;
         handoff.done.take().is_none_or(|d| d.send(outcome).is_err()).then_some(handoff.terminal)
     }
 
@@ -945,10 +947,10 @@ impl Relay {
     pub fn finish_client_handoffs(self: &Arc<Self>, pid: u32) {
         let taken: Vec<_> = {
             let mut st = self.st();
-            let tabs: Vec<i64> = st.tabs.handoffs().filter(|h| h.pid == Some(pid)).map(|h| h.tab).collect();
+            let tabs: Vec<i64> = st.all_tables().flat_map(|table| table.handoffs()).filter(|h| h.pid == Some(pid)).map(|h| h.tab).collect();
             tabs.into_iter()
                 .filter_map(|tab| {
-                    let mut handoff = st.tabs.take_handoff(tab)?;
+                    let mut handoff = st.table_of_mut(tab).take_handoff(tab)?;
                     let no_listener = handoff.done.take().is_none_or(|d| d.send("cancelled").is_err());
                     Some((tab, no_listener.then_some((handoff.id, handoff.terminal))))
                 })
@@ -965,7 +967,8 @@ impl Relay {
 
     /// Withdraws a waiting handoff on `tab` (active or `Away`, without stalling on reconnect), clears its card,
     /// awaits `reattach_after_handoff`, and records the single winning `handoff.finished` event.
-    pub(crate) async fn cancel_handoff(self: &Arc<Self>, tab: i64, handoff_id: Option<&str>) -> anyhow::Result<CancelHandoff> {
+    pub(crate) async fn cancel_admitted_handoff(self: &Arc<Self>, admitted: crate::browser::Admitted, handoff_id: Option<&str>) -> anyhow::Result<CancelHandoff> {
+        let tab = admitted.id();
         enum Step {
             Taken { id: String, won: bool, outcome: &'static str },
             Finished { id: String, outcome: String },
@@ -974,27 +977,27 @@ impl Relay {
         }
         let step = {
             let mut st = self.st();
-            if st.tabs.is_closing(tab) {
+            if st.table_of(tab).is_closing(tab) {
                 bail!("Tab {tab} is closing.");
             }
-            if let Some(active) = st.tabs.handoff(tab) {
+            if let Some(active) = st.table_of(tab).handoff(tab) {
                 if let Some(want) = handoff_id
                     && want != active.id
                 {
                     bail!("Tab {tab} is waiting on a different handoff ({}), not {want}", active.id);
                 }
                 let id = active.id.clone();
-                let mut handoff = st.tabs.take_handoff_if_id(tab, &id).expect("handoff checked under state lock");
+                let mut handoff = st.table_of_mut(tab).take_handoff_if_id(tab, &id).expect("handoff checked under state lock");
                 let (won, outcome) = Self::claim_handoff_outcome(&handoff.terminal, "cancelled");
                 if let Some(done) = handoff.done.take() {
                     let _ = done.send("cancelled");
                 }
                 Step::Taken { id, won, outcome }
             } else if let Some(want) = handoff_id
-                && let Some(event) = st.handoff_events.iter().rev().find(|e| e.tab == tab && e.handoff_id == want)
+                && let Some(event) = st.ring_of(tab).events.iter().rev().find(|e| e.tab == tab && e.handoff_id == want)
             {
                 Step::Finished { id: event.handoff_id.clone(), outcome: event.outcome.clone() }
-            } else if st.tabs.is_open(tab) || st.tabs.is_away(tab) {
+            } else if st.table_of(tab).is_open(tab) || st.table_of(tab).is_away(tab) {
                 Step::NoneWaiting
             } else {
                 Step::CheckUsable
@@ -1036,6 +1039,12 @@ impl Relay {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn cancel_handoff(self: &Arc<Self>, tab: i64, handoff_id: Option<&str>) -> anyhow::Result<CancelHandoff> {
+        let admitted = crate::browser::ScopedBrowser::new(self.clone(), crate::relay::Caller::Shared).admit(tab).expect("a shared tab");
+        self.cancel_admitted_handoff(admitted, handoff_id).await
+    }
+
     pub fn finish_handoff(self: &Arc<Self>, tab: i64, outcome: &'static str) {
         self.finish_handoff_matching(tab, None, outcome);
     }
@@ -1044,8 +1053,8 @@ impl Relay {
         let orphaned = {
             let mut st = self.st();
             let taken = match id {
-                Some(id) => st.tabs.take_handoff_if_id(tab, id),
-                None => st.tabs.take_handoff(tab),
+                Some(id) => st.table_of_mut(tab).take_handoff_if_id(tab, id),
+                None => st.table_of_mut(tab).take_handoff(tab),
             };
             let Some(mut handoff) = taken else { return false };
             let no_listener = handoff.done.take().is_none_or(|d| d.send(outcome).is_err());
@@ -1064,14 +1073,14 @@ impl Relay {
     /// tab: the agent already asked for the user there, so this doesn't let an agent take the user's focus.
     /// Errors are for the user, with an HTTP status (404 nothing waiting there, 409 more than one waiting, 422 a
     /// tab browse can't raise).
-    pub async fn show_handoff_tab(self: &Arc<Self>, tab: Option<i64>) -> Result<Value, (u16, String)> {
-        let (tab, url, handoff, detached) = {
+    pub async fn show_handoff_tab_for(self: &Arc<Self>, caller: &crate::relay::Caller, tab: Option<i64>) -> Result<Value, (u16, String)> {
+        let (tab, url, handoff, detached, hosted) = {
             let st = self.st();
             let tab = match tab {
-                Some(tab) if st.tabs.has_handoff(tab) => tab,
+                Some(tab) if st.may_name(caller, tab) && st.table_of(tab).has_handoff(tab) => tab,
                 Some(tab) => return Err((404, format!("Tab {tab} isn't waiting on you: only a tab with a handoff waiting can be brought to the front"))),
                 None => {
-                    let mut waiting: Vec<i64> = st.tabs.handoffs().map(|h| h.tab).collect();
+                    let mut waiting: Vec<i64> = st.visible_tables(caller).flat_map(|table| table.handoffs()).map(|h| h.tab).collect();
                     waiting.sort_unstable();
                     match waiting.as_slice() {
                         [] => return Err((404, "No tab is waiting on you".into())),
@@ -1083,12 +1092,29 @@ impl Relay {
                     }
                 }
             };
-            let handoff = st.tabs.handoff(tab).map(Handoff::info);
-            let entry = st.tabs.get(&tab);
+            let handoff = st.table_of(tab).handoff(tab).map(Handoff::info);
+            let entry = st.table_of(tab).get(&tab);
+            let hosted = match crate::relay::TabOwner::of(tab) {
+                crate::relay::TabOwner::Pane(pane) => st.panes.get(&pane).zip(entry).map(|(p, t)| (p.driver.clone(), browse_core::TargetId::from(t.target_id()))),
+                crate::relay::TabOwner::Shared => None,
+            };
             let url = entry.map(|t| t.url.clone()).unwrap_or_default();
             let detached = entry.and_then(crate::relay::Tab::extension).is_some_and(|e| e.attach.is_detached());
-            (tab, url, handoff, detached)
+            (tab, url, handoff, detached, hosted)
         };
+        let focused = match hosted {
+            Some((driver, target)) => match tokio::time::timeout(Duration::from_secs(5), driver.focus(&target)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(browse_core::DriverError::Unsupported(_))) => false,
+                Ok(Err(error)) => return Err((502, format!("Couldn't bring tab {tab} to the front: {error}"))),
+                Err(_) => return Err((502, format!("Couldn't bring tab {tab} to the front: the browser didn't answer within 5 s"))),
+            },
+            None => false,
+        };
+        if focused {
+            rlog!("handoff.shown", tabId = tab);
+            return Ok(json!({ "tab": tab, "url": url, "handoff": handoff }));
+        }
         if self.is_direct_tab(tab) {
             return Err((422, format!("Tab {tab} is in a browser browse drives directly, which can't be brought to the front from here; switch to it in that browser")));
         }
@@ -1115,8 +1141,17 @@ impl Relay {
         Ok(json!({ "tab": tab, "url": url, "handoff": handoff }))
     }
 
+    #[cfg(test)]
+    pub async fn show_handoff_tab(self: &Arc<Self>, tab: Option<i64>) -> Result<Value, (u16, String)> {
+        self.show_handoff_tab_for(&crate::relay::Caller::Shared, tab).await
+    }
+
     /// The page's Continue button (`handoff.completed`): only the waiter named by its id and tab.
     pub fn complete_handoff(self: &Arc<Self>, tab: i64, id: &str) {
+        // Pane ids never come from an extension, whose ids are remapped.
+        if crate::relay::TabOwner::of(tab).is_pane() {
+            return;
+        }
         if self.finish_handoff_matching(tab, Some(id), "continued") {
             rlog!("handoff.completed", tabId = tab, from = "page");
         }

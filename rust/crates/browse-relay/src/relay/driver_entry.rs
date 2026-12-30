@@ -40,6 +40,8 @@ pub struct DriverEntry {
     /// Targets being attached to as popups or lent tabs, not registered yet: a browser can announce a tab twice
     /// (Firefox does for a popup without an opener once it's subscribed to), and the second must not adopt it again.
     pub(crate) adopting: Mutex<HashSet<String>>,
+    /// Whose tables its tabs live in.
+    pub(crate) owner: super::panes::TabOwner,
 }
 
 impl DriverEntry {
@@ -62,6 +64,7 @@ impl DriverEntry {
             windows: Mutex::new(DirectWindows::default()),
             open_lock: tokio::sync::Mutex::new(()),
             driver,
+            owner: super::panes::TabOwner::Shared,
         }
     }
 

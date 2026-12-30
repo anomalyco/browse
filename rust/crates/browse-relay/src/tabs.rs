@@ -28,7 +28,7 @@ pub(crate) use reconnect::detach_link_locked;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn remove_tab_locked(st: &mut crate::relay::State, tab: i64, reason: &str) -> (Option<Tab>, Option<oneshot::Sender<&'static str>>) {
-    let Some(removed) = st.tabs.remove(tab, reconnect::lost_reason(reason)) else {
+    let Some(removed) = st.table_of_mut(tab).remove(tab, reconnect::lost_reason(reason)) else {
         return (None, None);
     };
     if let Some(direct) = removed.tab.direct() {
@@ -204,7 +204,7 @@ struct Closing<'a> {
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.relay.st().tabs.cancel_close(self.tab, self.token);
+            self.relay.st().table_of_mut(self.tab).cancel_close(self.tab, self.token);
         }
     }
 }
@@ -505,7 +505,7 @@ impl Relay {
             if expected.is_some_and(|link| !st.is_current_link(link)) {
                 return false;
             }
-            if expected_close.is_some_and(|token| !st.tabs.is_closing_with(tab, token)) {
+            if expected_close.is_some_and(|token| !st.table_of(tab).is_closing_with(tab, token)) {
                 return false;
             }
             if let Some(token) = expected_token
@@ -621,7 +621,7 @@ impl Relay {
         {
             let st = self.st();
             for &tab in tabs {
-                let Some(entry) = st.tabs.get(&tab) else { continue };
+                let Some(entry) = st.table_of(tab).get(&tab) else { continue };
                 let Some(direct) = entry.direct() else { continue };
                 by_entry
                     .entry(direct.entry.key.clone())
@@ -693,7 +693,7 @@ impl Relay {
     pub async fn close_or_release_why(self: &Arc<Self>, tab: i64, reason: &str) -> anyhow::Result<&'static str> {
         let (close_token, owner, direct_entry, target_id) = {
             let mut st = self.st();
-            let (token, entry) = st.tabs.begin_close(tab).context("That tab isn't attached")?;
+            let (token, entry) = st.table_of_mut(tab).begin_close(tab).context("That tab isn't attached")?;
             (token, entry.owner, entry.direct().map(|d| d.entry.clone()), entry.target_id().to_string())
         };
         let mut closing = Closing { relay: self, tab, token: close_token, done: false };
@@ -1023,7 +1023,7 @@ impl Relay {
         let lock = {
             let st = self.st();
             if expected.is_some_and(|link| !st.is_current_link(link)) { return ReattachOutcome::Gone; }
-            let Some(entry) = st.tabs.get(&tab) else { return ReattachOutcome::Gone };
+            let Some(entry) = st.table_of(tab).get(&tab) else { return ReattachOutcome::Gone };
             let Some(ext) = entry.extension() else { return ReattachOutcome::Ready(false) };
             if expected_token.is_some_and(|t| ext.attach.reattaching_token() != Some(t)) { return ReattachOutcome::Gone; }
             ext.reattach_lock.clone()

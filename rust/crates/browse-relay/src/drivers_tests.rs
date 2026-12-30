@@ -20,8 +20,8 @@ use tokio::sync::{Notify, broadcast};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{connected, eventually, harness, http, text, tool};
-#[cfg(unix)]
-use crate::browser::BrowserRef;
+#[path = "browser/scoped_tests.rs"] mod scoped_tests;
+#[cfg(unix)] use crate::browser::BrowserRef;
 use crate::drivers::DirectPlacement;
 use crate::relay::{DIRECT_TAB_BASE, Relay};
 

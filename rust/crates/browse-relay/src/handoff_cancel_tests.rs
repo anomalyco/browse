@@ -7,7 +7,7 @@ fn tab_entry(listed: &Value, tab: i64) -> Value {
 }
 
 fn events_for(relay: &crate::relay::Relay, handoff_id: &str) -> Vec<crate::relay::HandoffEvent> {
-    relay.st().handoff_events.iter().filter(|e| e.handoff_id == handoff_id).cloned().collect()
+    relay.st().handoffs.events.iter().filter(|e| e.handoff_id == handoff_id).cloned().collect()
 }
 
 #[tokio::test]

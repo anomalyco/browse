@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::panes::PANE_TAB_BASE;
 use super::{DIRECT_TAB_BASE, SYNTHETIC_TAB_BASE, TabTable};
 
 /// Bidirectional `(browser_key, local_tab_id) <-> relay_tab_id` registry, including startup-seeded persistence
@@ -31,6 +32,7 @@ impl TabIdMap {
         while self.from_relay.contains_key(&id) || live_tabs.contains_key(&id) {
             id += 1;
         }
+        assert!(id < PANE_TAB_BASE, "direct tab ids ran into the pane range");
         self.next_direct_id = id + 1;
         self.from_relay.insert(id, (key.to_string(), id));
         id
@@ -47,7 +49,8 @@ impl TabIdMap {
             return *id;
         }
         let mut id = tab;
-        while self.from_relay.contains_key(&id) {
+        // The direct and pane ranges are never an extension tab's.
+        while id >= DIRECT_TAB_BASE || self.from_relay.contains_key(&id) {
             id = self.next_tab_id;
             self.next_tab_id += 1;
         }
@@ -69,6 +72,9 @@ impl TabIdMap {
     }
 
     pub fn seed(&mut self, relay_tab: i64, browser_key: &str, local: Option<i64>) {
+        if relay_tab >= PANE_TAB_BASE {
+            return;
+        }
         if relay_tab >= self.next_tab_id && relay_tab < DIRECT_TAB_BASE {
             self.next_tab_id = relay_tab + 1;
         }

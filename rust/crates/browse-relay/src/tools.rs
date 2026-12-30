@@ -8,12 +8,8 @@ use async_trait::async_trait;
 use browse_core::{TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
-use crate::relay::{ChosenClaim, ChosenId, Owner, Relay, ReserveChosen};
-use crate::serve::RELAY;
-
-fn relay() -> anyhow::Result<Arc<Relay>> {
-    RELAY.try_with(Arc::clone).map_err(|_| anyhow!("This tool runs only inside the browse relay"))
-}
+use crate::browser::{Admitted, ScopedBrowser};
+use crate::relay::{Owner, Relay, ReserveChosen};
 
 fn json_output(value: Value) -> ToolOutput {
     ToolOutput::text(value.to_string())
@@ -70,13 +66,19 @@ impl Tool for TabsTool {
     }
 
     async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
-        let relay = relay()?;
+        let scoped = ScopedBrowser::of(&*ctx.browser)?;
+        let relay = scoped.relay();
         let action = string(&args, "action").unwrap_or_else(|| "list".into());
         match action.as_str() {
             "list" => {
                 let browser = string(&args, "browser");
-                relay.await_tabs_list(browser.as_deref()).await;
+                let hosted = browser.as_deref().filter(|name| crate::config::is_reserved_name(name));
+                let pane = hosted.and_then(|_| relay.st().pane_entry(scoped.caller()));
+                if pane.is_none() && (browser.is_some() || !relay.pane_default_for(scoped.caller()) || relay.st().tabs.away_browser_keys().next().is_some()) {
+                    relay.await_tabs_list(browser.as_deref()).await;
+                }
                 let selected = match browser.as_deref() {
+                    Some(_) if pane.is_some() => pane.map(|entry| (entry.key.clone(), entry.id.clone())),
                     Some(name) => {
                         let Some(target) = relay.st().browser_by_name(name) else {
                             return Ok(json_output(json!({ "tabs": [] })));
@@ -90,9 +92,9 @@ impl Tool for TabsTool {
                 };
                 let browser_key = selected.as_ref().map(|(key, _)| key.as_str());
                 let browser_id = selected.as_ref().map(|(_, id)| id.as_str());
-                refresh_titles(&relay, browser_key).await;
+                refresh_titles(&scoped, browser_key).await;
                 let group = group_arg(&args);
-                let tabs: Vec<_> = relay
+                let tabs: Vec<_> = scoped
                     .tab_infos()
                     .into_iter()
                     .filter(|t| (group.is_none() || t.options.group == group) && (browser_id.is_none() || t.options.browser.as_deref() == browser_id))
@@ -114,17 +116,22 @@ impl Tool for TabsTool {
             "new" => {
                 let chosen = chosen_id(&args)?;
                 let options = TabOptions::from_args(&args)?;
-                let mut reservation = None;
+                let url = string(&args, "url");
+                let (mut reservation, mut route) = (None, None);
                 if let Some(id) = &chosen {
-                    relay.await_chosen_tab(id).await;
-                    let outcome = relay.st().tabs.reserve_chosen(id);
-                    match outcome {
-                        ReserveChosen::Live(tab) => {
-                            let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab, options.keep_open);
+                    match relay.claim_chosen(scoped.caller(), id, url.as_deref(), &options).await? {
+                        Ok((claim, routed)) => {
+                            reservation = Some(claim);
+                            route = routed;
+                        }
+                        Err(ReserveChosen::Live(tab)) => {
+                            let tab = scoped.admitted(tab)?;
+                            let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab.id(), options.keep_open);
                             if changed {
                                 // The call touched the tab: a warning from changing keepOpen comes back in its result.
                                 relay.note_call_tab(tab);
                             }
+                            let tab = tab.id();
                             let st = relay.st();
                             let info = relay.tab_info(&st, tab).context("The tab went away")?;
                             let mut value = serde_json::to_value(info)?;
@@ -137,33 +144,19 @@ impl Tool for TabsTool {
                             value["note"] = note.into();
                             return Ok(json_output(value));
                         }
-                        ReserveChosen::Away(_) => {
+                        Err(ReserveChosen::Away(_)) => {
                             bail!("`{id}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
                         }
-                        ReserveChosen::Busy => {
+                        Err(ReserveChosen::Busy | ReserveChosen::Reserved(_)) => {
                             bail!("{id} is being opened by another call. Try again in a moment.");
                         }
-                        ReserveChosen::Reserved(token) => {
-                            reservation = Some(ChosenClaim { id: id.clone(), token });
-                        }
                     }
                 }
-                struct ChosenGuard<'a> {
-                    relay: &'a Relay,
-                    chosen: Option<ChosenClaim>,
-                }
-                impl Drop for ChosenGuard<'_> {
-                    fn drop(&mut self) {
-                        if let Some(claim) = self.chosen.take() {
-                            self.relay.st().tabs.release_chosen(&claim.id, claim.token);
-                        }
-                    }
-                }
-                let claim = reservation.clone().map(ChosenId::Reserved);
-                let chosen_guard = ChosenGuard { relay: &relay, chosen: reservation };
-                let opened = relay.create_tab_reserved(string(&args, "url").as_deref(), &options, None, claim).await;
-                drop(chosen_guard);
-                let tab = opened?;
+                let claim = reservation.as_ref().and_then(|r| r.chosen());
+                let opened = relay.create_tab_for(scoped.caller(), url.as_deref(), &options, None, claim, route).await;
+                drop(reservation);
+                let admitted = scoped.admitted(opened?)?;
+                let tab = admitted.id();
                 let info = {
                     let st = relay.st();
                     relay.tab_info(&st, tab).context("The tab went away")?
@@ -173,15 +166,15 @@ impl Tool for TabsTool {
                 {
                     return Err(crate::relay::chosen_lost_error(id));
                 }
-                relay.note_call_tab(tab);
+                relay.note_call_tab(admitted);
                 let mut value = serde_json::to_value(info)?;
                 if let Some(window) = relay.tab_windows(&[tab]).await.get(&tab) {
                     value["window"] = (*window).into();
                 }
                 Ok(json_output(value))
             }
-            "close" => close_tabs(&relay, &args).await,
-            "restrict" => restrict_tab(&relay, &ctx, &args).await,
+            "close" => close_tabs(&scoped, &args).await,
+            "restrict" => restrict_tab(&scoped, &ctx, &args).await,
             other if relay.lab_on_anywhere(RESTRICT_LAB) => bail!("Unknown action {other:?}: use list, new, close or restrict"),
             other => bail!("Unknown action {other:?}: use list, new or close"),
         }
@@ -194,14 +187,14 @@ const RESTRICT_OFF: &str = "Narrowing an open tab's allowed sites is a browse La
 
 /// `tabs restrict`: gives an open tab a narrower allowlist (or a first one), never a wider one, and only when the
 /// page it shows now stays allowed.
-async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
+async fn restrict_tab(scoped: &ScopedBrowser, ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
+    let relay = scoped.relay();
     let Some(raw) = args.get("tab").filter(|v| !v.is_null()) else { bail!("restrict needs the tab to narrow: pass tab") };
-    let tab = picked_tab(relay, raw).await?;
-    relay.await_tab(tab).await;
-    relay.usable_tab(tab)?;
+    let admitted = scoped.usable(picked_tab(scoped, raw).await?).await?;
+    let tab = admitted.id();
     let (target_id, direct, attachment_epoch, nav_seq, current) = {
         let st = relay.st();
-        let entry = st.tabs.get(&tab).context("The tab went away")?;
+        let entry = st.table_of(tab).get(&tab).context("The tab went away")?;
         (entry.target_id().to_string(), entry.is_direct(), entry.attachment_epoch, entry.nav_seq, entry.options.clone())
     };
     if !ctx.browser.lab_enabled(tab, RESTRICT_LAB).await {
@@ -219,8 +212,8 @@ async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> an
         .with_context(|| format!("browse didn't narrow tab {tab}: could not verify the tab's current URL. Try again."))?;
     let info = {
         let mut st = relay.st();
-        let changed_phase = st.tabs.is_closing(tab) || st.tabs.is_crashed(tab);
-        let entry = st.tabs.get_mut(&tab).context("The tab went away")?;
+        let changed_phase = st.table_of(tab).is_closing(tab) || st.table_of(tab).is_crashed(tab);
+        let entry = st.table_of_mut(tab).get_mut(&tab).context("The tab went away")?;
         // A reconnect can restore the very same tab, and a navigation can return to the same URL.
         if changed_phase || entry.target_id() != target_id || entry.attachment_epoch != attachment_epoch || entry.nav_seq != nav_seq {
             bail!("Tab {tab} changed while browse checked it. Try again.");
@@ -238,7 +231,7 @@ async fn restrict_tab(relay: &Arc<Relay>, ctx: &ToolContext, args: &Value) -> an
         entry.options.allowed_origins = Some(patterns);
         relay.tab_info(&st, tab).context("The tab went away")?
     };
-    relay.note_call_tab(tab);
+    relay.note_call_tab(admitted);
     relay.schedule_persist();
     Ok(json_output(serde_json::to_value(info)?))
 }
@@ -263,8 +256,9 @@ pub(crate) async fn fresh_tab_page(relay: &Relay, tab: i64, direct: bool, target
 }
 
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.
-async fn refresh_titles(relay: &Arc<Relay>, browser_key: Option<&str>) {
-    crate::drivers::refresh_direct_titles(relay, browser_key).await;
+async fn refresh_titles(scoped: &ScopedBrowser, browser_key: Option<&str>) {
+    let relay = scoped.relay();
+    crate::drivers::refresh_direct_titles(relay, scoped.caller(), browser_key).await;
     let tabs: Vec<i64> = relay
         .st()
         .tabs
@@ -303,26 +297,24 @@ async fn refresh_titles(relay: &Arc<Relay>, browser_key: Option<&str>) {
 }
 
 /// A `tab` or `tabs` entry: the numeric id (possibly sent as a digit string), or a chosen id like `work-mail`.
-async fn picked_tab(relay: &Arc<Relay>, value: &Value) -> anyhow::Result<i64> {
+async fn picked_tab(scoped: &ScopedBrowser, value: &Value) -> anyhow::Result<i64> {
     match browse_core::tab_argument(value)? {
         browse_core::TabArg::Id(tab) => Ok(tab),
-        browse_core::TabArg::Chosen(chosen) => {
-            relay.await_chosen_tab(&chosen).await;
-            relay.resolve_chosen_tab(&chosen)
-        }
+        browse_core::TabArg::Chosen(chosen) => scoped.await_chosen(&chosen).await,
     }
 }
 
-async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutput> {
+async fn close_tabs(scoped: &ScopedBrowser, args: &Value) -> anyhow::Result<ToolOutput> {
+    let relay = scoped.relay();
     let mut picked: Vec<i64> = Vec::new();
     if let Some(tab) = args.get("tab").filter(|v| !v.is_null()) {
-        picked.push(picked_tab(relay, tab).await?);
+        picked.push(picked_tab(scoped, tab).await?);
     }
     match args.get("tabs") {
         None | Some(Value::Null) => {}
         Some(Value::Array(list)) => {
             for tab in list.iter().filter(|v| !v.is_null()) {
-                picked.push(picked_tab(relay, tab).await?);
+                picked.push(picked_tab(scoped, tab).await?);
             }
         }
         Some(other) => bail!("tabs must be an array of tab ids, not {other}"),
@@ -339,7 +331,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     {
         let mut st = relay.st();
         if let Some(group) = &group {
-            let mut members: Vec<i64> = st.tabs.values().filter(|t| t.owner == Owner::Relay && t.options.group.as_ref() == Some(group)).map(|t| t.id()).collect();
+            let mut members: Vec<i64> = st.visible_tables(scoped.caller()).flat_map(|table| table.values()).filter(|t| t.owner == Owner::Relay && t.options.group.as_ref() == Some(group)).map(|t| t.id()).collect();
             members.sort();
             picked.extend(members);
             // Tabs of the group whose browser is away close when it comes back. Skip them when narrowing by
@@ -351,7 +343,10 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
         if let Some(minutes) = idle {
             let limit = Duration::from_secs_f64(minutes * 60.0);
             picked.retain(|tab| {
-                st.tabs.get(tab).is_some_and(|t| !t.options.keep_open && t.last_used.elapsed() >= limit) && !st.tabs.has_handoff(*tab) && !st.tab_work_busy(*tab)
+                scoped.admit_in(&st, *tab).is_some()
+                    && st.table_of(*tab).get(tab).is_some_and(|t| !t.options.keep_open && t.last_used.elapsed() >= limit)
+                    && !st.table_of(*tab).has_handoff(*tab)
+                    && !st.tab_work_busy(*tab)
             });
         }
     }
@@ -362,8 +357,7 @@ async fn close_tabs(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<ToolOutp
     }
     let (mut closed, mut released, mut failed) = (forgotten, Vec::new(), Vec::new());
     for tab in picked {
-        relay.await_tab(tab).await;
-        if let Err(error) = relay.usable_tab(tab) {
+        if let Err(error) = scoped.usable(tab).await {
             failed.push(json!({ "tab": tab, "error": error.to_string() }));
             continue;
         }
@@ -412,12 +406,10 @@ fn handoff_schema(message: &str) -> Value {
 }
 
 /// The tab a handoff or demonstration runs in, checked and noted as the call's.
-async fn handoff_tab(relay: &Arc<Relay>, args: &Value) -> anyhow::Result<i64> {
-    let tab = browse_core::require_tab(args)?;
-    relay.await_tab(tab).await;
-    relay.usable_tab(tab)?;
-    relay.note_call_tab(tab);
-    Ok(tab)
+async fn handoff_tab(scoped: &ScopedBrowser, args: &Value) -> anyhow::Result<Admitted> {
+    let admitted = scoped.usable(browse_core::require_tab(args)?).await?;
+    scoped.relay().note_call_tab(admitted);
+    Ok(admitted)
 }
 
 enum HandoffCall {
@@ -481,7 +473,7 @@ impl Tool for HandoffTool {
                 "timeoutSeconds": { "type": "integer", "minimum": 1, "description": "start: How long to wait for the user. Defaults to 600." },
                 "wait": {
                     "type": "boolean",
-                    "description": "start: Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event (default timeout 900s).",
+                    "description": "start: Wait until the user finishes (default true). Pass false to return immediately with handoffId and listen for the handoff.finished MCP event with that handoffId (default timeout 900s).",
                 },
                 "handoffId": {
                     "type": "string",
@@ -506,11 +498,12 @@ impl Tool for HandoffTool {
         }
     }
 
-    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
-        let relay = relay()?;
+    async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+        let scoped = ScopedBrowser::of(&*ctx.browser)?;
+        let relay = scoped.relay();
         match HandoffCall::parse(&args)? {
             HandoffCall::Start { message, timeout, wait } => {
-                let tab = handoff_tab(&relay, &args).await?;
+                let tab = handoff_tab(&scoped, &args).await?.id();
                 if !wait {
                     let started = relay.start_handoff(tab, &message, timeout, None).await?;
                     return Ok(json_output(json!({
@@ -525,9 +518,10 @@ impl Tool for HandoffTool {
                 Ok(if result.outcome == "continued" { json_output(output) } else { ToolOutput { is_error: true, ..json_output(output) } })
             }
             HandoffCall::Cancel { handoff_id } => {
-                let tab = browse_core::require_tab(&args)?;
-                relay.note_call_tab(tab);
-                let output = match relay.cancel_handoff(tab, handoff_id.as_deref()).await? {
+                let admitted = scoped.admitted(browse_core::require_tab(&args)?)?;
+                let tab = admitted.id();
+                relay.note_call_tab(admitted);
+                let output = match relay.cancel_admitted_handoff(admitted, handoff_id.as_deref()).await? {
                     crate::presentation::CancelHandoff::Cancelled { id, outcome } => {
                         json!({ "outcome": outcome, "tab": tab, "handoffId": id })
                     }
@@ -557,12 +551,12 @@ impl Tool for DemonstrateTool {
         }
     }
 
-    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
-        let relay = relay()?;
+    async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+        let scoped = ScopedBrowser::of(&*ctx.browser)?;
         let message = string(&args, "message").unwrap_or_default();
         let timeout = handoff_timeout(&args)?;
-        let tab = handoff_tab(&relay, &args).await?;
-        let result = crate::demonstrate::demonstrate(&relay, tab, &message, timeout).await?;
+        let tab = handoff_tab(&scoped, &args).await?;
+        let result = crate::demonstrate::demonstrate(&scoped, tab, &message, timeout).await?;
         let failed = result["outcome"] != "continued";
         Ok(ToolOutput { is_error: failed, ..json_output(result) })
     }
@@ -581,9 +575,10 @@ impl Tool for StatusTool {
         }
     }
 
-    async fn call(&self, _ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
-        let relay = relay()?;
-        let extension = relay.extension_status();
+    async fn call(&self, ctx: ToolContext, _args: Value) -> anyhow::Result<ToolOutput> {
+        let scoped = ScopedBrowser::of(&*ctx.browser)?;
+        let relay = scoped.relay();
+        let extension = scoped.status();
         Ok(json_output(json!({
             // Any browser, the extension or one driven directly; `extension.connected` is the extension's alone.
             "connected": extension["browserConnected"],
@@ -597,7 +592,7 @@ impl Tool for StatusTool {
                 "pid": std::process::id(),
             },
             "extension": extension,
-            "tabs": relay.tab_summaries(),
+            "tabs": scoped.tab_summaries(),
             "autoUpdate": relay.auto_update_status(),
         })))
     }
@@ -629,8 +624,9 @@ impl Tool for SettingsTool {
         }
     }
 
-    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
-        let relay = relay()?;
+    async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+        let scoped = ScopedBrowser::of(&*ctx.browser)?;
+        let relay = scoped.relay();
         let link = {
             let st = relay.st();
             if let Some(link) = st.default_link().filter(|l| l.connected()) {
@@ -643,6 +639,8 @@ impl Tool for SettingsTool {
                     st.connected_browsers(),
                     crate::settings::SECURITY_VARIABLES.join(", ")
                 );
+            } else if st.pane_of(scoped.caller()).is_some() {
+                bail!("These settings belong to the browse Chrome extension, which isn't connected, and don't apply to the in-app browser. For human-like input there, set OPENCODE_BROWSER_HUMAN_INPUT on the relay.");
             } else {
                 bail!("The browse extension isn't connected, so its settings can't be read or changed. Ask the user to open the browser with the extension; its options page shows whether it's connected.");
             }
@@ -675,7 +673,7 @@ impl Tool for SettingsTool {
     }
 }
 
-/// The relay's tools. They find the relay through the call, so they only work in the relay `serve` runs.
+/// The relay's tools. They find the relay through the call's browser, so they only work in the relay `serve` runs.
 pub fn tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(StatusTool),
@@ -787,7 +785,8 @@ mod tests {
         }
 
         // With idleMinutes, away tabs (including keep_open) are spared because their idle duration is unknown.
-        let idle_out = close_tabs(&relay, &json!({ "group": "g", "idleMinutes": 60 })).await.unwrap();
+        let scoped = ScopedBrowser::new(relay.clone(), crate::relay::Caller::Shared);
+        let idle_out = close_tabs(&scoped, &json!({ "group": "g", "idleMinutes": 60 })).await.unwrap();
         assert!(!idle_out.is_error);
         assert_eq!(output_json(&idle_out)["closed"], json!([]));
         {
@@ -798,7 +797,7 @@ mod tests {
         }
 
         // Without idleMinutes, relay-owned away tabs are tombstoned while the lent restorable tab is spared.
-        let out = close_tabs(&relay, &json!({ "group": "g" })).await.unwrap();
+        let out = close_tabs(&scoped, &json!({ "group": "g" })).await.unwrap();
         assert!(!out.is_error);
         assert_eq!(output_json(&out)["closed"], json!([1, 2, 3]));
         {

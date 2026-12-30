@@ -320,7 +320,7 @@ impl Relay {
     /// The tab's rules and main frame, when it has an allowlist.
     pub(crate) fn enforced(&self, tab: i64) -> Option<(Vec<domain::OriginRule>, String)> {
         let st = self.st();
-        let entry = st.tabs.get(&tab)?;
+        let entry = st.table_of(tab).get(&tab)?;
         Some((rules(&entry.options)?, entry.main_frame.clone().unwrap_or_else(|| entry.target_id().to_string())))
     }
 
@@ -345,7 +345,7 @@ impl Relay {
     /// A real document was checked: the popup no longer waits for its first one.
     fn document_checked(&self, tab: i64, url: &str) {
         if real_url(url)
-            && let Some(entry) = self.st().tabs.get_mut(&tab) {
+            && let Some(entry) = self.st().table_of_mut(tab).get_mut(&tab) {
                 entry.fresh_popup = false;
             }
     }
@@ -358,7 +358,7 @@ impl Relay {
     /// refused (so the caller can spawn fenced remediation after releasing the lock) or `None` when allowed or gone.
     pub(crate) fn check_committed_url_locked(st: &mut State, navigating: &[u64], tab: i64, url: &str) -> Option<bool> {
         let tab_rules = {
-            let entry = st.tabs.get_mut(&tab)?;
+            let entry = st.table_of_mut(tab).get_mut(&tab)?;
             match rules(&entry.options) {
                 Some(tab_rules) => tab_rules,
                 None => {
@@ -372,7 +372,7 @@ impl Relay {
         match domain::check_url(url, &tab_rules, false) {
             domain::UrlDecision::Allowed { .. } => {
                 if real_url(url)
-                    && let Some(entry) = st.tabs.get_mut(&tab)
+                    && let Some(entry) = st.table_of_mut(tab).get_mut(&tab)
                 {
                     entry.fresh_popup = false;
                 }
@@ -403,9 +403,12 @@ impl Relay {
                 return;
             }
             // A direct tab is blanked through its unguarded driver, so even a read-only tab leaves the page.
-            let raw = relay.st().tabs.get(&tab).and_then(Tab::direct).map(|d| d.raw_driver.clone());
+            let raw = relay.st().table_of(tab).get(&tab).and_then(Tab::direct).map(|d| d.raw_driver.clone());
             if let Some(raw) = raw {
                 let _ = tokio::time::timeout(Duration::from_secs(10), raw.navigate("about:blank", None)).await;
+                return;
+            }
+            if crate::relay::TabOwner::of(tab).is_pane() {
                 return;
             }
             let _ = relay.debugger(tab, None, "Page.stopLoading", json!({}), Some(Duration::from_secs(3))).await;
@@ -434,13 +437,13 @@ impl Relay {
             if !same_extension_attachment(&st, link, tab, local, epoch) {
                 return;
             }
-            if st.tabs.get(&tab).is_none_or(|entry| entry.owner != Owner::Relay) {
+            if st.table_of(tab).get(&tab).is_none_or(|entry| entry.owner != Owner::Relay) {
                 return;
             }
             let Ok(call) = link.enqueue("tabs.remove", json!({ "tabId": local }), None) else {
                 return;
             };
-            let Some((token, _)) = st.tabs.begin_close(tab) else {
+            let Some((token, _)) = st.table_of_mut(tab).begin_close(tab) else {
                 return;
             };
             (token, call)
@@ -449,8 +452,8 @@ impl Relay {
             Ok(_) | Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {
                 let (removed, handoff_done) = {
                     let mut st = self.st();
-                    if !same_extension_attachment(&st, link, tab, local, epoch) || !st.tabs.is_closing_with(tab, close_token) {
-                        st.tabs.cancel_close(tab, close_token);
+                    if !same_extension_attachment(&st, link, tab, local, epoch) || !st.table_of(tab).is_closing_with(tab, close_token) {
+                        st.table_of_mut(tab).cancel_close(tab, close_token);
                         return;
                     }
                     crate::tabs::remove_tab_locked(&mut st, tab, "target-closed")
@@ -458,7 +461,7 @@ impl Relay {
                 self.finish_remove_tab(tab, removed, handoff_done, None, Release { gone: true, ..Release::default() }, "target-closed");
             }
             Err(_) => {
-                self.st().tabs.cancel_close(tab, close_token);
+                self.st().table_of_mut(tab).cancel_close(tab, close_token);
             }
         }
     }
@@ -469,7 +472,7 @@ impl Relay {
     pub(crate) fn close_unverified_popup(self: &Arc<Self>, tab: i64, error: &str) {
         {
             let mut st = self.st();
-            let Some(entry) = st.tabs.get_open_mut(tab) else { return };
+            let Some(entry) = st.table_of_mut(tab).get_open_mut(tab) else { return };
             if !entry.fresh_popup || entry.owner != Owner::Relay {
                 return;
             }
@@ -478,7 +481,7 @@ impl Relay {
             // A closed popup can't carry the news: its opener does.
             match entry.opener {
                 Some(opener) => {
-                    if let Some(opener) = st.tabs.get_mut(&opener) {
+                    if let Some(opener) = st.table_of_mut(opener).get_mut(&opener) {
                         opener.add_warning(warning);
                     }
                 }
@@ -496,11 +499,11 @@ impl Relay {
 pub(crate) fn same_extension_attachment(st: &State, link: &Arc<Link>, tab: i64, local: i64, epoch: u64) -> bool {
     st.is_current_link(link)
         && st.browser_tab(tab).is_some_and(|(l, loc)| Arc::ptr_eq(&l, link) && loc == local)
-        && st.tabs.get(&tab).is_some_and(|entry| entry.extension().is_some() && entry.attachment_epoch == epoch)
+        && st.table_of(tab).get(&tab).is_some_and(|entry| entry.extension().is_some() && entry.attachment_epoch == epoch)
 }
 
 fn record_allowlist_violation_locked(st: &mut State, navigating: &[u64], tab: i64, url: &str, reason: &str) -> Option<bool> {
-    let entry = st.tabs.get_mut(&tab)?;
+    let entry = st.table_of_mut(tab).get_mut(&tab)?;
     let popup = entry.fresh_popup && entry.owner == Owner::Relay;
     entry.fresh_popup = false;
     let opener = entry.opener.filter(|_| popup);
@@ -513,12 +516,12 @@ fn record_allowlist_violation_locked(st: &mut State, navigating: &[u64], tab: i6
     match opener {
         _ if stopped => {}
         Some(opener) => {
-            if let Some(opener) = st.tabs.get_mut(&opener) {
+            if let Some(opener) = st.table_of_mut(opener).get_mut(&opener) {
                 opener.add_warning(warning);
             }
         }
         None => {
-            if let Some(entry) = st.tabs.get_mut(&tab) {
+            if let Some(entry) = st.table_of_mut(tab).get_mut(&tab) {
                 entry.add_warning(warning);
             }
         }

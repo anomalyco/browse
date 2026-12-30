@@ -10,8 +10,8 @@ use browse_core::{Browser, CallOptions, Evaluated, FrameId, PageEvent, Realm, Re
 use browse_page::packaged;
 use serde_json::{Value, json};
 
-use crate::browser::RelayBrowser;
-use crate::relay::Relay;
+use crate::browser::{Admitted, ScopedBrowser};
+use crate::drivers::MainFrameTracker;
 
 fn append_step(steps: &mut Vec<Value>, next: Value) {
     if let Some(previous) = steps.last_mut() {
@@ -103,10 +103,10 @@ impl Recorder {
 }
 
 /// Asks the user to show a flow in the tab, recording their clicks, fills and navigations until they continue.
-pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: Duration) -> anyhow::Result<Value> {
-    let browser = RelayBrowser(relay.clone());
+pub async fn demonstrate(browser: &ScopedBrowser, admitted: Admitted, message: &str, timeout: Duration) -> anyhow::Result<Value> {
+    let (relay, tab) = (browser.relay(), admitted.id());
     let driver = browser.tab_driver(tab).await?;
-    let started_url = relay.st().tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_default();
+    let started_url = relay.st().table_of(tab).get(&tab).map(|t| t.url.clone()).unwrap_or_default();
     let recorder = Arc::new(Recorder {
         driver: driver.clone(),
         id: format!("demo-{}", browse_core::rand::random_hex(6)),
@@ -116,7 +116,7 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
     });
     let mut events = driver.events();
     let frames = driver.frames().await?;
-    let main_frame = frames.first().map(|f| f.id.clone());
+    let mut main_frame = (!frames.is_empty()).then(|| MainFrameTracker::new("", &frames));
     for frame in &frames {
         recorder.install(frame.id.clone()).await;
     }
@@ -124,10 +124,11 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
         let recorder = recorder.clone();
         tokio::spawn(async move {
             while let Ok(event) = events.recv().await {
+                let main = main_frame.as_mut().is_some_and(|tracker| tracker.track(&event));
                 let PageEvent::Committed { frame, url, .. } = event else {
                     continue;
                 };
-                if main_frame.as_ref() == Some(&frame) {
+                if main {
                     append_step(&mut recorder.steps.lock().unwrap(), json!({ "kind": "navigation", "url": url }));
                 }
                 recorder.install(frame).await;
@@ -140,7 +141,7 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
     recorder.stop().await;
     let outcome = outcome?;
     let steps = recorder.steps.lock().unwrap().clone();
-    let ended_url = relay.st().tabs.get(&tab).map(|t| t.url.clone()).unwrap_or_else(|| started_url.clone());
+    let ended_url = relay.st().table_of(tab).get(&tab).map(|t| t.url.clone()).unwrap_or_else(|| started_url.clone());
     let summary: Vec<String> = steps.iter().map(describe_step).collect();
     Ok(json!({ "outcome": outcome.outcome, "startedUrl": started_url, "endedUrl": ended_url, "steps": steps, "summary": summary }))
 }

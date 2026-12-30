@@ -55,23 +55,23 @@ impl State {
     /// A `handoff` or `demonstrate` call holds the tab's user-wait slot (including setup before `start_handoff` and
     /// an active `wait: false` handoff after its call returns).
     pub fn tab_user_wait_busy(&self, tab: i64) -> bool {
-        self.tabs.has_handoff(tab)
+        self.table_of(tab).has_handoff(tab)
             || self.calls.running.values().any(|c| !c.holds_chosen && c.tabs.contains(&tab))
             || self.calls.user_waits.values().any(|held| *held == tab)
     }
 
     /// A call is running in the tab, or a capture or recording.
     pub fn tab_busy(&self, tab: i64) -> bool {
-        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.tab_call_busy(tab)
+        self.table_of(tab).get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.tab_call_busy(tab)
     }
 
     /// Background work or another call is using the tab. The chosen-id hold a running call takes on its own tab is
     /// not counted, so a tool can still decide whether that tab is idle.
     pub fn tab_work_busy(&self, tab: i64) -> bool {
-        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.calls.running.values().any(|call| call.tabs.contains(&tab))
+        self.table_of(tab).get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.calls.running.values().any(|call| call.tabs.contains(&tab))
     }
 
     pub fn busy(&self) -> bool {
-        !self.calls.running.is_empty() || self.tabs.values().any(|t| !t.busy_keys.is_empty())
+        !self.calls.running.is_empty() || self.all_tables().any(|table| table.values().any(|t| !t.busy_keys.is_empty()))
     }
 }
