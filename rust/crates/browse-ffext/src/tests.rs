@@ -24,13 +24,13 @@ use crate::capture::normalize_resource_type;
 use crate::quiet::NetActivity;
 use crate::{EXPECTED_HELPERS_VERSION, FfExtBrowserDriver, FfExtTransport, HelloInfo, RpcError};
 
-type ClientWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type ClientWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn firefox(transport: Arc<FfExtTransport>) -> Arc<FfExtBrowserDriver> {
     FfExtBrowserDriver::from_transport(transport, HelloInfo { browser: "Firefox".into(), version: "145.0".into() })
 }
 
-async fn ws_pair() -> (Arc<FfExtTransport>, ClientWs) {
+pub(crate) async fn ws_pair() -> (Arc<FfExtTransport>, ClientWs) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -39,10 +39,10 @@ async fn ws_pair() -> (Arc<FfExtTransport>, ClientWs) {
     });
     let (client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
     let server_ws = server.await.unwrap();
-    (FfExtTransport::from_stream(server_ws), client)
+    (FfExtTransport::from_ws(server_ws), client)
 }
 
-async fn recv_json(ws: &mut ClientWs) -> Value {
+pub(crate) async fn recv_json(ws: &mut ClientWs) -> Value {
     let msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
     match msg {
         Message::Text(text) => serde_json::from_str(&text).unwrap(),
@@ -50,7 +50,7 @@ async fn recv_json(ws: &mut ClientWs) -> Value {
     }
 }
 
-async fn send_json(ws: &mut ClientWs, value: Value) {
+pub(crate) async fn send_json(ws: &mut ClientWs, value: Value) {
     ws.send(Message::Text(value.to_string().into())).await.unwrap();
 }
 
@@ -66,7 +66,7 @@ fn rpc_error_maps_missing_tab_and_window_and_resource_types() {
         message: "Invalid tab ID: 42".into(),
         name: None,
         stack: None,
-        is_syntax: false,
+        is_syntax: false, interrupted: false, wire: None,
     };
     assert!(matches!(err.into_driver_error(), DriverError::Closed(CloseReason::Closed)));
 
@@ -75,7 +75,7 @@ fn rpc_error_maps_missing_tab_and_window_and_resource_types() {
         message: "tab 99 not authorized".into(),
         name: None,
         stack: None,
-        is_syntax: false,
+        is_syntax: false, interrupted: false, wire: None,
     };
     assert!(matches!(forbidden.into_driver_error(), DriverError::Refused(_)));
 
@@ -84,13 +84,13 @@ fn rpc_error_maps_missing_tab_and_window_and_resource_types() {
         message: "Invalid window ID: 7".into(),
         name: None,
         stack: None,
-        is_syntax: false,
+        is_syntax: false, interrupted: false, wire: None,
     };
     assert!(matches!(win_err.into_driver_error(), DriverError::Stale));
 
     // Unsupported payloads are noun phrases, so the driver suffix reads as one sentence.
     let unsupported = |message: &str| {
-        RpcError { code: "unsupported".into(), message: message.into(), name: None, stack: None, is_syntax: false }
+        RpcError { code: "unsupported".into(), message: message.into(), name: None, stack: None, is_syntax: false, interrupted: false, wire: None }
             .into_driver_error()
             .to_string()
     };
@@ -644,12 +644,18 @@ async fn p1_honest_input_rejects_scaled_iframe_cross_frame_drag_and_cancelled_dr
     assert!(matches!(scaled, Err(DriverError::Unsupported("transformed or scaled iframe input"))));
 
     let xframe = tab.drag((10.0, 10.0), (80.0, 40.0), &[], Modifiers::NONE).await;
-    assert!(matches!(xframe, Err(DriverError::Unsupported("cross-frame drag"))));
+    assert!(matches!(xframe, browse_core::DragDelivery::NotSent(DriverError::Unsupported("cross-frame drag"))));
 
     let unaccepted = tab.drag((10.0, 10.0), (20.0, 20.0), &[], Modifiers::NONE).await;
-    assert!(matches!(unaccepted, Err(DriverError::Unsupported("a drag the page cancelled or did not accept"))));
+    assert!(matches!(
+        unaccepted,
+        browse_core::DragDelivery::Uncertain {
+            err: DriverError::Unsupported("a drag the page cancelled or did not accept"),
+            button_may_be_held: false,
+        }
+    ));
 
-    let dropped = tab.drag((10.0, 10.0), (20.0, 20.0), &[], Modifiers::NONE).await.unwrap();
+    let dropped = tab.drag((10.0, 10.0), (20.0, 20.0), &[], Modifiers::NONE).await.into_result().unwrap();
     assert_eq!(dropped, DragOutcome::Dropped);
 
     let img = tab

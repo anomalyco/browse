@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{connected, eventually, fake_extension, harness, http, pair_with_token, text, tool};
-use crate::browser::BrowserRef;
+use super::{connected, eventually, harness, http, text, tool};
+#[path = "browser/scoped_tests.rs"] mod scoped_tests;
+#[cfg(unix)] use crate::browser::BrowserRef;
 use crate::drivers::DirectPlacement;
 use crate::relay::{DIRECT_TAB_BASE, Relay};
 
@@ -171,8 +172,8 @@ impl TabDriver for FakeTab {
     async fn insert_text(&self, _text: &str) -> DriverResult<()> {
         Ok(())
     }
-    async fn drag(&self, _from: (f64, f64), _to: (f64, f64), _steps: &[PointerStep], _modifiers: Modifiers) -> DriverResult<DragOutcome> {
-        Ok(DragOutcome::Dropped)
+    async fn drag(&self, _from: (f64, f64), _to: (f64, f64), _steps: &[PointerStep], _modifiers: Modifiers) -> browse_core::DragDelivery {
+        browse_core::DragDelivery::Acked(DragOutcome::Dropped)
     }
     async fn answer_dialog(&self, _accept: bool, _text: Option<&str>) -> DriverResult<()> {
         Ok(())
@@ -188,7 +189,7 @@ impl TabDriver for FakeTab {
     }
 }
 
-pub(super) struct FakeBrowser {
+pub(crate) struct FakeBrowser {
     info: DriverInfo,
     events: broadcast::Sender<BrowserEvent>,
     tabs: Mutex<HashMap<String, Arc<FakeTab>>>,
@@ -203,10 +204,11 @@ pub(super) struct FakeBrowser {
     shutdowns: AtomicUsize,
     quits: AtomicUsize,
     hang_close: AtomicBool,
+    hang_quit: AtomicBool,
 }
 
 impl FakeBrowser {
-    pub(super) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             info: DriverInfo { id: "bidi+ws".into(), name: "WebDriver BiDi".into(), protocol: "webdriver-bidi".into(), transport: "ws".into(), browser: "firefox 159.0".into() },
             events: broadcast::channel(256).0,
@@ -220,11 +222,12 @@ impl FakeBrowser {
             shutdowns: AtomicUsize::new(0),
             quits: AtomicUsize::new(0),
             hang_close: AtomicBool::new(false),
+            hang_quit: AtomicBool::new(false),
         })
     }
 
     /// A driver without window placement: `open_placed` says Unsupported and `target_windows` says nothing.
-    pub(super) fn without_windows() -> Arc<Self> {
+    pub(crate) fn without_windows() -> Arc<Self> {
         let fake = Self::new();
         fake.placement.store(false, Ordering::SeqCst);
         fake
@@ -259,7 +262,7 @@ impl FakeBrowser {
         self.windows.lock().unwrap()[target].clone()
     }
 
-    fn opened(&self) -> Vec<String> {
+    pub(crate) fn opened(&self) -> Vec<String> {
         self.opened.lock().unwrap().clone()
     }
 
@@ -268,11 +271,15 @@ impl FakeBrowser {
     }
 
     /// A page in `opener` opens a popup (window.open, target=_blank), in the opener's window.
-    fn popup(&self, opener: &str) -> String {
-        let window = self.window_of(opener);
-        let target = self.add_in(Some(&window));
-        let _ = self.events.send(BrowserEvent::TabOpened { target: TargetId::from(target.as_str()), opener: Some(TargetId::from(opener)), url: String::new(), lent: false });
+    pub(super) fn popup(&self, opener: &str) -> String {
+        let target = self.add_in(Some(&self.window_of(opener)));
+        self.announce(&target, opener);
         target
+    }
+
+    /// The browser announces `target` as a popup of `opener` (again, for a tab it already announced).
+    pub(super) fn announce(&self, target: &str, opener: &str) {
+        let _ = self.events.send(BrowserEvent::TabOpened { target: TargetId::from(target), opener: Some(TargetId::from(opener)), url: String::new(), lent: false });
     }
 }
 
@@ -345,11 +352,14 @@ impl BrowserDriver for FakeBrowser {
     }
     async fn quit(&self) -> DriverResult<()> {
         self.quits.fetch_add(1, Ordering::SeqCst);
+        if self.hang_quit.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 }
 
-pub(super) async fn register(relay: &Arc<Relay>, fake: &Arc<FakeBrowser>) -> Arc<crate::relay::DriverEntry> {
+pub(crate) async fn register(relay: &Arc<Relay>, fake: &Arc<FakeBrowser>) -> Arc<crate::relay::DriverEntry> {
     let driver: Arc<dyn BrowserDriver> = fake.clone();
     relay.register_driver(driver, "driver:fake:1".into(), "Firefox".into(), Some("159.0".into()), Some("ws://127.0.0.1:1/session".into()), true).await.unwrap()
 }
@@ -390,7 +400,7 @@ async fn a_direct_tab_opens_navigates_and_closes() {
     browser.close_tab(info.tab).await.unwrap();
     assert_eq!(fake.closed(), vec![target]);
     assert!(!relay.st().tabs.contains_key(&info.tab));
-    assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "it was closed with the tabs tool");
+    assert_eq!(relay.st().tabs.gone_tab(info.tab).unwrap().why, "it was closed with the tabs tool");
 }
 
 /// A driver without window placement (one whose protocol can't place windows) refuses newWindow and windowOf before
@@ -425,7 +435,7 @@ async fn a_window_capable_direct_browser_opens_windows_and_follows_the_label() {
     let entry = register(&relay, &fake).await;
     let browser = h.handle.browser();
     let jobs = || TabOptions { group: Some("jobs".into()), ..TabOptions::default() };
-    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id().to_string();
     let first = browser.open_tab(None, &TabOptions { new_window: true, ..jobs() }).await.unwrap().tab;
     assert_eq!(fake.window_of(&target_of(first)), "w1", "newWindow makes a window of its own");
     assert!(!relay.st().tabs[&first].options.new_window, "the tab doesn't keep newWindow");
@@ -451,7 +461,7 @@ async fn window_of_opens_beside_a_direct_tab() {
     let fake = FakeBrowser::new();
     register(&relay, &fake).await;
     let browser = h.handle.browser();
-    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id().to_string();
     let anchor = relay.create_tab(None, &TabOptions { group: Some("jobs".into()), ..TabOptions::default() }, None, Some("anchor")).await.unwrap();
     let anchor_window = fake.window_of(&target_of(anchor));
     let numeric = browser.open_tab(None, &TabOptions { window_of: Some(anchor.to_string()), ..TabOptions::default() }).await.unwrap().tab;
@@ -476,7 +486,7 @@ async fn the_separate_agent_window_is_shared_and_remade() {
     let relay = h.handle.relay.clone();
     let fake = FakeBrowser::new();
     let entry = register(&relay, &fake).await;
-    let target_of = |tab: i64| relay.st().tabs[&tab].target_id.clone();
+    let target_of = |tab: i64| relay.st().tabs[&tab].target_id().to_string();
     let separate = Some("separate");
     let first = relay.create_tab_direct_placed(entry.clone(), None, &TabOptions::default(), None, None, DirectPlacement::Auto, separate).await.unwrap();
     assert_eq!(fake.window_of(&target_of(first)), "w1", "the first agent tab makes the agent window");
@@ -540,7 +550,7 @@ async fn a_close_dropped_by_the_callers_timeout_leaves_the_tab_usable() {
     let closing = relay.clone();
     let close = tokio::spawn(async move { closing.close_or_release(info.tab).await });
     let watched = relay.clone();
-    eventually("the close to start", || watched.st().tabs.get(&info.tab).is_some_and(|t| t.closing)).await;
+    eventually("the close to start", || watched.st().tabs.is_closing(info.tab)).await;
     // The tabs tool's own 10 s timeout drops the close like this, before the close's inner timeout can clean up.
     close.abort();
     let _ = close.await;
@@ -577,7 +587,7 @@ async fn a_popups_first_off_list_commit_closes_it_and_warns_the_opener() {
     let popup = fake.popup(&opener);
     let watched = relay.clone();
     eventually("the popup to be adopted", || watched.st().tabs.values().any(|t| t.opener == Some(info.tab) && t.fresh_popup)).await;
-    let adopted = relay.st().tabs.values().find(|t| t.opener == Some(info.tab)).map(|t| (t.id, t.options.allowed_origins.clone())).unwrap();
+    let adopted = relay.st().tabs.values().find(|t| t.opener == Some(info.tab)).map(|t| (t.id(), t.options.allowed_origins.clone())).unwrap();
     assert_eq!(adopted.1, Some(vec!["example.com".to_string()]), "the popup inherits the opener's allowlist");
 
     fake.tab(&popup).commit("https://evil.com/");
@@ -599,7 +609,7 @@ async fn idle_cleanup_closes_a_direct_tab() {
     crate::serve::reap_idle(&relay, Some(Duration::from_secs(60))).await;
     assert_eq!(fake.closed(), fake.opened());
     assert!(!relay.st().tabs.contains_key(&info.tab));
-    assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "it was idle, so browse closed it");
+    assert_eq!(relay.st().tabs.gone_tab(info.tab).unwrap().why, "it was idle, so browse closed it");
 }
 
 #[tokio::test]
@@ -630,32 +640,6 @@ async fn extension_status_stays_extension_only_while_status_counts_direct_browse
 }
 
 #[tokio::test]
-async fn the_default_browser_waits_for_a_paired_chrome_during_cold_start() {
-    let h = harness().await;
-    let relay = h.handle.relay.clone();
-    crate::pairing::issue_browser_token(&h.paths, "profile-direct-cold", None, None).unwrap();
-    let fake = FakeBrowser::new();
-    register(&relay, &fake).await;
-    let waiting = relay.clone();
-    let call = tokio::spawn(async move { matches!(waiting.target_for(None).await, Ok(BrowserRef::Extension(_))) });
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!call.is_finished(), "a paired Chrome is expected back during the cold start");
-    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-direct-cold").await;
-    let (_seen, events) = fake_extension(socket, 900);
-    events.send(json!({ "method": "ready" })).unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(10), call).await.unwrap().unwrap(), "the default is the Chrome it waited for");
-
-    // Past the cold start, with no Chrome expected, the direct browser answers at once.
-    let later = harness().await;
-    crate::pairing::issue_browser_token(&later.paths, "profile-direct-late", None, None).unwrap();
-    later.handle.relay.set_age_for_test(Duration::from_secs(36));
-    register(&later.handle.relay, &FakeBrowser::new()).await;
-    let started = std::time::Instant::now();
-    assert!(matches!(later.handle.relay.target_for(None).await, Ok(BrowserRef::Direct(_))));
-    assert!(started.elapsed() < Duration::from_secs(1));
-}
-
-#[tokio::test]
 async fn disconnecting_a_driver_closes_its_tabs_and_ends_its_session_once() {
     let h = harness().await;
     let relay = h.handle.relay.clone();
@@ -681,6 +665,22 @@ async fn disconnecting_a_driver_closes_its_tabs_and_ends_its_session_once() {
     let (_, done) = http(port, "POST", "/drivers/disconnect", Some(&token), Some(json!({ "browser": "Firefox", "quit": true }))).await;
     assert_eq!(done["disconnected"], true);
     assert_eq!(quitting.quits.load(Ordering::SeqCst), 1);
+    assert_eq!(quitting.shutdowns.load(Ordering::SeqCst), 0);
+    assert!(relay.st().drivers.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_shuts_down_a_driver_when_quit_times_out() {
+    let h = harness().await;
+    let relay = &h.handle.relay;
+    let fake = FakeBrowser::new();
+    fake.hang_quit.store(true, Ordering::SeqCst);
+    let entry = register(relay, &fake).await;
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(11), relay.disconnect_driver(&entry, true)).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(9), "allow BiDi to finish its own cleanup");
+    assert_eq!(fake.quits.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.shutdowns.load(Ordering::SeqCst), 1);
     assert!(relay.st().drivers.is_empty());
 }
 
@@ -711,8 +711,8 @@ async fn a_browser_that_goes_away_takes_its_tabs_and_entry_with_it() {
     let _ = fake.events.send(BrowserEvent::Disconnected);
     let watched = relay.clone();
     eventually("the driver to go", || watched.st().drivers.is_empty() && !watched.st().tabs.contains_key(&info.tab)).await;
-    assert_eq!(relay.st().gone_tab(info.tab).unwrap().why, "its browser disconnected");
-    assert!(relay.st().reconnect_owners.is_empty(), "a direct tab never waits for a reconnect");
+    assert_eq!(relay.st().tabs.gone_tab(info.tab).unwrap().why, "its browser disconnected");
+    assert!(!relay.st().tabs.has_any_reconnect(), "a direct tab never waits for a reconnect");
 }
 
 /// A fake WebDriver BiDi endpoint: answers the session commands, holding `session.new` until `hold` is notified.
@@ -841,7 +841,7 @@ async fn a_direct_handoff_redraws_after_a_stale_evaluate_and_holds_agent_input()
     let handoff = tokio::spawn(async move { waiting.run_handoff(info.tab, "Sign in, then click Continue", Duration::from_secs(30)).await });
     let watched = page.clone();
     eventually("the card to be drawn again", || watched.evaluated("browse-handoff:install") >= 2).await;
-    assert!(relay.st().handoff_for_tab(info.tab).is_some());
+    assert!(relay.st().tabs.has_handoff(info.tab));
 
     let driver = browser.tab_driver(info.tab).await.unwrap();
     match driver.pointer(press()).await {
@@ -854,7 +854,7 @@ async fn a_direct_handoff_redraws_after_a_stale_evaluate_and_holds_agent_input()
     *page.default_wait.lock().unwrap() = "continue";
     let result = tokio::time::timeout(Duration::from_secs(10), handoff).await.unwrap().unwrap().unwrap();
     assert_eq!(result.outcome, "continued");
-    assert!(relay.st().handoff_for_tab(info.tab).is_none());
+    assert!(!relay.st().tabs.has_handoff(info.tab));
     eventually("the card to be taken down", || watched.evaluated("browse-handoff:remove") >= 1).await;
     driver.pointer(press()).await.unwrap();
     assert_eq!(page.pointers.load(Ordering::SeqCst), 1);

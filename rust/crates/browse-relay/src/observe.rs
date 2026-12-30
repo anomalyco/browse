@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browse_cdp::CdpEvent;
-use browse_core::TabOptions;
+use browse_core::{TabOptions, WireError};
 use serde_json::{Value, json};
 
 use crate::domain;
 use crate::guardrails::is_restricted_url;
+use crate::link::{Link, RpcError};
 use crate::protocol::short_url;
-use crate::relay::{Owner, Relay, Tab};
+use crate::relay::{AttachEvent, ExtAttribution, Owner, Relay, State, Tab, ext_id_from_url, log_attach_effect, resolve_ext_id};
 use crate::rlog;
-use crate::tabs::real_url;
+use crate::tabs::{Release, real_url};
 
 impl Relay {
     /// A `debugger.event`: keep the tab's picture current, then hand the event to the tab's subscribers.
@@ -22,13 +23,23 @@ impl Relay {
         let source = params.get("sessionId").and_then(Value::as_str).map(str::to_string);
         let mut follow_up: Vec<(Option<String>, &'static str, Value)> = Vec::new();
         let mut reassert_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
+        let mut release_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
         let mut committed: Option<String> = None;
         let mut crashed = false;
+        let mut recovered = false;
+        let mut look_up_frame = false;
+        let target;
+        let epoch;
         {
             let mut st = self.st();
-            let waiting = st.handoffs.contains_key(&tab);
+            let waiting = st.tabs.has_handoff(tab);
+            let was_crashed = st.tabs.is_crashed(tab);
+            let root = source.is_none();
+            target = st.browser_tab(tab);
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            let crate::relay::TabTransport::Extension(ext) = &mut entry.transport else { return };
+            epoch = entry.attachment_epoch;
+            let narrowed = root && method.starts_with("Page.") && target.is_some() && rules(&entry.options).is_some();
+            let Some((ext, meta)) = entry.extension_and_meta_mut() else { return };
             if let Some(source) = &source {
                 if !ext.children.contains_key(source) && !ext.suppressed.contains(source) {
                     return;
@@ -38,16 +49,23 @@ impl Relay {
                     return;
                 }
             }
-            let root = source.is_none();
             let mut forward = true;
             let mut synthetic: Vec<CdpEvent> = Vec::new();
             if root && method.starts_with("Page.") {
-                (forward, synthetic) = observe_protected_frame(tab, entry.main_frame.as_deref(), &entry.target_id, ext, &method, &event_params);
+                (forward, synthetic) = observe_protected_frame(tab, meta.main_frame.as_deref(), meta.target_id, ext, &method, &event_params);
+                let track_main_frame = narrowed || (target.is_some() && ext.attach.is_focused() && !waiting);
+                look_up_frame = unannounced_frame(meta.main_frame.as_deref(), meta.target_id, ext, &method, &event_params)
+                    && track_main_frame
+                    && !std::mem::replace(&mut ext.frame_lookup, true);
             }
             match method.as_str() {
                 "Inspector.targetCrashed" | "Target.targetCrashed" if root => {
-                    entry.crashed = true;
                     crashed = true;
+                }
+                // The user reloaded the crashed page and it runs again in a new renderer. The tab's driver stopped at
+                // the crash, so the next tool call builds a fresh one.
+                "Inspector.targetReloadedAfterCrash" if root && was_crashed => {
+                    recovered = true;
                 }
                 "Target.attachedToTarget" => {
                     let child = event_params.get("sessionId").and_then(Value::as_str).map(str::to_string);
@@ -65,7 +83,8 @@ impl Relay {
                         if kind == "page" {
                             follow_up.push((source.clone(), "Target.detachFromTarget", json!({ "sessionId": child })));
                         }
-                        return_follow_up(self, tab, follow_up);
+                        drop(st);
+                        return_follow_up(self, target, tab, follow_up);
                         return;
                     }
                     ext.suppressed.remove(&child);
@@ -82,12 +101,12 @@ impl Relay {
                     let Some(info) = event_params.get("targetInfo") else { return };
                     let target_id = info.get("targetId").and_then(Value::as_str).unwrap_or("");
                     let url = info.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-                    if target_id == entry.target_id {
-                        if entry.url != url {
-                            entry.nav_seq += 1;
+                    if target_id == meta.target_id {
+                        if *meta.url != url {
+                            *meta.nav_seq += 1;
                         }
-                        entry.url = url;
-                        entry.title = info.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+                        *meta.url = url;
+                        *meta.title = info.get("title").and_then(Value::as_str).unwrap_or("").to_string();
                     } else if let Some(child_session) = ext.children.iter().find(|(_, c)| c.target_id == target_id).map(|(s, _)| s.clone()) {
                         if is_restricted_url(&url) {
                             ext.children.remove(&child_session);
@@ -103,21 +122,21 @@ impl Relay {
                     let frame = &event_params["frame"];
                     if frame.get("parentId").is_none()
                         && let Some(url) = frame.get("url").and_then(Value::as_str) {
-                            entry.nav_seq += 1;
-                            entry.url = url.to_string();
-                            entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
+                            *meta.nav_seq += 1;
+                            *meta.url = url.to_string();
+                            *meta.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(meta.main_frame.take());
                             committed = Some(url.to_string());
-                            if ext.focused && !waiting {
+                            if ext.attach.is_focused() && !waiting {
                                 reassert_focus = Some(ext.focus_lock.clone());
                             }
                         }
                 }
                 "Page.navigatedWithinDocument" if root => {
                     let frame = event_params.get("frameId").and_then(Value::as_str);
-                    if (frame.is_none() || frame == entry.main_frame.as_deref())
+                    if (frame.is_none() || frame == meta.main_frame.as_deref())
                         && let Some(url) = event_params.get("url").and_then(Value::as_str) {
-                            entry.nav_seq += 1;
-                            entry.url = url.to_string();
+                            *meta.nav_seq += 1;
+                            *meta.url = url.to_string();
                         }
                 }
                 _ => {}
@@ -128,22 +147,55 @@ impl Relay {
             if forward {
                 let _ = ext.events.send(CdpEvent { method: method.clone(), params: event_params.clone(), session_id: source.clone() });
             }
+            if crashed
+                && let Some(mut handoff) = st.tabs.mark_crashed(tab)
+                && let Some(done) = handoff.done.take()
+            {
+                let _ = done.send("closed");
+            }
+            if recovered && st.tabs.mark_recovered(tab) {
+                let next_epoch = st.next_epoch();
+                if let Some(entry) = st.tabs.get_mut(&tab) {
+                    entry.driver = None;
+                    entry.attachment_epoch = next_epoch;
+                    if let Some(ext) = entry.extension_mut() {
+                        ext.frame_lookup = false;
+                    }
+                }
+                // Advancing `attachment_epoch` invalidates pending idle-release timers: drop held focus on the
+                // reloaded renderer (or re-assert it for a `keepVisible` agent tab, which has no idle timer).
+                release_focus = Self::clear_focus(&mut st, tab, false);
+                if release_focus.is_none()
+                    && let Some(ext) = st.tabs.get_mut(&tab).and_then(Tab::extension_mut)
+                {
+                    ext.focus_enabling = None;
+                    if ext.attach.is_focused() && !waiting {
+                        reassert_focus = Some(ext.focus_lock.clone());
+                    }
+                }
+            }
+        }
+        if let Some(lock) = release_focus {
+            self.spawn_focus_sync(tab, lock, false);
         }
         if let Some(lock) = reassert_focus {
             self.reassert_focus(tab, lock);
         }
-        return_follow_up(self, tab, follow_up);
+        return_follow_up(self, target.clone(), tab, follow_up);
+        if look_up_frame
+            && let Some((link, local)) = target
+        {
+            self.look_up_main_frame(&link, tab, local, epoch, None);
+        }
         if crashed {
-            let link = {
-                let mut st = self.st();
-                if let Some(mut handoff) = st.handoffs.remove(&tab) {
-                    handoff.done.take().map(|d| d.send("closed"));
-                }
-                st.browser_tab(tab)
-            };
+            let link = self.st().browser_tab(tab);
             if let Some((link, local)) = link {
-                link.reject_tab(local, &format!("Target crashed: tab {tab}"));
+                link.reject_tab(local, crate::link::CloseCause::TargetCrashed, &format!("Target crashed: tab {tab}"));
             }
+            self.refresh_presentation(tab, false);
+        }
+        if recovered {
+            rlog!("tab.recovered", tabId = tab);
             self.refresh_presentation(tab, false);
         }
         if source.is_none() {
@@ -195,6 +247,67 @@ impl Relay {
         }
     }
 
+    /// Chrome swaps a prerendered page into the tab without a `Page.frameNavigated`: its main frame has a new id that
+    /// only later events name. Asks the frame tree for the main frame, and judges its URL when it changed. A tab just
+    /// taken over passes `always`, the URL its target reported: its page is judged either way, by that URL when the
+    /// frame tree can't be read.
+    pub(crate) fn look_up_main_frame(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, epoch: u64, always: Option<String>) {
+        let relay = self.clone();
+        let link = link.clone();
+        tokio::spawn(async move {
+            let tree = relay.debugger_on_fenced(&link, tab, local, Some(epoch), None, "Page.getFrameTree", json!({}), Some(Duration::from_secs(5))).await;
+            let navigating = navigate_calls(&relay.inflight);
+            let mut reassert_focus: Option<Arc<tokio::sync::Mutex<()>>> = None;
+            let refused = {
+                let mut st = relay.st();
+                if !same_extension_attachment(&st, &link, tab, local, epoch) {
+                    return;
+                }
+                let waiting = st.tabs.has_handoff(tab);
+                let judge = {
+                    let Some((ext, meta)) = st.tabs.get_mut(&tab).and_then(Tab::extension_and_meta_mut) else { return };
+                    ext.frame_lookup = false;
+                    let tree = tree.as_ref().ok().map(|tree| &tree["frameTree"]);
+                    match tree.and_then(|tree| Some((tree, tree["frame"]["id"].as_str()?, tree["frame"]["url"].as_str()?))) {
+                        Some((tree, id, url)) => {
+                            let mut children: Vec<&Value> = tree["childFrames"].as_array().into_iter().flatten().collect();
+                            while let Some(child) = children.pop() {
+                                if let Some(child_id) = child["frame"]["id"].as_str() {
+                                    ext.child_frames.insert(child_id.to_string());
+                                }
+                                children.extend(child["childFrames"].as_array().into_iter().flatten());
+                            }
+                            if meta.main_frame.as_deref().unwrap_or(meta.target_id) != id {
+                                rlog!("tab.main_frame", tabId = tab, url = short_url(url));
+                                *meta.main_frame = Some(id.to_string());
+                                if *meta.url != url {
+                                    *meta.nav_seq += 1;
+                                    *meta.url = url.to_string();
+                                }
+                                if ext.attach.is_focused() && !waiting {
+                                    reassert_focus = Some(ext.focus_lock.clone());
+                                }
+                                Some(url.to_string())
+                            } else {
+                                always.map(|_| url.to_string())
+                            }
+                        }
+                        None => always,
+                    }
+                };
+                judge
+                    .filter(|url| real_url(url))
+                    .and_then(|url| Self::check_committed_url_locked(&mut st, &navigating, tab, &url).map(|popup| (url, popup)))
+            };
+            if let Some(lock) = reassert_focus {
+                relay.reassert_focus(tab, lock);
+            }
+            if let Some((url, popup)) = refused {
+                relay.spawn_allowlist_remediation(tab, &url, popup, Some((link, local, epoch)));
+            }
+        });
+    }
+
     /// Ends the navigate calls running in `tab` with `message` as their error; returns how many.
     fn stop_navigate_calls(&self, tab: i64, message: &str) -> usize {
         let navigating = navigate_calls(&self.inflight);
@@ -207,8 +320,8 @@ impl Relay {
     /// The tab's rules and main frame, when it has an allowlist.
     pub(crate) fn enforced(&self, tab: i64) -> Option<(Vec<domain::OriginRule>, String)> {
         let st = self.st();
-        let entry = st.tabs.get(&tab)?;
-        Some((rules(&entry.options)?, entry.main_frame.clone().unwrap_or_else(|| entry.target_id.clone())))
+        let entry = st.table_of(tab).get(&tab)?;
+        Some((rules(&entry.options)?, entry.main_frame.clone().unwrap_or_else(|| entry.target_id().to_string())))
     }
 
     pub fn check_committed_url(self: &Arc<Self>, tab: i64, url: &str) -> bool {
@@ -232,56 +345,125 @@ impl Relay {
     /// A real document was checked: the popup no longer waits for its first one.
     fn document_checked(&self, tab: i64, url: &str) {
         if real_url(url)
-            && let Some(entry) = self.st().tabs.get_mut(&tab) {
+            && let Some(entry) = self.st().table_of_mut(tab).get_mut(&tab) {
                 entry.fresh_popup = false;
             }
     }
 
-    pub(crate) fn allowlist_violation(self: &Arc<Self>, tab: i64, url: &str, reason: &str) {
-        let navigating = navigate_calls(&self.inflight);
-        let popup = {
-            let mut st = self.st();
-            let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            let popup = entry.fresh_popup && entry.owner == Owner::Relay;
-            entry.fresh_popup = false;
-            let opener = entry.opener.filter(|_| popup);
-            let action = if popup { "closed the popup" } else { "sent the tab back to about:blank" };
-            let warning = format!("Domain allowlist: tab {tab} went to {}, but {reason}; browse {action}. Ask the user before going elsewhere.", short_url(url));
-            // A navigate call that led there ends now with this as its error, instead of reporting a load that didn't
-            // happen (or waiting out its timeout).
-            let stopped = !popup && st.stop_calls_with_ids(&navigating, tab, &warning) > 0;
-            // A closed popup can't carry the news: its opener does.
-            match opener {
-                _ if stopped => {}
-                Some(opener) => {
-                    if let Some(opener) = st.tabs.get_mut(&opener) {
-                        opener.add_warning(warning);
-                    }
-                }
+    pub(crate) fn navigate_call_ids(&self) -> Vec<u64> {
+        navigate_calls(&self.inflight)
+    }
+
+    /// Evaluates `url` against `tab`'s allowlist under an already-held `State` lock, returning `Some(popup)` when
+    /// refused (so the caller can spawn fenced remediation after releasing the lock) or `None` when allowed or gone.
+    pub(crate) fn check_committed_url_locked(st: &mut State, navigating: &[u64], tab: i64, url: &str) -> Option<bool> {
+        let tab_rules = {
+            let entry = st.table_of_mut(tab).get_mut(&tab)?;
+            match rules(&entry.options) {
+                Some(tab_rules) => tab_rules,
                 None => {
-                    if let Some(entry) = st.tabs.get_mut(&tab) {
-                        entry.add_warning(warning);
+                    if real_url(url) {
+                        entry.fresh_popup = false;
                     }
+                    return None;
                 }
             }
-            popup
         };
+        match domain::check_url(url, &tab_rules, false) {
+            domain::UrlDecision::Allowed { .. } => {
+                if real_url(url)
+                    && let Some(entry) = st.table_of_mut(tab).get_mut(&tab)
+                {
+                    entry.fresh_popup = false;
+                }
+                None
+            }
+            domain::UrlDecision::Refused(reason) => record_allowlist_violation_locked(st, navigating, tab, url, &reason),
+        }
+    }
+
+    pub(crate) fn allowlist_violation(self: &Arc<Self>, tab: i64, url: &str, reason: &str) {
+        let navigating = navigate_calls(&self.inflight);
+        let Some(popup) = record_allowlist_violation_locked(&mut self.st(), &navigating, tab, url, reason) else {
+            return;
+        };
+        self.spawn_allowlist_remediation(tab, url, popup, None);
+    }
+
+    pub(crate) fn spawn_allowlist_remediation(self: &Arc<Self>, tab: i64, url: &str, popup: bool, fence: Option<(Arc<Link>, i64, u64)>) {
         rlog!("allowlist.violation", tabId = tab, url = short_url(url), popup = popup);
         let relay = self.clone();
         tokio::spawn(async move {
+            if let Some((link, local, epoch)) = fence {
+                relay.remediate_allowlist_fenced(&link, tab, local, epoch, popup).await;
+                return;
+            }
             if popup {
                 let _ = relay.close_or_release(tab).await;
                 return;
             }
             // A direct tab is blanked through its unguarded driver, so even a read-only tab leaves the page.
-            let raw = relay.st().tabs.get(&tab).and_then(Tab::direct).map(|d| d.raw_driver.clone());
+            let raw = relay.st().table_of(tab).get(&tab).and_then(Tab::direct).map(|d| d.raw_driver.clone());
             if let Some(raw) = raw {
                 let _ = tokio::time::timeout(Duration::from_secs(10), raw.navigate("about:blank", None)).await;
+                return;
+            }
+            if crate::relay::TabOwner::of(tab).is_pane() {
                 return;
             }
             let _ = relay.debugger(tab, None, "Page.stopLoading", json!({}), Some(Duration::from_secs(3))).await;
             let _ = relay.debugger(tab, None, "Page.navigate", json!({ "url": "about:blank" }), Some(Duration::from_secs(10))).await;
         });
+    }
+
+    pub(crate) async fn remediate_allowlist_fenced(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, epoch: u64, popup: bool) {
+        if popup {
+            self.close_popup_fenced(link, tab, local, epoch).await;
+            return;
+        }
+        if matches!(
+            self.debugger_on_fenced(link, tab, local, Some(epoch), None, "Page.stopLoading", json!({}), Some(Duration::from_secs(3))).await,
+            Err(RpcError::NotConnected(_) | RpcError::Closed { interrupted: false, .. })
+        ) {
+            return;
+        }
+        let _ = self.debugger_on_fenced(link, tab, local, Some(epoch), None, "Page.navigate", json!({ "url": "about:blank" }), Some(Duration::from_secs(10))).await;
+    }
+
+    async fn close_popup_fenced(self: &Arc<Self>, link: &Arc<Link>, tab: i64, local: i64, epoch: u64) {
+        // Validate the epoch fence and enqueue `tabs.remove` under one `State` lock so a replacement cannot be removed.
+        let (close_token, call) = {
+            let mut st = self.st();
+            if !same_extension_attachment(&st, link, tab, local, epoch) {
+                return;
+            }
+            if st.table_of(tab).get(&tab).is_none_or(|entry| entry.owner != Owner::Relay) {
+                return;
+            }
+            let Ok(call) = link.enqueue("tabs.remove", json!({ "tabId": local }), None) else {
+                return;
+            };
+            let Some((token, _)) = st.table_of_mut(tab).begin_close(tab) else {
+                return;
+            };
+            (token, call)
+        };
+        match call.wait().await {
+            Ok(_) | Err(RpcError::Wire { kind: WireError::MissingTab, .. }) => {
+                let (removed, handoff_done) = {
+                    let mut st = self.st();
+                    if !same_extension_attachment(&st, link, tab, local, epoch) || !st.table_of(tab).is_closing_with(tab, close_token) {
+                        st.table_of_mut(tab).cancel_close(tab, close_token);
+                        return;
+                    }
+                    crate::tabs::remove_tab_locked(&mut st, tab, "target-closed")
+                };
+                self.finish_remove_tab(tab, removed, handoff_done, None, Release { gone: true, ..Release::default() }, "target-closed");
+            }
+            Err(_) => {
+                self.st().table_of_mut(tab).cancel_close(tab, close_token);
+            }
+        }
     }
 
     /// A fresh popup whose URL couldn't be asked again is unverified: close it, leaving the news with its opener the
@@ -290,8 +472,8 @@ impl Relay {
     pub(crate) fn close_unverified_popup(self: &Arc<Self>, tab: i64, error: &str) {
         {
             let mut st = self.st();
-            let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            if !entry.fresh_popup || entry.closing || entry.owner != Owner::Relay {
+            let Some(entry) = st.table_of_mut(tab).get_open_mut(tab) else { return };
+            if !entry.fresh_popup || entry.owner != Owner::Relay {
                 return;
             }
             entry.fresh_popup = false;
@@ -299,7 +481,7 @@ impl Relay {
             // A closed popup can't carry the news: its opener does.
             match entry.opener {
                 Some(opener) => {
-                    if let Some(opener) = st.tabs.get_mut(&opener) {
+                    if let Some(opener) = st.table_of_mut(opener).get_mut(&opener) {
                         opener.add_warning(warning);
                     }
                 }
@@ -312,6 +494,39 @@ impl Relay {
             let _ = relay.close_or_release(tab).await;
         });
     }
+}
+
+pub(crate) fn same_extension_attachment(st: &State, link: &Arc<Link>, tab: i64, local: i64, epoch: u64) -> bool {
+    st.is_current_link(link)
+        && st.browser_tab(tab).is_some_and(|(l, loc)| Arc::ptr_eq(&l, link) && loc == local)
+        && st.table_of(tab).get(&tab).is_some_and(|entry| entry.extension().is_some() && entry.attachment_epoch == epoch)
+}
+
+fn record_allowlist_violation_locked(st: &mut State, navigating: &[u64], tab: i64, url: &str, reason: &str) -> Option<bool> {
+    let entry = st.table_of_mut(tab).get_mut(&tab)?;
+    let popup = entry.fresh_popup && entry.owner == Owner::Relay;
+    entry.fresh_popup = false;
+    let opener = entry.opener.filter(|_| popup);
+    let action = if popup { "closed the popup" } else { "sent the tab back to about:blank" };
+    let warning = format!("Domain allowlist: tab {tab} went to {}, but {reason}; browse {action}. Ask the user before going elsewhere.", short_url(url));
+    // A navigate call that led there ends now with this as its error, instead of reporting a load that didn't
+    // happen (or waiting out its timeout).
+    let stopped = !popup && st.stop_calls_with_ids(navigating, tab, &warning) > 0;
+    // A closed popup can't carry the news: its opener does.
+    match opener {
+        _ if stopped => {}
+        Some(opener) => {
+            if let Some(opener) = st.table_of_mut(opener).get_mut(&opener) {
+                opener.add_warning(warning);
+            }
+        }
+        None => {
+            if let Some(entry) = st.table_of_mut(tab).get_mut(&tab) {
+                entry.add_warning(warning);
+            }
+        }
+    }
+    Some(popup)
 }
 
 /// The ids of the running `navigate` calls.
@@ -357,47 +572,79 @@ fn observe_protected_frame(
     let parent = frame.and_then(|f| f.get("parentId")).and_then(Value::as_str).map(str::to_string);
     let intent = matches!(method, "Page.frameRequestedNavigation" | "Page.frameScheduledNavigation" | "Page.frameStartedNavigating");
     let event = |method: &str, params: Value| CdpEvent { method: method.into(), params, session_id: None };
-    if ext.protected_frames.contains(&frame_id) {
+    if ext.passive_frames.contains_key(&frame_id) {
         if method == "Page.frameDetached" {
-            ext.protected_frames.remove(&frame_id);
+            ext.passive_frames.remove(&frame_id);
             ext.child_frames.remove(&frame_id);
-            if ext.protected_frames.is_empty() && std::mem::replace(&mut ext.protected_ui, false) {
-                rlog!("tab.protected_ui", tabId = tab, blocked = false);
+            if ext.passive_frames.is_empty() {
+                let effect = ext.apply_attach(AttachEvent::PassiveFramesCleared);
+                log_attach_effect(tab, effect, None, None, "");
             }
             return (false, Vec::new());
         }
         if method == "Page.frameNavigated"
             && let (Some(url), Some(parent)) = (frame_url, parent)
-            && !is_restricted_url(url)
         {
-            ext.protected_frames.remove(&frame_id);
-            if ext.protected_frames.is_empty() {
-                ext.protected_ui = false;
+            if !is_restricted_url(url) {
+                ext.passive_frames.remove(&frame_id);
+                if ext.passive_frames.is_empty() {
+                    let effect = ext.apply_attach(AttachEvent::PassiveFramesCleared);
+                    log_attach_effect(tab, effect, None, None, "");
+                }
+                return (true, vec![event("Page.frameAttached", json!({ "frameId": frame_id, "parentFrameId": parent }))]);
             }
-            return (true, vec![event("Page.frameAttached", json!({ "frameId": frame_id, "parentFrameId": parent }))]);
+            ext.passive_frames.insert(frame_id, ext_id_from_url(url));
+            if matches!(resolve_ext_id(None, &ext.passive_frames), ExtAttribution::Ambiguous) {
+                ext.apply_attach(AttachEvent::PassiveFramesAmbiguous);
+            }
         }
         return (false, Vec::new());
     }
-    let restricted = if intent {
-        params.get("url").and_then(Value::as_str).is_some_and(is_restricted_url) && ext.child_frames.contains(&frame_id)
+    let restricted_url = if intent {
+        params.get("url").and_then(Value::as_str).filter(|u| is_restricted_url(u) && ext.child_frames.contains(&frame_id))
+    } else if method == "Page.frameNavigated" && parent.is_some() {
+        frame_url.filter(|u| is_restricted_url(u))
     } else {
-        method == "Page.frameNavigated" && parent.is_some() && frame_url.is_some_and(is_restricted_url)
+        None
     };
     if method == "Page.frameDetached" {
         ext.child_frames.remove(&frame_id);
     }
-    if !restricted {
+    let Some(url) = restricted_url else {
         return (true, Vec::new());
+    };
+    let ext_id = ext_id_from_url(url);
+    if ext.passive_frames.insert(frame_id.clone(), ext_id.clone()).is_none() {
+        rlog!("tab.extension_frame", tabId = tab, extId = ext_id);
     }
-    ext.protected_frames.insert(frame_id.clone());
-    if !std::mem::replace(&mut ext.protected_ui, true) {
-        rlog!("tab.protected_ui", tabId = tab, blocked = true, frame = "extension");
+    if matches!(resolve_ext_id(None, &ext.passive_frames), ExtAttribution::Ambiguous) {
+        ext.apply_attach(AttachEvent::PassiveFramesAmbiguous);
     }
     (false, vec![event("Page.frameDetached", json!({ "frameId": frame_id, "reason": "remove" }))])
 }
 
-fn return_follow_up(relay: &Arc<Relay>, tab: i64, commands: Vec<(Option<String>, &'static str, Value)>) {
+/// Whether a top-level `Page` event names a frame that is neither the main frame nor a child frame browse has seen.
+/// A frame the event says has a parent is remembered as a child instead.
+fn unannounced_frame(main_frame: Option<&str>, target_id: &str, ext: &mut crate::relay::ExtensionTab, method: &str, params: &Value) -> bool {
+    let frame = params.get("frame");
+    let Some(frame_id) = params.get("frameId").and_then(Value::as_str).or_else(|| frame.and_then(|f| f.get("id")).and_then(Value::as_str)) else {
+        return false;
+    };
+    if method == "Page.frameDetached" || frame_id == main_frame.unwrap_or(target_id) || ext.child_frames.contains(frame_id) || ext.passive_frames.contains_key(frame_id) {
+        return false;
+    }
+    let parent = params.get("parentFrameId").or_else(|| frame.and_then(|f| f.get("parentId")));
+    if parent.and_then(Value::as_str).is_some() {
+        ext.child_frames.insert(frame_id.to_string());
+        return false;
+    }
+    // A main-frame `Page.frameNavigated` carries its own id and URL.
+    method != "Page.frameNavigated"
+}
+
+fn return_follow_up(relay: &Arc<Relay>, target: Option<(Arc<Link>, i64)>, tab: i64, commands: Vec<(Option<String>, &'static str, Value)>) {
+    let Some((link, local)) = target else { return };
     for (session, method, params) in commands {
-        relay.debugger_best_effort(tab, session, method, params);
+        relay.debugger_best_effort_on(&link, tab, local, session, method, params);
     }
 }

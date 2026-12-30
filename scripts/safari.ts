@@ -15,7 +15,7 @@ export async function stageSafari(dist = path.join(output, "extension")) {
   await mkdir(path.join(dist, "icons"), { recursive: true })
   const src = path.join(root, "firefox-ext")
   const manifest = await Bun.file(path.join(src, "manifest.json")).json()
-  applyManifestVersion(manifest, (await Bun.file(path.join(root, "cli/package.json")).json()).version)
+  applyManifestVersion(manifest, (await Bun.file(path.join(root, "package.json")).json()).version)
   delete manifest.browser_specific_settings
   delete manifest.options_ui.open_in_tab
   for (const script of manifest.content_scripts) delete script.match_about_blank

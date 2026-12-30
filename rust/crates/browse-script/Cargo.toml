@@ -21,6 +21,7 @@ tokio.workspace = true
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "0dec2e3196072e559439b90e69416b3b641874e3", default-features = false, features = ["compiler"] }
 
 [dev-dependencies]
+browse-core = { workspace = true, features = ["testing"] }
 browse-capture.workspace = true
 browse-cdp.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

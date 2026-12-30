@@ -7,7 +7,7 @@
 //
 //   node stress/stealth/run.ts --probe-only [--browser Chrome | --browsers chrome,firefox | --browsers all]
 //                              [--min-score 85] [--strict] [--baseline path/scorecard.json] [--update-baseline path]
-//                              [--keep-visible] [--keep-tab] [--json] [--out dir]
+//                              [--with-decoy] [--keep-visible] [--keep-tab] [--json] [--out dir]
 //   node stress/stealth/run.ts [--sites-only] [--sites sannysoft,rebrowser,brotector] [--sites-file sites.json]
 //                              [--wait-ms 8000] [--list-sites]
 //
@@ -21,7 +21,15 @@ import { parseArgs } from "node:util"
 import { binaryPath as installedBinary, resultsRoot } from "../lib/env.ts"
 import { McpClient, type ToolResult } from "../lib/mcp.ts"
 import { mdEscape, oneLine } from "../lib/results.ts"
-import { detectBrowserKind, formatScorecardMarkdown, scoreProbe, type Scorecard } from "./score.ts"
+import {
+  classifyDecoyError,
+  detectBrowserKind,
+  evaluateDecoyReport,
+  formatScorecardMarkdown,
+  scoreProbe,
+  type DecoyIframeCheck,
+  type Scorecard,
+} from "./score.ts"
 import { defaultSites, genericExtract, type DetectorSite } from "./sites.ts"
 
 type ConnectedBrowser = {
@@ -36,6 +44,7 @@ type ConnectedBrowser = {
 const { values: args } = parseArgs({
   options: {
     "probe-only": { type: "boolean", default: false },
+    "with-decoy": { type: "boolean", default: false },
     "sites-only": { type: "boolean", default: false },
     sites: { type: "string" },
     "sites-file": { type: "string" },
@@ -176,7 +185,7 @@ async function startProbeServer(): Promise<{
     if (pathname === "/" || pathname === "/probe.html") {
       const hdrs = normalizeHeaders(request.headers)
       if (parsed.searchParams.get("ua_override") === "1") recorded.uaOverride = hdrs
-      else recorded.document = hdrs
+      else if (parsed.searchParams.get("decoy") !== "1") recorded.document = hdrs
       return send("text/html; charset=utf-8", fs.readFileSync(path.join(here, "probe.html")))
     }
     if (pathname === "/nav-next") {
@@ -249,7 +258,7 @@ async function main(): Promise<number> {
 
   async function execInTab(tab: number, code: string, timeoutMs = baseTimeoutMs): Promise<{ readonly text: string; readonly parsed: ReturnType<typeof parseExecuteText>; readonly result: ToolResult }> {
     const result = await client.call("execute", { tab, code, timeoutMs }, timeoutMs + 30_000)
-    if (result.isError) throw new Error(`execute failed: ${result.text.slice(0, 800)}`)
+    if (result.isError) throw new Error(`execute failed: ${result.text}`)
     return { text: result.text, parsed: parseExecuteText(result.text), result }
   }
 
@@ -408,10 +417,79 @@ async function main(): Promise<number> {
               uaOverride = { ...uaRes, headers: probeServer.getHeaders().uaOverride }
             }
 
+            let decoyIframeCheck: DecoyIframeCheck | null = null
+            if (args["with-decoy"]) {
+              let decoyTab: number | null = null
+              try {
+                const decoyOpened = await client.call("tabs", {
+                  action: "new",
+                  url: "about:blank",
+                  browser: browser.id,
+                  group,
+                  ...(args["keep-visible"] ? { keepVisible: true } : {}),
+                }, 60_000)
+                if (decoyOpened.isError) throw new Error(`tabs new failed: ${decoyOpened.text}`)
+                const openedId = Number(decoyOpened.data?.tab)
+                if (!Number.isFinite(openedId)) throw new Error(`tabs new returned no numeric tab id: ${decoyOpened.text}`)
+                decoyTab = openedId
+              } catch (error) {
+                decoyIframeCheck = { status: "error", error: oneLine(error) }
+              }
+              if (decoyTab !== null) {
+                try {
+                  const readDecoyPresent = isFirefoxWebExt
+                    ? `await page.evaluate(() => Boolean(document.getElementById('decoy-ext-frame')), undefined, false)`
+                    : `await page.evaluate(() => Boolean(document.getElementById('decoy-ext-frame')))`
+                  const decoyRes = await execJson<{
+                    error?: unknown
+                    decoyIframeIncluded?: unknown
+                    evictedDecoys?: unknown
+                    present?: unknown
+                  }>(
+                    decoyTab,
+                    `stealth-decoy-${key}.json`,
+                    `
+                      await page.goto(${JSON.stringify(`${probeServer.url}?decoy=1`)}, { waitUntil: "load" })
+                      await page.locator('#ready[data-ready="1"]').waitFor({ timeout: 10000 })
+                      await page.click('#finish')
+                      await page.locator('#report[data-done="1"]').waitFor({ timeout: 20000 })
+                      const parsed = JSON.parse(${readReport})
+                      const present = ${readDecoyPresent}
+                      return {
+                        error: parsed?.error,
+                        decoyIframeIncluded: parsed?.artifacts?.decoyIframeIncluded,
+                        evictedDecoys: parsed?.artifacts?.evictedDecoys,
+                        present,
+                      }
+                    `,
+                    Math.min(baseTimeoutMs, 45_000),
+                  )
+                  decoyIframeCheck = evaluateDecoyReport(decoyRes.data)
+                } catch (error) {
+                  decoyIframeCheck = { status: classifyDecoyError(error), error: oneLine(error) }
+                } finally {
+                  let closeError: string | undefined
+                  try {
+                    const closed = await client.call("tabs", { action: "close", tab: decoyTab }, 30_000)
+                    if (closed.isError) closeError = oneLine(closed.text || `tabs close failed for tab ${decoyTab}`)
+                  } catch (error) {
+                    closeError = oneLine(error)
+                  }
+                  if (closeError !== undefined) {
+                    console.error(`probe[${key}]: failed to close decoy tab ${decoyTab}: ${closeError}`)
+                    decoyIframeCheck = decoyIframeCheck
+                      ? { ...decoyIframeCheck, closeError }
+                      : { status: "error", error: `decoy tab ${decoyTab} close failed: ${closeError}`, closeError }
+                  }
+                }
+              }
+            }
+
             const report = {
               ...finished.data.report,
               headers: probeServer.getHeaders(),
               ...(uaOverride ? { uaOverride } : {}),
+              ...(decoyIframeCheck ? { decoyIframeCheck } : {}),
               mainWorldEvaluateStack: mainWorld,
               executeWarnings: finished.parsed.warnings,
             }

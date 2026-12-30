@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::redaction::{Header, MINIMUM_KNOWN_SUBSTRING_LENGTH, SecretRedactor};
+use crate::redaction::{Header, MINIMUM_KNOWN_SUBSTRING_LENGTH, PlusMode, SecretRedactor, is_url_header};
 
 pub const MAX_BODY_BYTES: usize = 1_000_000;
 pub const MAX_TOTAL_BODY_BYTES: usize = 25_000_000;
@@ -210,15 +210,22 @@ pub fn protect_entry(entry: &CapturedEntry, redactor: &mut SecretRedactor) -> Ca
 }
 
 fn redact_known_values(entry: CapturedEntry, redactor: &SecretRedactor) -> CapturedEntry {
-    let text = |value: &str| redactor.redact_known_substrings(value, MINIMUM_KNOWN_SUBSTRING_LENGTH);
+    let url = |value: &str| redactor.redact_known_in(value, MINIMUM_KNOWN_SUBSTRING_LENGTH, PlusMode::QueryOrFragment);
     let headers = |headers: Vec<Header>| {
-        headers.into_iter().map(|header| Header { value: text(&header.value), name: header.name }).collect::<Vec<_>>()
+        headers
+            .into_iter()
+            .map(|header| {
+                let plus = if is_url_header(&header.name) { PlusMode::QueryOrFragment } else { PlusMode::Literal };
+                let value = redactor.redact_known_in(&header.value, MINIMUM_KNOWN_SUBSTRING_LENGTH, plus);
+                Header { name: header.name, value }
+            })
+            .collect::<Vec<_>>()
     };
     let body = |body: Option<CapturedBody>| body.map(|body| redact_structured_body(body, redactor));
     let mut entry = entry;
-    entry.request.url = text(&entry.request.url);
+    entry.request.url = url(&entry.request.url);
     entry.request.headers = headers(std::mem::take(&mut entry.request.headers));
-    entry.request.redirected_from = entry.request.redirected_from.as_deref().map(text);
+    entry.request.redirected_from = entry.request.redirected_from.as_deref().map(url);
     entry.request.body = body(entry.request.body.take());
     if let Some(response) = entry.response.as_mut() {
         response.headers = headers(std::mem::take(&mut response.headers));
@@ -229,16 +236,31 @@ fn redact_known_values(entry: CapturedEntry, redactor: &SecretRedactor) -> Captu
 
 fn redact_structured_body(body: CapturedBody, redactor: &SecretRedactor) -> CapturedBody {
     let Some(text) = &body.text else { return body };
-    if !body.mime_type.to_ascii_lowercase().contains("json") {
-        return body;
+    let mime = body.mime_type.to_ascii_lowercase();
+    if mime.contains("json") {
+        return match serde_json::from_str::<Value>(text) {
+            Ok(value) => {
+                let text = serde_json::to_string(&redact_known_scalars(value, redactor)).unwrap_or_default();
+                CapturedBody { text: Some(text), ..body }
+            }
+            Err(_) => CapturedBody { text: None, truncated: true, omitted: Some(UNREDACTABLE.into()), ..body },
+        };
     }
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) => {
-            let text = serde_json::to_string(&redact_known_scalars(value, redactor)).unwrap_or_default();
-            CapturedBody { text: Some(text), ..body }
-        }
-        Err(_) => CapturedBody { text: None, truncated: true, omitted: Some(UNREDACTABLE.into()), ..body },
+    if mime.contains("application/x-www-form-urlencoded") {
+        let text = text
+            .split('&')
+            .map(|part| match part.split_once('=') {
+                Some((key, value)) => {
+                    let value = redactor.redact_known_body_in(value, MINIMUM_KNOWN_BODY_SUBSTRING_LENGTH, PlusMode::Form);
+                    format!("{key}={value}")
+                }
+                None => part.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        return CapturedBody { text: Some(text), ..body };
     }
+    body
 }
 
 fn redact_known_scalars(value: Value, redactor: &SecretRedactor) -> Value {
@@ -366,6 +388,137 @@ mod tests {
         let value = serde_json::to_value(&redacted[0]).unwrap();
         assert_eq!(value["request"]["body"]["text"], "api_key=[redacted]");
         assert_eq!(value["response"]["body"]["text"], r#"{"url":"https://x/y?api_key=k1234567890"}"#);
+    }
+
+    #[test]
+    fn short_code_field_does_not_corrupt_other_exchanges() {
+        let mut first = entry(
+            "http://127.0.0.1:8000/api",
+            vec![],
+            Some(r#"{"code":0,"msg":"ok","country_code":"US"}"#),
+            Some(r#"{"code":0,"msg":"ok"}"#),
+        );
+        first.response.as_mut().unwrap().headers.push(Header {
+            name: "Date".into(),
+            value: "Sun, 27 Dec 2026 10:00:00 GMT".into(),
+        });
+        let second = entry(
+            "http://127.0.0.1:8000/orders?page=10&limit=100",
+            vec![],
+            None,
+            Some(r#"{"price":"100.50","qty":0,"due":"2026-10-01","currency":"USD","status":"SUSPENDED"}"#),
+        );
+        let (redacted, omissions) = finish(&[first, second]);
+        assert_eq!(omissions, 0);
+        assert_eq!(redacted[0].request.url, "http://127.0.0.1:8000/api");
+        assert_eq!(
+            redacted[0].response.as_ref().unwrap().body.as_ref().unwrap().text.as_deref(),
+            Some(r#"{"code":"[redacted]","msg":"ok"}"#)
+        );
+        assert_eq!(
+            header(&redacted[0].response.as_ref().unwrap().headers, "date"),
+            Some("Sun, 27 Dec 2026 10:00:00 GMT")
+        );
+        assert_eq!(redacted[1].request.url, "http://127.0.0.1:8000/orders?page=10&limit=100");
+        assert_eq!(
+            redacted[1].response.as_ref().unwrap().body.as_ref().unwrap().text.as_deref(),
+            Some(r#"{"price":"100.50","qty":0,"due":"2026-10-01","currency":"USD","status":"SUSPENDED"}"#)
+        );
+    }
+
+    #[test]
+    fn short_cookies_and_numbers_keep_json_primitive_types() {
+        let entries = vec![
+            entry(
+                "https://api.test/items?api_key=1234567890",
+                vec![
+                    Header {
+                        name: "Cookie".into(),
+                        value: "consent=true; visits=1; disabled=false; empty=null; session=123456789012; numsid=1234567890123456; sid=abcdefghijklmnop".into(),
+                    },
+                    Header {
+                        name: "X-Api-Key".into(),
+                        value: "9876543210".into(),
+                    },
+                ],
+                Some(r#"{"max_tokens":4096,"otp":"492817"}"#),
+                Some(r#"{"ok":true,"disabled":false,"count":1,"ids":[1,2],"nil":null,"text":"true","limit":4096,"echo_num":492817,"echo_key":1234567890,"echo_hdr_key":9876543210,"echo_session":123456789012,"echo_numsid":1234567890123456,"echo_sid":"abcdefghijklmnop"}"#),
+            ),
+        ];
+        let (redacted, omissions) = finish(&entries);
+        assert_eq!(omissions, 0);
+        let value = serde_json::to_value(&redacted[0]).unwrap();
+        assert_eq!(
+            value["request"]["headers"][0]["value"],
+            "consent=[redacted]; visits=[redacted]; disabled=[redacted]; empty=[redacted]; session=[redacted]; numsid=[redacted]; sid=[redacted]"
+        );
+        assert_eq!(value["request"]["headers"][1]["value"], "[redacted]");
+        assert_eq!(
+            value["response"]["body"]["text"],
+            r#"{"ok":true,"disabled":false,"count":1,"ids":[1,2],"nil":null,"text":"true","limit":4096,"echo_num":"[redacted]","echo_key":"[redacted]","echo_hdr_key":"[redacted]","echo_session":"[redacted]","echo_numsid":"[redacted]","echo_sid":"[redacted]"}"#
+        );
+    }
+
+    #[test]
+    fn plus_decoding_follows_url_header_and_form_context() {
+        let mut exchange = entry(
+            "https://api.test/v=1/my+secret+pass?q=my+secret+pass",
+            vec![
+                Header { name: "Referer".into(), value: "https://api.test/v=1/my+secret+pass?q=my+secret+pass".into() },
+                Header { name: "X-Note".into(), value: "note=my+secret+pass".into() },
+            ],
+            Some("password=my+secret+pass&note=my+secret+pass&keep=two+words"),
+            Some(r#"{"note":"note=my+secret+pass","raw":"my secret pass"}"#),
+        );
+        exchange.request.body.as_mut().unwrap().mime_type = "application/x-www-form-urlencoded".into();
+        let response_headers = &mut exchange.response.as_mut().unwrap().headers;
+        response_headers.push(Header { name: "Location".into(), value: "v=1/my+secret+pass?keep=1&q=my+secret+pass".into() });
+        response_headers.push(Header { name: "Content-Location".into(), value: "a=b/my+secret+pass".into() });
+        let (redacted, omissions) = finish(&[exchange]);
+        assert_eq!(omissions, 0);
+        let first = &redacted[0];
+        assert_eq!(first.request.url, "https://api.test/v=1/my+secret+pass?q=[redacted]");
+        assert_eq!(header(&first.request.headers, "referer"), Some("https://api.test/v=1/my+secret+pass?q=[redacted]"));
+        assert_eq!(header(&first.request.headers, "x-note"), Some("note=my+secret+pass"));
+        assert_eq!(
+            first.request.body.as_ref().unwrap().text.as_deref(),
+            Some("password=[redacted]&note=[redacted]&keep=two+words")
+        );
+        let response = first.response.as_ref().unwrap();
+        assert_eq!(header(&response.headers, "location"), Some("v=1/my+secret+pass?keep=1&q=[redacted]"));
+        assert_eq!(header(&response.headers, "content-location"), Some("a=b/my+secret+pass"));
+        assert_eq!(
+            response.body.as_ref().unwrap().text.as_deref(),
+            Some(r#"{"note":"note=my+secret+pass","raw":"[redacted]"}"#)
+        );
+    }
+
+    #[test]
+    fn form_pass_preserves_unrelated_percent_escapes() {
+        let mut exchange = entry(
+            "https://api.test/verify",
+            vec![],
+            Some("otp1=2&otp2=1&echo=%32&returnTo=%2Fhome"),
+            None,
+        );
+        exchange.request.body.as_mut().unwrap().mime_type = "application/x-www-form-urlencoded".into();
+        exchange
+            .response
+            .as_mut()
+            .unwrap()
+            .headers
+            .push(Header { name: "Location".into(), value: "/done?returnTo=%2Fhome&echo=%32".into() });
+        let (redacted, omissions) = finish(&[exchange]);
+        assert_eq!(omissions, 0);
+        let first = &redacted[0];
+        assert_eq!(
+            first.request.body.as_ref().unwrap().text.as_deref(),
+            Some("otp1=[redacted]&otp2=[redacted]&echo=[redacted]&returnTo=%2Fhome")
+        );
+        assert_eq!(
+            header(&first.response.as_ref().unwrap().headers, "location"),
+            Some("/done?returnTo=%2Fhome&echo=[redacted]")
+        );
     }
 
     #[test]

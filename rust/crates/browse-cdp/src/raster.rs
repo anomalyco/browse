@@ -129,6 +129,18 @@ pub(crate) fn cut(png: Vec<u8>, shot: &OnScreen, format: ImageFormat, quality: O
 const TILE_SIDE: f64 = 4_096.0;
 const MAX_TILED_PIXELS: u64 = 16 * 1024 * 1024;
 
+/// Minimal unclipped quality-1 JPEG parameters for a background-tab compositor nudge.
+///
+/// Omits `clip` and `captureBeyondViewport` so nudges don't resize Chrome's view, and omits `optimizeForSpeed` because
+/// only Chrome's PNG encoder reads it.
+fn nudge_params() -> Value {
+    json!({
+        "format": "jpeg",
+        "quality": 1,
+        "fromSurface": true,
+    })
+}
+
 impl CdpTabDriver {
     async fn capture_raw(
         &self,
@@ -151,17 +163,9 @@ impl CdpTabDriver {
         } else {
             params["quality"] = json!(quality.unwrap_or(80));
         }
-        // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny JPEG
-        // screenshots nudge Chromium to paint one.
-        let mut nudge = params.clone();
-        nudge["format"] = json!("jpeg");
-        nudge["quality"] = json!(1);
-        if let Some(object) = nudge.as_object_mut() {
-            object.remove("optimizeForSpeed");
-            if object.contains_key("clip") {
-                object.remove("captureBeyondViewport");
-            }
-        }
+        // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny unclipped
+        // JPEG screenshots nudge Chromium to paint one without resizing the view.
+        let nudge = nudge_params();
         let cdp = self.shared.cdp.clone();
         // The nudge sends live in a JoinSet: dropping this future (as the select below does when the capture
         // finishes first) aborts every nudge still pending, so no stray screenshots outlive the capture.
@@ -377,5 +381,17 @@ mod tests {
         let webp = cut(coordinates(40, 40), &shot, ImageFormat::Webp, None).unwrap();
         assert_eq!(webp.format, ImageFormat::Png);
         assert!(webp.note.unwrap().contains("webp"));
+    }
+
+    #[test]
+    fn nudge_params_are_unclipped_quality_one_jpeg() {
+        let params = nudge_params();
+        let object = params.as_object().unwrap();
+        assert_eq!(params["format"], json!("jpeg"));
+        assert_eq!(params["quality"], json!(1));
+        assert_eq!(params["fromSurface"], json!(true));
+        assert!(!object.contains_key("clip"));
+        assert!(!object.contains_key("captureBeyondViewport"));
+        assert!(!object.contains_key("optimizeForSpeed"));
     }
 }

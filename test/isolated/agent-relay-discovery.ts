@@ -88,8 +88,8 @@ test("an automatic connection scans a failed port and moves to the browse relay 
 test("saving the automatic address the page shows does not pin it", async () => {
   const before = FakeWebSocket.made.length
   const outcome = relay.connectTo("localhost:19990", "")
-  await until(() => FakeWebSocket.made.length > before)
-  // Presence-only again, and still on the automatic port: no address was stored.
+  await until(() => FakeWebSocket.made.length > before && FakeWebSocket.made.at(-1)!.sent.length > 0)
+  // Presence-only again (the relay answered), and still on the automatic port: no address was stored.
   FakeWebSocket.made.at(-1)!.close(1000)
   expect(await outcome).toMatchObject({ status: "unpaired" })
   expect((await stub.chrome.storage.local.get("agentRelayAddress")).agentRelayAddress).toBe("")

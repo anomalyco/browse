@@ -20,9 +20,22 @@ pub fn read_hostname(paths: &Paths) -> String {
     }
 }
 
-/// The preferred browser id or name from `config.json`, or `None` when unset.
+/// The browser id of an OpenCode Desktop session's in-app browser, the name it shows, and its keys' prefix.
+pub const IN_APP: &str = "in-app";
+pub const IN_APP_NAME: &str = "OpenCode Desktop (in-app)";
+pub const IN_APP_KEY: &str = "driver:in-app";
+pub const IN_APP_NOT_PREFERRED: &str =
+    "\"in-app\" is scoped to OpenCode Desktop sessions and cannot be set as the relay-wide preferredBrowser; use Desktop's setting instead.";
+
+/// Whether `name` is reserved for the in-app browser, which no external browser may answer to.
+pub fn is_reserved_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == IN_APP || lower.eq_ignore_ascii_case(IN_APP_NAME) || lower.starts_with(IN_APP_KEY)
+}
+
+/// The preferred browser id or name from `config.json`, or `None` when unset (or a reserved name).
 pub fn read_preferred_browser(paths: &Paths) -> Option<String> {
-    normalize_preferred_browser(read_json::<Value>(&paths.relay_config())?["preferredBrowser"].as_str())
+    normalize_preferred_browser(read_json::<Value>(&paths.relay_config())?["preferredBrowser"].as_str()).filter(|name| !is_reserved_name(name))
 }
 
 /// Whether a value asks to clear the preferred browser.
@@ -71,6 +84,9 @@ pub fn write_preferred_browser(paths: &Paths, browser: Option<&str>) -> anyhow::
     let file = paths.relay_config();
     let mut config = load_config_object(paths)?;
     let normalized = normalize_preferred_browser(browser);
+    if normalized.as_deref().is_some_and(is_reserved_name) {
+        bail!(IN_APP_NOT_PREFERRED);
+    }
     if let Some(map) = config.as_object_mut() {
         match &normalized {
             Some(value) => {

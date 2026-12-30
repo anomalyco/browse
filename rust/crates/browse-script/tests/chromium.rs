@@ -132,6 +132,25 @@ return {{
     let paid = h.value(r###"await page.frameLocator("iframe[title=Pay]").getByRole("button", { name: "Pay now" }).click(); return await page.frameLocator("iframe").locator("button").textContent()"###).await;
     assert_eq!(paid, "paid");
 
+    // Reads through an iframe that isn't on the page answer at once, as in the main page, instead of waiting and throwing.
+    let absent = h
+        .value(r###"const b = page.frameLocator("#captcha").locator("button"); const start = Date.now(); const r = [await b.isVisible(), await b.isHidden(), await b.count(), (await b.all()).length, await b.allTextContents(), await b.allInnerTexts()]; return { r, fast: Date.now() - start < 2000 }"###)
+        .await;
+    assert_eq!(absent, json!({ "r": [false, true, 0, 0, [], []], "fast": true }));
+    let inside = h.value(r###"return [await page.frameLocator("iframe[title=Pay]").locator("button").count(), await page.frameLocator("iframe[title=Pay]").locator("#nope").isVisible()]"###).await;
+    assert_eq!(inside, json!([1, false]));
+
+    // evaluateAll waits for the iframe and throws when it is missing instead of running the callback in the main frame.
+    let missing_eval = h
+        .value(r###"page.setDefaultTimeout(300); let error = null; try { await page.frameLocator("#captcha").locator("button").evaluateAll((els) => { document.body.dataset.leaked = "1"; return document.title }) } catch (e) { error = e.name } finally { page.setDefaultTimeout(undefined) } const leaked = await page.evaluate(() => document.body.dataset.leaked ?? null); return { error, leaked }"###)
+        .await;
+    assert_eq!(missing_eval, json!({ "error": "TimeoutError", "leaked": null }));
+    // When the iframe is present and nothing matches, evaluateAll still runs inside that iframe with an empty list.
+    let empty_in_frame = h
+        .value(r###"return await page.frameLocator("iframe[title=Pay]").locator("#nope").evaluateAll((els) => { const b = document.querySelector("button"); return { n: els.length, btn: b ? b.textContent : null, hasSave: !!document.querySelector("#save"), title: document.title } })"###)
+        .await;
+    assert_eq!(empty_in_frame, json!({ "n": 0, "btn": "paid", "hasSave": false, "title": "" }));
+
     // Strictness and clear errors.
     let (text, output) = h.run(r###"await page.locator("li.item").click({ timeout: 2000 })"###).await;
     assert!(output.is_error && text.contains("matches 3 elements"), "{text}");
@@ -144,6 +163,30 @@ return {{
     let text = h.script(r###"await page.click("text=Next page"); await page.waitForURL("**/next"); const t = await page.title(); await page.goBack(); return t"###).await;
     assert!(text.starts_with("Next") && text.contains("navigation"), "{text}");
     assert_eq!(h.value("page.url()").await, url);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatch_event_uses_the_class_for_its_type() {
+    let h = harness!();
+    let url = h.server.page(
+        "/dispatch",
+        r###"<!doctype html><title>Dispatch</title>
+<form onsubmit="event.preventDefault(); log.textContent += 'submitted '"><input type="checkbox" id="terms"><button id="save">Save</button></form>
+<input id="q" onkeydown="log.textContent += 'key=' + event.key + ' '">
+<pre id="log"></pre>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?})
+await page.locator("#terms").dispatchEvent("click")
+await page.locator("#save").dispatchEvent("click")
+await page.dispatchEvent("#q", "keydown", {{ key: "Enter" }})
+return {{ checked: await page.locator("#terms").isChecked(), log: await page.locator("#log").textContent() }}
+"###
+        ))
+        .await;
+    assert_eq!(result, json!({ "checked": true, "log": "submitted key=Enter " }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -176,13 +219,13 @@ return { out: await page.locator("#out").textContent(), found: (await snapshot({
     assert!(matches!(output.content.get(1), Some(Content::Image { mime_type, .. }) if mime_type == "image/png"), "{}", text_of(&output));
     let saved = h.value(r###"const r = await page.screenshot({ path: "shots/a.png" }); return { path: r.path, exists: (await files.read("shots/a.png", "base64")).length > 100 }"###).await;
     assert_eq!(saved["exists"], true, "{saved}");
-    assert!(saved["path"].as_str().unwrap().ends_with("shots/a.png"));
+    assert!(std::path::Path::new(saved["path"].as_str().unwrap()).ends_with("shots/a.png"), "{saved}");
     let labelled = h.value("const r = await screenshotWithLabels(); return { n: r.labelCount, image: r.image.type }").await;
     assert!(labelled["n"].as_u64().unwrap() > 3, "{labelled}");
 
     // files and state.
     let read = h.value(r###"const p = await files.write("notes/a.txt", "hello"); state.note = await files.read(p, "utf8"); return { p, dir: files.dir, roots: files.roots.length }"###).await;
-    assert!(read["p"].as_str().unwrap().ends_with("notes/a.txt"), "{read}");
+    assert!(std::path::Path::new(read["p"].as_str().unwrap()).ends_with("notes/a.txt"), "{read}");
     assert_eq!(h.value("state.note").await, "hello");
     let (text, output) = h.run(r###"await files.write("/etc/x", "no")"###).await;
     assert!(output.is_error && text.contains("outside the file roots"), "{text}");
@@ -257,8 +300,8 @@ async fn click_delay_with_the_hold_lab_off_still_clicks() {
     let h = harness!();
     let url = h.server.page(
         "/press",
-        r###"<!doctype html><button id="b" style="width:120px;height:40px" onmousedown="window.down = performance.now()"
-onmouseup="window.held = Math.max(window.held || 0, performance.now() - window.down)" onclick="window.clicks = (window.clicks || 0) + 1">Press</button>"###,
+        r###"<!doctype html><button id="b" style="width:120px;height:40px" onmousedown="document.body.dataset.down = performance.now()"
+onmouseup="document.body.dataset.held = Math.max(Number(document.body.dataset.held) || 0, performance.now() - Number(document.body.dataset.down))" onclick="document.body.dataset.clicks = (Number(document.body.dataset.clicks) || 0) + 1">Press</button>"###,
     );
     let result = h
         .value(&format!(
@@ -268,12 +311,138 @@ await page.click("#b", {{ delay: 50 }});
 await page.locator("#b").dblclick({{ delay: 50.5 }});
 const box = await page.locator("#b").boundingBox();
 await page.mouse.click(box.x + 10, box.y + 10, {{ delay: 99999 }});
-return {{ clicks: await page.evaluate(() => window.clicks), held: await page.evaluate(() => window.held) }}
+return {{ clicks: await page.evaluate(() => Number(document.body.dataset.clicks)), held: await page.evaluate(() => Number(document.body.dataset.held)) }}
 "###
         ))
         .await;
     assert_eq!(result["clicks"], 4, "{result}");
-    assert!(result["held"].as_f64().unwrap() < 1000.0, "no long press while the lab is off: {result}");
+    let held = result["held"].as_f64().unwrap();
+    assert!((0.0..1000.0).contains(&held), "no long press while the lab is off: {result}");
+}
+
+/// `boundingBox()` of an element in an iframe is in main-frame viewport pixels, like Playwright's, so `page.mouse`
+/// clicks it and not what sits at the same spot on the outer page; a hidden element has no box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounding_box_in_an_iframe_is_relative_to_the_page() {
+    let h = harness!();
+    let style = "body{margin:0} button{position:absolute;left:20px;top:200px;width:120px;height:40px}";
+    let pay = h.server.page("/pay", &format!(r###"<!doctype html><style>{style}</style><button onclick="this.textContent='Paid'">Pay</button>"###));
+    let url = h.server.page(
+        "/shop",
+        &format!(
+            r###"<!doctype html><style>{style}</style><button onclick="log.textContent='Order deleted'">Delete order</button>
+<iframe src="{pay}" style="position:absolute;left:300px;top:50px;width:300px;height:300px;border:0"></iframe>
+<p id="log">nothing clicked</p><p id="gone" style="display:none">hidden</p>"###
+        ),
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+const pay = page.frameLocator("iframe").locator("button");
+const box = await pay.boundingBox();
+await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+return {{ box, frame: await pay.textContent(), page: await page.locator("#log").textContent(), outer: await page.locator("button").boundingBox(), hidden: await page.locator("#gone").boundingBox() }}
+"###
+        ))
+        .await;
+    let rect = |v: &Value| ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap_or(f64::NAN));
+    assert_eq!(rect(&result["box"]), [320.0, 250.0, 120.0, 40.0], "{result}");
+    assert_eq!(rect(&result["outer"]), [20.0, 200.0, 120.0, 40.0], "{result}");
+    assert_eq!(result["frame"], "Paid", "{result}");
+    assert_eq!(result["page"], "nothing clicked", "{result}");
+    assert_eq!(result["hidden"], Value::Null, "{result}");
+}
+
+/// Controls disabled by an enclosing `<fieldset disabled>` read as disabled, like directly disabled ones; a control
+/// in the fieldset's first legend stays enabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fieldset_disabled_controls_read_as_disabled() {
+    let h = harness!();
+    let url = h.server.page(
+        "/fieldset",
+        r###"<!doctype html><fieldset disabled><legend><input id="legend"></legend><input id="inherited"></fieldset>
+<input disabled id="direct"><input id="enabled"><div id="aria" role="button" aria-disabled="true">Go</div>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+const result = {{}}
+for (const id of ["inherited", "direct", "legend", "enabled", "aria"]) {{
+  const el = page.locator("#" + id)
+  result[id] = [await el.isDisabled(), await el.isEnabled(), await el.isEditable()]
+}}
+return result
+"###
+        ))
+        .await;
+    assert_eq!(result["inherited"], json!([true, false, false]), "{result}");
+    assert_eq!(result["direct"], json!([true, false, false]), "{result}");
+    assert_eq!(result["legend"], json!([false, true, true]), "{result}");
+    assert_eq!(result["enabled"], json!([false, true, true]), "{result}");
+    assert_eq!(result["aria"], json!([true, false, false]), "{result}");
+}
+
+/// A timeout of 0 means no limit, as in Playwright: calls wait for an element that appears later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zero_timeout_waits_without_a_limit() {
+    let h = harness!();
+    let url = h.server.page(
+        "/late",
+        r###"<!doctype html><h1>Loading</h1>
+<script>setTimeout(() => document.body.insertAdjacentHTML("beforeend", '<button id="late">Continue</button>'), 800)</script>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+const out = {{}}
+const cases = {{
+  click: () => page.click("#late", {{ timeout: 0 }}),
+  waitForSelector: () => page.waitForSelector("#late", {{ timeout: 0 }}),
+  waitForFunction: () => page.waitForFunction(() => !!document.querySelector("#late"), null, {{ timeout: 0 }}),
+  setDefaultTimeout: async () => {{ page.setDefaultTimeout(0); await page.click("#late") }},
+}}
+for (const [name, run] of Object.entries(cases)) {{
+  await page.goto({url:?})
+  out[name] = await run().then(() => "ok", (error) => error.message)
+}}
+return out
+"###
+        ))
+        .await;
+    assert_eq!(result, json!({ "click": "ok", "waitForSelector": "ok", "waitForFunction": "ok", "setDefaultTimeout": "ok" }));
+}
+
+/// State reads on a label follow it to its control, as `check()` does and as in Playwright.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_reads_on_a_label_follow_it_to_its_control() {
+    let h = harness!();
+    let url = h.server.page(
+        "/label",
+        r###"<!doctype html><label><input type="checkbox" id="terms"> I accept the terms</label>
+<label>Coupon <input id="coupon" value="SAVE10" disabled></label><label for="code">Code</label><input id="code" value="X1">"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+const terms = page.getByText("I accept the terms")
+const before = await terms.isChecked()
+await terms.check()
+const coupon = page.getByText("Coupon")
+const code = page.getByText("Code")
+return {{
+  terms: [before, await terms.isChecked()],
+  coupon: [await coupon.isDisabled(), await coupon.isEditable(), await coupon.inputValue()],
+  code: [await code.isDisabled(), await code.isEditable(), await code.inputValue()],
+}}
+"###
+        ))
+        .await;
+    assert_eq!(result["terms"], json!([false, true]), "{result}");
+    assert_eq!(result["coupon"], json!([true, false, "SAVE10"]), "{result}");
+    assert_eq!(result["code"], json!([false, true, "X1"]), "{result}");
 }
 
 const COUNTER: &str = r###"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="315" height="100">

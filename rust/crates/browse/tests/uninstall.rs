@@ -1,16 +1,12 @@
 //! `browse uninstall` leaves nothing behind: a stopping relay is done with its files (the final tab write, the
 //! shutdown log and relay.json) before uninstall deletes its folders.
 
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use browse_core::testing::free_port;
 use browse_relay::paths::Paths;
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;

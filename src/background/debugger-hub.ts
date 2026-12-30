@@ -1,5 +1,7 @@
 export * as DebuggerHub from "./debugger-hub"
 
+import { taggedError, wireErrorOf } from "../shared/wire"
+import { classifyChromeDebuggerError } from "./agent-relay/wire"
 import { serialQueue } from "./serial"
 
 // The chrome.debugger attachments this extension holds, one per tab, for everything in it that drives tabs: today
@@ -29,13 +31,16 @@ export async function attach(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
   const generation = detaches.get(tabId) ?? 0
   const attaching = bounded(chrome.debugger.attach({ tabId }, "1.3"), timeoutMs, "attaching timed out")
     .catch(async (error: unknown) => {
+      const raw = message(error)
+      const alreadyAttached = /^(?:another debugger is )?already attached\b/i.test(raw)
       // After a service worker restart this extension's earlier attachment survives; probing proves it.
-      if (!/already attached/i.test(message(error)) || !(await ownedByUs(tabId, timeoutMs)))
-        throw new Error(
-          /already attached/i.test(message(error))
-            ? "Another debugger (DevTools or another extension) is attached to this tab. Ask the user to close it, then retry."
-            : `Could not attach to this tab: ${message(error)}`,
-        )
+      if (!alreadyAttached || !(await ownedByUs(tabId, timeoutMs)))
+        throw alreadyAttached
+          ? taggedError(
+              "Another debugger (DevTools or another extension) is attached to this tab. Ask the user to close it, then retry.",
+              { code: "foreign_debugger" },
+            )
+          : taggedError(`Could not attach to this tab: ${raw}`, wireErrorOf(error) ?? classifyChromeDebuggerError(raw))
     })
     .then(() => {
       // Detached while this attach settled: the tab isn't ours anymore.
@@ -48,18 +53,23 @@ export async function attach(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
 }
 
 /** Detaches the debugger from the tab; the tab's debugger does not need to be attached by this call. */
-export async function detach(tabId: number) {
+export async function detach(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
   attached.delete(tabId)
   detaches.set(tabId, (detaches.get(tabId) ?? 0) + 1)
   void persist()
   // Let an attach in flight land first, so Chrome's detach comes after it instead of leaving it attached.
   await pending.get(tabId)?.catch(() => undefined)
-  await chrome.debugger.detach({ tabId }).catch(() => undefined)
+  await bounded(chrome.debugger.detach({ tabId }), timeoutMs, "detaching timed out").catch(() => undefined)
 }
 
 /** The tabs this worker holds a debugger attachment on. */
 export function attachedTabs() {
   return Array.from(attached)
+}
+
+/** Whether a debugger.attach call is currently in flight for this tab. */
+export function isAttaching(tabId: number) {
+  return pending.has(tabId)
 }
 
 /**
@@ -72,28 +82,42 @@ export function attachedTabs() {
  * child target the old worker left nobody to answer, which made later commands time out) is replaced. The relay sets
  * the tab up again from scratch in either case, because a new worker's memory starts empty.
  */
-export async function restore(probeTimeoutMs = 1500) {
-  const stored = ((await chrome.storage.local.get(RELAY_KEY))[RELAY_KEY] ?? []) as unknown[]
+export async function restore(probeTimeoutMs = 1500, timeoutMs = ATTACH_TIMEOUT) {
+  // Let a failed or timed-out read reject instead of treating it as empty and overwriting stored attachments below.
+  const record = await bounded(chrome.storage.local.get(RELAY_KEY), timeoutMs, "restore read timed out")
+  const stored = (Array.isArray(record[RELAY_KEY]) ? record[RELAY_KEY] : []) as unknown[]
   await Promise.all(
     stored.map(async (item) => {
       // Earlier versions stored bare tab ids.
       const { tabId, url } = typeof item === "number" ? { tabId: item, url: undefined } : (item as { tabId: number; url?: string })
-      const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+      const tab = await bounded(chrome.tabs.get(tabId), timeoutMs, "tab lookup timed out").catch(() => undefined)
       if (!tab) return
-      if (await ownedByUs(tabId)) {
+      if (await ownedByUs(tabId, timeoutMs)) {
         // Target.getTargetInfo is answered by the browser even when the renderer is wedged behind an unanswered
         // dialog or paused child target; probe the renderer with a timeout before adopting.
         if (await rendererAlive(tabId, probeTimeoutMs)) {
           attached.add(tabId)
           return
         }
-        await chrome.debugger.detach({ tabId }).catch(() => undefined)
-        await attach(tabId).catch(() => undefined)
+        const detached = await bounded(chrome.debugger.detach({ tabId }), timeoutMs, "detaching timed out").then(
+          () => true,
+          (error: unknown) => wireErrorOf(error)?.code !== "timeout",
+        )
+        // A timed-out detach leaves the old attachment in place; attach() would accept "already attached" via
+        // browser-only Target.getTargetInfo and re-adopt the frozen renderer.
+        if (!detached) return
+      } else if (!url || tab.url !== url) {
+        // Tab ids restart with the browser; only re-attach the same page, never a stranger that reused the id.
         return
       }
-      // Tab ids restart with the browser; only re-attach the same page, never a stranger that reused the id.
-      if (!url || tab.url !== url) return
-      await attach(tabId).catch(() => undefined)
+      const reattached = await attach(tabId, timeoutMs).then(
+        () => true,
+        () => false,
+      )
+      if (reattached && !(await rendererAlive(tabId, probeTimeoutMs))) {
+        attached.delete(tabId)
+        void bounded(chrome.debugger.detach({ tabId }), timeoutMs, "detaching timed out").catch(() => undefined)
+      }
     }),
   )
   void persist()
@@ -114,19 +138,25 @@ export function freeze() {
 }
 
 const persistQueue = serialQueue()
+let persistGen = 0
 
 /**
  * Stores the attached tabs. Writes run one at a time, each with the tabs as they are when its turn comes: side by
  * side, a slower write with an older list could land last and drop tabs attached meanwhile, which a worker restart
- * then lost.
+ * then lost. Callers never await persist(), so the storage write itself is not timed out inside the queue (doing so
+ * would release the queue and let a delayed stale write land last).
  */
 function persist() {
+  const gen = ++persistGen
   return persistQueue(async () => {
-    if (frozen) return
+    if (frozen || gen !== persistGen) return
     const tabs = await Promise.all(
-      attachedTabs().map(async (tabId) => ({ tabId, url: (await chrome.tabs.get(tabId).catch(() => undefined))?.url })),
+      attachedTabs().map(async (tabId) => ({
+        tabId,
+        url: (await bounded(chrome.tabs.get(tabId), ATTACH_TIMEOUT, "tab lookup timed out").catch(() => undefined))?.url,
+      })),
     )
-    if (!frozen) await chrome.storage.local.set({ [RELAY_KEY]: tabs })
+    if (!frozen && gen === persistGen) await chrome.storage.local.set({ [RELAY_KEY]: tabs })
   }).catch(() => undefined)
 }
 
@@ -149,7 +179,7 @@ async function ownedByUs(tabId: number, timeoutMs = ATTACH_TIMEOUT) {
 function bounded<T>(work: Promise<T>, ms: number, reason: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(reason)), ms)
+    timer = setTimeout(() => reject(taggedError(reason, { code: "timeout", ms })), ms)
   })
   return Promise.race([work, timeout]).finally(() => clearTimeout(timer))
 }

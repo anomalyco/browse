@@ -28,6 +28,7 @@ mod ffext;
 mod handoff_card;
 mod handshake;
 mod host;
+mod in_app;
 mod link;
 mod observe;
 mod presentation;

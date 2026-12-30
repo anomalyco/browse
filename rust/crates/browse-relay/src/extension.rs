@@ -26,6 +26,9 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
     let mut params = message.get_mut("params").map(Value::take).unwrap_or_else(|| Value::Object(Default::default()));
     let tab = {
         let mut st = relay.st();
+        if !st.is_current_link(link) {
+            return;
+        }
         let tab = params.get("tabId").and_then(Value::as_i64).map(|local| st.relay_tab_id(&link.key, local));
         if let Some(tab) = tab {
             params["tabId"] = tab.into();
@@ -56,9 +59,19 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         "tabs.active" => {}
         "toolbar.clicked" => {
             if let Some(tab) = tab {
-                link.announced.lock().unwrap().insert(tab);
-                let relay = relay.clone();
-                tokio::spawn(async move { relay.toolbar_clicked(tab).await });
+                let lending = params.get("lending").and_then(Value::as_bool);
+                if lending.is_none() && relay.complete_away_toolbar_handoff(link, tab) {
+                    return;
+                }
+                if let Some(intent) = relay.prepare_toolbar_click(link, tab, lending) {
+                    let relay = relay.clone();
+                    let link = link.clone();
+                    tokio::spawn(async move {
+                        if relay.st().is_current_link(&link) {
+                            relay.toolbar_clicked_with(Some(&link), tab, intent).await;
+                        }
+                    });
+                }
             }
         }
         "handoff.completed" => {
@@ -70,8 +83,11 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
             if let Some(tab) = tab {
                 {
                     let mut st = relay.st();
+                    if !st.is_current_link(link) {
+                        return;
+                    }
                     let epoch = st.next_epoch();
-                    if let Some(presented) = st.presented.get_mut(&tab) {
+                    if let Some(presented) = st.tabs.presented_mut(tab) {
                         presented.epoch = epoch;
                         presented.status = None;
                     }
@@ -82,7 +98,8 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         "debugger.detached" => {
             if let Some(tab) = tab {
                 let relay = relay.clone();
-                tokio::spawn(async move { relay.debugger_detached(tab, &params).await });
+                let link = link.clone();
+                tokio::spawn(async move { relay.debugger_detached(&link, tab, &params).await });
             }
         }
         "tabs.opened" => {
@@ -92,7 +109,7 @@ pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
         }
         "tabs.removed" => {
             if let Some(tab) = tab {
-                relay.remove_tab(tab, crate::tabs::Release { gone: true, ..Default::default() }, "tab-closed");
+                relay.remove_tab_on(link, tab, crate::tabs::Release { gone: true, ..Default::default() }, "tab-closed");
             }
         }
         "debugger.event" => {

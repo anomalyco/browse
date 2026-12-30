@@ -97,7 +97,7 @@ beforeEach(async () => {
   stub.state.activations.length = 0
   stub.state.focusedWindowId = undefined
   socket().received.length = 0
-  await stub.chrome.storage.local.remove(["agentTabsWindow", "agentTabsGrouping", "agentTabsGroupCollapse", "humanInput", "muteTabs", "tabCleanupIdleMinutes", "handoffNotifications", "labsPdf", "labsHold", "labsStaleSnapshot", "labsRestrictTabs", "labsInputFrame", "labsPageInResults"])
+  await stub.chrome.storage.local.remove(["agentTabsWindow", "agentTabsGrouping", "agentTabsGroupCollapse", "humanInput", "muteTabs", "tabCleanupIdleMinutes", "handoffNotifications", "labsPdf", "labsHold", "labsStaleSnapshot", "labsRestrictTabs", "labsInputFrame", "labsPageInResults", "labsKeyLayouts", "labsShiftEnter"])
   await stub.chrome.storage.session.remove("agentWindowId")
   stub.state.notifications.clear()
   stub.state.notificationCreates = 0
@@ -170,7 +170,7 @@ describe("grouping across a service worker restart", () => {
     const next = await agentTab("restarted")
     expect(next.groupId).toBe(kept)
     expect(group(kept)).toMatchObject({ windowId: user.id, title: `restarted${MARKER}` })
-    expect(((await stub.chrome.storage.local.get("agentSessionGroups")).agentSessionGroups as Record<string, number>).restarted).toBe(kept)
+    expect(((await stub.chrome.storage.session.get("agentSessionGroups")).agentSessionGroups as Record<string, number>).restarted).toBe(kept)
   })
 
   test("an agent tab stays tracked for idle cleanup while its agent keeps sending commands", async () => {
@@ -276,7 +276,7 @@ describe("grouping: one shared group for all agents (default)", () => {
     expect((await command("tabs.group", { tabId: after.tabId, sessionId: "github" })).groupId).toBe(after.groupId)
   })
 
-  test("the relay detaching a tab (toolbar kill switch) closes an agent's tab and gives a lent tab back", async () => {
+  test("the relay finishing with a tab closes an agent's tab and gives a lent tab back", async () => {
     await stub.chrome.storage.local.set({ agentTabsGrouping: "shared" })
     const { userTab } = await userWindow()
     const agent = await agentTab("github")
@@ -286,6 +286,19 @@ describe("grouping: one shared group for all agents (default)", () => {
     expect(stub.state.tabs.has(agent.tabId)).toBe(false)
     await command("debugger.detach", { tabId: userTab })
     expect(tab(userTab).groupId).toBe(-1)
+  })
+
+  test("the user taking an agent's tab back (toolbar button) keeps it open as an ordinary tab", async () => {
+    await stub.chrome.storage.local.set({ agentTabsGrouping: "shared" })
+    await userWindow()
+    const agent = await agentTab("github")
+    await command("debugger.detach", { tabId: agent.tabId, takenBack: true })
+    expect(stub.state.tabs.has(agent.tabId)).toBe(true)
+    expect(tab(agent.tabId).groupId).toBe(-1)
+    expect(await TabCleanup.isTracked(agent.tabId)).toBe(false)
+    // The relay's tabs.ungroup that follows leaves it alone.
+    await command("tabs.ungroup", { tabId: agent.tabId })
+    expect(stub.state.tabs.has(agent.tabId)).toBe(true)
   })
 
   test("a released agent tab stays open, grouped and on idle cleanup", async () => {
@@ -632,37 +645,41 @@ describe("relay settings", () => {
     // The first connection's settings went out with pairing (beforeEach cleared the log); ask again.
     await stub.chrome.storage.local.set({ humanInput: "off" })
     await until(() => settings().length === 1)
-    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 })
+    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 })
     await stub.chrome.storage.local.set({ humanInput: "on" })
     await until(() => settings().length === 2)
-    expect(settings()[1]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 })
+    expect(settings()[1]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 })
     await stub.chrome.storage.local.set({ humanInput: 3 })
     await until(() => settings().length === 3)
-    expect(settings()[2]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 })
+    expect(settings()[2]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 })
     await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 30 })
     await until(() => settings().length === 4)
-    expect(settings()[3]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 30 })
+    expect(settings()[3]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 30 })
     await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 10 })
     await until(() => settings().length === 5)
-    expect(settings()[4]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 })
+    expect(settings()[4]).toEqual({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 })
   })
 
   test("browse Labs features go to the relay off unless turned on", async () => {
     const last = () => JSON.stringify(settings().at(-1))
     await stub.chrome.storage.local.set({ labsPdf: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "on", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "on", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsPdf: "maybe" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsHold: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsStaleSnapshot: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsRestrictTabs: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "off", pageInResults: "off" }, idleMinutes: 10 }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsInputFrame: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "on", pageInResults: "off" }, idleMinutes: 10 }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "on", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 }))
     await stub.chrome.storage.local.set({ labsPageInResults: "on" })
-    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "on", pageInResults: "on" }, idleMinutes: 10 }))
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "on", pageInResults: "on", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 10 }))
+    await stub.chrome.storage.local.set({ labsKeyLayouts: "on" })
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "on", pageInResults: "on", keyLayouts: "on", shiftEnter: "off" }, idleMinutes: 10 }))
+    await stub.chrome.storage.local.set({ labsShiftEnter: "on" })
+    await until(() => last() === JSON.stringify({ humanInput: "on", labs: { pdf: "off", hold: "on", staleSnapshot: "on", restrictTabs: "on", inputFrame: "on", pageInResults: "on", keyLayouts: "on", shiftEnter: "on" }, idleMinutes: 10 }))
   })
 
   test("the relay's overrides show on the status page; unknown ones are dropped, and they go with the connection", async () => {
@@ -704,7 +721,7 @@ describe("the relay's settings tool", () => {
     })
     expect(pageSaw).toEqual([{ agentTabsGrouping: "shared", agentTabsGroupCollapse: "off", muteTabs: "on", humanInput: "off", tabCleanupIdleMinutes: 0, handoffNotifications: "always" }])
     await until(() => settings().length === 1)
-    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off" }, idleMinutes: 0 })
+    expect(settings()[0]).toEqual({ humanInput: "off", labs: { pdf: "off", hold: "off", staleSnapshot: "off", restrictTabs: "off", inputFrame: "off", pageInResults: "off", keyLayouts: "off", shiftEnter: "off" }, idleMinutes: 0 })
     await userWindow()
     const agent = await agentTab("github")
     expect(group(agent.groupId)!.title).toBe(`Agents · 1${MARKER}${MARKER}`)

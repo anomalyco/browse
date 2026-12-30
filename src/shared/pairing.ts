@@ -3,9 +3,10 @@
 // ephemeral ECDH, for a per-browser token; every later connection proves the token with an HMAC over fresh nonces and
 // the relay link's endpoint (host:port + route), so proofs cannot be replayed across ports or routes.
 
+import { pairingScheme } from "./protocol.gen"
 import { extensionRoute } from "./wire"
 
-export const PAIRING_CONTEXT = "opencode-browser-pairing-v3"
+export const PAIRING_CONTEXT = pairingScheme
 const CROCKFORD = "[0-9A-HJKMNP-TV-Z]"
 /** `pair` prints 8 characters (shown as XXXX-XXXX); earlier Chrome versions shared one of 32. */
 const CODE = new RegExp(`^${CROCKFORD}{8}$`)

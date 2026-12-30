@@ -28,7 +28,7 @@ A page may stop and ask for confirmation before loading: a checkbox, a press-and
 ## Logins, 2FA, passkeys, and payments
 
 - **Do it yourself when authorized.** Complete logins and 2FA when you have credentials or codes (from the user, an authorized vault/password manager, or an account you created). Fill from a snapshot, submit, and verify the signed-in page.
-- **Hand off person-only steps.** Use `handoff` only for logins/2FA without credentials or codes, passkeys / Touch ID / security keys, payment confirmations, or a confirmation screen that didn't clear. Only the user's real click (card or toolbar button) continues a handoff.
+- **Hand off person-only steps.** Use `handoff` only for logins/2FA without credentials or codes, passkeys / Touch ID / security keys, payment confirmations, or a confirmation screen that didn't clear. Only the user's real click (card or toolbar button) returns `continued`. If the user gives you what you need in chat, says they're done, or asks you to take over, call `handoff` with `action: "cancel"`—never to skip a payment/consent step, passkey, or while the user is actively using the tab.
 - **Never improvise.** Don't guess credentials, invent personal details, or work around a passkey.
 
 ## Errors and settings

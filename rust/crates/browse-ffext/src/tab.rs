@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use browse_core::{
-    Arg, CallOptions, CaptureDriver, CloseReason, DocumentId, DragOutcome, DriverError, DriverResult, Eval, Evaluated,
-    Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, NavigationId, NetQuiet, NetQuietDisarm, PageEvent,
-    PointerEvent, PointerStep, Realm, Receiver, RemoteRef, Screenshot, TabDriver, Viewport, World, is_fragment_change,
-    order_frames,
+    Arg, CallOptions, CaptureDriver, CloseReason, DocumentId, DragDelivery, DriverError, DriverResult, Eval, Evaluated,
+    Frame, FrameId, Image, KeyEvent, LoadState, Modifiers, MouseButton, NavigationId, NetQuiet, NetQuietDisarm,
+    PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, Screenshot, TabDriver, Viewport, World,
+    is_fragment_change, order_frames,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -42,9 +42,17 @@ pub(crate) struct NetCaptureState {
     pub(crate) leases: HashMap<String, CaptureLeaseEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PressedFrame {
+    pub(crate) button: MouseButton,
+    pub(crate) frame_id: i64,
+    pub(crate) doc: DocumentId,
+}
+
 pub(crate) struct TabState {
     pub(crate) frames: HashMap<FrameId, Frame>,
     pub(crate) doc_tokens: HashMap<FrameId, String>,
+    pub(crate) pressed_frames: Vec<PressedFrame>,
     pub(crate) frame_epoch: u64,
     pub(crate) net: NetActivity,
     pub(crate) closed: Option<CloseReason>,
@@ -455,13 +463,17 @@ impl AttachLeaseGuard {
             let tab_id = self.tab_id;
             let lease_id = self.lease_id.clone();
             let work = async move {
-                let _ = transport
+                if let Err(err) = transport
                     .send_with_timeout(
                         "tabs.detach",
                         json!({ "tabId": tab_id, "leaseId": lease_id }),
                         DETACH_CLEANUP_TIMEOUT,
                     )
-                    .await;
+                    .await
+                    && err.code == "overloaded"
+                {
+                    transport.fire_and_forget_or_close("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
+                }
             };
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let _ = rt.spawn(work).await;
@@ -483,16 +495,20 @@ impl Drop for AttachLeaseGuard {
             let lease_id = self.lease_id.clone();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
-                    let _ = transport
+                    if let Err(err) = transport
                         .send_with_timeout(
                             "tabs.detach",
                             json!({ "tabId": tab_id, "leaseId": lease_id }),
                             DETACH_CLEANUP_TIMEOUT,
                         )
-                        .await;
+                        .await
+                        && err.code == "overloaded"
+                    {
+                        transport.fire_and_forget_or_close("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
+                    }
                 });
             } else {
-                transport.fire_and_forget("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
+                transport.fire_and_forget_or_close("tabs.detach", json!({ "tabId": tab_id, "leaseId": lease_id }));
             }
         }
     }
@@ -526,6 +542,7 @@ impl FfExtTabDriver {
             state: Mutex::new(TabState {
                 frames,
                 doc_tokens: HashMap::new(),
+                pressed_frames: Vec::new(),
                 frame_epoch: 0,
                 net: NetActivity::default(),
                 closed: None,
@@ -840,7 +857,7 @@ impl FfExtTabDriver {
 impl Drop for FfExtTabDriver {
     fn drop(&mut self) {
         self.shared.transport.remove_control_observer(self.observer_id);
-        self.shared.transport.fire_and_forget(
+        self.shared.transport.fire_and_forget_or_close(
             "tabs.detach",
             json!({ "tabId": self.shared.tab_id, "leaseId": self.shared.lease_id }),
         );
@@ -954,12 +971,16 @@ impl TabDriver for FfExtTabDriver {
         to: (f64, f64),
         steps: &[PointerStep],
         modifiers: Modifiers,
-    ) -> DriverResult<DragOutcome> {
+    ) -> DragDelivery {
         self.do_drag(from, to, steps, modifiers).await
     }
 
     async fn answer_dialog(&self, _accept: bool, _text: Option<&str>) -> DriverResult<()> {
         Err(DriverError::Unsupported("dialog handling"))
+    }
+
+    fn native_keyboard(&self) -> bool {
+        false
     }
 
     fn reports_dialogs(&self) -> bool {

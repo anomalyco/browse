@@ -18,29 +18,17 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
+/// At most this many Chromium instances run at once.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 pub fn find_chrome() -> Option<(PathBuf, bool)> {
-    if let Ok(path) = std::env::var("BROWSE_TEST_CHROME") {
-        return Some((PathBuf::from(path), true));
-    }
-    let cache = PathBuf::from(std::env::var("HOME").ok()?).join(".cache/ms-playwright");
-    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
-    for entry in std::fs::read_dir(&cache).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("chromium_headless_shell-") {
-            candidates.push((entry.path().join("chrome-headless-shell-linux64/chrome-headless-shell"), false));
-        } else if name.starts_with("chromium-") {
-            candidates.push((entry.path().join("chrome-linux64/chrome"), true));
-        }
-    }
-    candidates.retain(|(path, _)| path.exists());
-    // Newest full Chromium first (closest to the real browser), else the newest headless shell.
-    candidates.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-    candidates.pop()
+    browse_core::testing::chromium_binary().map(|binary| (binary.path, !binary.headless_shell))
 }
 
 pub struct Chrome {
     pub child: tokio::process::Child,
     pub profile: PathBuf,
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Drop for Chrome {
@@ -72,7 +60,7 @@ impl WsCdp {
         self.out.send(message.to_string()).map_err(|_| CdpError::Disconnected)?;
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => Err(CdpError::Protocol(error)),
+            Ok(Ok(Err(error))) => Err(CdpError::from_raw(error)),
             Ok(Err(_)) => Err(CdpError::Disconnected),
             Err(_) => Err(CdpError::Timeout(30_000)),
         }
@@ -96,45 +84,83 @@ pub async fn launch() -> Option<(Chrome, Arc<WsCdp>)> {
 
 /// Launches with extra Chromium flags on top of the defaults (headless, 2x scale, 800×600 window).
 pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
-    let (binary, full) = find_chrome()?;
-    let profile = std::env::temp_dir().join(format!("browse-capture-live-{}-{}", std::process::id(), rand_suffix()));
-    std::fs::create_dir_all(&profile).ok()?;
-    let mut command = tokio::process::Command::new(&binary);
-    if full {
-        command.arg("--headless=new");
+    let required = browse_core::testing::browser_required("BROWSE_TEST_CHROME");
+    let Some((binary, full)) = find_chrome() else {
+        assert!(!required, "no Chromium found (set BROWSE_TEST_CHROME)");
+        return None;
+    };
+    let slot = SLOTS.acquire().await.unwrap();
+    let profile = std::env::temp_dir().join(format!("browse-capture-live-{}-{:x}", std::process::id(), rand_suffix()));
+    std::fs::create_dir_all(&profile).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let mut command = tokio::process::Command::new(&binary);
+    command.arg(if full { "--headless=new" } else { "--headless" });
+    command.args([
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--force-device-scale-factor=2",
+        "--window-size=800,600",
+    ]);
+    command.args(browse_core::testing::CHROMIUM_EXTRA_ARGS);
+    #[cfg(target_os = "linux")]
+    command.arg("--disable-dev-shm-usage");
+    #[cfg(target_os = "macos")]
+    command.arg("--use-mock-keychain");
     command
-        .args([
-            "--remote-debugging-port=0",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--force-device-scale-factor=2",
-            "--window-size=800,600",
-        ])
         .args(extra)
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn().ok()?;
-    let stderr = child.stderr.take()?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&profile);
+            if required {
+                panic!("Chromium at {} did not start: {error}", binary.display());
+            }
+            return None;
+        }
+    };
+    let stderr = child.stderr.take().expect("piped stderr");
+    let mut chrome = Chrome { child, profile, _slot: slot };
     let mut lines = tokio::io::BufReader::new(stderr).lines();
-    let url = tokio::time::timeout(Duration::from_secs(20), async {
+    let mut seen = Vec::new();
+    let timeout = browse_core::testing::CHROMIUM_LAUNCH_TIMEOUT;
+    let waited = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix("DevTools listening on ") {
                 return Some(url.trim().to_string());
             }
+            if seen.len() < 40 {
+                seen.push(line);
+            }
         }
         None
     })
-    .await
-    .ok()??;
+    .await;
+    let timed_out = waited.is_err();
+    let Some(url) = waited.ok().flatten() else {
+        let reason = browse_core::testing::launch_failure_reason(timed_out, timeout, chrome.child.try_wait());
+        assert!(
+            !required,
+            "Chromium at {} never printed a DevTools WebSocket URL ({reason}); stderr:\n{}",
+            binary.display(),
+            seen.join("\n")
+        );
+        return None;
+    };
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    let chrome = Chrome { child, profile };
-    let (socket, _) = tokio_tungstenite::connect_async(url).await.ok()?;
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.expect("devtools websocket");
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
@@ -178,18 +204,21 @@ pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
             });
         }
     });
-    let target = cdp.raw("Target.createTarget", json!({ "url": "about:blank" }), None).await.ok()?;
-    let target_id = target.get("targetId")?.as_str()?.to_string();
-    let attached =
-        cdp.raw("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None).await.ok()?;
-    *cdp.page_session.lock().unwrap() = Some(attached.get("sessionId")?.as_str()?.to_string());
+    let target = cdp.raw("Target.createTarget", json!({ "url": "about:blank" }), None).await.expect("Target.createTarget");
+    let target_id = target.get("targetId").and_then(Value::as_str).expect("targetId").to_string();
+    let attached = cdp
+        .raw("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None)
+        .await
+        .expect("Target.attachToTarget");
+    *cdp.page_session.lock().unwrap() = Some(attached.get("sessionId").and_then(Value::as_str).expect("sessionId").to_string());
     Some((chrome, cdp))
 }
 
 /// Unique within the test run (tests in parallel can read the same clock).
-pub fn rand_suffix() -> u32 {
+pub fn rand_suffix() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos().wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed) as u32 * 7919)
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64;
+    nanos ^ (NEXT.fetch_add(1, Ordering::Relaxed) << 32)
 }
 
 pub fn tab() -> TabInfo {
@@ -209,6 +238,11 @@ pub const PAGE: &str = r#"<!doctype html><html><head><title>t</title><style>body
 <script>
 window.go = () => fetch('/api?access_token=supersecretquery123&page=2', { method: 'POST', headers: { 'Authorization': 'Bearer abcdefghijklmnopqrstuvwxyz', 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'dax', password: 'hunter2hunter2' }) }).then(r => r.json())
 </script></body></html>"#;
+
+/// A short scroll box with rows scrolled out of it, above a block that shows where the hidden rows would paint.
+pub const SCROLLBOX: &str = r#"<!doctype html><style>body{margin:0} #list{height:200px;overflow:auto} .row{height:50px;background:#9e9} #row9{background:red} #below{height:600px;background:blue}</style>
+<div id="list"></div><div id="below"></div>
+<script>for (let i = 0; i < 20; i++) list.insertAdjacentHTML("beforeend", `<div class="row" id="row${i}">Row ${i}</div>`)</script>"#;
 
 pub async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -251,6 +285,8 @@ pub async fn serve() -> u16 {
                     ("text/html", "", format!("<!doctype html><body><iframe src=\"http://localhost:{port}/frame\"></iframe></body>"))
                 } else if path.starts_with("/frame") {
                     ("text/html", "", "<!doctype html><body><p>frame</p><script>console.log('from frame')</script></body>".into())
+                } else if path.starts_with("/scrollbox") {
+                    ("text/html", "", SCROLLBOX.into())
                 } else if path.starts_with("/tall") {
                     ("text/html", "", "<!doctype html><body style=\"margin:0\"><div style=\"height:12000px;background:linear-gradient(red,blue)\"></div></body>".into())
                 } else {
@@ -331,7 +367,7 @@ pub fn which(binary: &str) -> bool {
 
 /// A tool context over the live tab, writing files into a fresh private root.
 pub fn context(cdp: &Arc<WsCdp>) -> (ToolContext, PathBuf, Arc<Mutex<HashMap<String, bool>>>) {
-    let root = std::env::temp_dir().join(format!("browse-capture-files-{}", rand_suffix()));
+    let root = std::env::temp_dir().join(format!("browse-capture-files-{}-{:x}", std::process::id(), rand_suffix()));
     std::fs::create_dir_all(&root).unwrap();
     #[cfg(unix)]
     {

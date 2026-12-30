@@ -2,6 +2,7 @@ import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { autoUpdateMode, BROWSER_NAME_KEY, relayInstallMethods, type RelayAutoUpdate, type RelayUpdateFailure } from "../../shared/protocol"
 import type { createAgentRelayLog } from "./log"
 import type { ecdhKeyPair, PairingCode } from "../../shared/pairing"
+import { taggedError, wireErrorOf, type WireErrorPayload } from "../../shared/wire"
 export {
   BACKOFF_BASE,
   BACKOFF_CAP,
@@ -9,6 +10,9 @@ export {
   CLOSE_CODES,
   CONNECT_TIMEOUT,
   retryDelay,
+  taggedError,
+  wireErrorOf,
+  type WireErrorPayload,
 } from "../../shared/wire"
 
 export type AgentRelayLog = ReturnType<typeof createAgentRelayLog>
@@ -24,6 +28,7 @@ export type Handshake = {
   port: number
   credential: Credential
   protocol?: JsonObject
+  capabilities?: readonly string[]
   ecdh?: Awaited<ReturnType<typeof ecdhKeyPair>>
   /** A code exchange after this extension proved the code: the session key and the relay's nonce. */
   session?: { key: Uint8Array; relayNonce: string }
@@ -40,7 +45,7 @@ export const PROVEN_PORT_KEY = "agentRelayProvenPort"
 /** chrome.storage.local: the port a pending pairing code was given for; it is never sent to another one. */
 export const CODE_PORT_KEY = "agentRelayCodePort"
 export const PROFILE_KEY = "agentRelayProfile"
-/** chrome.storage.local: each agent session's tab group, so a worker restart keeps a session's tabs in one group. */
+/** chrome.storage.session: each agent session's tab group, so a worker restart keeps a session's tabs in one group. */
 export const SESSION_GROUPS_KEY = "agentSessionGroups"
 /**
  * chrome.storage.local: a pairing code to exchange for a token on the next connection, typed on the status page or
@@ -70,11 +75,8 @@ export const KEEPALIVE = 20_000
 export const STABLE_AFTER = 5_000
 /** CDP commands are frequent; only slow or failed ones go to the log. */
 export const SLOW_CDP = 2_000
-// Another extension's frame in the page (1Password, LastPass, Bitwarden) makes Chrome refuse commands or
-// drop the debugger; evicting the frame and re-attaching recovers.
-export const FOREIGN_FRAME = /Cannot access a chrome-extension:\/\/ URL|Debugger is not attached to the tab/i
-// A page blocked by another extension or by Chrome (an error page) drops the debugger in the middle of Page.navigate.
-export const DETACHED_COMMAND = /Detached while handling command/i
+/** Storage reads and caller waits during startup/pairing must settle well inside the relay's 10 s pre-auth timeout. */
+export const STORAGE_TIMEOUT_MS = 3_000
 /**
  * Follows the method of a command the debugger detached under, which browse attached again but didn't send twice: it
  * may have run. A caller whose command only reads the page can retry it (INTERRUPTED_COMMAND in snapshot.rs).
@@ -85,11 +87,25 @@ export const INTERRUPTED_COMMAND =
 export const NAVIGATE_DETACHED = "Navigation detached the debugger; the tab is at "
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."
 
-/** The browser's own name for the relay to name it by: Chrome, Edge, Brave, Opera or Chromium. */
-export function browserBrand(): string {
-  const brands = (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.map((entry) => entry.brand) ?? []
-  const known: [string, string][] = [["Microsoft Edge", "Edge"], ["Brave", "Brave"], ["Opera", "Opera"], ["Google Chrome", "Chrome"], ["Chromium", "Chromium"]]
-  return known.find(([brand]) => brands.includes(brand))?.[1] ?? "Chrome"
+const GREASE_BRAND = /(?:^|[^a-z])not[^a-z]+a[^a-z]+brand(?:$|[^a-z])/i
+const GENERIC_UA = new Set(["Mozilla", "AppleWebKit", "Chrome", "Chromium", "Safari", "Mobile", "Version", "Edg", "OPR", "CriOS", "FxiOS", "HeadlessChrome"])
+const BRAND_ALIAS: Record<string, string> = { "Google Chrome": "Chrome", "Microsoft Edge": "Edge" }
+
+/** The browser's own name for the relay to name it by, from UA-CH brands or extra UA tokens. */
+export function browserBrand(
+  brands: readonly string[] = (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands?.map((entry) => entry.brand) ?? [],
+  userAgent: string = typeof navigator !== "undefined" ? navigator.userAgent ?? "" : "",
+): string {
+  const clean = brands
+    .map((brand) => brand.replace(/\p{Cc}/gu, "").trim().replace(/ Browser$/, ""))
+    .filter((brand) => brand && !GREASE_BRAND.test(brand))
+    .map((brand) => BRAND_ALIAS[brand] ?? brand)
+  const specific = clean.find((brand) => brand !== "Chrome" && brand !== "Chromium")
+  if (specific) return specific.slice(0, 40)
+  for (const [, token] of userAgent.replace(/\([^)]*\)/g, " ").matchAll(/([A-Za-z][A-Za-z0-9_-]*)\//g)) {
+    if (!GENERIC_UA.has(token)) return token.slice(0, 40)
+  }
+  return clean.includes("Chrome") ? "Chrome" : clean.includes("Chromium") ? "Chromium" : "Chrome"
 }
 
 /** The name set on the status page, if any. */
@@ -171,6 +187,53 @@ export async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | 
 
 export function text(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Maps a raw Chrome `chrome.debugger` API error string into a structured `WireErrorPayload` when recognized. */
+export function classifyChromeDebuggerError(message: string): WireErrorPayload | undefined {
+  const trimmed = message.trim()
+  if (/^cannot access a chrome-extension:\/\//i.test(trimmed)) return { code: "protected_ui" }
+  if (/^cannot attach to this target\b|^cannot access contents of\b/i.test(trimmed)) return { code: "unattachable" }
+  if (/^no tab with (?:given )?id\b|^invalid tab id\b/i.test(trimmed)) return { code: "missing_tab" }
+  if (/^(?:another debugger is )?already attached\b/i.test(trimmed)) return { code: "already_attached", ours: false }
+  if (/^another debugger (?:is attached|\(devtools)/i.test(trimmed)) return { code: "foreign_debugger" }
+  if (/^debugger is not attached(?: to the tab\b|\.?$)/i.test(trimmed)) return { code: "not_attached" }
+  if (/^detached while handling command\.?$/i.test(trimmed)) return { code: "detached", interrupted: true }
+  if (/^target crashed(?:$|\.|[:\s])/i.test(trimmed)) return { code: "crashed" }
+  return undefined
+}
+
+/** Maps a raw Chrome `chrome.tabs` API error string into a structured `WireErrorPayload` when recognized. */
+export function classifyChromeTabError(message: string): WireErrorPayload | undefined {
+  const trimmed = message.trim()
+  if (/^no tab with (?:given )?id\b|^invalid tab id\b/i.test(trimmed)) return { code: "missing_tab" }
+  if (/^cannot access a chrome-extension:\/\//i.test(trimmed)) return { code: "protected_ui" }
+  if (/^cannot access contents of\b/i.test(trimmed)) return { code: "unattachable" }
+  return undefined
+}
+
+function tagChromeError(error: unknown, classify: (message: string) => WireErrorPayload | undefined): Error {
+  if (wireErrorOf(error) && error instanceof Error) return error
+  const message = text(error)
+  const payload = classify(message)
+  return payload ? taggedError(message, payload) : error instanceof Error ? error : new Error(message)
+}
+
+export function tagChromeDebuggerError(error: unknown): Error {
+  return tagChromeError(error, classifyChromeDebuggerError)
+}
+
+export function tagChromeTabError(error: unknown): Error {
+  return tagChromeError(error, classifyChromeTabError)
+}
+
+export type ErrorReply = { id: number; error: string; err: JsonObject }
+
+/** Builds a v3 RPC error reply: always keeps `error` as a readable string alongside sibling `err` (defaulting to `protocol`). */
+export function errorReply(id: number, error: unknown, fallback?: WireErrorPayload): ErrorReply {
+  const message = text(error)
+  const err: WireErrorPayload = wireErrorOf(error) ?? fallback ?? { code: "protocol", message }
+  return { id, error: message, err: err as unknown as JsonObject }
 }
 
 export function number(params: JsonObject | undefined, key: string) {

@@ -49,7 +49,7 @@ const PRINT: &str = "Firefox's print dialog holds the page's script until it clo
 const MEDIA: &str = "media emulation";
 const TOUCH: &str = "touch emulation";
 // Unsupported, by protocol: Chromium's Log domain reports failed resource loads, WebDriver BiDi has no such entries;
-// BiDi can't stop a running script (CDP has Runtime.terminateExecution); Firefox 160's BiDi has no media type,
+// BiDi can't stop a running script (CDP has Runtime.evaluate timeout and Runtime.terminateExecution); Firefox 160's BiDi has no media type,
 // prefers-* or touch emulation.
 
 /// Every pinned divergence between ˋchromium-cdpˋ (reference) and ˋfirefox-bidiˋ.

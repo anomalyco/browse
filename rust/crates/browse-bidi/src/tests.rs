@@ -59,17 +59,23 @@ impl Fake {
 #[async_trait]
 impl BiDiTransport for Fake {
     async fn send(&self, method: &str, params: Value) -> Result<Value, BiDiError> {
+        self.send_detached(method, params)?.await
+    }
+
+    fn send_detached(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<crate::transport::BiDiReply, BiDiError> {
         self.sent.lock().unwrap().push((method.to_string(), params.clone()));
-        match method {
-            "session.subscribe" => return Ok(json!({ "subscription": "sub-1" })),
-            "browsingContext.getTree" => {
-                return Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }));
-            }
-            _ => {}
-        }
-        match (self.handler)(method, &params) {
-            Some(result) => result,
-            None => std::future::pending().await,
+        let reply = match method {
+            "session.subscribe" => Some(Ok(json!({ "subscription": "sub-1" }))),
+            "browsingContext.getTree" => Some(Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }))),
+            _ => (self.handler)(method, &params),
+        };
+        match reply {
+            Some(result) => Ok(Box::pin(std::future::ready(result))),
+            None => Ok(Box::pin(std::future::pending())),
         }
     }
 
@@ -106,6 +112,17 @@ async fn attach_reads_the_frame_tree_and_subscribes() {
     let subscribe = &fake.sent("session.subscribe")[0];
     assert_eq!(subscribe["contexts"], json!(["top"]));
     assert!(subscribe["events"].as_array().unwrap().contains(&json!("browsingContext")));
+}
+
+#[tokio::test]
+async fn attach_unsubscribes_when_tree_omits_top() {
+    for contexts in [json!([]), json!([{ "context": "other", "url": "http://a/", "children": [] }])] {
+        let fake = Fake::new(|_, _| Some(Ok(json!({}))));
+        fake.set_tree(contexts);
+        let result = BiDiTabDriver::attach(fake.clone(), TargetId::from("top")).await;
+        assert!(matches!(result, Err(DriverError::Closed(CloseReason::Closed))));
+        assert_eq!(fake.sent("session.unsubscribe"), [json!({ "subscriptions": ["sub-1"] })]);
+    }
 }
 
 #[tokio::test]
@@ -327,6 +344,87 @@ async fn closing_the_last_tab_blanks_it_instead() {
 }
 
 #[tokio::test]
+async fn successful_quit_suppresses_session_cleanup_and_late_tab_commands() {
+    use browse_core::BrowserDriver;
+    use futures_util::FutureExt;
+
+    for reply in [Ok(json!({})), Err(BiDiError::Closed)] {
+        let fake = Fake::new(move |method, _| Some(if method == "browser.close" { reply.clone() } else { Ok(json!({})) }));
+        let (client, mut messages) = crate::transport::recording_client();
+        let driver = crate::BiDiBrowserDriver::start(driver_info(), fake.clone(), Some(client.clone())).await.unwrap();
+        driver.quit().await.unwrap();
+        // An attached tab can still hold the client and try to unsubscribe on drop.
+        let late = client.send("session.unsubscribe", json!({ "subscriptions": ["tab"] })).now_or_never();
+        assert!(matches!(late, Some(Err(BiDiError::Closed))));
+        drop(driver);
+        drop(client);
+        assert_eq!(fake.sent("browser.close").len(), 1);
+        assert!(fake.sent("session.unsubscribe").is_empty());
+        assert!(fake.sent("session.end").is_empty());
+        assert!(matches!(messages.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_or_timed_out_quit_unsubscribes_and_ends_the_owned_session() {
+    use browse_core::BrowserDriver;
+
+    for reply in [Some(Err(command("unknown error", "could not close browser"))), None] {
+        let timed_out = reply.is_none();
+        let fake = Fake::new(move |method, _| match method {
+            "browser.close" => reply.clone(),
+            "session.unsubscribe" if timed_out => None,
+            _ => Some(Ok(json!({}))),
+        });
+        let (client, mut messages) = crate::transport::recording_client();
+        let driver = crate::BiDiBrowserDriver::start(driver_info(), fake.clone(), Some(client)).await.unwrap();
+        let error = driver.quit().await.unwrap_err();
+        if timed_out {
+            assert!(matches!(error, DriverError::Timeout(d) if d == Duration::from_secs(5)));
+        } else {
+            assert!(matches!(error, DriverError::Protocol(_)));
+        }
+        assert_eq!(fake.sent("session.unsubscribe"), [json!({ "subscriptions": ["sub-1"] })]);
+        let message = messages.try_recv().expect("session.end before dropping the driver");
+        assert_eq!(serde_json::from_str::<Value>(&message).unwrap()["method"], "session.end");
+        drop(driver);
+        assert!(matches!(messages.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overloaded_quit_returns_error_and_ends_session_via_close_channel() {
+    use browse_core::BrowserDriver;
+    use browse_core::ws::OUTBOUND_CAPACITY;
+
+    let (client, mut messages) = crate::transport::recording_client();
+    for i in 0..OUTBOUND_CAPACITY {
+        client.ws().try_send_text(format!("{{\"id\":{i}}}")).unwrap();
+    }
+    assert_eq!(client.send("browser.close", json!({})).await, Err(BiDiError::Overloaded));
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let pump = tokio::spawn(std::future::pending::<()>()).abort_handle();
+    let driver = crate::BiDiBrowserDriver {
+        info: driver_info(),
+        transport: client.clone(),
+        client: Some(client),
+        events,
+        subscription: std::sync::Mutex::new(None),
+        pump,
+    };
+    let err = driver.quit().await.expect_err("saturated queue must not report successful quit");
+    assert!(matches!(err, DriverError::Protocol(_)), "expected Protocol, got {err:?}");
+    assert!(messages.close_requested().is_some(), "shutdown must queue close bypassing full queue");
+    for i in 0..OUTBOUND_CAPACITY {
+        assert_eq!(messages.try_recv().unwrap(), format!("{{\"id\":{i}}}"));
+    }
+    let end = messages.try_recv().expect("session.end queued via close channel");
+    assert_eq!(serde_json::from_str::<Value>(&end).unwrap()["method"], "session.end");
+    drop(driver);
+    assert!(matches!(messages.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+}
+
+#[tokio::test]
 async fn open_placed_asks_for_the_requested_window() {
     use browse_core::BrowserDriver;
     let fake = Fake::new(|method, _| match method {
@@ -523,6 +621,9 @@ async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
     let oob = oob_once.clone();
 
     let fake = Fake::new(move |method, params| match method {
+        "script.callFunction" if params["functionDeclaration"].as_str().unwrap_or("").contains("focusWatch") => {
+            Some(Ok(json!({ "type": "success", "result": { "type": "undefined" } })))
+        }
         "script.callFunction" => {
             let call = vc.fetch_add(1, Ordering::SeqCst);
             let (w, h) = if call == 0 { (1280, 800) } else { (800, 600) };
@@ -549,12 +650,17 @@ async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
     fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
     let tab = attach(&fake).await;
 
-    // Keystrokes on a frameless page must emit 0 script.callFunction evals.
+    // Keystrokes on a frameless page emit no per-key script.callFunction evals: only the document's one-time focus
+    // watch.
     let key_down = KeyEvent { down: true, key: "a".into(), code: "KeyA".into(), text: "a".into(), modifiers: Modifiers::NONE, mac: false };
     let key_up = KeyEvent { down: false, ..key_down.clone() };
-    tab.key(key_down).await.unwrap();
-    tab.key(key_up).await.unwrap();
-    assert_eq!(fake.sent("script.callFunction").len(), 0, "frameless key input must not invoke FOCUSED");
+    for _ in 0..3 {
+        tab.key(key_down.clone()).await.unwrap();
+        tab.key(key_up.clone()).await.unwrap();
+    }
+    let calls = fake.sent("script.callFunction");
+    assert_eq!(calls.len(), 1, "frameless key input must not invoke FOCUSED");
+    assert!(calls[0]["functionDeclaration"].as_str().unwrap_or("").contains("focusWatch"));
 
     // 10 consecutive mouse moves must invoke at most 1 lightweight viewport-size read and 0 elementFromPoint/getComputedStyle calls.
     for i in 1..=10 {
@@ -563,16 +669,49 @@ async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
             .unwrap();
     }
     let calls = fake.sent("script.callFunction");
-    assert_eq!(calls.len(), 1, "expected 1 cached viewport read across 10 moves, got {}", calls.len());
-    let decl = calls[0]["functionDeclaration"].as_str().unwrap_or("");
+    assert_eq!(calls.len(), 2, "expected 1 cached viewport read across 10 moves, got {}", calls.len() - 1);
+    let decl = calls[1]["functionDeclaration"].as_str().unwrap_or("");
     assert!(!decl.contains("elementFromPoint") && !decl.contains("getComputedStyle"), "unexpected HIT_TEST on frameless page: {decl}");
 
     // An out-of-bounds error after window shrink triggers a 1-time viewport refresh and retries clamped.
     tab.pointer(PointerEvent::Move { x: 1100.0, y: 750.0, modifiers: Modifiers::NONE }).await.unwrap();
-    assert_eq!(fake.sent("script.callFunction").len(), 2, "OOB should refresh cached viewport once");
+    assert_eq!(fake.sent("script.callFunction").len(), 3, "OOB should refresh cached viewport once");
     let last_action = fake.sent("input.performActions").last().unwrap().clone();
     assert_eq!(last_action["actions"][0]["actions"][0]["x"], 799.0);
     assert_eq!(last_action["actions"][0]["actions"][0]["y"], 599.0);
+}
+
+#[tokio::test]
+async fn frameless_tab_rereads_a_grown_viewport_instead_of_clamping() {
+    use browse_core::{Modifiers, PointerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let fake = Fake::new(move |method, _| match method {
+        "script.callFunction" => {
+            let (w, h) = if counter.fetch_add(1, Ordering::SeqCst) == 0 { (500, 400) } else { (1000, 759) };
+            Some(Ok(json!({
+                "type": "success",
+                "result": { "type": "array", "value": [{ "type": "number", "value": w }, { "type": "number", "value": h }] }
+            })))
+        }
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+
+    tab.pointer(PointerEvent::Move { x: 40.0, y: 30.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 1);
+    // The window grew to 1000x759: a point past the old 500x400 reads the size again and lands where it was aimed.
+    tab.pointer(PointerEvent::Move { x: 959.0, y: 728.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 2, "a point past the cached size rereads it");
+    let last = fake.sent("input.performActions").last().unwrap().clone();
+    assert_eq!(last["actions"][0]["actions"][0]["x"], 959.0);
+    assert_eq!(last["actions"][0]["actions"][0]["y"], 728.0);
+    // Points inside the new size use the cache again.
+    tab.pointer(PointerEvent::Move { x: 900.0, y: 700.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 2);
 }
 
 #[tokio::test]
@@ -604,4 +743,153 @@ async fn tab_with_child_iframe_still_runs_focused_and_hit_test() {
         .collect();
     assert!(decls.iter().any(|d| d.contains("activeElement")), "expected FOCUSED eval when child frame present: {decls:?}");
     assert!(decls.iter().any(|d| d.contains("elementFromPoint")), "expected HIT_TEST eval when child frame present: {decls:?}");
+}
+
+#[tokio::test]
+async fn going_back_to_the_url_without_its_fragment_reports_the_new_url() {
+    // Firefox sends no event for `/#x` back to `/`; the driver reads the URL itself.
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({ "type": "success", "result": { "type": "string", "value": "http://a/" } }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/#x", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    let mut events = tab.events();
+    assert!(tab.traverse_history(-1).await.unwrap());
+    assert_eq!(tab.frames().await.unwrap()[0].url, "http://a/");
+    loop {
+        if let PageEvent::UrlChanged { frame, url } = next(&mut events).await {
+            assert_eq!((frame.as_str(), url.as_str()), ("top", "http://a/"));
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_history_step_to_another_document_is_left_to_its_events() {
+    // The old document still answers while the new one loads: only a fragment-only change is taken from it.
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({ "type": "success", "result": { "type": "string", "value": "http://c/" } }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/#x", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    assert!(tab.traverse_history(-1).await.unwrap());
+    assert_eq!(tab.frames().await.unwrap()[0].url, "http://a/#x");
+}
+
+#[tokio::test]
+async fn cancelling_release_drops_buffered_press_and_clamps_flushed_release() {
+    use browse_core::{Modifiers, MouseButton, PointerEvent};
+
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 800 }, { "type": "number", "value": 600 }] }
+        }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+
+    // A press still held back in the driver is dropped instead of sent as a click.
+    tab.pointer(PointerEvent::Down { x: 100.0, y: 120.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    tab.pointer(PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    assert!(fake.sent("input.performActions").is_empty());
+
+    // Once flushed, an off-viewport release is clamped into the viewport so Firefox never rejects it as out of bounds.
+    tab.pointer(PointerEvent::Down { x: 100.0, y: 120.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    tab.pointer(PointerEvent::Move { x: 140.0, y: 160.0, modifiers: Modifiers::NONE }).await.unwrap();
+    tab.pointer(PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE })
+        .await
+        .unwrap();
+    let performed = fake.sent("input.performActions");
+    let last_actions = &performed.last().unwrap()["actions"][0]["actions"];
+    assert_eq!(last_actions[0]["type"], "pointerMove");
+    assert_eq!((&last_actions[0]["x"], &last_actions[0]["y"]), (&json!(0.0), &json!(0.0)));
+    assert_eq!(last_actions[1], json!({ "type": "pointerUp", "button": 0 }));
+}
+
+#[tokio::test]
+async fn flushed_release_keeps_held_and_position_on_error_but_clears_on_stale() {
+    use browse_core::{Modifiers, MouseButton, PointerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 0 = succeed, 1 = transient failure, 2 = detached child frame (no such frame -> Stale).
+    let up_mode = Arc::new(AtomicUsize::new(0));
+    let mode = up_mode.clone();
+    let fake = Fake::new(move |method, params| match method {
+        "script.callFunction"
+            if params["target"]["context"] == "top"
+                && params["functionDeclaration"].as_str().unwrap_or("").contains("elementFromPoint") =>
+        {
+            let x = params["arguments"][0]["value"].as_f64().unwrap_or(0.0);
+            let value = if x >= 100.0 {
+                json!([
+                    { "type": "number", "value": 800 },
+                    { "type": "number", "value": 600 },
+                    { "type": "window", "value": { "context": "child" } },
+                    { "type": "number", "value": 100 },
+                    { "type": "number", "value": 50 }
+                ])
+            } else {
+                json!([{ "type": "number", "value": 800 }, { "type": "number", "value": 600 }])
+            };
+            Some(Ok(json!({ "type": "success", "result": { "type": "array", "value": value } })))
+        }
+        "script.callFunction" => Some(Ok(json!({
+            "type": "success",
+            "result": { "type": "array", "value": [{ "type": "number", "value": 400 }, { "type": "number", "value": 300 }] }
+        }))),
+        "input.performActions" => {
+            let is_up = params["actions"][0]["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|step| step["type"] == "pointerUp"));
+            if is_up {
+                match mode.swap(0, Ordering::SeqCst) {
+                    1 => return Some(Err(command("unknown error", "transient failure"))),
+                    2 => return Some(Err(command("no such frame", "Browsing Context with id child not found"))),
+                    _ => {}
+                }
+            }
+            Some(Ok(json!({})))
+        }
+        _ => Some(Ok(json!({}))),
+    });
+    let tab = attach(&fake).await;
+    let down = PointerEvent::Down { x: 150.0, y: 120.0, button: MouseButton::Left, click_count: 1, modifiers: Modifiers::NONE };
+    let drag_move = PointerEvent::Move { x: 180.0, y: 150.0, modifiers: Modifiers::NONE };
+    let cancel_up = PointerEvent::Up { x: -1.0, y: -1.0, button: MouseButton::Left, click_count: 0, modifiers: Modifiers::NONE };
+
+    // A transient failure retains both the held iframe route and the prior cached pointer position.
+    tab.pointer(down).await.unwrap();
+    tab.pointer(drag_move).await.unwrap();
+    up_mode.store(1, Ordering::SeqCst);
+    let err = tab.pointer(cancel_up).await.unwrap_err();
+    assert!(!matches!(err, DriverError::Stale), "{err:?}");
+
+    tab.pointer(cancel_up).await.unwrap();
+    let performed = fake.sent("input.performActions");
+    let retry = performed.last().unwrap();
+    assert_eq!(retry["context"], "child");
+    let retry_actions = &retry["actions"][0]["actions"];
+    assert_eq!(retry_actions[0]["type"], "pointerMove");
+    assert_eq!((&retry_actions[0]["x"], &retry_actions[0]["y"]), (&json!(0.0), &json!(0.0)));
+    assert_eq!(retry_actions[1], json!({ "type": "pointerUp", "button": 0 }));
+
+    // A Stale failure (detached iframe) clears the held route so later input can target the top frame again.
+    tab.pointer(down).await.unwrap();
+    tab.pointer(drag_move).await.unwrap();
+    up_mode.store(2, Ordering::SeqCst);
+    let err = tab.pointer(cancel_up).await.unwrap_err();
+    assert!(matches!(err, DriverError::Stale), "{err:?}");
+
+    tab.pointer(PointerEvent::Move { x: 20.0, y: 30.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("input.performActions").last().unwrap()["context"], "top");
 }

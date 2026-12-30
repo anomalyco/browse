@@ -4,6 +4,7 @@
 // the relay itself in rust/crates/browse-relay/.
 import {
   checkoutReloadPrefix,
+  extensionCapabilityToolbarIntent,
   extensionProtocolVersion,
   extensionReconnectAlarmPeriodMs,
   isJsonObject,
@@ -13,12 +14,6 @@ import {
 import {
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
-  LABS_HOLD_KEY,
-  LABS_INPUT_FRAME_KEY,
-  LABS_PAGE_IN_RESULTS_KEY,
-  LABS_PDF_KEY,
-  LABS_RESTRICT_TABS_KEY,
-  LABS_STALE_SNAPSHOT_KEY,
   MUTE_TABS_KEY,
   humanInput,
   idleMinutesSetting,
@@ -28,8 +23,17 @@ import {
   type AgentRelayState,
   type AgentRelayStatus,
   type AutoUpdateMode,
+  type LabToggle,
+  type RelayLab,
   type RelaySettings,
 } from "../shared/protocol"
+import { relayLabs } from "../shared/features.gen"
+import {
+  closeCodeConflict,
+  closeCodeHelloOrLiveness,
+  closeCodeIncompatible,
+  closeCodePairingFailed,
+} from "../shared/wire"
 import { createRelayCommands } from "./agent-relay/commands"
 import { emptyRelayInfo, initialRelayState, relaySnapshot, type RelayContext } from "./agent-relay/context"
 import { createRelayDebugger } from "./agent-relay/debugger"
@@ -51,7 +55,12 @@ import {
   retryDelay,
   serialize,
   STABLE_AFTER,
+  STORAGE_TIMEOUT_MS,
+  taggedError,
   text,
+  TIMED_OUT,
+  wireErrorOf,
+  withTimeout,
   type AgentBadge,
 } from "./agent-relay/wire"
 import { DebuggerHub } from "./debugger-hub"
@@ -66,11 +75,15 @@ export type { AgentBadge }
 declare const __OPENCODE_BROWSER_BUILD__: string
 
 export function createAgentRelay(input: { changed: (state: AgentRelayState) => void; badgesChanged: () => void }) {
+  let connectGen = 0
   let starting: Promise<void> | undefined
+  const presenceSockets = new WeakSet<WebSocket>()
   let attempts = 0
   let retry: ReturnType<typeof setTimeout> | undefined
   let keepalive: ReturnType<typeof setInterval> | undefined
   let connectedAt: number | undefined
+  /** Reference-counted tabs currently running `lendTab`, protecting them from concurrent cleanup. */
+  const lendingTabs = new Map<number, number>()
 
   // Arms itself on an agent tab's main-frame commit; ctx.forget disarms it when the tab closes or detaches.
   const netQuiet = createNetQuiet({ isAgentTab: (tabId) => ctx.relayTabs.has(tabId) })
@@ -81,8 +94,19 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     send: (message: JsonObject) => {
       const data = serialize(message)
       // The relay drops a connection that sends more than it accepts; a lost event is better than a reconnect loop.
-      if (data === undefined) return ctx.log.add("event.dropped", { method: String(message.method) })
-      ctx.open()?.send(data)
+      if (data === undefined) {
+        ctx.log.add("event.dropped", { method: String(message.method) })
+        return false
+      }
+      const socket = ctx.open()
+      if (!socket) return false
+      try {
+        socket.send(data)
+        return true
+      } catch (error) {
+        ctx.log.add("event.send.error", { method: String(message.method), error: text(error) })
+        return false
+      }
     },
     notify: () => input.changed(relaySnapshot(ctx)),
     badgesChanged: input.badgesChanged,
@@ -108,12 +132,28 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       attempts = 0
       clearTimeout(retry)
       retry = undefined
-      if (closeReason !== undefined) ctx.socket?.close(1000, closeReason)
-      void connect(reason)
+      const prev = ctx.socket
+      const dropReason = closeReason ?? (prev && presenceSockets.has(prev) ? "Superseded" : undefined)
+      if (prev && dropReason !== undefined) {
+        ctx.socket = undefined
+        connectedAt = undefined
+        clearInterval(keepalive)
+        keepalive = undefined
+        ctx.info = emptyRelayInfo()
+        prev.close(1000, dropReason)
+      }
+      void connect(reason, { supersede: true })
     },
   }
 
   const pending = createPendingClicks(ctx)
+  /** Tabs currently attached, mid-attach, mid-lend, or carrying a queued toolbar click. */
+  const isTabClaimed = (tabId: number) =>
+    ctx.relayTabs.has(tabId) ||
+    ctx.attachingTabs.has(tabId) ||
+    DebuggerHub.isAttaching(tabId) ||
+    pending.has(tabId) ||
+    lendingTabs.has(tabId)
 
   const setStatus = (next: AgentRelayStatus) => {
     if (ctx.status === next) return
@@ -159,7 +199,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     ctx.forget(tabId)
     if (ctx.badges.delete(tabId)) ctx.badgesChanged()
     if (agentOpened) {
-      await TabCleanup.setReleased(tabId, true)
+      await TabCleanup.touchAndFlush(tabId)
       canceledAgentTabs.add(tabId)
       setTimeout(() => canceledAgentTabs.delete(tabId), canceledAgentTabTtlMs)
     } else {
@@ -182,30 +222,45 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     canceledAgentTabs.delete(tabId)
   }
 
+  /**
+   * The user took this tab back with the toolbar button while the relay was unreachable. Detach and give it back
+   * immediately (keeping an agent-opened tab open as the user's own, untracked by idle cleanup) so a reconnect can
+   * never announce or re-attach it.
+   */
+  const revokeLocally = async (tabId: number) => {
+    const saved = pending.revoke(tabId)
+    ctx.forget(tabId)
+    if (ctx.badges.delete(tabId)) ctx.badgesChanged()
+    void chrome.tabs.sendMessage(tabId, { action: "page-status.clear" }).catch(() => undefined)
+    await DebuggerHub.detach(tabId)
+    await TabCleanup.isTracked(tabId).catch(() => undefined)
+    TabCleanup.forget(tabId)
+    await grouping.ungroup(tabId, { released: true }).catch((error: unknown) => {
+      ctx.log.add("debugger.release.error", { tabId, error: text(error) })
+    })
+    await saved
+  }
+
   // The relay-side settings apply as soon as they change; the relay answers with what its environment fixes.
+  const relaySettingKeys = [HUMAN_INPUT_KEY, ...relayLabs.map((lab) => lab.key), IDLE_MINUTES_KEY]
   const sendSettings = async () => {
     if (!ctx.open()) return
-    const stored = await chrome.storage.local.get([HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, LABS_RESTRICT_TABS_KEY, LABS_INPUT_FRAME_KEY, LABS_PAGE_IN_RESULTS_KEY, IDLE_MINUTES_KEY])
+    const stored = await chrome.storage.local.get(relaySettingKeys)
+    const labs = {} as Record<RelayLab, LabToggle>
+    const loggedLabs: Record<string, LabToggle> = {}
+    for (const lab of relayLabs) {
+      const value = labToggle(stored[lab.key])
+      labs[lab.id] = value
+      loggedLabs[lab.key] = value
+    }
     const settings: RelaySettings = {
       humanInput: humanInput(stored[HUMAN_INPUT_KEY]),
-      labs: {
-        pdf: labToggle(stored[LABS_PDF_KEY]),
-        hold: labToggle(stored[LABS_HOLD_KEY]),
-        staleSnapshot: labToggle(stored[LABS_STALE_SNAPSHOT_KEY]),
-        restrictTabs: labToggle(stored[LABS_RESTRICT_TABS_KEY]),
-        inputFrame: labToggle(stored[LABS_INPUT_FRAME_KEY]),
-        pageInResults: labToggle(stored[LABS_PAGE_IN_RESULTS_KEY]),
-      },
+      labs,
       idleMinutes: idleMinutesSetting(stored[IDLE_MINUTES_KEY]),
     }
     ctx.log.add("settings", {
       humanInput: settings.humanInput,
-      labsPdf: settings.labs.pdf,
-      labsHold: settings.labs.hold,
-      labsStaleSnapshot: settings.labs.staleSnapshot,
-      labsRestrictTabs: settings.labs.restrictTabs,
-      labsInputFrame: settings.labs.inputFrame,
-      labsPageInResults: settings.labs.pageInResults,
+      ...loggedLabs,
       idleMinutes: settings.idleMinutes,
     })
     ctx.send({ method: "settings", params: settings })
@@ -215,6 +270,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   const debuggerOps = createRelayDebugger(ctx)
   const discovery = createRelayDiscovery(ctx)
   const handshake = createRelayHandshake(ctx, {
+    beforeAnnounce: () => restored,
+    isPendingRelease: (tabId) => pending.get(tabId) === false,
     onAuthenticated: (current) => {
       // The status page's relay-side settings; an older relay ignores the event and keeps its defaults.
       void sendSettings()
@@ -231,6 +288,18 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       // Clicks that waited for the relay go now that it can take them.
       void pending.flush()
       void grouping.ungroupStale().catch((error: unknown) => ctx.log.add("ungroupStale.error", { error: text(error) }))
+      // Protocol v3 has no completion barrier for Rust link_ready's independently spawned reconnect_owners
+      // reattachments (which also keep transient failures for later reconnects), so tracked unattached tabs stay on
+      // normal idle cleanup; only positively-owned, unreported create-WAL orphans are retried here, fenced to this
+      // socket.
+      if (!ctx.pairing.skew) {
+        const isCurrent = () => ctx.socket === current && ctx.status === "connected" && current.readyState === WebSocket.OPEN
+        void TabCleanup.reconcileCreates(isTabClaimed, { isCurrent })
+          .then((closed) => {
+            if (closed.length) ctx.log.add("worker.reconcile", { closedOrphans: closed.length })
+          })
+          .catch(() => undefined)
+      }
     },
   })
   const commands = createRelayCommands(ctx, {
@@ -239,14 +308,38 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     group: grouping.group,
     ungroup: grouping.ungroup,
     consumeCanceledUngroup: (tabId) => canceledAgentTabs.delete(tabId),
+    isTabClaimed,
+    beforeAttach: () => requireRestored(STORAGE_TIMEOUT_MS),
+    isRevoked: (tabId) => ctx.revokedTabs.has(tabId),
+    revocationGen: (tabId) => ctx.revocationGen.get(tabId) ?? 0,
+    revoke: (tabId) => pending.revoke(tabId),
     netQuiet,
   })
 
-  const connect = (reason: string) => {
-    starting ??= start(reason).finally(() => {
-      starting = undefined
-    })
-    return starting
+  const connect = (reason: string, options?: { supersede?: boolean }) => {
+    if (starting && !options?.supersede) return starting
+    const gen = ++connectGen
+    // start() finishes once the WebSocket is created; bound its pre-socket reads so a hung storage call cannot wedge
+    // `starting` forever or silently drop reconnects.
+    const run = withTimeout(start(reason, gen), CONNECT_TIMEOUT)
+      .then((outcome) => {
+        if (outcome === TIMED_OUT && gen === connectGen) {
+          connectGen++
+          ctx.log.add("connect.timeout", { phase: "prepare", ms: CONNECT_TIMEOUT })
+          schedule(false, false)
+        }
+      })
+      .catch((error: unknown) => {
+        if (gen === connectGen) {
+          ctx.log.add("connect.error", { error: text(error) })
+          schedule(false, false)
+        }
+      })
+      .finally(() => {
+        if (starting === run) starting = undefined
+      })
+    starting = run
+    return run
   }
 
   /** Capped exponential backoff with jitter; the alarm keeps trying while the worker sleeps. A socket that never opened
@@ -262,13 +355,21 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     }, delay)
   }
 
-  const start = async (reason: string) => {
-    if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) return
+  const start = async (reason: string, gen: number) => {
+    const currentGen = () => gen === connectGen
+    if (!currentGen()) return
+    if (reason !== "startup") void ensureRestored()
+    if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) {
+      if (ctx.open() && ctx.status === "connected") void pending.flush()
+      return
+    }
     clearTimeout(retry)
     retry = undefined
     // An unpacked build's pairing file names the relay's port when it isn't 19988 (cli/src/relay/port.ts).
-    await handshake.pairingHint()
+    await handshake.pairingHint(currentGen)
+    if (!currentGen()) return
     const stored = await chrome.storage.local.get([PORT_KEY, RELAY_ADDRESS_KEY, ...discoveredKeys])
+    if (!currentGen()) return
     // An address the user set (or the PORT_KEY dev pin), else this one: 19988, or the port a hint or scan found.
     const target = relayTarget(stored)
     const previous = `${ctx.host}:${ctx.port}`
@@ -280,11 +381,16 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) return
     // Without a credential announce only the protocol and that pairing is needed. No identity, tabs or
     // commands on this socket. A sleeping worker repeats this presence on the regular reconnect alarm.
-    const presenceOnly = (await handshake.credential()) === undefined
+    const using = await handshake.credential(currentGen)
+    if (!currentGen()) return
+    const presenceOnly = using === undefined
     if (presenceOnly) {
       if (ctx.status !== "unpaired") ctx.log.add("pairing.missing")
       setStatus("unpaired")
     }
+    // Gather hello metadata before opening the socket so slow storage/crypto does not burn the relay's 10 s deadline.
+    const prepared = using ? await handshake.prepareHello(using, currentGen) : undefined
+    if (!currentGen() || (!presenceOnly && !prepared)) return
     if (ctx.socket && ctx.socket.readyState <= WebSocket.OPEN) return
     const url = `ws://${ctx.host}:${ctx.port}/extension`
     const mine = ++ctx.generation
@@ -292,6 +398,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     const quiet = ctx.status === "offline" && attempts > 1
     if (!quiet) ctx.log.add("connect", { host: ctx.host, port: ctx.port, attempt: attempts, reason, generation: mine })
     const current = new WebSocket(url)
+    if (presenceOnly) presenceSockets.add(current)
     ctx.socket = current
     let openedAt: number | undefined
     // A relay that accepts the TCP connection but never answers would otherwise hold this attempt forever.
@@ -300,8 +407,10 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       ctx.log.add("connect.timeout", { port: ctx.port, ms: CONNECT_TIMEOUT })
       current.close()
     }, CONNECT_TIMEOUT)
+    let presenceTimer: ReturnType<typeof setTimeout> | undefined
     current.onopen = () => {
       clearTimeout(timeout)
+      if (ctx.socket !== current) return
       openedAt = Date.now()
       ctx.log.add("open", { port: ctx.port, generation: mine })
       // Older relays require hello first. Detect them before either side tries an incompatible code exchange.
@@ -312,35 +421,40 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
         }),
       )
       if (presenceOnly) {
-        setTimeout(() => {
-          if (current.readyState === WebSocket.OPEN) current.close(1000, "Presence sent")
+        presenceTimer = setTimeout(() => {
+          if (ctx.socket === current && current.readyState === WebSocket.OPEN) current.close(1000, "Presence sent")
         }, CONNECT_TIMEOUT)
         return
       }
-      void handshake.hello(current).catch((error: unknown) => {
+      try {
+        handshake.hello(current, prepared!)
+      } catch (error: unknown) {
         ctx.log.add("hello.error", { error: text(error) })
         current.close(1011, "Handshake failed")
-      })
+      }
     }
     current.onmessage = (event) => {
-      if (presenceOnly || typeof event.data !== "string") return
+      if (ctx.socket !== current || presenceOnly || typeof event.data !== "string") return
       if (ctx.trusted.has(current)) void commands.handle(current, event.data)
       else
         void handshake.verify(current, event.data).catch((error: unknown) => {
           ctx.log.add("pairing.error", { error: text(error) })
-          current.close(4006, "Relay failed pairing")
+          current.close(closeCodePairingFailed, "Relay failed pairing")
         })
     }
     current.onclose = (event) => {
       clearTimeout(timeout)
+      clearTimeout(presenceTimer)
       current.onopen = current.onmessage = current.onclose = null
       if (ctx.socket !== current) return
       ctx.socket = undefined
+      const wasConnectedAt = connectedAt
       connectedAt = undefined
       clearInterval(keepalive)
       keepalive = undefined
       const lasted = openedAt === undefined ? undefined : Date.now() - openedAt
-      if (lasted !== undefined && lasted >= STABLE_AFTER) attempts = 0
+      // Only an authenticated connection counts as stable; a 10 s handshake timeout must still back off.
+      if (wasConnectedAt !== undefined && Date.now() - wasConnectedAt >= STABLE_AFTER) attempts = 0
       if (!quiet || openedAt !== undefined)
         ctx.log.add("close", {
           code: event.code,
@@ -353,10 +467,10 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       ctx.info = emptyRelayInfo()
       // Only a refusal (4006) during pairing counts; a relay that wasn't there yet gets the same try next time.
       handshake.onCloseRefusal(current, event.code)
-      if (event.code === 4002 && event.reason === "Extension hello required") {
+      if (event.code === closeCodeHelloOrLiveness && event.reason === "Extension hello required") {
         ctx.pairing.skew = "update-cli"
         setStatus("incompatible")
-      } else if (event.code === 4003) {
+      } else if (event.code === closeCodeIncompatible) {
         // A newer relay names the side that's behind: "Extension protocol incompatible: extension-newer".
         ctx.pairing.skew = /extension-newer/.test(event.reason)
           ? "update-cli"
@@ -369,11 +483,12 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
             /* Missing or incomplete build: keep the manual step. */
           })
       } else if (presenceOnly) setStatus("unpaired")
-      else if (event.code === 4004) setStatus("conflict")
-      else if (event.code === 4006) setStatus("untrusted")
+      else if (event.code === closeCodeConflict) setStatus("conflict")
+      else if (event.code === closeCodePairingFailed) setStatus("untrusted")
       // A missing relay is normal until an agent's browse tools (or the browse CLI) start one.
       else setStatus(openedAt === undefined ? "offline" : "connecting")
-      handshake.settle(mine)
+      // Still unpaired, but a presence that never opened reached no relay: Connect reports that, not a relay that answered.
+      handshake.settle(mine, presenceOnly && openedAt === undefined ? "offline" : undefined)
       // One rate-limited scan may find a relay that moved to a fallback port (cli/src/relay/port.ts).
       const missed = presenceOnly ? () => undefined : () => schedule(quiet && openedAt === undefined, openedAt !== undefined)
       if (discovery.afterClose({ trusted: ctx.trusted.has(current), deliberate: isDeliberateClose(event.code, event.reason), code: event.code }, missed))
@@ -437,6 +552,9 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     return state === "waiting" || state === "running"
   }
   TabCleanup.guard(busy)
+  TabCleanup.guard(
+    (tabId) => ctx.attachingTabs.has(tabId) || DebuggerHub.isAttaching(tabId) || pending.has(tabId) || lendingTabs.has(tabId),
+  )
   PageScripts.keepWhileBusy(busy)
   AgentGroups.keepOpenWhile((tabId) => ctx.pageStatuses.get(tabId)?.state === "waiting")
   const tabRemoved = (tabId: number) => {
@@ -458,7 +576,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     if (alarm.name === ALARM) void connect("alarm")
   })
   chrome.storage.onChanged.addListener((changes, area) => {
-    const relaySetting = [HUMAN_INPUT_KEY, LABS_PDF_KEY, LABS_HOLD_KEY, LABS_STALE_SNAPSHOT_KEY, LABS_RESTRICT_TABS_KEY, LABS_INPUT_FRAME_KEY, LABS_PAGE_IN_RESULTS_KEY, IDLE_MINUTES_KEY].some((key) => key in changes)
+    const relaySetting = relaySettingKeys.some((key) => key in changes)
     if (area === "local" && relaySetting)
       void sendSettings()
     if (area === "local" && MUTE_TABS_KEY in changes)
@@ -468,15 +586,59 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   chrome.storage.onChanged.addListener(handshake.onPairingStorageChanged)
   installPopupAdoption(ctx, { countShared: grouping.countShared })
   void chrome.alarms.create(ALARM, { periodInMinutes: extensionReconnectAlarmPeriodMs / 60_000 })
-  void DebuggerHub.restore()
+  // Shared startup barrier: clicks, handshake announcements, and attaches wait until both prior debugger
+  // attachments and persisted pending clicks/revocations are restored and every restored release is cleaned up.
+  const debuggerRestored = DebuggerHub.restore().catch((error: unknown) => ctx.log.add("restore.error", { error: text(error) }))
+  let restoreFailed = false
+  const startRestore = () => {
+    restoreFailed = false
+    const run = Promise.all([debuggerRestored, pending.restore()])
+      .then(async () => {
+        const releases = new Set<number>([...ctx.revokedTabs, ...pending.releases()])
+        for (const tabId of DebuggerHub.attachedTabs()) {
+          if (!releases.has(tabId)) ctx.relayTabs.add(tabId)
+        }
+        // Replay cleanup for every restored release, not only still-attached tabs: a prior worker may have stopped
+        // after persisting the debugger detach but before forgetting/ungrouping an agent-opened tab.
+        await Promise.all(Array.from(releases, (tabId) => withTimeout(revokeLocally(tabId), STORAGE_TIMEOUT_MS)))
+      })
+      .catch((error: unknown) => {
+        restoreFailed = true
+        ctx.log.add("restore.error", { phase: "pending", error: text(error) })
+        throw error
+      })
+    void run.catch(() => undefined)
+    return run
+  }
+  let restored = startRestore()
+  const ensureRestored = () => {
+    if (restoreFailed) restored = startRestore()
+    return restored
+  }
+  const requireRestored = async (ms: number) => {
+    try {
+      if ((await withTimeout(restored, ms)) === TIMED_OUT) {
+        throw taggedError("Cannot attach to this target: startup revocation restore timed out", { code: "timeout", ms })
+      }
+    } catch (error: unknown) {
+      if (wireErrorOf(error)) throw error
+      throw taggedError(`Cannot attach to this target: offline take-back state unavailable (${text(error)})`, {
+        code: "timeout",
+        ms,
+      })
+    }
+  }
+  void debuggerRestored
     .then(async () => {
-      DebuggerHub.attachedTabs().forEach((tabId) => ctx.relayTabs.add(tabId))
-      // Tabs the previous worker was opening for an agent when it stopped (never tracked, or tracked but never
-      // attached): the relay doesn't know them, so nothing would use them again. Close them.
-      const orphans = [
-        ...(await TabCleanup.reconcileCreates((tabId) => ctx.relayTabs.has(tabId)).catch(() => [])),
-        ...(await TabCleanup.closeUnattached((tabId) => ctx.relayTabs.has(tabId)).catch(() => [])),
-      ]
+      const outcome = await withTimeout(restored.then(() => true as const, () => false as const), CONNECT_TIMEOUT)
+      if (outcome === TIMED_OUT) {
+        // Fail closed: do not adopt restored tabs while queued offline take-backs cannot be read.
+        ctx.log.add("restore.timeout", { phase: "pending", ms: CONNECT_TIMEOUT })
+      }
+      // Untracked tabs with a recorded tabId from a stopped or aborted create: the relay never learned of them.
+      // Tracked unattached tabs are left alone until a relay sync barrier exists (otherwise normal idle cleanup).
+      const reconciled = await withTimeout(TabCleanup.reconcileCreates(isTabClaimed).catch(() => []), CONNECT_TIMEOUT)
+      const orphans = reconciled === TIMED_OUT ? [] : reconciled
       ctx.log.add("worker.start", { restoredTabs: ctx.relayTabs.size, ...(orphans.length ? { closedOrphans: orphans.length } : {}) })
     })
     .then(() => connect("startup"))
@@ -488,28 +650,71 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     /** The user lets agents use this tab, or stops them (the toolbar button); toggles. */
     async attachTab(tabId: number) {
       ctx.log.add("attach.requested", { tabId, connected: !!ctx.open() })
-      // Wait for the queue a previous worker left: a click on a tab it holds is the user's second one.
-      await pending.restored
+      // Wait (bounded) for both prior attachments and the stored queue so a cold-worker click never misclassifies an
+      // attached tab as a new lend, and never blocks forever if restoration hangs or fails.
+      const restoredOk = await requireRestored(STORAGE_TIMEOUT_MS).then(
+        () => true,
+        (error: unknown) => {
+          ctx.log.add("restore.error", { phase: "attachTab", tabId, error: text(error) })
+          return false
+        },
+      )
+      if (!restoredOk) {
+        if (ctx.relayTabs.has(tabId) || ctx.attachingTabs.has(tabId) || DebuggerHub.attachedTabs().includes(tabId)) {
+          await withTimeout(revokeLocally(tabId), STORAGE_TIMEOUT_MS)
+          const socket = ctx.open()
+          if (socket && ctx.status === "connected" && ctx.relayCapabilities.get(socket)?.has(extensionCapabilityToolbarIntent)) {
+            ctx.send({ method: "toolbar.clicked", params: { tabId, lending: false } })
+          }
+        }
+        return
+      }
       // A lend makes the tab the user's again; do that before the relay answers the click with `tabs.ungroup`, which
       // must leave a lent tab open. A take-back (the tab is already an agent tab, or a queued lend) keeps tracking.
-      const lending = !ctx.relayTabs.has(tabId) && !pending.has(tabId)
-      // A click that reaches the relay always goes through: the relay may still hold the tab as an agent's after Chrome
-      // dropped its debugger (a navigation to chrome://, say), and the button must stay able to stop that agent. The
-      // attach reply then says why the tab couldn't be lent.
-      if (ctx.open() && ctx.status === "connected") {
-        // Queued and not sent yet: this click takes it back rather than queueing it a second time.
-        if (pending.cancel(tabId)) return
-        if (lending) {
-          await lendTab(tabId)
-          ToolbarNotice.expect(tabId)
+      // A queued lend not sent yet: a second click cancels it. A queued take-back was already detached locally, so a
+      // second click falls through to re-lend the tab (replacing the pending release once allowed).
+      if (pending.get(tabId) === true && pending.cancel(tabId)) return
+      const lending = !ctx.relayTabs.has(tabId) && !ctx.attachingTabs.has(tabId)
+      const trySend = (): { status: "sent" | "not-ready" | "failed"; socket?: WebSocket } => {
+        const socket = ctx.open()
+        if (!socket || ctx.status !== "connected") return { status: "not-ready" }
+        const supportsIntent = ctx.relayCapabilities.get(socket)?.has(extensionCapabilityToolbarIntent) === true
+        const waiting = ctx.pageStatuses.get(tabId)?.state === "waiting"
+        const wasRevoked = lending && ctx.revokedTabs.delete(tabId)
+        // Send explicit intent for non-handoff releases and explicit re-lends of revoked tabs; keep handoff clicks and
+        // unattached non-revoked clicks bare so handoffs continue, dropped-debugger agent tabs can still be stopped,
+        // and a rapid second click before debugger.attach arrives cancels the relay's pending UserLend.
+        const intent =
+          !supportsIntent || waiting ? undefined : !lending ? false : wasRevoked || pending.get(tabId) === false ? true : undefined
+        const params: JsonObject = intent === undefined ? { tabId } : { tabId, lending: intent }
+        if (lending) ToolbarNotice.expect(tabId)
+        if (ctx.send({ method: "toolbar.clicked", params })) {
+          if (wasRevoked) pending.persistRevoked()
+          if (lending && pending.get(tabId) === false) pending.cancel(tabId)
+          return { status: "sent", socket }
         }
-        return ctx.send({ method: "toolbar.clicked", params: { tabId } })
+        if (wasRevoked) ctx.revokedTabs.add(tabId)
+        if (lending) ToolbarNotice.take(tabId)
+        return { status: "failed", socket }
       }
-      // No relay yet: a second click takes the queued one back before anything else.
-      if (pending.cancel(tabId)) return
       if (lending) {
         // The user clicked to keep an agent-opened tab, so take it off idle cleanup even if the page can't be queued.
-        await lendTab(tabId)
+        lendingTabs.set(tabId, (lendingTabs.get(tabId) ?? 0) + 1)
+        try {
+          await lendTab(tabId)
+        } finally {
+          const remaining = (lendingTabs.get(tabId) ?? 1) - 1
+          if (remaining > 0) lendingTabs.set(tabId, remaining)
+          else lendingTabs.delete(tabId)
+        }
+      }
+      // A click that reaches the relay always goes through: the relay may still hold the tab as an agent's after Chrome
+      // dropped its debugger (a navigation to chrome://, say), and the button must stay able to stop that agent. If
+      // the socket closed while awaiting lendTab or send() returned false, fall through to queue it instead of
+      // silently dropping it.
+      let attempt = trySend()
+      if (attempt.status === "sent") return
+      if (lending) {
         // A page that can't be attached can't be queued either; say why now instead of after a reconnect.
         const blocked = await ToolbarNotice.unavailable(tabId)
         if (blocked) {
@@ -521,10 +726,34 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       // or the relay too old while the page was judged. Such a relay never takes a queued click back; the next click
       // opens the setup page.
       if (isUnusableRelay(ctx.status)) {
+        if (!lending) await revokeLocally(tabId)
         ctx.log.add("attach.dropped", { reason: ctx.status, tabs: 1 })
         return
       }
-      pending.queue(tabId, lending)
+      // If the same socket finished authenticating or a new connection came up while judging the page,
+      // send on it directly instead of queueing after onAuthenticated's flush already ran.
+      if (attempt.status === "not-ready" || ctx.open() !== attempt.socket) {
+        attempt = trySend()
+        if (attempt.status === "sent") return
+        if (isUnusableRelay(ctx.status)) {
+          if (!lending) await revokeLocally(tabId)
+          ctx.log.add("attach.dropped", { reason: ctx.status, tabs: 1 })
+          return
+        }
+      }
+      if (!lending) {
+        // Queue and clear local state synchronously before the first await so a concurrent reconnect sees both.
+        const revoking = revokeLocally(tabId)
+        pending.queue(tabId, false)
+        await revoking
+      } else {
+        pending.queue(tabId, true)
+      }
+      // A failed send on a socket still reporting OPEN would make connect() no-op and strand the queued click.
+      if (attempt.status === "failed" && attempt.socket && ctx.socket === attempt.socket && attempt.socket.readyState <= WebSocket.OPEN) {
+        ctx.resetAndConnect("attach", "Send failed")
+        return
+      }
       attempts = 0
       void connect("attach")
     },

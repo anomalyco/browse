@@ -531,7 +531,7 @@ pub fn live_endpoint(url: &str) -> bool {
     let Ok(addr) = authority.parse::<std::net::SocketAddr>() else {
         return false;
     };
-    addr.ip().is_loopback() && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
+    addr.ip().is_loopback() && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok_and(|s| matches!((s.local_addr(), s.peer_addr()), (Ok(l), Ok(p)) if l != p))
 }
 
 /// A profile `browse firefox` connected, which the relay attaches again whenever it listens.

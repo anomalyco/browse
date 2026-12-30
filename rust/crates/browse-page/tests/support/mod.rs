@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -18,45 +18,34 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
+/// At most this many Chromium instances run at once.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 pub fn chrome_binary() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("BROWSE_TEST_CHROME") {
-        return Some(PathBuf::from(path));
-    }
-    let home = std::env::var("HOME").ok()?;
-    let cache = PathBuf::from(home).join(".cache/ms-playwright");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&cache)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter_map(|dir| {
-            let name = dir.file_name()?.to_string_lossy().to_string();
-            if name.starts_with("chromium_headless_shell-") {
-                Some(dir.join("chrome-headless-shell-linux64/chrome-headless-shell"))
-            } else if name.starts_with("chromium-") {
-                Some(dir.join("chrome-linux64/chrome")).filter(|p| p.exists()).or_else(|| Some(dir.join("chrome-linux/chrome")))
-            } else {
-                None
-            }
-        })
-        .filter(|p| p.exists())
-        .collect();
-    candidates.sort();
-    candidates.pop()
+    browse_core::testing::chromium_binary().map(|binary| binary.path)
 }
 
 pub struct Chrome {
     child: tokio::process::Child,
     pub ws: String,
     _profile: TempDir,
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
 pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> TempDir {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("browse-page-{name}-{}-{nanos}", std::process::id()));
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64;
+        let unique = nanos ^ (NEXT.fetch_add(1, Ordering::Relaxed) << 32);
+        let path = std::env::temp_dir().join(format!("browse-page-{name}-{}-{unique:x}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         TempDir(path)
     }
 }
@@ -74,39 +63,73 @@ impl Drop for Chrome {
 }
 
 pub async fn launch() -> Option<Chrome> {
-    let binary = chrome_binary()?;
+    launch_with_args(&[]).await
+}
+
+pub async fn launch_with_args(extra: &[&str]) -> Option<Chrome> {
+    let required = browse_core::testing::browser_required("BROWSE_TEST_CHROME");
+    let Some(binary) = browse_core::testing::chromium_binary() else {
+        assert!(!required, "no Chromium found (set BROWSE_TEST_CHROME)");
+        return None;
+    };
+    let slot = SLOTS.acquire().await.unwrap();
     let profile = TempDir::new("profile");
-    let mut child = tokio::process::Command::new(binary)
-        .args([
-            "--headless",
-            "--remote-debugging-port=0",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--site-per-process",
-            "--disable-gpu",
-            "--window-size=1000,800",
-        ])
+    let mut command = tokio::process::Command::new(&binary.path);
+    command.arg(if binary.headless_shell { "--headless" } else { "--headless=new" }).args([
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--site-per-process",
+        "--disable-gpu",
+        "--window-size=1000,800",
+    ]);
+    command.args(browse_core::testing::CHROMIUM_EXTRA_ARGS);
+    #[cfg(target_os = "linux")]
+    command.args(["--no-sandbox", "--disable-dev-shm-usage"]);
+    #[cfg(target_os = "macos")]
+    command.arg("--use-mock-keychain");
+    command
+        .args(extra)
         .arg(format!("--user-data-dir={}", profile.0.display()))
         .arg("about:blank")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let stderr = child.stderr.take()?;
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if required => panic!("Chromium at {} did not start: {error}", binary.path.display()),
+        Err(_) => return None,
+    };
+    let stderr = child.stderr.take().expect("piped stderr");
     let mut lines = BufReader::new(stderr).lines();
-    let ws = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    let mut seen = Vec::new();
+    let timeout = browse_core::testing::CHROMIUM_LAUNCH_TIMEOUT;
+    let waited = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix("DevTools listening on ") {
                 return Some(url.trim().to_string());
             }
+            if seen.len() < 40 {
+                seen.push(line);
+            }
         }
         None
     })
-    .await
-    .ok()??;
+    .await;
+    let timed_out = waited.is_err();
+    let Some(ws) = waited.ok().flatten() else {
+        let reason = browse_core::testing::launch_failure_reason(timed_out, timeout, child.try_wait());
+        assert!(
+            !required,
+            "Chromium at {} never printed a DevTools WebSocket URL ({reason}); stderr:\n{}",
+            binary.path.display(),
+            seen.join("\n")
+        );
+        return None;
+    };
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    Some(Chrome { child, ws, _profile: profile })
+    Some(Chrome { child, ws, _profile: profile, _slot: slot })
 }
 
 /// The browser-level connection; `tab` sessions are flattened target sessions over it.
@@ -187,6 +210,10 @@ impl TabCdp {
     pub async fn open(connection: &Arc<Connection>) -> Arc<TabCdp> {
         let created = connection.send("Target.createTarget", json!({ "url": "about:blank" }), None).await.unwrap();
         let target = created["targetId"].as_str().unwrap().to_string();
+        Self::attach(connection, target).await
+    }
+
+    pub async fn attach(connection: &Arc<Connection>, target: String) -> Arc<TabCdp> {
         let attached = connection.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await.unwrap();
         let session = attached["sessionId"].as_str().unwrap().to_string();
         let (events, _) = broadcast::channel(4096);
@@ -256,7 +283,7 @@ impl Cdp for TabCdp {
             }
         let session = session_id.unwrap_or(&self.session);
         self.calls.lock().unwrap().push((method.to_string(), session.to_string(), params.clone()));
-        self.connection.send(method, params, Some(session)).await.map_err(CdpError::Protocol)
+        self.connection.send(method, params, Some(session)).await.map_err(CdpError::from_raw)
     }
 
     fn events(&self) -> broadcast::Receiver<CdpEvent> {
@@ -370,6 +397,8 @@ pub fn text_of(output: &ToolOutput) -> String {
 pub struct Server {
     pub port: u16,
     pages: Arc<Mutex<HashMap<String, String>>>,
+    hits: Arc<Mutex<Vec<String>>>,
+    hit_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Server {
@@ -377,11 +406,17 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let pages: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hit_notify = Arc::new(tokio::sync::Notify::new());
         let served = pages.clone();
+        let recorded = hits.clone();
+        let notify = hit_notify.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { break };
                 let pages = served.clone();
+                let hits = recorded.clone();
+                let hit_notify = notify.clone();
                 tokio::spawn(async move {
                     let mut buffer = vec![0u8; 8192];
                     let n = stream.read(&mut buffer).await.unwrap_or(0);
@@ -418,10 +453,25 @@ impl Server {
                     };
                     let _ = stream.write_all(response.as_bytes()).await;
                     let _ = stream.shutdown().await;
+                    hits.lock().unwrap().push(path);
+                    hit_notify.notify_waiters();
                 });
             }
         });
-        Server { port, pages }
+        Server { port, pages, hits, hit_notify }
+    }
+
+    /// Waits until a registered (or 404) request for `path` has been served.
+    pub async fn wait_for(&self, path: &str) {
+        loop {
+            let notified = self.hit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.hits.lock().unwrap().iter().any(|hit| hit == path) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn page(&self, path: &str, html: &str) -> String {

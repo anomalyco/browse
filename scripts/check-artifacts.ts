@@ -14,11 +14,12 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { parseArgs } from "node:util"
+import { firefoxExtensionId } from "../src/shared/protocol.gen.ts"
 import { manifestVersionFields } from "./version.ts"
 
 const root = path.resolve(import.meta.dir, "..")
 export const PACKAGE_NAME = "@opencode/browse"
-export const FIREFOX_EXTENSION_ID = "browse@anoma.ly"
+export const FIREFOX_EXTENSION_ID = firefoxExtensionId
 export const FIREFOX_MIN_VERSION = 140
 export const FIREFOX_DATA_COLLECTION_REQUIRED = ["browsingActivity", "websiteContent"] as const
 const DEFAULT_RELAY_PORT = "19988"
@@ -154,7 +155,7 @@ export async function checkStoreZip(zip: string, version: string, allowlist?: Al
     if ("update_url" in manifest) problems.push(`${label}: manifest has \`update_url\` (the store rejects it)`)
     if (manifest.manifest_version !== 3) problems.push(`${label}: manifest_version is not 3`)
     for (const name of names) if (!STORE_FILE_TYPES.test(name)) problems.push(`${label}: unexpected file type ${name}`)
-    for (const required of ["background.js", "content.js", "welcome.html", "onboarding.html", "settings.html"]) if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
+    for (const required of ["background.js", "content.js", "welcome.html", "onboarding.html", "settings.html", "copy-prompt.html"]) if (!names.includes(required)) problems.push(`${label}: missing ${required}`)
     problems.push(...versionProblems(manifest, version, label), ...capabilityProblems(manifest, allowed, label))
     return problems
   })
@@ -187,7 +188,6 @@ export const FIREFOX_PACKAGED_SCRIPTS = [
 export const FIREFOX_SOURCE_FILES = [
   "LICENSE",
   "bun.lock",
-  "cli/package.json",
   "firefox-ext/manifest.json",
   "firefox-ext/options.html",
   "firefox-ext/popup.html",
@@ -216,7 +216,9 @@ export const FIREFOX_SOURCE_FILES = [
   "scripts/version.ts",
   "src/agent-relay/protocol.ts",
   "src/shared/connection.ts",
+  "src/shared/features.gen.ts",
   "src/shared/pairing.ts",
+  "src/shared/protocol.gen.ts",
   "src/shared/protocol.ts",
   "src/shared/wire.ts",
   "store/firefox-listing.md",

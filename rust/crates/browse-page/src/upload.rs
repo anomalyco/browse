@@ -1,15 +1,17 @@
 //! File upload handling: path validation / base64 inline decoding, file-chooser interception,
 //! local path probing, and chunked copy into the page when the browser cannot read local paths directly.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::{Engine, alphabet};
-use browse_core::files::{check_upload, private_for_paths};
-use browse_core::{DriverError, FileChooser, FileChooserArm, TabDriver, ToolContext, ToolOutput};
+use browse_core::files::{check_upload, open_upload, private_for_paths};
+use browse_core::{DriverError, FileChooser, FileChooserArm, TabDriver, TabId, ToolContext, ToolOutput};
 use serde_json::{Value, json};
 
 use crate::actions::{self, PointerOptions};
@@ -137,7 +139,8 @@ pub(crate) async fn upload(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
                     (target, Some(interception))
                 }
             };
-            let sent = set_files(c, &c.page, &target, &files, c.ctx.browser.connected_locally(c.page.tab()).await).await;
+            let human = input.human();
+            let sent = set_files(c, &c.page, &target, &files, c.ctx.browser.connected_locally(c.page.tab()).await, human).await;
             if let Some(interception) = interception {
                 interception.disarm().await;
             }
@@ -299,11 +302,17 @@ fn mime_type(path: &std::path::Path) -> &'static str {
 /// Puts files into a file input: when the browser reads this filesystem Chrome takes them from disk, else browse reads
 /// them and sends the bytes, so it works when the browser is on another machine and without the extension's file URL
 /// access.
-async fn set_files(c: &Ctx, page: &Arc<TabPage>, input: &crate::page::Element, files: &[UploadFile], connected_locally: bool) -> Result<&'static str> {
+async fn set_files(
+    c: &Ctx,
+    page: &Arc<TabPage>,
+    input: &crate::page::Element,
+    files: &[UploadFile],
+    connected_locally: bool,
+    human: bool,
+) -> Result<&'static str> {
     // The target may have taken a while to resolve since the first check: check every path again, for both routes.
     let checked: Vec<UploadFile> = files.iter().map(|file| file.checked(&c.ctx.file_roots)).collect::<Result<_>>()?;
     upload_status(page.call_element(input, "uploadCheck", vec![v(checked.len())], false).await?.as_str())?;
-    // Inline bytes only exist here, so a mix with paths still has to copy everything in.
     let paths: Option<Vec<String>> = checked
         .iter()
         .map(|file| match file {
@@ -311,17 +320,321 @@ async fn set_files(c: &Ctx, page: &Arc<TabPage>, input: &crate::page::Element, f
             UploadFile::Inline(_) => None,
         })
         .collect();
-    if connected_locally
-        && let Some(paths) = paths
-        && paths.iter().all(|path| private_for_paths(path))
-        && probe_paths(page, input, &paths).await?
-    {
-        let bufs: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
-        page.guard_dialog(page.driver().set_files(&input.handle, &bufs)).await?;
-        return Ok("paths");
+    if connected_locally {
+        if let Some(paths) = paths
+            && paths.iter().all(|path| private_for_paths(path))
+        {
+            if probe_paths(page, input, &paths).await? {
+                let bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                page.guard_dialog(page.driver().set_files(&input.handle, &bufs)).await?;
+                return Ok("paths");
+            }
+        } else if human
+            && let Some((paths, staged)) = stage_for_paths(&checked, &c.ctx.file_roots)?
+        {
+            if probe_paths(page, input, &paths).await? {
+                // Fetch the tab's store and check for an already-open dialog before retaining, so a pre-dispatch
+                // failure drops the staged directory immediately without evicting older ones.
+                let store = staged_uploads(&c.ctx, page.tab()).await?;
+                page.ensure_no_dialog().await?;
+                let bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                // Register as pending before dispatching set_files: browsers read File objects lazily, so the
+                // directory must survive cancellation, timeouts, interrupts, or a blocking dialog, without evicting
+                // older uploads if set_files is definitively refused.
+                let pending = PendingRetention::new(store, staged);
+                if let Err(error) = page.guard_dialog(page.driver().set_files(&input.handle, &bufs)).await {
+                    if is_pre_install_failure(&error) {
+                        pending.discard();
+                    }
+                    return Err(error);
+                }
+                return Ok("paths");
+            }
+            // Copy from the already-verified private staged snapshots instead of re-reading shared-directory paths
+            // after the probe's awaits; `staged` is dropped once the copy finishes.
+            let fallback: Vec<UploadFile> = checked
+                .into_iter()
+                .zip(paths)
+                .map(|(file, staged_path)| match file {
+                    UploadFile::Path(_) => UploadFile::Path(staged_path),
+                    inline @ UploadFile::Inline(_) => inline,
+                })
+                .collect();
+            let copied = set_files_by_copy(page, input, &fallback).await;
+            drop(staged);
+            copied?;
+            return Ok("copy");
+        }
     }
     set_files_by_copy(page, input, &checked).await?;
     Ok("copy")
+}
+
+/// The most staged upload directories kept alive per tab, and their combined byte cap; oldest are evicted first.
+const MAX_STAGED_DIRS: usize = 64;
+const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A private temporary directory holding staged files for one upload; removed on drop.
+struct StagedDir {
+    dir: PathBuf,
+    bytes: u64,
+}
+
+impl StagedDir {
+    fn create() -> Option<Self> {
+        for _ in 0..4 {
+            let suffix = browse_core::rand::try_random_hex(8)?;
+            let dir = std::env::temp_dir().join(format!("browse-upload-stage-{}-{suffix}", std::process::id()));
+            match browse_core::files::create_private_dir(&dir) {
+                Ok(()) => return Some(Self { dir, bytes: 0 }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for StagedDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Per-tab ring of staged upload directories, kept until evicted or the tab's `TabState` is dropped.
+#[derive(Default)]
+struct StagedUploads {
+    dirs: VecDeque<StagedDir>,
+    pending: Vec<StagedDir>,
+    bytes: u64,
+}
+
+impl StagedUploads {
+    fn take_pending(&mut self, dir: &Path) -> Option<StagedDir> {
+        let pos = self.pending.iter().position(|entry| entry.dir == dir)?;
+        Some(self.pending.swap_remove(pos))
+    }
+
+    fn commit(&mut self, dir: &Path) -> Vec<StagedDir> {
+        let Some(entry) = self.take_pending(dir) else { return Vec::new() };
+        self.retain_with_limits(entry, MAX_STAGED_DIRS, MAX_STAGED_BYTES)
+    }
+
+    fn retain_with_limits(&mut self, entry: StagedDir, max_dirs: usize, max_bytes: u64) -> Vec<StagedDir> {
+        let mut evicted = Vec::new();
+        while !self.dirs.is_empty()
+            && (self.dirs.len() >= max_dirs || self.bytes.saturating_add(entry.bytes) > max_bytes)
+        {
+            if let Some(old) = self.dirs.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+                evicted.push(old);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+        self.dirs.push_back(entry);
+        evicted
+    }
+}
+
+/// Registers a staged directory as pending in `TabState` before `set_files` and commits it (evicting older committed
+/// entries outside the lock) on drop, unless discarded after a definitive pre-install refusal.
+struct PendingRetention {
+    store: Arc<Mutex<StagedUploads>>,
+    dir: Option<PathBuf>,
+}
+
+impl PendingRetention {
+    fn new(store: Arc<Mutex<StagedUploads>>, entry: StagedDir) -> Self {
+        let dir = entry.dir.clone();
+        store.lock().unwrap_or_else(|p| p.into_inner()).pending.push(entry);
+        Self { store, dir: Some(dir) }
+    }
+
+    fn discard(mut self) {
+        let Some(dir) = self.dir.take() else { return };
+        let removed = self.store.lock().unwrap_or_else(|p| p.into_inner()).take_pending(&dir);
+        drop(removed);
+    }
+}
+
+impl Drop for PendingRetention {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else { return };
+        let evicted = self.store.lock().unwrap_or_else(|p| p.into_inner()).commit(&dir);
+        drop(evicted);
+    }
+}
+
+/// Whether a `set_files` error proves the browser never installed the staged files on the input.
+fn is_pre_install_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<DriverError>(), Some(DriverError::Unsupported(_) | DriverError::Refused(_)))
+    })
+}
+
+async fn staged_uploads(ctx: &ToolContext, tab: TabId) -> Result<Arc<Mutex<StagedUploads>>> {
+    let state = ctx.state(tab).await?;
+    Ok(state.get_or_insert(|| Arc::new(Mutex::new(StagedUploads::default()))).await)
+}
+
+fn is_stageable_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    #[cfg(windows)]
+    if name.contains(':') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!((components.next(), components.next()), (Some(Component::Normal(_)), None))
+}
+
+/// Native `set_files` derives `File.type` from the filename extension, so an explicit `mimeType` that differs from
+/// the extension (or has no known extension) stays on the copy route to preserve it.
+fn mime_matches_extension(file: &InlineFile) -> bool {
+    let Some(explicit) = file.mime_type.as_deref().filter(|mime| !mime.is_empty()) else {
+        return true;
+    };
+    let expected = mime_type(Path::new(&file.name));
+    !expected.is_empty() && explicit.eq_ignore_ascii_case(expected)
+}
+
+/// Gives each staged file its own private `0700` slot directory so duplicate (or case-colliding) names never collide
+/// while preserving the exact basename the browser reports.
+fn create_staged_slot(root: &Path, index: usize, name: &str) -> Option<PathBuf> {
+    let slot = root.join(index.to_string());
+    browse_core::files::create_private_dir(&slot).ok()?;
+    Some(slot.join(name))
+}
+
+fn create_staged_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// ECMAScript's maximum `Date` timestamp in milliseconds; beyond it, `File.lastModified` is out of range and can
+/// lose precision in IEEE-754 numbers even when a 64-bit filesystem accepts the `mtime`.
+const MAX_JS_TIME_MS: u64 = 8_640_000_000_000_000;
+
+fn set_modified_ms(file: &std::fs::File, millis: u64) -> bool {
+    if millis > MAX_JS_TIME_MS {
+        return false;
+    }
+    let Some(target) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(millis)) else {
+        return false;
+    };
+    if file.set_modified(target).is_err() {
+        return false;
+    }
+    let actual = file
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis());
+    actual == Some(u128::from(millis))
+}
+
+/// Stages inline bytes and files from shared directories into a fresh private directory so a local browser can load
+/// them through native `set_files` and emit trusted `input`/`change` events. Already-private paths stay in place.
+///
+/// Returns `Ok(None)` when staging cannot preserve the upload's metadata or fails on temp-dir I/O, so the caller
+/// falls back to `copy`. Returns `Err` if a shared-directory source fails re-validation while being opened.
+fn stage_for_paths(files: &[UploadFile], roots: &[PathBuf]) -> Result<Option<(Vec<String>, StagedDir)>> {
+    let mut inline_total = 0u64;
+    for file in files {
+        if let UploadFile::Inline(inline) = file {
+            if !is_stageable_name(&inline.name) || !mime_matches_extension(inline) {
+                return Ok(None);
+            }
+            inline_total = inline_total.saturating_add(inline.bytes.len() as u64);
+            if inline_total > MAX_UPLOAD_BYTES {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(mut staged) = StagedDir::create() else {
+        return Ok(None);
+    };
+    let mut paths = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        match file {
+            UploadFile::Path(path) if private_for_paths(path) => {
+                paths.push(path.clone());
+            }
+            UploadFile::Path(path) => {
+                let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()).filter(|n| is_stageable_name(n)) else {
+                    return Ok(None);
+                };
+                // Open with O_NOFOLLOW and re-verify against the roots so a file in a shared folder cannot be swapped.
+                let source = open_upload(path, roots)?;
+                let Ok(meta) = source.metadata() else {
+                    return Ok(None);
+                };
+                let Some(remaining) = MAX_UPLOAD_BYTES.checked_sub(staged.bytes) else {
+                    return Ok(None);
+                };
+                if meta.len() > remaining {
+                    return Ok(None);
+                }
+                let Some(dest_path) = create_staged_slot(&staged.dir, index, name) else {
+                    return Ok(None);
+                };
+                let Ok(mut dest) = create_staged_file(&dest_path) else {
+                    return Ok(None);
+                };
+                let mut limited = source.take(remaining + 1);
+                let Ok(copied) = std::io::copy(&mut limited, &mut dest) else {
+                    return Ok(None);
+                };
+                if copied > remaining || dest.flush().is_err() {
+                    return Ok(None);
+                }
+                if let Ok(modified) = meta.modified()
+                    && dest.set_modified(modified).is_err()
+                {
+                    return Ok(None);
+                }
+                let Some(dest_str) = dest_path.to_str() else {
+                    return Ok(None);
+                };
+                staged.bytes += copied;
+                paths.push(dest_str.to_string());
+            }
+            UploadFile::Inline(inline) => {
+                let len = inline.bytes.len() as u64;
+                if staged.bytes.saturating_add(len) > MAX_UPLOAD_BYTES {
+                    return Ok(None);
+                }
+                let Some(dest_path) = create_staged_slot(&staged.dir, index, &inline.name) else {
+                    return Ok(None);
+                };
+                let Ok(mut dest) = create_staged_file(&dest_path) else {
+                    return Ok(None);
+                };
+                if dest.write_all(&inline.bytes).is_err() || dest.flush().is_err() {
+                    return Ok(None);
+                }
+                if let Some(millis) = inline.last_modified
+                    && !set_modified_ms(&dest, millis)
+                {
+                    return Ok(None);
+                }
+                let Some(dest_str) = dest_path.to_str() else {
+                    return Ok(None);
+                };
+                staged.bytes += len;
+                paths.push(dest_str.to_string());
+            }
+        }
+    }
+    Ok(Some((paths, staged)))
 }
 
 /// Proves the browser reads this filesystem before the real input is touched: a detached input gets a sentinel file
@@ -367,11 +680,11 @@ async fn probe_files(page: &Arc<TabPage>, probe: &crate::page::Element, sentinel
 }
 
 async fn set_probe_files(page: &Arc<TabPage>, probe: &crate::page::Element, paths: &[std::path::PathBuf]) -> Result<bool> {
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     let sent = tokio::select! {
         result = page.driver().set_files(&probe.handle, paths) => result,
-        _ = page.dialog_opened() => {
-            return Err(page.ensure_no_dialog().err().unwrap_or_else(|| anyhow!("The page opened a dialog while browse checked the file paths; answer it with the dialog tool and try again")));
+        _ = page.dialog_pauses() => {
+            return Err(page.ensure_no_dialog().await.err().unwrap_or_else(|| anyhow!("The page opened a dialog while browse checked the file paths; answer it with the dialog tool and try again")));
         }
     };
     match sent {
@@ -593,5 +906,640 @@ mod tests {
             assert!(check_upload(link.to_str().unwrap(), &roots).is_err());
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_writes_private_files_preserves_mtime_and_avoids_name_collisions() {
+        let files = vec![
+            UploadFile::Inline(InlineFile {
+                name: "report.txt".into(),
+                bytes: Arc::from(b"first".as_slice()),
+                mime_type: Some("text/plain".into()),
+                last_modified: Some(1_700_000_000_000),
+            }),
+            UploadFile::Inline(InlineFile {
+                name: "report.txt".into(),
+                bytes: Arc::from(b"second".as_slice()),
+                mime_type: None,
+                last_modified: None,
+            }),
+        ];
+        let (paths, staged) = stage_for_paths(&files, &[]).unwrap().expect("staged");
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0], paths[1]);
+        assert_eq!(staged.bytes, 11);
+        for (path, expected) in paths.iter().zip([b"first".as_slice(), b"second".as_slice()]) {
+            let p = Path::new(path);
+            assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("report.txt"));
+            assert!(private_for_paths(path), "{path}");
+            assert_eq!(std::fs::read(p).unwrap(), expected);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(std::fs::metadata(p).unwrap().mode() & 0o777, 0o600);
+                assert_eq!(std::fs::metadata(p.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&staged.dir).unwrap().mode() & 0o777, 0o700);
+        }
+        let mtime = std::fs::metadata(&paths[0])
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert_eq!(mtime, 1_700_000_000_000);
+
+        let dir = staged.dir.clone();
+        assert!(dir.exists());
+        drop(staged);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn staging_skips_mismatched_mime_bad_names_and_overflowing_mtime() {
+        let inline = |name: &str, mime: Option<&str>, last_modified: Option<u64>| {
+            vec![UploadFile::Inline(InlineFile {
+                name: name.into(),
+                bytes: Arc::from(b"ok".as_slice()),
+                mime_type: mime.map(str::to_string),
+                last_modified,
+            })]
+        };
+        assert!(stage_for_paths(&inline("data.bin", Some("text/csv"), None), &[]).unwrap().is_none());
+        assert!(stage_for_paths(&inline("README", Some("text/plain"), None), &[]).unwrap().is_none());
+        assert!(stage_for_paths(&inline("data.txt", Some("application/json"), None), &[]).unwrap().is_none());
+        assert!(stage_for_paths(&inline("notes.txt", Some("TEXT/PLAIN"), None), &[]).unwrap().is_some());
+        assert!(stage_for_paths(&inline("blob.bin", Some(""), None), &[]).unwrap().is_some());
+        assert!(stage_for_paths(&inline("blob.bin", None, None), &[]).unwrap().is_some());
+        for bad in ["", ".", "..", "../x.txt", "a/b.txt", "a\\b.txt", "a\0b.txt"] {
+            assert!(stage_for_paths(&inline(bad, None, None), &[]).unwrap().is_none(), "{bad:?}");
+        }
+        assert!(stage_for_paths(&inline("notes.txt", None, Some(u64::MAX)), &[]).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_copies_shared_dir_file_and_keeps_private_path_in_place() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("browse-page-stage-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let priv_dir = root.join("priv");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let shared = root.join("shared.txt");
+        let keep = priv_dir.join("keep.txt");
+        std::fs::write(&shared, b"shared").unwrap();
+        std::fs::write(&keep, b"keep").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let roots = vec![root.clone()];
+        let shared_real = check_upload(shared.to_str().unwrap(), &roots).unwrap().display().to_string();
+        let keep_real = check_upload(keep.to_str().unwrap(), &roots).unwrap().display().to_string();
+        assert!(!private_for_paths(&shared_real));
+        assert!(private_for_paths(&keep_real));
+
+        let files = vec![UploadFile::Path(shared_real.clone()), UploadFile::Path(keep_real.clone())];
+        let (paths, staged) = stage_for_paths(&files, &roots).unwrap().expect("staged");
+        assert_ne!(paths[0], shared_real);
+        assert!(Path::new(&paths[0]).starts_with(&staged.dir));
+        assert!(private_for_paths(&paths[0]));
+        assert_eq!(std::fs::metadata(&paths[0]).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"shared");
+        assert_eq!(paths[1], keep_real);
+        assert_eq!(staged.bytes, 6);
+
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+        assert!(stage_for_paths(&[UploadFile::Path(link.display().to_string())], &roots).is_err());
+
+        drop(staged);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_uploads_evicts_oldest_by_count_and_bytes() {
+        let make = |bytes: u64| {
+            let mut dir = StagedDir::create().expect("temp dir");
+            dir.bytes = bytes;
+            let path = dir.dir.clone();
+            (dir, path)
+        };
+        let mut store = StagedUploads::default();
+        let (d1, p1) = make(4);
+        let (d2, p2) = make(4);
+        let (d3, p3) = make(4);
+        let (d4, p4) = make(8);
+
+        assert!(store.retain_with_limits(d1, 2, 10).is_empty());
+        assert!(store.retain_with_limits(d2, 2, 10).is_empty());
+        let evicted = store.retain_with_limits(d3, 2, 10);
+        assert_eq!(evicted.len(), 1);
+        drop(evicted);
+        assert!(!p1.exists());
+        assert!(p2.exists() && p3.exists());
+        assert_eq!(store.bytes, 8);
+
+        let evicted = store.retain_with_limits(d4, 2, 10);
+        assert_eq!(evicted.len(), 2);
+        drop(evicted);
+        assert!(!p2.exists() && !p3.exists());
+        assert!(p4.exists());
+        assert_eq!(store.bytes, 8);
+
+        drop(store);
+        assert!(!p4.exists());
+    }
+
+    #[test]
+    fn pending_retention_never_evicts_in_flight_entries() {
+        let make = |bytes: u64, name: &str| {
+            let mut dir = StagedDir::create().expect("temp dir");
+            let file = dir.dir.join(name);
+            std::fs::write(&file, name.as_bytes()).unwrap();
+            dir.bytes = bytes;
+            let path = dir.dir.clone();
+            (dir, path, file)
+        };
+        let chunk = 33 * 1024 * 1024;
+        let store = Arc::new(Mutex::new(StagedUploads::default()));
+        let (d1, p1, f1) = make(chunk, "one.txt");
+        let (d2, p2, f2) = make(chunk, "two.txt");
+        let (d3, p3, f3) = make(chunk, "three.txt");
+
+        assert!(store.lock().unwrap().retain_with_limits(d1, MAX_STAGED_DIRS, MAX_STAGED_BYTES).is_empty());
+        let pending2 = PendingRetention::new(store.clone(), d2);
+        let pending3 = PendingRetention::new(store.clone(), d3);
+        assert!(f1.exists() && f2.exists() && f3.exists());
+        assert_eq!(store.lock().unwrap().bytes, chunk);
+
+        // Committing d3 evicts committed d1 (33 + 33 > 64 MiB) but never still-pending d2.
+        drop(pending3);
+        assert!(!f1.exists() && !p1.exists());
+        assert!(f2.exists() && f3.exists());
+        {
+            let guard = store.lock().unwrap();
+            assert_eq!(guard.dirs.len(), 1);
+            assert_eq!(guard.dirs[0].dir, p3);
+            assert_eq!(guard.pending.len(), 1);
+            assert_eq!(guard.bytes, chunk);
+        }
+
+        // Discarding d2 removes only d2 and leaves committed d3 intact.
+        pending2.discard();
+        assert!(!f2.exists() && !p2.exists());
+        assert!(f3.exists());
+        {
+            let guard = store.lock().unwrap();
+            assert_eq!(guard.dirs.len(), 1);
+            assert_eq!(guard.dirs[0].dir, p3);
+            assert!(guard.pending.is_empty());
+            assert_eq!(guard.bytes, chunk);
+        }
+
+        drop(store);
+        assert!(!f3.exists() && !p3.exists());
+    }
+
+    enum FakeUploadMode {
+        #[cfg(unix)]
+        RefuseStagedProbe {
+            replace_path: PathBuf,
+            replacement: Vec<u8>,
+        },
+        Accept,
+        Hang,
+        OpenDialog,
+        Interrupt,
+        Timeout,
+        Refuse,
+        Unsupported,
+    }
+
+    struct FakeUploadTab {
+        events: tokio::sync::broadcast::Sender<browse_core::PageEvent>,
+        mode: FakeUploadMode,
+        probe_files: Mutex<Vec<PathBuf>>,
+        probed_staged: Mutex<Vec<PathBuf>>,
+        real_paths: Mutex<Vec<PathBuf>>,
+        copied_bytes: Mutex<Vec<u8>>,
+        finished: Mutex<Option<Value>>,
+        dispatched: tokio::sync::Notify,
+    }
+
+    impl FakeUploadTab {
+        fn new(mode: FakeUploadMode) -> Arc<Self> {
+            Arc::new(Self {
+                events: tokio::sync::broadcast::channel(16).0,
+                mode,
+                probe_files: Mutex::new(Vec::new()),
+                probed_staged: Mutex::new(Vec::new()),
+                real_paths: Mutex::new(Vec::new()),
+                copied_bytes: Mutex::new(Vec::new()),
+                finished: Mutex::new(None),
+                dispatched: tokio::sync::Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl browse_core::CaptureDriver for FakeUploadTab {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+            Err(DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+            Err(DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TabDriver for FakeUploadTab {
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            Ok(vec![browse_core::Frame {
+                id: browse_core::FrameId::from("top"),
+                parent: None,
+                url: "about:blank".into(),
+                name: String::new(),
+                document: browse_core::DocumentId(1),
+            }])
+        }
+        async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+            Err(DriverError::Unsupported("navigate"))
+        }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> {
+            Err(DriverError::Unsupported("reload"))
+        }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, realm: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                realm.frame.clone(),
+                browse_core::World::Isolated,
+                browse_core::DocumentId(1),
+                "helpers",
+            ))))
+        }
+        async fn call(
+            &self,
+            _: &browse_core::Receiver,
+            declaration: &str,
+            args: &[browse_core::Arg],
+            _: browse_core::CallOptions,
+        ) -> browse_core::Eval {
+            let spec: Vec<Value> = match args.first() {
+                Some(browse_core::Arg::Json(Value::String(raw))) => serde_json::from_str(raw).unwrap(),
+                _ => Vec::new(),
+            };
+            if declaration.contains("this.uploadCheck(") {
+                return Ok(Ok(browse_core::Evaluated::Json(json!("ok"))));
+            }
+            if declaration.contains("this.uploadProbeInput(") {
+                return Ok(Ok(browse_core::Evaluated::Node(browse_core::RemoteRef::new(
+                    browse_core::FrameId::from("top"),
+                    browse_core::World::Isolated,
+                    browse_core::DocumentId(1),
+                    "probe",
+                ))));
+            }
+            if declaration.contains("this.uploadFiles(") {
+                let files = self.probe_files.lock().unwrap().clone();
+                let entries: Vec<Value> = files
+                    .iter()
+                    .map(|path| {
+                        let meta = std::fs::metadata(path).unwrap();
+                        let modified = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64);
+                        json!({ "size": meta.len(), "lastModified": modified })
+                    })
+                    .collect();
+                return Ok(Ok(browse_core::Evaluated::Json(Value::Array(entries))));
+            }
+            if declaration.contains("this.uploadText(") {
+                let first = self.probe_files.lock().unwrap().first().cloned().unwrap();
+                let text = std::fs::read_to_string(first).unwrap();
+                return Ok(Ok(browse_core::Evaluated::Json(Value::String(text))));
+            }
+            if declaration.contains("this.uploadChunk(") {
+                let encoded = spec[1]["v"].as_str().unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+                self.copied_bytes.lock().unwrap().extend_from_slice(&bytes);
+                return Ok(Ok(browse_core::Evaluated::Json(Value::Null)));
+            }
+            if declaration.contains("this.uploadFinish(") {
+                *self.finished.lock().unwrap() = Some(spec[1]["v"].clone());
+                return Ok(Ok(browse_core::Evaluated::Json(json!("ok"))));
+            }
+            Ok(Ok(browse_core::Evaluated::Json(Value::Null)))
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, input: &browse_core::RemoteRef, paths: &[PathBuf]) -> browse_core::DriverResult<()> {
+            if input.token() == "probe" {
+                let is_sentinel = paths.len() == 1 && paths[0].file_name().and_then(|n| n.to_str()) == Some("sentinel");
+                if !is_sentinel {
+                    *self.probed_staged.lock().unwrap() = paths.to_vec();
+                    #[cfg(unix)]
+                    if let FakeUploadMode::RefuseStagedProbe { replace_path, replacement } = &self.mode {
+                        let tmp = replace_path.with_file_name("shared.txt.new");
+                        std::fs::write(&tmp, replacement).unwrap();
+                        std::fs::rename(&tmp, replace_path).unwrap();
+                        return Err(DriverError::Refused("no file access".into()));
+                    }
+                }
+                *self.probe_files.lock().unwrap() = paths.to_vec();
+                return Ok(());
+            }
+            *self.real_paths.lock().unwrap() = paths.to_vec();
+            match &self.mode {
+                #[cfg(unix)]
+                FakeUploadMode::RefuseStagedProbe { .. } => unreachable!("probe should have been refused"),
+                FakeUploadMode::Accept => Ok(()),
+                FakeUploadMode::Hang => {
+                    self.dispatched.notify_one();
+                    std::future::pending().await
+                }
+                FakeUploadMode::OpenDialog => {
+                    let _ = self.events.send(browse_core::PageEvent::DialogOpened(browse_core::Dialog {
+                        kind: browse_core::DialogKind::Alert,
+                        message: "changed".into(),
+                        default_prompt: String::new(),
+                        url: "about:blank".into(),
+                    }));
+                    std::future::pending().await
+                }
+                FakeUploadMode::Interrupt => Err(DriverError::Interrupted { message: "lost".into(), reattached: false }),
+                FakeUploadMode::Timeout => Err(DriverError::Timeout(Duration::from_secs(1))),
+                FakeUploadMode::Refuse => Err(DriverError::Refused("blocked".into())),
+                FakeUploadMode::Unsupported => Err(DriverError::Unsupported("set_files")),
+            }
+        }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn drag(
+            &self,
+            _: (f64, f64),
+            _: (f64, f64),
+            _: &[browse_core::PointerStep],
+            _: browse_core::Modifiers,
+        ) -> browse_core::DragDelivery {
+            browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+            Err(DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+            Err(DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver {
+            self
+        }
+    }
+
+    async fn fake_upload_ctx(
+        driver: Arc<FakeUploadTab>,
+        file_roots: Vec<PathBuf>,
+    ) -> (Ctx, Arc<browse_core::TabState>, crate::page::Element) {
+        let state = Arc::new(browse_core::TabState::default());
+        let browser = browse_core::testing::SingleTabBrowser::new(driver.clone())
+            .with_human(true)
+            .with_connected_locally(true)
+            .with_state(state.clone());
+        let ctx = ToolContext { browser: Arc::new(browser), file_roots };
+        let tab_state = crate::state::tab(&ctx, 1).await.unwrap();
+        let page = TabPage::attach(1, driver).await.unwrap();
+        let input = crate::page::Element {
+            frame: "top".into(),
+            handle: browse_core::RemoteRef::new(
+                browse_core::FrameId::from("top"),
+                browse_core::World::Isolated,
+                browse_core::DocumentId(1),
+                "input",
+            ),
+        };
+        (Ctx { ctx, tab_state, page }, state, input)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_probe_refusal_copies_verified_snapshot_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("browse-page-stage-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let shared = root.join("shared.txt");
+        std::fs::write(&shared, b"original snapshot").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let roots = vec![root.clone()];
+        let shared_real = check_upload(shared.to_str().unwrap(), &roots).unwrap().display().to_string();
+        assert!(!private_for_paths(&shared_real));
+
+        let driver = FakeUploadTab::new(FakeUploadMode::RefuseStagedProbe {
+            replace_path: shared.clone(),
+            replacement: b"replaced content".to_vec(),
+        });
+        let (c, _state, input) = fake_upload_ctx(driver.clone(), roots).await;
+
+        let via = set_files(&c, &c.page, &input, &[UploadFile::Path(shared_real.clone())], true, true).await.unwrap();
+        assert_eq!(via, "copy");
+        assert_eq!(std::fs::read(&shared).unwrap(), b"replaced content");
+        assert_eq!(*driver.copied_bytes.lock().unwrap(), b"original snapshot");
+        let finished = driver.finished.lock().unwrap().clone().expect("uploadFinish called");
+        assert_eq!(finished[0]["name"], "shared.txt");
+
+        let probed = driver.probed_staged.lock().unwrap().clone();
+        assert_eq!(probed.len(), 1);
+        assert_ne!(probed[0], PathBuf::from(&shared_real));
+        let staged_dir = probed[0].parent().unwrap().parent().unwrap().to_path_buf();
+        assert!(!probed[0].exists());
+        assert!(!staged_dir.exists());
+        assert!(staged_uploads(&c.ctx, 1).await.unwrap().lock().unwrap().dirs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn staged_dir_stays_retained_on_cancel_dialog_interrupt_and_timeout() {
+        let inline = || {
+            vec![UploadFile::Inline(InlineFile {
+                name: "note.txt".into(),
+                bytes: Arc::from(b"hello".as_slice()),
+                mime_type: Some("text/plain".into()),
+                last_modified: None,
+            })]
+        };
+
+        for mode in [FakeUploadMode::Hang, FakeUploadMode::OpenDialog, FakeUploadMode::Interrupt, FakeUploadMode::Timeout] {
+            let is_hang = matches!(mode, FakeUploadMode::Hang);
+            let is_dialog = matches!(mode, FakeUploadMode::OpenDialog);
+            let driver = FakeUploadTab::new(mode);
+            let (c, state, input) = fake_upload_ctx(driver.clone(), Vec::new()).await;
+            let files = inline();
+
+            if is_hang {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let fut = set_files(&c, &c.page, &input, &files, true, true);
+                    tokio::pin!(fut);
+                    tokio::select! {
+                        res = &mut fut => panic!("expected set_files to stay pending, got {res:?}"),
+                        _ = driver.dispatched.notified() => {}
+                    }
+                })
+                .await
+                .expect("set_files was never dispatched");
+            } else {
+                let err = tokio::time::timeout(Duration::from_secs(5), set_files(&c, &c.page, &input, &files, true, true))
+                    .await
+                    .expect("set_files timed out waiting for fake driver")
+                    .unwrap_err();
+                if is_dialog {
+                    assert!(err.to_string().contains("dialog is open"), "{err}");
+                }
+            }
+
+            let real = driver.real_paths.lock().unwrap().clone();
+            assert_eq!(real.len(), 1);
+            let staged_file = real[0].clone();
+            let staged_dir = staged_file.parent().unwrap().parent().unwrap().to_path_buf();
+            assert_eq!(std::fs::read(&staged_file).unwrap(), b"hello");
+            {
+                let store = staged_uploads(&c.ctx, 1).await.unwrap();
+                let guard = store.lock().unwrap();
+                assert_eq!(guard.dirs.len(), 1);
+                assert_eq!(guard.dirs[0].dir, staged_dir);
+                assert_eq!(guard.bytes, 5);
+            }
+
+            drop(c);
+            assert!(staged_file.exists(), "staged file must stay alive while TabState lives");
+            drop(state);
+            assert!(!staged_file.exists());
+            assert!(!staged_dir.exists(), "staged dir must be removed when TabState drops");
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_dir_is_removed_on_definitive_pre_install_failure() {
+        let prior_bytes = MAX_STAGED_BYTES - 2;
+        let inline = || {
+            vec![UploadFile::Inline(InlineFile {
+                name: "note.txt".into(),
+                bytes: Arc::from(b"hello".as_slice()),
+                mime_type: Some("text/plain".into()),
+                last_modified: None,
+            })]
+        };
+        let seed_prior = |store: &Arc<Mutex<StagedUploads>>| {
+            let mut prior = StagedDir::create().expect("temp dir");
+            let prior_file = prior.dir.join("prior.txt");
+            std::fs::write(&prior_file, b"prior").unwrap();
+            prior.bytes = prior_bytes;
+            let prior_dir = prior.dir.clone();
+            assert!(store.lock().unwrap().retain_with_limits(prior, MAX_STAGED_DIRS, MAX_STAGED_BYTES).is_empty());
+            (prior_dir, prior_file)
+        };
+
+        for mode in [FakeUploadMode::Refuse, FakeUploadMode::Unsupported] {
+            let driver = FakeUploadTab::new(mode);
+            let (c, _state, input) = fake_upload_ctx(driver.clone(), Vec::new()).await;
+            let store = staged_uploads(&c.ctx, 1).await.unwrap();
+            let (prior_dir, prior_file) = seed_prior(&store);
+
+            assert!(set_files(&c, &c.page, &input, &inline(), true, true).await.is_err());
+            let real = driver.real_paths.lock().unwrap().clone();
+            assert_eq!(real.len(), 1);
+            let staged_dir = real[0].parent().unwrap().parent().unwrap().to_path_buf();
+            assert!(!real[0].exists());
+            assert!(!staged_dir.exists());
+            assert_eq!(std::fs::read(&prior_file).unwrap(), b"prior");
+            let guard = store.lock().unwrap();
+            assert!(guard.pending.is_empty());
+            assert_eq!(guard.dirs.len(), 1);
+            assert_eq!(guard.dirs[0].dir, prior_dir);
+            assert_eq!(guard.bytes, prior_bytes);
+        }
+
+        // The same near-cap prior entry is evicted once the new upload commits (on Ok or cancellation).
+        for mode in [FakeUploadMode::Accept, FakeUploadMode::Hang] {
+            let is_hang = matches!(mode, FakeUploadMode::Hang);
+            let driver = FakeUploadTab::new(mode);
+            let (c, _state, input) = fake_upload_ctx(driver.clone(), Vec::new()).await;
+            let store = staged_uploads(&c.ctx, 1).await.unwrap();
+            let (prior_dir, prior_file) = seed_prior(&store);
+            let files = inline();
+
+            if is_hang {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let fut = set_files(&c, &c.page, &input, &files, true, true);
+                    tokio::pin!(fut);
+                    tokio::select! {
+                        res = &mut fut => panic!("expected set_files to stay pending, got {res:?}"),
+                        _ = driver.dispatched.notified() => {
+                            assert_eq!(std::fs::read(&prior_file).unwrap(), b"prior");
+                            let guard = store.lock().unwrap();
+                            assert_eq!(guard.pending.len(), 1);
+                            assert_eq!(guard.dirs.len(), 1);
+                            assert_eq!(guard.bytes, prior_bytes);
+                        }
+                    }
+                })
+                .await
+                .expect("set_files was never dispatched");
+            } else {
+                let via = set_files(&c, &c.page, &input, &files, true, true).await.unwrap();
+                assert_eq!(via, "paths");
+            }
+
+            let real = driver.real_paths.lock().unwrap().clone();
+            assert_eq!(real.len(), 1);
+            let staged_dir = real[0].parent().unwrap().parent().unwrap().to_path_buf();
+            assert!(!prior_file.exists());
+            assert!(!prior_dir.exists());
+            assert_eq!(std::fs::read(&real[0]).unwrap(), b"hello");
+            let guard = store.lock().unwrap();
+            assert!(guard.pending.is_empty());
+            assert_eq!(guard.dirs.len(), 1);
+            assert_eq!(guard.dirs[0].dir, staged_dir);
+            assert_eq!(guard.bytes, 5);
+        }
     }
 }

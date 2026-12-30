@@ -759,6 +759,19 @@ describe("Pass 2 blockers: formData UTF-8 encoding, attach reservation, grant re
       expect(okInput.value).toBe("heXlo")
       expect(handleKey({ down: true, key: "Backspace" })).toEqual({ ok: true })
       expect(okInput.value).toBe("helo")
+
+      // 5. maxlength trims insertions like user typing does (script-set values bypass it natively)
+      const limited = Object.assign(new FakeInput("text", "", true), { maxLength: 5 })
+      g.document = { activeElement: limited, body: null, documentElement: null }
+      expect(insertIntoEditable(limited as unknown as Element, "abc")).toEqual({ ok: true })
+      expect(insertIntoEditable(limited as unknown as Element, "defgh")).toEqual({ ok: true })
+      expect(limited.value).toBe("abcde")
+      expect(insertIntoEditable(limited as unknown as Element, "z")).toEqual({ ok: true })
+      expect(limited.value).toBe("abcde")
+      limited.selectionStart = 1
+      limited.selectionEnd = 3
+      expect(insertIntoEditable(limited as unknown as Element, "XYZ")).toEqual({ ok: true })
+      expect(limited.value).toBe("aXYde")
     } finally {
       g.document = prevDoc
       g.HTMLInputElement = prevInputCtor

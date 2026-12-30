@@ -294,8 +294,8 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     if recording_state.active.is_some() {
         bail_user!("a recording is already running in tab {tab}; stop or cancel it first");
     }
-    let driver = ctx.browser.tab_driver(tab).await?;
-    let viewport = crate::page::viewport(driver.as_ref()).await?;
+    let (page, driver) = crate::page::unpaused(ctx, tab).await?;
+    let viewport = crate::page::while_unpaused(&page, crate::page::viewport(driver.as_ref())).await?;
     let size = screencast::recording_size(&viewport);
     let created = files::prepare(&ctx.file_roots, &path, operation)?;
     let partial = files::partial_path(&path, "mkv");

@@ -283,16 +283,22 @@ fn ask(name: &str) -> anyhow::Result<Choice> {
 const DEDICATED_PREFS: &str = r#"user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
 user_pref("remote.prefs.recommended", false);
 "#;
 
-/// The pref a dedicated profile made before browse set it may lack; `start` appends it to an existing user.js too.
-const RECOMMENDED_OFF: &str = "user_pref(\"remote.prefs.recommended\", false);";
+/// Prefs a dedicated profile made before browse set them may lack; `start` appends the missing ones to an existing
+/// user.js too. The bypass line keeps Firefox's first-run Terms of Use screen away: while it's up, Firefox doesn't
+/// answer `browsingContext.activate`, so `keepVisible` tabs stay hidden.
+const LATER_PREFS: [&str; 2] = [
+    "user_pref(\"remote.prefs.recommended\", false);",
+    "user_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);",
+];
 
-/// Writes a dedicated profile's user.js, or adds the recommended-prefs line to one made before browse set it.
+/// Writes a dedicated profile's user.js, or adds the later prefs to one made before browse set them.
 fn ensure_dedicated_prefs(profile: &Path) -> std::io::Result<()> {
     browse_relay::paths::ensure_private_dir(profile)?;
     let user = profile.join("user.js");
@@ -300,13 +306,18 @@ fn ensure_dedicated_prefs(profile: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::write(&user, DEDICATED_PREFS),
         Err(error) => Err(error),
         Ok(text) if text.trim().is_empty() => std::fs::write(&user, DEDICATED_PREFS),
-        Ok(text) if text.lines().any(|line| line.trim() == RECOMMENDED_OFF) => Ok(()),
         Ok(mut text) => {
+            let missing: Vec<&str> = LATER_PREFS.into_iter().filter(|pref| !text.lines().any(|line| line.trim() == *pref)).collect();
+            if missing.is_empty() {
+                return Ok(());
+            }
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str(RECOMMENDED_OFF);
-            text.push('\n');
+            for pref in missing {
+                text.push_str(pref);
+                text.push('\n');
+            }
             std::fs::write(&user, text)
         }
     }
@@ -747,7 +758,8 @@ pub fn disconnect(args: &[String]) -> anyhow::Result<i32> {
     };
     let key = text(&browser, "key");
     let recorded = firefox::read_recorded(&paths).into_iter().find(|r| r.driver_key() == key);
-    let quit = recorded.as_ref().is_some_and(|r| r.dedicated && r.headless);
+    let quit_profile = recorded.as_ref().filter(|r| r.dedicated && r.headless);
+    let quit = quit_profile.is_some();
     // Forgotten first, so the relay doesn't attach it again the moment it's let go.
     if recorded.is_some() {
         firefox::forget_key(&paths, &key)?;
@@ -757,8 +769,39 @@ pub fn disconnect(args: &[String]) -> anyhow::Result<i32> {
         eprintln!("! Couldn't disconnect {}: {}", text(&browser, "name"), answer["error"].as_str().unwrap_or("it was already gone"));
         return Ok(1);
     }
+    if let Some(record) = quit_profile {
+        wait_for_quit(&record.profile, Duration::from_secs(5));
+    }
     println!("✓ Disconnected {} ({}){}", text(&browser, "name"), text(&browser, "id"), if quit { " and quit it" } else { "" });
     Ok(0)
+}
+
+/// Only for browse's dedicated profiles. Give Firefox time to exit before signaling the current lock holder.
+fn wait_for_quit(profile: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !firefox::state(profile).running() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(unix)]
+    if let Some(pid) = quit_pid(firefox::state(profile)) {
+        // SAFETY: the lock holder's positive pid targets a single process.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+}
+
+#[cfg(unix)]
+fn quit_pid(state: ProfileState) -> Option<libc::pid_t> {
+    let pid = match state {
+        ProfileState::Listening { pid, .. } | ProfileState::RunningNoBidi { pid } => pid?,
+        _ => return None,
+    };
+    if pid <= 1 || pid == std::process::id() {
+        return None;
+    }
+    libc::pid_t::try_from(pid).ok()
 }
 
 /// `browse uninstall`'s part: quits the dedicated browsers browse started and takes browse's pref out of the real
@@ -778,10 +821,7 @@ pub fn uninstall() -> i32 {
             .and_then(|(code, answer)| if code == 200 { relay::drivers("disconnect", &json!({ "browser": key, "quit": true })) } else { Ok((code, answer)) });
         match quit {
             Ok((200, answer)) if answer["quit"] == true => {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while firefox::state(&record.profile).running() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+                wait_for_quit(&record.profile, Duration::from_secs(10));
                 println!("✓ Quit browse's {} ({})", record.display_name(), tilde(&record.profile));
             }
             _ => {
@@ -812,6 +852,68 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn wait_for_quit_returns_early_for_an_unlocked_profile() {
+        let profile = std::env::temp_dir().join(format!("browse-unlocked-{}", crate::session::random_u64()));
+        std::fs::create_dir(&profile).unwrap();
+        let started = Instant::now();
+        wait_for_quit(&profile, Duration::from_secs(5));
+        std::fs::remove_dir(&profile).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quit_pid_excludes_unknown_reserved_self_and_out_of_range_pids() {
+        for pid in [None, Some(0), Some(1), Some(std::process::id()), Some(u32::MAX)] {
+            assert_eq!(quit_pid(ProfileState::RunningNoBidi { pid }), None);
+            assert_eq!(quit_pid(ProfileState::Listening { url: String::new(), pid }), None);
+        }
+        assert_eq!(quit_pid(ProfileState::NotRunning), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hold_quit_lock() {
+        use std::os::fd::AsRawFd;
+        let Some(path) = std::env::var_os("BROWSE_TEST_QUIT_LOCK") else { return };
+        let file = std::fs::File::create_new(path).unwrap();
+        // SAFETY: flock is plain data and the descriptor stays open until the process exits.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) }, 0);
+        // Bound the child's lifetime even if the parent test fails.
+        std::thread::sleep(Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_quit_sends_sigterm_to_the_lock_holder_after_the_grace_period() {
+        use std::os::unix::process::ExitStatusExt;
+        let profile = std::env::temp_dir().join(format!("browse-quit-{}", crate::session::random_u64()));
+        std::fs::create_dir(&profile).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "firefox::tests::hold_quit_lock"])
+            .env("BROWSE_TEST_QUIT_LOCK", profile.join(".parentlock"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !firefox::state(&profile).running() {
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline, "child did not lock the profile");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(firefox::state(&profile), ProfileState::RunningNoBidi { pid: Some(child.id()) });
+        let grace = Duration::from_millis(100);
+        let started = Instant::now();
+        wait_for_quit(&profile, grace);
+        assert!(started.elapsed() >= grace);
+        let status = child.wait().unwrap();
+        std::fs::remove_dir_all(&profile).unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 
     #[test]
@@ -858,7 +960,14 @@ mod tests {
         ensure_dedicated_prefs(&profile).unwrap();
         assert_eq!(
             std::fs::read_to_string(profile.join("user.js")).unwrap(),
-            "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\n"
+            "user_pref(\"a.b\", true);\nuser_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n"
+        );
+        // One that already had the recommended-prefs line gets only the Terms of Use bypass.
+        std::fs::write(profile.join("user.js"), "user_pref(\"remote.prefs.recommended\", false);\n").unwrap();
+        ensure_dedicated_prefs(&profile).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(profile.join("user.js")).unwrap(),
+            "user_pref(\"remote.prefs.recommended\", false);\nuser_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -33,6 +33,7 @@ const FORM: &str = r#"<!doctype html><html><head><title>Form</title></head><body
 <select id="plan"><option value="free">Free</option><option value="pro">Pro plan</option></select>
 <button id="save" onclick="document.getElementById('out').textContent = 'saved ' + document.getElementById('email').value">Save</button>
 <button id="twice" ondblclick="this.textContent = 'double clicked'">Twice</button>
+<input id="subject" value="old draft text">
 <p id="out">nothing yet</p>
 <a href="/next">Next page</a>
 </main>
@@ -63,6 +64,10 @@ async fn snapshot_click_fill_and_refs() {
 
     h.ok("click", json!({ "selector": "#twice", "clickCount": 2 })).await;
     assert_eq!(h.eval("document.getElementById('twice').textContent").await, "double clicked");
+    // Firefox restarts its click count with every command: the three clicks must go out in one to select the line.
+    h.ok("click", json!({ "selector": "#subject", "clickCount": 3 })).await;
+    let selected = "(() => { const s = document.getElementById('subject'); return s.selectionStart + '-' + s.selectionEnd })()";
+    assert_eq!(h.eval(selected).await, "0-14");
 
     let again = h.ok("snapshot", json!({})).await;
     assert_eq!(ref_of(&again, "button \"Save\""), save);
@@ -346,6 +351,44 @@ async fn dialogs_pause_and_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn html5_drags_between_a_page_and_its_iframes() {
+    let h = harness!();
+    let zone = |id: &str| format!(r#"<div id="{id}" style="width:200px;height:60px;border:1px solid" ondragover="event.preventDefault()" ondrop="event.preventDefault(); this.textContent = 'got ' + event.dataTransfer.getData('text/plain')">zone</div>"#);
+    let card = |id: &str, data: &str| format!(r#"<div id="{id}" draggable="true" style="width:120px;padding:20px;border:1px solid" ondragstart="event.dataTransfer.setData('text/plain', '{data}')">card</div>"#);
+    let inner = h.server.page("/inner", &format!("<!doctype html>{}{}", card("innercard", "inner card"), zone("innerzone")));
+    let cross = h.server.other_origin("/inner");
+    let url = h.server.page(
+        "/board",
+        &format!(
+            r#"<!doctype html>{}{}<div id="deaf" style="width:200px;height:60px">deaf</div>
+<iframe title="Same" src="{inner}" width="300" height="200"></iframe><iframe title="Cross" src="{cross}" width="300" height="200"></iframe>"#,
+            card("card", "card"),
+            zone("zone")
+        ),
+    );
+    h.json("navigate", json!({ "url": url, "waitUntil": "settle" })).await;
+
+    for frame in ["iframe[title=Same]", "iframe[title=Cross]"] {
+        let into = h.json("drag", json!({ "from": "#card", "to": format!("{frame} >> frame >> #innerzone") })).await;
+        assert_eq!(into["html5"], true, "{into}");
+        let got = h.ok("eval", json!({ "expression": "document.getElementById('innerzone').textContent", "frame": frame })).await;
+        assert_eq!(got, "\"got card\"", "{frame}");
+
+        h.ok("eval", json!({ "expression": "document.getElementById('zone').textContent = 'zone'" })).await;
+        let out = h.json("drag", json!({ "from": format!("{frame} >> frame >> #innercard"), "to": "#zone" })).await;
+        assert_eq!(out["html5"], true, "{out}");
+        assert_eq!(h.eval("document.getElementById('zone').textContent").await, "got inner card", "{frame}");
+    }
+
+    // A drop nothing accepts is an error, not a drop.
+    let error = h.err("drag", json!({ "from": "#card", "to": "#deaf" })).await;
+    assert!(error.contains("accepted the drop"), "{error}");
+    let error = h.err("drag", json!({ "from": "iframe[title=Same] >> frame >> #innercard", "to": "#deaf" })).await;
+    assert!(error.contains("accepted the drop"), "{error}");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keys_scroll_waits_hover_select_and_drag() {
     let h = harness!(Harness::start_with(true, true));
     let url = h.server.page(
@@ -577,7 +620,8 @@ async fn network_and_console_capture() {
     assert!(exchanges[1]["request"]["redirectedFrom"].as_str().unwrap().ends_with("/__redirect/2"), "{stopped}");
 
     // Console capture only sees what happens after start.
-    h.json("navigate", json!({ "url": url })).await;
+    let nav = h.json("navigate", json!({ "url": url })).await;
+    assert!(nav["pending"].is_null() && nav["warning"].is_null(), "navigate to /capture did not finish: {nav}");
     h.eval_main("console.log('before start'); 1").await;
     h.json("console", json!({ "action": "start" })).await;
     h.eval_main("console.log('hello', 42); console.warn('careful'); setTimeout(() => { throw new Error('boom') }); 1").await;
@@ -620,7 +664,7 @@ async fn emulation_and_unsupported_settings() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_end_so_the_next_client_can_connect() {
-    let Some(firefox) = support::launch().await else {
+    let Some(mut firefox) = support::launch().await else {
         eprintln!("no Firefox found; skipping");
         return;
     };
@@ -667,6 +711,7 @@ async fn sessions_end_so_the_next_client_can_connect() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let third = browse_bidi::BiDiBrowserDriver::connect(&firefox.ws).await.expect("a dropped client ends its session");
     third.shutdown().await;
+    firefox.stop().await;
 }
 
 
@@ -744,4 +789,121 @@ async fn quit_closes_firefox() {
     let mut h = harness!();
     h.driver.quit().await.expect("browser.close");
     assert!(h.firefox.exited_within(Duration::from_secs(30)).await, "Firefox exits after quit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_and_focus_changes_work_in_a_background_tab() {
+    let h = harness!(Harness::start_background());
+    let url = h.server.page(
+        "/bg-form",
+        r#"<!doctype html><title>log:</title>
+<button id=save onclick="log('save')">Save</button>
+<button id=held onkeypress="event.preventDefault()" onclick="log('held')">Held</button>
+<input type=checkbox id=agree onchange="log('agree')">
+<input id=email onblur="log('blur:' + (event.view === window))" onchange="log('change')">
+<input id=city onfocus="log('focus:' + (event.view === window))" onmouseup="log('mouseup')">
+<input id=zip style="position:fixed;left:10px;top:120px;width:80px;height:30px" onfocus="log('zip-focus:' + (event.view === window))" onmouseup="log('zip-up')">
+<script>function log(x) { document.title += ' ' + x }</script>"#,
+    );
+    let nav = h.json("navigate", json!({ "url": url })).await;
+    assert_eq!(nav["title"], "log:", "{nav}");
+    h.ok("press", json!({ "selector": "#save", "key": "Enter" })).await;
+    // A key the page cancels activates nothing.
+    h.ok("press", json!({ "selector": "#held", "key": "Enter" })).await;
+    h.ok("press", json!({ "selector": "#agree", "key": "Space" })).await;
+    h.ok("type", json!({ "selector": "#email", "text": "nope" })).await;
+    h.ok("click", json!({ "selector": "#city" })).await;
+    assert_eq!(h.eval("document.title").await, "log: save agree change blur:true focus:true mouseup");
+
+    // Focus also syncs after mousedown while the button is still held, before any mouseup is sent.
+    let (x, y) = (50.0, 135.0);
+    h.tab
+        .pointer(browse_core::PointerEvent::Down {
+            x,
+            y,
+            button: browse_core::MouseButton::Left,
+            click_count: 1,
+            modifiers: browse_core::Modifiers::NONE,
+        })
+        .await
+        .unwrap();
+    // Moving to the same point flushes the buffered press without sending pointerUp.
+    h.tab
+        .pointer(browse_core::PointerEvent::Move { x, y, modifiers: browse_core::Modifiers::NONE })
+        .await
+        .unwrap();
+    let held = "log: save agree change blur:true focus:true mouseup zip-focus:true";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.eval("document.title").await != held {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("focus fires after mousedown before mouseup");
+    h.tab
+        .pointer(browse_core::PointerEvent::Up {
+            x,
+            y,
+            button: browse_core::MouseButton::Left,
+            click_count: 1,
+            modifiers: browse_core::Modifiers::NONE,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.eval("document.title").await,
+        "log: save agree change blur:true focus:true mouseup zip-focus:true zip-up"
+    );
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_key_activation_ignores_modifiers_and_stale_insert_text() {
+    let h = harness!(Harness::start_background());
+    let url = h.server.page(
+        "/bg-keys",
+        r#"<!doctype html><title>0</title>
+<button id=go data-ups=0 onclick="document.title = String(Number(document.title) + 1)" onkeyup="if (event.key === ' ') this.dataset.ups = String(Number(this.dataset.ups) + 1)">Go</button>"#,
+    );
+    h.json("navigate", json!({ "url": url })).await;
+    // Modified Enter/Space must not synthesize a click on a focused button.
+    h.ok("press", json!({ "selector": "#go", "key": "Control+Enter" })).await;
+    h.ok("press", json!({ "selector": "#go", "key": "Shift+Enter" })).await;
+    h.ok("press", json!({ "selector": "#go", "key": "Control+Space" })).await;
+    assert_eq!(h.eval("document.title").await, "0");
+    // Warm a second attachment on the same document (it shares the document sandbox).
+    let other = h.driver.attach(&h.target).await.unwrap();
+    let warm = browse_core::KeyEvent {
+        down: true,
+        key: "a".into(),
+        code: "KeyA".into(),
+        text: "a".into(),
+        modifiers: browse_core::Modifiers::NONE,
+        mac: false,
+    };
+    other.key(warm.clone()).await.unwrap();
+    other.key(browse_core::KeyEvent { down: false, ..warm }).await.unwrap();
+    // insert_text's keyboard fallback on a button emits a real Space keyup and must not leak a pending click into a
+    // later bare Space release on either attachment.
+    h.eval("document.getElementById('go').dataset.ups = '0'").await;
+    h.tab.insert_text("\n ").await.unwrap();
+    assert_eq!(h.eval("document.getElementById('go').dataset.ups").await, "1");
+    let bare_space_up = browse_core::KeyEvent {
+        down: false,
+        key: " ".into(),
+        code: "Space".into(),
+        text: String::new(),
+        modifiers: browse_core::Modifiers::NONE,
+        mac: false,
+    };
+    other.key(bare_space_up.clone()).await.unwrap();
+    h.tab.key(bare_space_up).await.unwrap();
+    assert_eq!(h.eval("document.title").await, "0");
+    // Unmodified Space and Enter each click once, even right after an insert_text newline.
+    h.tab.insert_text("\n").await.unwrap();
+    h.ok("press", json!({ "selector": "#go", "key": "Space" })).await;
+    assert_eq!(h.eval("document.title").await, "1");
+    h.ok("press", json!({ "selector": "#go", "key": "Enter" })).await;
+    assert_eq!(h.eval("document.title").await, "2");
+    h.finish().await;
 }

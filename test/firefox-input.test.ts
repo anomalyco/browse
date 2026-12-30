@@ -283,6 +283,15 @@ describe("Firefox WebExtension input blockers: fill replace, disabled/readOnly, 
       expect(textRes).toMatchObject({ ok: false, code: "refused" })
       expect(textFlip.value).toBe("abc")
       expect(textFlip.events.map((e) => e.type)).toEqual(["beforeinput"])
+
+      // 4. Replacing a selected value whose first typed character matches prev collapses selection so the next key appends
+      const tel = new FakeInput("tel", "5", true)
+      tel.setSelectionRange!(0, 1)
+      g.document = { activeElement: tel, body: null, documentElement: null }
+      for (const ch of "5551234") {
+        expect(handleKey({ down: true, key: ch, text: ch })).toEqual({ ok: true })
+      }
+      expect(tel.value).toBe("5551234")
     } finally {
       resetInputState()
       g.document = prevDoc
@@ -433,6 +442,156 @@ describe("Firefox WebExtension input blockers: fill replace, disabled/readOnly, 
       g.window = prevWin
       g.MouseEvent = prevMouse
       g.PointerEvent = prevPointer
+    }
+  })
+
+  test("Enter in a contenteditable inserts a paragraph (Shift+Enter a line break) and fails honestly when it can't", () => {
+    const g = globalThis as Record<string, unknown>
+    const prev = { document: g.document, HTMLInputElement: g.HTMLInputElement, HTMLTextAreaElement: g.HTMLTextAreaElement, KeyboardEvent: g.KeyboardEvent, InputEvent: g.InputEvent }
+
+    class FakeEvent {
+      type: string
+      defaultPrevented = false
+      constructor(public eventType: string, public init?: Record<string, unknown>) {
+        this.type = eventType
+      }
+      preventDefault() {
+        this.defaultPrevented = true
+      }
+    }
+    const editor = {
+      nodeType: 1,
+      tagName: "DIV",
+      isContentEditable: true,
+      events: [] as FakeEvent[],
+      cancel: "",
+      dispatchEvent(ev: FakeEvent) {
+        this.events.push(ev)
+        if (ev.type === this.cancel) ev.preventDefault()
+        return !ev.defaultPrevented
+      },
+    }
+    const commands: string[] = []
+    let applied = true
+    g.HTMLInputElement = class {}
+    g.HTMLTextAreaElement = class {}
+    g.KeyboardEvent = FakeEvent
+    g.InputEvent = FakeEvent
+    g.document = {
+      activeElement: editor,
+      execCommand(cmd: string) {
+        commands.push(cmd)
+        return applied
+      },
+    }
+
+    try {
+      resetInputState()
+      expect(handleKey({ down: true, key: "Enter" })).toEqual({ ok: true })
+      expect(handleKey({ down: true, key: "Enter", modifiers: 8 })).toEqual({ ok: true })
+      expect(commands).toEqual(["insertParagraph", "insertLineBreak"])
+      expect(editor.events.filter((e) => e.type === "beforeinput").map((e) => e.init?.inputType)).toEqual([
+        "insertParagraph",
+        "insertLineBreak",
+      ])
+
+      applied = false
+      expect(handleKey({ down: true, key: "Enter" }).ok).toBe(false)
+
+      applied = true
+      commands.length = 0
+      editor.cancel = "beforeinput"
+      expect(handleKey({ down: true, key: "Enter" })).toMatchObject({ ok: false, code: "refused" })
+      editor.cancel = "keydown"
+      expect(handleKey({ down: true, key: "Enter" })).toEqual({ ok: true })
+      expect(commands).toEqual([])
+    } finally {
+      resetInputState()
+      Object.assign(g, prev)
+    }
+  })
+
+  test("handleKey derives legacy keyCode and which from code for shifted digits and punctuation on down and up", () => {
+    const g = globalThis as Record<string, unknown>
+    const prev = { document: g.document, HTMLInputElement: g.HTMLInputElement, HTMLTextAreaElement: g.HTMLTextAreaElement, KeyboardEvent: g.KeyboardEvent }
+
+    class FakeEvent {
+      type: string
+      defaultPrevented = false
+      constructor(public eventType: string, public init?: Record<string, unknown>) {
+        this.type = eventType
+      }
+      preventDefault() {
+        this.defaultPrevented = true
+      }
+    }
+    const target = {
+      nodeType: 1,
+      tagName: "DIV",
+      events: [] as FakeEvent[],
+      dispatchEvent(ev: FakeEvent) {
+        this.events.push(ev)
+        return !ev.defaultPrevented
+      },
+    }
+    g.HTMLInputElement = class {}
+    g.HTMLTextAreaElement = class {}
+    g.KeyboardEvent = FakeEvent
+    g.document = { activeElement: target }
+
+    const cases: Array<[string, string, number]> = [
+      [")", "Digit0", 48],
+      ["!", "Digit1", 49],
+      ["@", "Digit2", 50],
+      ["#", "Digit3", 51],
+      ["$", "Digit4", 52],
+      ["%", "Digit5", 53],
+      ["^", "Digit6", 54],
+      ["&", "Digit7", 55],
+      ["*", "Digit8", 56],
+      ["(", "Digit9", 57],
+      ["~", "Backquote", 192],
+      ["_", "Minus", 173],
+      ["-", "Minus", 173],
+      ["+", "Equal", 61],
+      ["=", "Equal", 61],
+      ["{", "BracketLeft", 219],
+      ["}", "BracketRight", 221],
+      ["|", "Backslash", 220],
+      [":", "Semicolon", 59],
+      [";", "Semicolon", 59],
+      ['"', "Quote", 222],
+      ["<", "Comma", 188],
+      [">", "Period", 190],
+      ["?", "Slash", 191],
+      ["/", "Slash", 191],
+    ]
+
+    try {
+      resetInputState()
+      const unshifted = new Set(["/", "-", "=", ";"])
+      for (const [key, code, expected] of cases) {
+        target.events.length = 0
+        const modifiers = unshifted.has(key) ? 0 : 8
+        expect(handleKey({ down: true, key, code, modifiers })).toEqual({ ok: true })
+        expect(handleKey({ down: false, key, code, modifiers })).toEqual({ ok: true })
+        expect(target.events.map((e) => e.type)).toEqual(["keydown", "keyup"])
+        for (const ev of target.events) {
+          expect(ev.init).toMatchObject({ key, code, keyCode: expected, which: expected, shiftKey: modifiers === 8 })
+        }
+      }
+
+      // Without a code, legacy glyph fallback stays intact.
+      target.events.length = 0
+      handleKey({ down: true, key: "a" })
+      handleKey({ down: false, key: "a" })
+      expect(target.events.map((e) => [e.type, e.init?.keyCode, e.init?.which])).toEqual([
+        ["keydown", 65, 65],
+        ["keyup", 65, 65],
+      ])
+    } finally {
+      resetInputState()
+      Object.assign(g, prev)
     }
   })
 })

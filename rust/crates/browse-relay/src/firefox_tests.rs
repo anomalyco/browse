@@ -227,6 +227,14 @@ impl Drop for Holder {
     }
 }
 
+// Reserve the port without listening so parallel tests can't claim it during the probe.
+fn closed_loopback_socket() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
 #[cfg(unix)]
 #[test]
 fn state_reads_the_lock_first_then_the_bidi_server_file() {
@@ -242,9 +250,7 @@ fn state_reads_the_lock_first_then_the_bidi_server_file() {
     let holder = Holder::start(&profile);
     let pid = holder.child.id();
     assert_eq!(state(&profile), ProfileState::RunningNoBidi { pid: Some(pid) });
-    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_port = dead.local_addr().unwrap().port();
-    drop(dead);
+    let (_dead, dead_port) = closed_loopback_socket();
     std::fs::write(profile.join("WebDriverBiDiServer.json"), format!(r#"{{"ws_host":"127.0.0.1","ws_port":{dead_port}}}"#)).unwrap();
     assert_eq!(state(&profile), ProfileState::RunningNoBidi { pid: Some(pid) }, "a server file left by an earlier run, its port dead");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -408,8 +414,8 @@ fn recorded_profiles_round_trip() {
     record(&paths, app_only.clone()).unwrap();
     assert_eq!(read_recorded(&paths), std::slice::from_ref(&app_only));
     assert_eq!(forget_key(&paths, &app_only.driver_key()).unwrap(), Some(app_only));
-    drop(listener);
-    assert!(!live_endpoint(&url));
+    let (_dead, dead_port) = closed_loopback_socket();
+    assert!(!live_endpoint(&format!("ws://127.0.0.1:{dead_port}/session")));
 }
 
 #[test]

@@ -440,14 +440,14 @@ pub(crate) fn write(before: &str, expected: &Value, remove: bool) -> anyhow::Res
 }
 
 /// The browse server configured in a dsh patch layer, if it has one.
-pub(crate) fn read(text: &str) -> Option<Value> {
-    let patches = patch_list(text).ok()?;
-    let (patch, row) = find(&patches).ok()??;
+pub(crate) fn read(text: &str) -> anyhow::Result<Option<Value>> {
+    let patches = patch_list(text)?;
+    let Some((patch, row)) = find(&patches)? else { return Ok(None) };
     let row = &patches[patch]["insert"][row];
     if !ours(row) {
-        return None;
+        return Ok(None);
     }
-    serde_json::to_value(row.get("config")?).ok()
+    row.get("config").map(serde_json::to_value).transpose().map_err(Into::into)
 }
 
 #[cfg(test)]

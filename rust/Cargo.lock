@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "browse"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "browse-bidi"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "browse-capture"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "browse-cdp"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "browse-conformance"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -187,11 +187,12 @@ dependencies = [
 
 [[package]]
 name = "browse-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "futures-util",
  "getrandom 0.3.4",
  "libc",
  "png",
@@ -199,12 +200,13 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.27.0",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "browse-ffext"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -218,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "browse-page"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -235,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "browse-relay"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -266,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "browse-script"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",

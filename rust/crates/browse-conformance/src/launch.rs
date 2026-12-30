@@ -235,7 +235,7 @@ pub fn firefox_binary() -> Option<PathBuf> {
 }
 
 /// How long a started browser gets to open its port and start a protocol session.
-const STARTUP: Duration = Duration::from_secs(45);
+const STARTUP: Duration = Duration::from_secs(60);
 
 /// Starts `backend` (`chromium-cdp` or `firefox-bidi`); None when that browser isn't installed. A start that stalls
 /// (Firefox 160 on macOS now and then spins at startup in a fresh profile) is tried once more in a new profile; a
@@ -278,7 +278,7 @@ async fn endpoint(
     let stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
     let mut lines = BufReader::new(stderr).lines();
     let mut seen = Vec::new();
-    let found = tokio::time::timeout(STARTUP, async {
+    let waited = tokio::time::timeout(STARTUP, async {
         loop {
             tokio::select! {
                 line = lines.next_line() => match line {
@@ -300,11 +300,22 @@ async fn endpoint(
             }
         }
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
+    let timed_out = waited.is_err();
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    found.ok_or_else(|| anyhow!("{what} never announced its endpoint; stderr:\n{}", seen.join("\n")))
+    waited.ok().flatten().ok_or_else(|| {
+        let state = match child.try_wait() {
+            Ok(Some(status)) => format!("exited with {status}"),
+            Ok(None) => "still running".to_string(),
+            Err(error) => format!("status unknown: {error}"),
+        };
+        let reason = if timed_out {
+            format!("timed out after {}s ({state})", STARTUP.as_secs())
+        } else {
+            format!("stderr closed ({state})")
+        };
+        anyhow!("{what} never announced its endpoint ({reason}); stderr:\n{}", seen.join("\n"))
+    })
 }
 
 async fn launch_chromium(binary: PathBuf, shell: bool) -> anyhow::Result<Launched> {
@@ -321,6 +332,8 @@ async fn launch_chromium(binary: PathBuf, shell: bool) -> anyhow::Result<Launche
         "--force-color-profile=srgb",
         "--no-proxy-server",
         "--disable-background-networking",
+        "--disable-component-update",
+        "--password-store=basic",
         "--disable-gpu",
         // An assistive app on the machine turns Chromium's accessibility on, and new headless on macOS can then
         // deadlock its renderer when a text selection changes.
@@ -331,10 +344,10 @@ async fn launch_chromium(binary: PathBuf, shell: bool) -> anyhow::Result<Launche
         "--window-size=1000,800",
     ]);
     #[cfg(target_os = "linux")]
-    command.arg("--no-sandbox");
-    // Without these a macOS Chromium can wait on the login keychain before it opens its DevTools port.
+    command.args(["--no-sandbox", "--disable-dev-shm-usage"]);
+    // Without this (and --password-store=basic above) a macOS Chromium can wait on the login keychain before it opens its DevTools port.
     #[cfg(target_os = "macos")]
-    command.args(["--use-mock-keychain", "--password-store=basic"]);
+    command.arg("--use-mock-keychain");
     command.arg(format!("--user-data-dir={}", data.display())).arg("about:blank");
     let mut child = command
         .stdin(Stdio::null())

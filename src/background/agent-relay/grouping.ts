@@ -23,8 +23,15 @@ export function createRelayGrouping(ctx: RelayContext) {
   let sessionGroupsRestored: Promise<void> | undefined
   let recount: ReturnType<typeof setTimeout> | undefined
 
+  const saveSerially = serialQueue()
+  const saveSessionGroups = () => {
+    void saveSerially(() =>
+      chrome.storage.session.set({ [SESSION_GROUPS_KEY]: Object.fromEntries(sessionGroups) }),
+    ).catch(() => undefined)
+  }
+
   const restoreSessionGroups = () =>
-    (sessionGroupsRestored ??= chrome.storage.local
+    (sessionGroupsRestored ??= chrome.storage.session
       .get(SESSION_GROUPS_KEY)
       .then((stored) => {
         const saved = stored[SESSION_GROUPS_KEY]
@@ -37,7 +44,7 @@ export function createRelayGrouping(ctx: RelayContext) {
   const setSessionGroup = (key: string, groupId: number) => {
     if (sessionGroups.get(key) === groupId) return
     sessionGroups.set(key, groupId)
-    void chrome.storage.local.set({ [SESSION_GROUPS_KEY]: Object.fromEntries(sessionGroups) }).catch(() => undefined)
+    saveSessionGroups()
   }
 
   const serially = serialQueue()
@@ -112,34 +119,37 @@ export function createRelayGrouping(ctx: RelayContext) {
     }
     if (mode === "none") return chrome.tabGroups.TAB_GROUP_ID_NONE
     if (mode === "shared") return serially(() => groupShared(tabId, current))
-    const title = groupTitle(sessionId, tab.url)
-    const key = sessionId ?? ""
-    await restoreSessionGroups()
-    const known = sessionGroups.get(key)
-    let target = known === undefined ? undefined : await chrome.tabGroups.get(known).catch(() => undefined)
-    // The tab is already in a session group of ours the session has no record of (a worker restart lost it): it is
-    // the session's group, so its other tabs join it rather than a new one.
-    if ((!target || target.windowId !== tab.windowId) && existing && ownedGroup(existing.title) && !sharedGroup(existing.title)) {
-      target = existing
-      setSessionGroup(key, existing.id)
-    }
-    if (target && target.windowId === tab.windowId && ownedGroup(target.title)) {
-      if (tab.groupId !== target.id) await chrome.tabs.group({ tabIds: [tabId], groupId: target.id })
-      if (target.title !== title) await chrome.tabGroups.update(target.id, { title, color: GROUP_COLOR })
-      await AgentGroups.adopt(target.id)
-      return target.id
-    }
-    if (ctx.socket !== current) throw new Error("The relay reconnected while grouping the tab")
-    const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
-    // chrome.tabs.group changes the tab before it resolves, so a stale command undoes its anonymous group.
-    if (ctx.socket !== current) {
-      await undoGroup(tabId)
-      throw new Error("The relay reconnected while grouping the tab")
-    }
-    await chrome.tabGroups.update(groupId, { title, color: GROUP_COLOR })
-    setSessionGroup(key, groupId)
-    await AgentGroups.adopt(groupId)
-    return groupId
+    // Serialized so concurrent tabs.group calls for the same session reuse the first group instead of duplicating it.
+    return serially(async () => {
+      const title = groupTitle(sessionId, tab.url)
+      const key = sessionId ?? ""
+      await restoreSessionGroups()
+      const known = sessionGroups.get(key)
+      let target = known === undefined ? undefined : await chrome.tabGroups.get(known).catch(() => undefined)
+      // The tab is already in a session group of ours the session has no record of (a worker restart lost it): it is
+      // the session's group, so its other tabs join it rather than a new one.
+      if ((!target || target.windowId !== tab.windowId) && existing && ownedGroup(existing.title) && !sharedGroup(existing.title)) {
+        target = existing
+        setSessionGroup(key, existing.id)
+      }
+      if (target && target.windowId === tab.windowId && ownedGroup(target.title)) {
+        if (tab.groupId !== target.id) await chrome.tabs.group({ tabIds: [tabId], groupId: target.id })
+        if (target.title !== title) await chrome.tabGroups.update(target.id, { title, color: GROUP_COLOR })
+        await AgentGroups.adopt(target.id)
+        return target.id
+      }
+      if (ctx.socket !== current) throw new Error("The relay reconnected while grouping the tab")
+      const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } })
+      // chrome.tabs.group changes the tab before it resolves, so a stale command undoes its anonymous group.
+      if (ctx.socket !== current) {
+        await undoGroup(tabId)
+        throw new Error("The relay reconnected while grouping the tab")
+      }
+      await chrome.tabGroups.update(groupId, { title, color: GROUP_COLOR })
+      setSessionGroup(key, groupId)
+      await AgentGroups.adopt(groupId)
+      return groupId
+    })
   }
 
   /** Auto-named sessions take their group name from the site the agent is on, so it follows navigation. */
@@ -158,9 +168,9 @@ export function createRelayGrouping(ctx: RelayContext) {
   /**
    * The relay is done with a tab. A tab an agent opened closes with its group rather than spilling into the
    * user's tabs; a tab the user lent an agent just leaves the group. With grouping off an agent's tab has no group:
-   * it closes when the relay detaches it (`finished`, the toolbar button on it) like a grouped one does. A tab in a
-   * group of the user's own is theirs and stays. `released` is the user taking the tab back from the browser's
-   * debugging bar: it leaves the group and idle cleanup tracks it no more, but it stays open.
+   * it closes when the relay finishes with it (`finished`) like a grouped one does. A tab in a group of the user's
+   * own is theirs and stays. `released` is the user taking the tab back (the toolbar button, or the browser's
+   * debugging bar for a lent tab): it leaves the group and idle cleanup tracks it no more, but it stays open.
    */
   const ungroup = async (tabId: number, options: { finished?: boolean; released?: boolean } = {}) => {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
@@ -208,13 +218,13 @@ export function createRelayGrouping(ctx: RelayContext) {
         .map(([key]) => key)
       if (!keys.length) return
       keys.forEach((key) => sessionGroups.delete(key))
-      void chrome.storage.local.set({ [SESSION_GROUPS_KEY]: Object.fromEntries(sessionGroups) }).catch(() => undefined)
+      saveSessionGroups()
     })
   }
 
   const onBrowserStartup = () => {
     sessionGroups.clear()
-    void chrome.storage.local.remove(SESSION_GROUPS_KEY)
+    void saveSerially(() => chrome.storage.session.remove(SESSION_GROUPS_KEY)).catch(() => undefined)
   }
 
   return {

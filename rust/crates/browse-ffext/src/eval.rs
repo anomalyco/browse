@@ -38,7 +38,7 @@ fn parse_encode_call_method(function: &str) -> Option<&str> {
 /// Recognizes browse-page's exact `select_state` inspection function (`browse-page/src/tools.rs`).
 fn is_select_state_declaration(function: &str) -> bool {
     let compact: String = function.split_whitespace().collect::<Vec<_>>().join(" ");
-    compact == "function (element) { if (!(element instanceof HTMLSelectElement)) return null; return { multiple: element.multiple, disabled: element.disabled, selectedIndex: element.selectedIndex, options: Array.from(element.options).map((option, index) => ({ index, value: option.value, label: option.label, disabled: option.disabled || !!(option.parentElement && option.parentElement.nodeName === \"OPTGROUP\" && option.parentElement.disabled), hidden: !!option.hidden, })), }; }"
+    compact == "function (element) { if (!(element instanceof HTMLSelectElement)) return null; return { multiple: element.multiple, disabled: element.matches(\":disabled\"), selectedIndex: element.selectedIndex, options: Array.from(element.options).map((option, index) => ({ index, value: option.value, label: option.label, disabled: option.disabled || !!(option.parentElement && option.parentElement.nodeName === \"OPTGROUP\" && option.parentElement.disabled), hidden: !!option.hidden, })), }; }"
 }
 
 impl FfExtTabDriver {

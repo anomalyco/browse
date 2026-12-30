@@ -66,17 +66,12 @@ fn mcp_servers(file: &Path) -> anyhow::Result<(String, serde_json::Map<String, V
 
 /// A browse server an install wrote: `[<browse executable>, "mcp"]` (or an older `[node, <entry>, "mcp"]`), maybe
 /// with `mcp`'s flags after it (`--tools plain`).
-fn owned(server: &Value, entry: &Path) -> bool {
+pub(crate) fn owned(server: &Value, entry: &Path) -> bool {
     let Some(command) = server.get("command").and_then(Value::as_array) else { return false };
     let line: Vec<String> = command.iter().map(|part| part.as_str().unwrap_or_default().to_owned()).collect();
     let Some(flags) = crate::agents::mcp_flags(&line) else { return false };
     let program = &line[..line.len() - flags.len() - 1];
-    if !(1..=2).contains(&program.len()) {
-        return false;
-    }
-    let target = program[program.len() - 1].as_str();
-    let name = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    Path::new(target) == entry || ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs"].contains(&name)
+    program.len() <= 2 && crate::agents::browse_program(program, |part| Path::new(part) == entry)
 }
 
 /// Removes the browse server (and the legacy opencode-browser one) an install wrote from an OpenCode config.
@@ -188,17 +183,25 @@ fn write_beside(file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 fn path_line(dir: &Path) -> (Vec<PathBuf>, String) {
     let shell = std::env::var("SHELL").unwrap_or_default();
     let shell = shell.rsplit('/').next().unwrap_or("sh");
+    (startup_files(shell), path_line_for(shell, dir))
+}
+
+/// The startup files `add_to_path` picks from for `shell`.
+fn startup_files(shell: &str) -> Vec<PathBuf> {
     let home = home();
     let zdot = std::env::var_os("ZDOTDIR").map(PathBuf::from).unwrap_or_else(|| home.clone());
-    let candidates = match shell {
+    match shell {
         "fish" => vec![config_home().join("fish/config.fish")],
         "zsh" => vec![zdot.join(".zshrc"), zdot.join(".zshenv")],
         "bash" => vec![home.join(".bashrc"), home.join(".bash_profile"), home.join(".profile")],
         _ => vec![home.join(".profile")],
-    };
+    }
+}
+
+/// The line that puts `dir` on PATH in `shell`'s startup file.
+fn path_line_for(shell: &str, dir: &Path) -> String {
     let quoted = format!("'{}'", dir.to_string_lossy().replace('\'', "'\\''"));
-    let line = if shell == "fish" { format!("fish_add_path {quoted}") } else { format!("export PATH={quoted}:\"$PATH\"") };
-    (candidates, line)
+    if shell == "fish" { format!("fish_add_path {quoted}") } else { format!("export PATH={quoted}:\"$PATH\"") }
 }
 
 /// Where `add_to_path` notes the folder it put on the Windows user PATH, so uninstall takes out only an entry browse
@@ -214,16 +217,34 @@ pub fn remove_from_path(dir: &Path) -> Option<String> {
         let removed = win_path::remove(&mut win_path::Registry, &windows_path_marker(), &dir.to_string_lossy());
         return removed.then(|| "Windows user PATH".into());
     }
-    let (candidates, line) = path_line(dir);
-    for file in candidates {
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let block = format!("\n# browse\n{line}\n");
-        if text.contains(&block) {
-            std::fs::write(&file, text.replacen(&block, "", 1)).ok()?;
-            return Some(tilde(&file));
+    // Every shell's files, not just the current `$SHELL`'s: the shell may have changed since install.
+    let mut files: Vec<PathBuf> = Vec::new();
+    for shell in ["fish", "zsh", "bash", "sh"] {
+        for file in startup_files(shell) {
+            if !files.contains(&file) {
+                files.push(file);
+            }
         }
     }
-    None
+    let lines = [path_line_for("sh", dir), path_line_for("fish", dir)];
+    let removed: Vec<String> = files.iter().filter(|file| remove_path_line(file, &lines)).map(|file| tilde(file)).collect();
+    (!removed.is_empty()).then(|| removed.join(", "))
+}
+
+/// Takes the `# browse` block for any of `lines` out of a shell startup file. Bytes, not text, like
+/// `append_path_line`: the rest of a file that isn't UTF-8 is kept as it was.
+fn remove_path_line(file: &Path, lines: &[String]) -> bool {
+    let Ok(bytes) = std::fs::read(file) else { return false };
+    for line in lines {
+        let block = format!("\n# browse\n{line}\n");
+        let block = block.as_bytes();
+        let Some(at) = bytes.windows(block.len()).position(|w| w == block) else { continue };
+        let mut kept = bytes[..at].to_vec();
+        kept.extend_from_slice(&bytes[at + block.len()..]);
+        // Written in place, not renamed over, so a startup file that is a symlink (dotfile managers) stays one.
+        return std::fs::write(file, &kept).is_ok();
+    }
+    false
 }
 
 /// Adds the bin folder to PATH in the shell's startup file (or the Windows user PATH). Returns where.
@@ -489,8 +510,13 @@ fn configured_agents() -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
+/// The browse server in an OpenCode config, if it has one. Missing files return `Ok(None)`.
+pub fn opencode_server(file: &Path) -> anyhow::Result<Option<Value>> {
+    Ok(mcp_servers(file)?.1.remove(MCP_NAME))
+}
+
 fn installed_server() -> Option<Value> {
-    mcp_servers(&opencode_config()).ok()?.1.remove(MCP_NAME)
+    opencode_server(&opencode_config()).ok().flatten()
 }
 
 pub fn status(args: &[String]) -> anyhow::Result<i32> {
@@ -514,7 +540,11 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
                     .filter(Value::is_object)
                     .context("the relay's status tool didn't answer JSON")?
             }
-            _ => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint() } }),
+            // Another program on a pinned port: no relay can start there, so say why, as the tools do.
+            probe => match relay::blocked(&probe) {
+                Some(error) => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint(), "error": error } }),
+                None => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint() } }),
+            },
         };
         status["setup"] = json!({
             "installed": entry.is_some(),
@@ -608,7 +638,10 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
             }
         }
         None => {
-            println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint());
+            match relay::blocked(&relay::probe()) {
+                Some(error) => println!("Relay:     can't start at {}: {error}", relay_api::endpoint()),
+                None => println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint()),
+            }
             if let Some(preferred) = browse_relay::config::read_preferred_browser(&relay_api::paths()) {
                 println!("Preferred: {preferred} (offline)");
             }
@@ -637,6 +670,16 @@ mod tests {
         assert_eq!(direct_line(&browser), "✓ Firefox 160 (firefox) · webdriver-bidi · 127.0.0.1:59834 · 2 tabs");
     }
 
+    #[test]
+    fn an_opencode_entry_that_only_mentions_browse_is_not_owned() {
+        let entry = Path::new("/home/me/.local/bin/browse");
+        assert!(owned(&json!({ "command": ["/home/me/.local/bin/browse", "mcp"] }), entry));
+        assert!(owned(&json!({ "command": ["/usr/bin/node", "/x/@opencode/browse/dist/cli.mjs", "mcp", "--tools", "plain"] }), entry));
+        assert!(!owned(&json!({ "command": ["ssh", "browse", "mcp"] }), entry), "a host named browse");
+        assert!(!owned(&json!({ "command": ["env", "/opt/browse", "mcp"] }), entry));
+        assert!(!owned(&json!({ "command": ["ssh", "studio", "browse", "mcp"] }), entry));
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("browse-setup-{name}-{}", crate::session::random_u64()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -659,6 +702,26 @@ mod tests {
         let fresh = dir.join("new/.profile");
         assert!(append_path_line(&fresh, line));
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), format!("\n# browse\n{line}\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn path_line_is_removed_from_a_startup_file_that_isnt_utf8_or_for_another_shell() {
+        let dir = scratch("rm");
+        let rc = dir.join(".bashrc");
+        let original = b"# caf\xe9 (Latin-1)\nexport A=1\n".to_vec();
+        std::fs::write(&rc, &original).unwrap();
+        let bin = Path::new("/home/me/.local/bin");
+        let lines = [path_line_for("sh", bin), path_line_for("fish", bin)];
+        assert!(append_path_line(&rc, &lines[0]));
+        assert!(remove_path_line(&rc, &lines));
+        assert_eq!(std::fs::read(&rc).unwrap(), original);
+        assert!(!remove_path_line(&rc, &lines), "nothing left to remove");
+        let fish = dir.join("config.fish");
+        std::fs::write(&fish, b"set -x A 1\n").unwrap();
+        assert!(append_path_line(&fish, &lines[1]));
+        assert!(remove_path_line(&fish, &lines));
+        assert_eq!(std::fs::read(&fish).unwrap(), b"set -x A 1\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -704,6 +767,21 @@ mod tests {
         let config = jsonc::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(config["mcp"]["servers"]["browse"]["command"], json!(["/usr/bin/browse", "mcp", "--tools", "execute"]));
         assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::UpToDate));
+        assert!(remove_opencode(&file).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn another_tools_cli_mjs_named_browse_is_left_alone() {
+        let dir = scratch("foreign-cli");
+        let file = dir.join("opencode.json");
+        let original = r#"{"mcp":{"servers":{"browse":{"type":"local","command":["node","/opt/inventory/cli.mjs","mcp"]}}}}"#;
+        std::fs::write(&file, original).unwrap();
+        assert!(!remove_opencode(&file).unwrap());
+        assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::Conflict));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let legacy = r#"{"mcp":{"servers":{"browse":{"type":"local","command":["node","/n/@opencode/browse/dist/cli.mjs","mcp"]}}}}"#;
+        std::fs::write(&file, legacy).unwrap();
         assert!(remove_opencode(&file).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }

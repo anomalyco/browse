@@ -43,7 +43,11 @@
     return `"${short.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
   }
   const hiddenFromAria = (element) => {
-    if (element.closest("[aria-hidden='true']")) return true
+    for (let current = element; current; ) {
+      if (current.closest("[aria-hidden='true' i]")) return true
+      const treeRoot = current.getRootNode?.()
+      current = typeof ShadowRoot !== "undefined" && treeRoot instanceof ShadowRoot ? treeRoot.host : null
+    }
     const visible = element.checkVisibility?.({ visibilityProperty: true })
     if (visible !== undefined) return !visible
     const style = getComputedStyle(element)
@@ -51,6 +55,9 @@
   }
   // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
   const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
+  // Input types filled via keyboard input (matches injected-script.js kInputTypesToTypeInto, excluding "number"
+  // which reports its own kind so synthetic-value drivers keep atomic insertText).
+  const textInputTypes = new Set(["", "email", "password", "search", "tel", "text", "url"])
   const nextFrame = (timeout = 120) => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
     let frame
@@ -64,6 +71,33 @@
   const nextTask = () => typeof MessageChannel === "function"
     ? new Promise((resolve) => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(null) })
     : Promise.resolve()
+  // The rendered text of every open shadow root under `root`, nested ones included. innerText doesn't cross into
+  // shadow roots, and gives an unrendered element's textContent, so hidden parts and display:contents wrappers are
+  // checked here.
+  const shadowText = (root, parts = []) => {
+    const addNodes = (nodes) => {
+      for (const node of nodes) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          const range = document.createRange()
+          range.selectNodeContents(node)
+          if (range.getClientRects().length) parts.push(node.data)
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+          // A slot shows its light-DOM nodes (already in the body's text) or else its fallback content.
+          if (node.localName === "slot" && node.assignedNodes().length) continue
+          if (getComputedStyle(node).display === "contents") addNodes(node.childNodes)
+          else if (node.checkVisibility?.() !== false) parts.push(node.innerText ?? "")
+        }
+      }
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    for (let element = walker.nextNode(); element; element = walker.nextNode()) {
+      const shadow = element.shadowRoot
+      if (!shadow) continue
+      addNodes(shadow.childNodes)
+      shadowText(shadow, parts)
+    }
+    return parts
+  }
   // The text a selector value asks for: a quoted string, /regex/flags (its literal characters), or bare text.
   const selectorText = (value) => {
     const raw = value.trim()
@@ -126,7 +160,41 @@
     }, 120)
   })
   const CLIP_OVERFLOW = /^(auto|scroll|hidden|clip)$/
-  // Synchronous full-visibility check used when the tab is hidden (IntersectionObserver stalls on background tabs).
+  const flatParent = (e) => {
+    if (e.assignedSlot) return e.assignedSlot
+    if (e.parentElement) return e.parentElement
+    if (e.parentNode && e.parentNode.nodeType === 11) return e.parentNode.host
+    const root = e.getRootNode?.()
+    return root && root.nodeType === 11 ? root.host : null
+  }
+  const deepElementFromPoint = (x, y) => {
+    if (typeof document.elementFromPoint !== "function") return null
+    let hit = document.elementFromPoint(x, y)
+    while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
+      const inner = hit.shadowRoot.elementFromPoint(x, y)
+      if (!inner || inner === hit) break
+      hit = inner
+    }
+    return hit
+  }
+  const hasCssTransform = (style) => {
+    if (style.transform && style.transform !== "none") return true
+    if (style.scale && style.scale !== "none") return true
+    if (style.rotate && style.rotate !== "none") return true
+    if (style.zoom && style.zoom !== "1" && style.zoom !== "normal" && style.zoom !== "100%") return true
+    return false
+  }
+  const hasTransformedAncestor = (element) => {
+    if (hasCssTransform(getComputedStyle(document.documentElement))) return true
+    for (let p = flatParent(element); p && p !== document.documentElement; p = flatParent(p)) {
+      if (hasCssTransform(getComputedStyle(p))) return true
+    }
+    return false
+  }
+  const isVerticalWritingMode = (style) => Boolean(style.writingMode && style.writingMode !== "horizontal-tb")
+  // Synchronous full-visibility check used when the tab is hidden or IntersectionObserver times out.
+  // Returns false when any ancestor is transformed/zoomed so unscaled clientWidth/clientHeight are never mixed with
+  // transformed getBoundingClientRect() coordinates.
   const isFullyVisibleInViewport = (element) => {
     if (window !== window.top) return false
     const vw = document.documentElement.clientWidth || innerWidth
@@ -134,12 +202,49 @@
     const rect = element.getBoundingClientRect()
     if (rect.width <= 0 && rect.height <= 0) return false
     if (rect.top < -0.5 || rect.left < -0.5 || rect.bottom > vh + 0.5 || rect.right > vw + 0.5) return false
-    const rootClipsBody = getComputedStyle(document.documentElement).overflowY !== "visible"
+    // Check before breaking on `position: fixed`: a transformed ancestor establishes its containing block.
+    if (hasTransformedAncestor(element)) return false
+    const rootStyle = getComputedStyle(document.documentElement)
+    const rootClipsBody = rootStyle.overflowY !== "visible" || rootStyle.overflowX !== "visible"
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const parent = flatParent(cur)
+      if (!parent || parent === document.documentElement) break
+      const style = getComputedStyle(parent)
+      if (parent !== document.body || rootClipsBody) {
+        const clipX = CLIP_OVERFLOW.test(style.overflowX) || CLIP_OVERFLOW.test(style.overflow)
+        const clipY = CLIP_OVERFLOW.test(style.overflowY) || CLIP_OVERFLOW.test(style.overflow)
+        if (clipX || clipY) {
+          const cr = parent.getBoundingClientRect()
+          if (clipX) {
+            const left = cr.left + parent.clientLeft
+            const right = Math.min(cr.right, left + parent.clientWidth)
+            if (rect.left < left - 0.5 || rect.right > right + 0.5) return false
+          }
+          if (clipY) {
+            const top = cr.top + parent.clientTop
+            const bottom = Math.min(cr.bottom, top + parent.clientHeight)
+            if (rect.top < top - 0.5 || rect.bottom > bottom + 0.5) return false
+          }
+        }
+      }
+      cur = parent
+    }
+    return true
+  }
+  // The part of box (viewport coordinates) left after clipping to the element's scrolling and overflow-clipping
+  // ancestors' padding boxes, or null when they clip all of it. A tall editor inside a short scroll box shows only
+  // the part inside the box, so the click point has to come from there.
+  const clipToScrollers = (element, box) => {
+    let { left, top, right, bottom } = box
+    const rootStyle = getComputedStyle(document.documentElement)
+    const rootClipsBody = rootStyle.overflowY !== "visible" || rootStyle.overflowX !== "visible"
     let cur = element
     while (cur) {
       if (getComputedStyle(cur).position === "fixed") break
       const root = cur.getRootNode?.()
-      const parent = cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
+      const parent = cur.assignedSlot || cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
       if (!parent || parent === document.documentElement) break
       if (parent !== document.body || rootClipsBody) {
         const style = getComputedStyle(parent)
@@ -148,20 +253,157 @@
         if (clipX || clipY) {
           const cr = parent.getBoundingClientRect()
           if (clipX) {
-            const left = cr.left + parent.clientLeft
-            const right = left + parent.clientWidth
-            if (rect.left < left - 0.5 || rect.right > right + 0.5) return false
+            left = Math.max(left, cr.left + parent.clientLeft)
+            right = Math.min(right, cr.left + parent.clientLeft + parent.clientWidth)
           }
           if (clipY) {
-            const top = cr.top + parent.clientTop
-            const bottom = top + parent.clientHeight
-            if (rect.top < top - 0.5 || rect.bottom > bottom + 0.5) return false
+            top = Math.max(top, cr.top + parent.clientTop)
+            bottom = Math.min(bottom, cr.top + parent.clientTop + parent.clientHeight)
+          }
+          if (right - left < 1 || bottom - top < 1) return null
+        }
+      }
+      cur = parent
+    }
+    return { left, top, right, bottom }
+  }
+  const SCROLL_OVERFLOW = /(auto|scroll|overlay)/
+  // Distance to scroll a container on one axis so [start, end] fits inside [boxStart, boxEnd], clamped to [minPos, maxPos].
+  const scrollDeltaFor = (start, end, boxStart, boxEnd, pos, minPos, maxPos) => {
+    if (start >= boxStart - 0.5 && end <= boxEnd + 0.5) return 0
+    const size = end - start
+    const boxSize = boxEnd - boxStart
+    let delta = 0
+    if (size <= boxSize) delta = (start + end) / 2 - (boxStart + boxEnd) / 2
+    else if (start > boxStart + 0.5) delta = start - boxStart
+    else if (end < boxEnd - 0.5) delta = end - boxEnd
+    const lo = Math.min(0, minPos - pos)
+    const hi = Math.max(0, maxPos - pos)
+    return Math.max(lo, Math.min(hi, delta))
+  }
+  // A viewport point that delivers wheel events on `axis` ("x" or "y") directly to `element`, or null when `element`
+  // is not wheel-eligible on that axis (e.g. overflow hidden/clip), is clipped/offscreen, or is covered/intercepted
+  // by an iframe or an intervening nested scroller on that axis (descending open shadow roots). Optional `preferred`
+  // ({ x, y }) is tried first, and still must pass the hit-test.
+  const elementScrollPoint = (element, axis, anchor, preferred) => {
+    if (!element || (axis !== "x" && axis !== "y")) return null
+    const style = getComputedStyle(element)
+    if (isVerticalWritingMode(style)) return null
+    const scrollsOnAxis = (e, s, slop) =>
+      axis === "x"
+        ? SCROLL_OVERFLOW.test(s.overflowX) && e.scrollWidth > e.clientWidth + slop
+        : SCROLL_OVERFLOW.test(s.overflowY) && e.scrollHeight > e.clientHeight + slop
+    if (!scrollsOnAxis(element, style, 1)) return null
+    const vw = document.documentElement.clientWidth || innerWidth
+    const vh = document.documentElement.clientHeight || innerHeight
+    if (vw <= 0 || vh <= 0) return null
+    const hitsTarget = (x, y) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x >= vw || y < 0 || y >= vh) return false
+      const hit = deepElementFromPoint(x, y)
+      if (!hit || hit.localName === "iframe") return false
+      for (let e = hit; e; e = flatParent(e)) {
+        if (e === element) return true
+        // Reject any positive scroll range on an intervening scroller so even 1 px cannot steal the wheel.
+        if (scrollsOnAxis(e, getComputedStyle(e), 0)) return false
+      }
+      return false
+    }
+    const first = Array.isArray(anchor) && Number.isFinite(anchor[0]) && Number.isFinite(anchor[1]) ? anchor : [0.5, 0.5]
+    const rects = Array.from(element.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
+    for (const rect of rects) {
+      const inView = { left: Math.max(rect.left, 0), top: Math.max(rect.top, 0), right: Math.min(rect.right, vw), bottom: Math.min(rect.bottom, vh) }
+      if (inView.right - inView.left < 1 || inView.bottom - inView.top < 1) continue
+      const shown = clipToScrollers(element, inView)
+      if (!shown) continue
+      if (preferred && Number.isFinite(preferred.x) && Number.isFinite(preferred.y)) {
+        const px = Math.round(preferred.x), py = Math.round(preferred.y)
+        if (px >= shown.left && px <= shown.right && py >= shown.top && py <= shown.bottom && hitsTarget(px, py)) {
+          return { x: px, y: py }
+        }
+      }
+      const w = shown.right - shown.left, h = shown.bottom - shown.top
+      const points = [first]
+      if (first[0] !== 0.5 || first[1] !== 0.5) points.push([0.5, 0.5])
+      if (w >= 8 && h >= 8) {
+        for (const fy of [0.3, 0.7, 0.15, 0.85]) for (const fx of [0.5, 0.25, 0.75]) points.push([fx, fy])
+      }
+      for (const [fx, fy] of points) {
+        const x = Math.round(shown.left + w * fx)
+        const y = Math.round(shown.top + h * fy)
+        if (x < shown.left || x > shown.right || y < shown.top || y > shown.bottom) continue
+        if (hitsTarget(x, y)) return { x, y }
+      }
+    }
+    return null
+  }
+  // Nearest scrollable ancestor (below the document root) currently clipping `element` with room to scroll it closer.
+  // Prefers one whose padding box is visible in the viewport (and outer scrollers), reporting a hit-tested `point`
+  // (or null when covered/intercepted); when every clipping scroller is offscreen, returns the outermost one with
+  // `box: null` so the page scrolls toward it.
+  const clippingScroller = (element, preferred, anchor) => {
+    const vw = document.documentElement.clientWidth || innerWidth
+    const vh = document.documentElement.clientHeight || innerHeight
+    const rect = element.getBoundingClientRect()
+    if (rect.width <= 0 && rect.height <= 0) return null
+    if (hasTransformedAncestor(element)) return null
+    const docRoot = document.scrollingElement || document.documentElement
+    const rootStyle = getComputedStyle(document.documentElement)
+    const rootClipsBody = rootStyle.overflowY !== "visible" || rootStyle.overflowX !== "visible"
+    let offscreen = null
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const parent = flatParent(cur)
+      if (!parent || parent === document.documentElement || parent === docRoot) break
+      if (parent !== document.body || rootClipsBody) {
+        const style = getComputedStyle(parent)
+        const scrollsX = SCROLL_OVERFLOW.test(style.overflowX) && parent.scrollWidth > parent.clientWidth + 1
+        const scrollsY = SCROLL_OVERFLOW.test(style.overflowY) && parent.scrollHeight > parent.clientHeight + 1
+        if (scrollsX || scrollsY) {
+          if (isVerticalWritingMode(style)) return null
+          const cr = parent.getBoundingClientRect()
+          const left = cr.left + parent.clientLeft
+          const top = cr.top + parent.clientTop
+          const right = left + parent.clientWidth
+          const bottom = top + parent.clientHeight
+          const maxX = Math.max(0, parent.scrollWidth - parent.clientWidth)
+          const rtl = style.direction === "rtl"
+          const minLeft = rtl && maxX > 0 ? -maxX : 0
+          const maxLeft = rtl ? 0 : maxX
+          const maxY = Math.max(0, parent.scrollHeight - parent.clientHeight)
+          const dx = scrollsX ? scrollDeltaFor(rect.left, rect.right, left, right, parent.scrollLeft, minLeft, maxLeft) : 0
+          const dy = scrollsY ? scrollDeltaFor(rect.top, rect.bottom, top, bottom, parent.scrollTop, 0, maxY) : 0
+          if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+            const inView = { left: Math.max(left, 0), top: Math.max(top, 0), right: Math.min(right, vw), bottom: Math.min(bottom, vh) }
+            const shown = inView.right - inView.left >= 4 && inView.bottom - inView.top >= 4 ? clipToScrollers(parent, inView) : null
+            const box = shown && shown.right - shown.left >= 4 && shown.bottom - shown.top >= 4
+              ? { x: shown.left, y: shown.top, width: shown.right - shown.left, height: shown.bottom - shown.top }
+              : null
+            let point = null
+            if (box) {
+              const axis = Math.abs(dy) >= 1 ? "y" : "x"
+              point = elementScrollPoint(parent, axis, anchor, preferred)
+              if (point && Math.abs(dx) >= 1 && Math.abs(dy) >= 1) {
+                const other = elementScrollPoint(parent, "x", anchor, point)
+                if (!other || other.x !== point.x || other.y !== point.y) point = null
+              }
+            }
+            const entry = {
+              dx,
+              dy,
+              rect: { x: left, y: top, width: right - left, height: bottom - top },
+              box,
+              point,
+              hidden: document.visibilityState === "hidden",
+            }
+            if (entry.box) return entry
+            offscreen = entry
           }
         }
       }
       cur = parent
     }
-    return true
+    return offscreen
   }
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
@@ -428,11 +670,11 @@
     },
     refStale(id, role, name, selector) {
       const naming = createNaming()
+      const was = name === "" ? `unnamed ${role}` : `${role} ${quoted(name ?? "")}`
       const remembered = this.refElements?.get(id)?.deref()
       if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
-        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
+        return `ref ${id} is stale: ${was} is still on the page, but the page reused its row for another item; call snapshot again`
       }
-      const was = `${role} ${quoted(name ?? "")}`
       if (this.refLostTwin(id, remembered)) return `ref ${id} is stale: ${was} is gone; the page removed or re-rendered it; call snapshot again`
       const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const current = bySelector.length === 1 ? bySelector[0] : undefined
@@ -590,8 +832,8 @@
       if (element instanceof HTMLSelectElement) return element.multiple ? "select-multiple" : "select"
       if (element instanceof HTMLInputElement) {
         const type = element.type.toLowerCase()
-        if (type === "checkbox" || type === "radio" || type === "file") return type
-        return "input"
+        if (type === "checkbox" || type === "radio" || type === "file" || type === "number") return type
+        return textInputTypes.has(type) ? "text-input" : "other"
       }
       if (element instanceof HTMLTextAreaElement) return "textarea"
       if (element instanceof HTMLElement && element.isContentEditable) return "contenteditable"
@@ -664,13 +906,26 @@
       return "ok"
     },
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
+    // Returns false when skipped, "moved" when the element shifted inside this frame, or "called" when
+    // scrollIntoView ran without moving it locally (an ancestor frame may still have scrolled).
     async scrollIntoView(element) {
       if (document.visibilityState === "visible") {
-        if ((await viewportRatio(element)) === 1) return
+        // Focus-emulated background tabs report "visible" while throttling IntersectionObserver past its timeout;
+        // fall back to the synchronous check only when it timed out (null), never for 0 or partial ratios.
+        const ratio = await viewportRatio(element)
+        if (ratio === 1 || (ratio === null && isFullyVisibleInViewport(element))) return false
       } else if (isFullyVisibleInViewport(element)) {
-        return
+        return false
       }
+      const before = rectOf(element)
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
+      const after = rectOf(element)
+      return Math.hypot(before.x - after.x, before.y - after.y) >= 0.5 ? "moved" : "called"
+    },
+    // The least scrolling that brings the element into view, so what is on screen with it mostly stays (drag brings its
+    // source back this way after scrolling to the target).
+    scrollIntoViewNearest(element) {
+      element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" })
     },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
     clickPoint(element, position) {
@@ -681,14 +936,22 @@
         const box = element.getBoundingClientRect()
         return { x: box.left + position.x, y: box.top + position.y, inViewport: true, viewport }
       }
+      // Prefer a box that shows inside its scroll containers; one that only shows in the viewport (an absolutely
+      // positioned popup escaping an overflow parent, say) is the fallback.
+      let fallback = null
       for (const rect of rects) {
-        const left = Math.max(rect.left, 0)
-        const top = Math.max(rect.top, 0)
-        const right = Math.min(rect.right, viewport.width)
-        const bottom = Math.min(rect.bottom, viewport.height)
-        if (right - left >= 1 && bottom - top >= 1) {
+        const inView = { left: Math.max(rect.left, 0), top: Math.max(rect.top, 0), right: Math.min(rect.right, viewport.width), bottom: Math.min(rect.bottom, viewport.height) }
+        if (inView.right - inView.left < 1 || inView.bottom - inView.top < 1) continue
+        fallback = fallback || inView
+        const shown = clipToScrollers(element, inView)
+        if (shown) {
+          const { left, top, right, bottom } = shown
           return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
         }
+      }
+      if (fallback) {
+        const { left, top, right, bottom } = fallback
+        return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
       }
       const rect = rects[0]
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height, inViewport: false, viewport }
@@ -729,7 +992,18 @@
     },
 
     // Input preparation.
-    fill(element, value) {
+    fill(element, value, selectOnly) {
+      if (selectOnly) {
+        const target = this.inj.retarget(element, "follow-label")
+        if (!target) return "error:notconnected"
+        if (
+          target.nodeName.toLowerCase() === "input" &&
+          typeof target.type === "string" &&
+          ["color", "date", "time", "datetime-local", "month", "range", "week"].includes(target.type.toLowerCase())
+        ) {
+          return "needsvalue"
+        }
+      }
       return this.inj.fill(element, value)
     },
     focus(element) {
@@ -778,16 +1052,6 @@
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
     },
-    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email and OTP fields.
-    isLoginField(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
-      if (!(target instanceof HTMLInputElement)) return false
-      const type = target.type.toLowerCase()
-      if (type === "password" || type === "email") return true
-      if (type !== "" && type !== "text" && type !== "tel" && type !== "search" && type !== "url" && type !== "number") return false
-      const auto = (target.autocomplete || "").toLowerCase()
-      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || auto.includes("password")
-    },
     optionLabels(element) {
       const select = this.inj.retarget(element, "follow-label")
       if (!(select instanceof HTMLSelectElement)) return []
@@ -801,6 +1065,14 @@
       return result.matches
     },
     selectOptions(element, options) {
+      const select = this.inj.retarget(element, "follow-label")
+      if (!select || !select.isConnected) return "error:notconnected"
+      // InjectedScript.selectOptions only checks the matched option, so a disabled select (or one inside a disabled
+      // fieldset) would still change. Throw instead of returning a new status string: v0.5.1/v0.5.2 callers treat
+      // unknown strings as success, while a thrown error fails closed on every driver version.
+      if (select instanceof HTMLSelectElement && select.matches(":disabled")) {
+        throw new Error("The select is disabled")
+      }
       return this.inj.selectOptions(element, options)
     },
     fileInput(element) {
@@ -875,13 +1147,14 @@
     uploadAbort(ids) {
       for (const id of ids) this.uploads?.delete(id)
     },
-    // The focused element, through shadow roots; true when it is `element` (or inside it, for a label's control).
+    // The focused element, through shadow roots; true when it is `element` (or inside it, or a label's control).
     isFocused(element, requireDocumentFocus = false) {
+      const target = element instanceof HTMLLabelElement && element.control ? element.control : element
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
       // A frame can retain its active element after the browser has moved focus elsewhere.
-      if (requireDocumentFocus) return active === element && document.hasFocus()
-      return !!active && (active === element || element.contains(active))
+      if (requireDocumentFocus) return active === target && document.hasFocus()
+      return !!active && (active === target || target.contains(active))
     },
     activeElementIsEditable() {
       let active = document.activeElement
@@ -892,38 +1165,74 @@
 
     // Scrolling.
     scrollState(element) {
-      if (element) return { x: element.scrollLeft, y: element.scrollTop, width: element.scrollWidth, height: element.scrollHeight, clientWidth: element.clientWidth, clientHeight: element.clientHeight }
-      const root = document.scrollingElement || document.documentElement
-      return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight }
+      const hidden = document.visibilityState === "hidden"
+      const target = element || document.scrollingElement || document.documentElement
+      const style = getComputedStyle(target)
+      const rtl = style.direction === "rtl"
+      const vertical = isVerticalWritingMode(style)
+      const x = element ? element.scrollLeft : scrollX
+      const y = element ? element.scrollTop : scrollY
+      return { x, y, width: target.scrollWidth, height: target.scrollHeight, clientWidth: target.clientWidth, clientHeight: target.clientHeight, hidden, rtl, vertical }
+    },
+    // Scroll positions of the element, every ancestor (through shadow hosts) and the page, so a wheel over the
+    // element counts as moved whichever of them it scrolled. With `includeTarget`, also reports synchronous
+    // `visible` and the nearest clipping scrollable ancestor (`scroller`) for wheel-first scrolling.
+    scrollChain(element, includeTarget, preferred, anchor) {
+      const xs = [], ys = []
+      for (let e = element; e; e = e.assignedSlot || e.parentElement || e.getRootNode?.()?.host) {
+        if (e === document.documentElement || e === document.body) continue
+        xs.push(e.scrollLeft), ys.push(e.scrollTop)
+      }
+      xs.push(scrollX), ys.push(scrollY)
+      if (!includeTarget) return { x: xs, y: ys }
+      return { x: xs, y: ys, visible: isFullyVisibleInViewport(element), scroller: clippingScroller(element, preferred, anchor) }
     },
     // A viewport point over the page's own scroller, not inside a nested scrollable area; null when none is found.
-    pageScrollPoint() {
+    // Optional `preferred` ({ x, y }) is tried first when comfortably inside the viewport; optional `anchor`
+    // ([fx, fy]) is tried before the default [0.5, 0.5] and fallback grid.
+    pageScrollPoint(preferred, anchor) {
       const root = document.scrollingElement || document.documentElement
       const nested = (element) => {
-        for (let e = element; e && e !== root && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+        for (let e = element; e && e !== root && e !== document.body && e !== document.documentElement; e = flatParent(e)) {
           const style = getComputedStyle(e)
-          const scrollsY = /(auto|scroll|overlay)/.test(style.overflowY) && e.scrollHeight > e.clientHeight + 1
-          const scrollsX = /(auto|scroll|overlay)/.test(style.overflowX) && e.scrollWidth > e.clientWidth + 1
+          const scrollsY = SCROLL_OVERFLOW.test(style.overflowY) && e.scrollHeight > e.clientHeight + 1
+          const scrollsX = SCROLL_OVERFLOW.test(style.overflowX) && e.scrollWidth > e.clientWidth + 1
           if (scrollsY || scrollsX) return true
         }
         return false
       }
       const width = innerWidth, height = innerHeight
-      const points = [[0.5, 0.5]]
+      const ok = (x, y) => {
+        const element = deepElementFromPoint(x, y)
+        return Boolean(element && element.localName !== "iframe" && !nested(element))
+      }
+      if (preferred && Number.isFinite(preferred.x) && Number.isFinite(preferred.y)) {
+        const x = Math.round(preferred.x), y = Math.round(preferred.y)
+        const mx = Math.min(24, width * 0.1), my = Math.min(24, height * 0.1)
+        if (x >= mx && x < width - mx && y >= my && y < height - my && ok(x, y)) return { x, y }
+      }
+      const first = Array.isArray(anchor) && Number.isFinite(anchor[0]) && Number.isFinite(anchor[1]) ? anchor : [0.5, 0.5]
+      const points = [first]
+      if (first[0] !== 0.5 || first[1] !== 0.5) points.push([0.5, 0.5])
       for (const fy of [0.3, 0.7, 0.15, 0.85]) for (const fx of [0.5, 0.25, 0.75, 0.1, 0.9]) points.push([fx, fy])
       for (const [fx, fy] of points) {
         const x = Math.round(width * fx), y = Math.round(height * fy)
-        const element = document.elementFromPoint(x, y)
-        if (element && element.localName !== "iframe" && !nested(element)) return { x, y }
+        if (ok(x, y)) return { x, y }
       }
       return null
     },
+    elementScrollPoint,
     scrollTo(element, edge) {
       const target = element || document.scrollingElement || document.documentElement
+      const style = getComputedStyle(target)
+      const maxX = Math.max(0, target.scrollWidth - target.clientWidth)
+      const negX = isVerticalWritingMode(style) ? style.writingMode.endsWith("-rl") : style.direction === "rtl"
+      const minLeft = negX && maxX > 0 ? -maxX : 0
+      const maxLeft = negX ? 0 : maxX
       if (edge === "top") target.scrollTo({ top: 0, behavior: "instant" })
       else if (edge === "bottom") target.scrollTo({ top: target.scrollHeight, behavior: "instant" })
-      else if (edge === "left") target.scrollTo({ left: 0, behavior: "instant" })
-      else if (edge === "right") target.scrollTo({ left: target.scrollWidth, behavior: "instant" })
+      else if (edge === "left") target.scrollTo({ left: minLeft, behavior: "instant" })
+      else if (edge === "right") target.scrollTo({ left: maxLeft, behavior: "instant" })
     },
 
     // Whether code parses as an async function body; compiling runs nothing. null when a policy blocks compiling.
@@ -960,11 +1269,12 @@
       }
       return info
     },
-    // Like Playwright's text=: whitespace-normalized, case-insensitive substring unless exact.
+    // Like Playwright's text=: whitespace-normalized, case-insensitive substring unless exact. The body's innerText
+    // leaves out open shadow roots (text= looks inside them), so their rendered text is added.
     hasText(text, exact) {
       const body = document.body
       if (!body) return false
-      const content = body.innerText || ""
+      const content = [body.innerText || "", ...shadowText(document)].join("\n")
       if (exact) return content.includes(text)
       const normalize = (value) => value.replace(/\s+/g, " ").trim().toLowerCase()
       return normalize(content).includes(normalize(text))

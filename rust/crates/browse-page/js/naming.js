@@ -1,4 +1,4 @@
-// Generated from cli/src/snapshot/naming.ts by js/generate.sh. Do not edit.
+// Generated from rust/crates/browse-page/js/src/naming.ts by js/generate.sh. Do not edit.
 (() => {
   const normalize = (value) => value.replace(/\s+/g, " ").trim(), styleCache = new WeakMap, styleOf = (element) => {
     let cached = styleCache.get(element);
@@ -19,6 +19,8 @@
     let result = !0;
     if (style.display === "none" || style.visibility === "hidden")
       result = !1;
+    else if (style.display !== "contents" && element.checkVisibility?.() === !1)
+      result = !1;
     else if (style.opacity === "0")
       result = Boolean(visibleAssociatedLabel(element));
     else if (style.display === "contents")
@@ -33,15 +35,15 @@
     visibleCache.set(element, result);
     return result;
   }, explicitAriaName = (element) => {
-    const ariaLabel = element.getAttribute("aria-label");
-    if (ariaLabel)
-      return normalize(ariaLabel);
     const labelledBy = element.getAttribute("aria-labelledby");
     if (labelledBy) {
       const rootNode = element.getRootNode(), labelled = normalize(labelledBy.split(/\s+/).map((id) => (rootNode.getElementById?.(id) ?? document.getElementById(id))?.textContent ?? "").join(" "));
       if (labelled)
         return labelled;
     }
+    const ariaLabel = element.getAttribute("aria-label");
+    if (ariaLabel)
+      return normalize(ariaLabel);
     return "";
   }, titleName = (element) => normalize(element.getAttribute("title") ?? ""), labelledName = (element) => explicitAriaName(element) || titleName(element), safeTextCache = new WeakMap, safeText = (element) => {
     const cached = safeTextCache.get(element);
@@ -139,6 +141,8 @@
       if (buttonValue)
         return buttonValue;
     }
+    if (element instanceof HTMLInputElement && element.type === "image")
+      return normalize(element.getAttribute("alt") ?? "") || titleName(element) || "Submit";
     const title = titleName(element);
     if (title)
       return title;
@@ -160,18 +164,18 @@
     else if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)
       result = authorAccessibleName(element);
     else {
-      const raw = element.getAttribute("alt") || safeText(element) || titleName(element) || element.querySelector?.("[aria-label]")?.getAttribute("aria-label") || element.querySelector?.("svg title")?.textContent || "";
+      const alt = element.getAttribute("alt"), label = element instanceof HTMLButtonElement ? element.labels?.[0] : void 0, raw = alt || safeText(element) || (label ? safeText(label) : "") || titleName(element) || element.querySelector?.("[aria-label]")?.getAttribute("aria-label") || element.querySelector?.("svg title")?.textContent || "";
       result = normalize(raw);
     }
     accessibleNameCache.set(element, result);
     return result;
   }, roleFor = (element) => {
-    const explicit = element.getAttribute("role");
+    const explicit = element.getAttribute("role")?.trim().toLowerCase();
     if (explicit)
       return explicit;
     if (/^H[1-6]$/.test(element.tagName))
       return "heading";
-    if (element instanceof HTMLAnchorElement || element.tagName.toLowerCase() === "a" && element.hasAttribute("href"))
+    if (element.tagName.toLowerCase() === "a" && element.hasAttribute("href"))
       return "link";
     if (element instanceof HTMLButtonElement)
       return "button";
@@ -197,7 +201,7 @@
       }
       if (element.type === "search")
         return "searchbox";
-      if (element.type === "button" || element.type === "submit" || element.type === "reset" || element.type === "file")
+      if (element.type === "button" || element.type === "submit" || element.type === "reset" || element.type === "image" || element.type === "file")
         return "button";
       return "textbox";
     }

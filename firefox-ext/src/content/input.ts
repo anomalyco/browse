@@ -194,6 +194,19 @@ function setNativeControlValue(target: HTMLInputElement | HTMLTextAreaElement, n
   }
 }
 
+// Script-set values bypass maxlength, so trim insertions the way user typing is trimmed.
+function clampToMaxLength(target: HTMLInputElement | HTMLTextAreaElement, text: string, keptLength: number): string {
+  const max = target.maxLength
+  if (typeof max !== "number" || !Number.isFinite(max) || max < 0) return text
+  const room = max - keptLength
+  if (room <= 0) return ""
+  if (text.length <= room) return text
+  let cut = text.slice(0, room)
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  return cut
+}
+
 function applyTextControlEdit(
   target: HTMLInputElement | HTMLTextAreaElement,
   inputType: string,
@@ -223,6 +236,12 @@ function applyTextControlEdit(
   const { rangeStart, rangeEnd, replacement } = plan(prev, start, end)
   const nextValue = prev.slice(0, rangeStart) + replacement + prev.slice(rangeEnd)
   if (nextValue === prev) {
+    if (hasSelection && end > start) {
+      const caret = rangeStart + replacement.length
+      try {
+        target.setSelectionRange?.(caret, caret)
+      } catch {}
+    }
     return { ok: true }
   }
   try {
@@ -465,7 +484,27 @@ export function handlePointer(p: PointerPayload): { ok: true } | { iframe: null 
   return { ok: true }
 }
 
-function keyCodeFor(key: string): number {
+// Gecko DOM_VK_* values for US-layout punctuation (IntlBackslash is omitted because Gecko derives it from the layout).
+const PUNCTUATION_KEY_CODES = new Map<string, number>([
+  ["Backquote", 192],
+  ["Minus", 173],
+  ["Equal", 61],
+  ["BracketLeft", 219],
+  ["BracketRight", 221],
+  ["Backslash", 220],
+  ["Semicolon", 59],
+  ["Quote", 222],
+  ["Comma", 188],
+  ["Period", 190],
+  ["Slash", 191],
+])
+
+function keyCodeFor(key: string, code?: string): number {
+  if (code) {
+    if (/^Digit[0-9]$/.test(code)) return code.charCodeAt(5)
+    const punct = PUNCTUATION_KEY_CODES.get(code)
+    if (punct !== undefined) return punct
+  }
   switch (key) {
     case "Enter":
       return 13
@@ -500,10 +539,10 @@ export function insertIntoEditable(target: Element | null, text: string): InputO
     return { ok: false, code: "unsupported", reason: "focused element is not editable" }
   }
   if (isTextInput(target)) {
-    return applyTextControlEdit(target, "insertText", text, (_prev, start, end) => ({
+    return applyTextControlEdit(target, "insertText", text, (prev, start, end) => ({
       rangeStart: start,
       rangeEnd: end,
-      replacement: text,
+      replacement: clampToMaxLength(target, text, prev.length - (end - start)),
     }))
   }
   const bi = new InputEvent("beforeinput", { data: text, inputType: "insertText", bubbles: true, cancelable: true, composed: true })
@@ -524,6 +563,21 @@ export function insertIntoEditable(target: Element | null, text: string): InputO
   }
 }
 
+function breakContentEditable(target: HTMLElement, inputType: "insertParagraph" | "insertLineBreak"): InputOutcome {
+  const bi = new InputEvent("beforeinput", { inputType, bubbles: true, cancelable: true, composed: true })
+  if (!target.dispatchEvent(bi)) {
+    return { ok: false, code: "refused", reason: "line break cancelled by beforeinput" }
+  }
+  try {
+    if (typeof document.execCommand !== "function" || !document.execCommand(inputType, false)) {
+      return { ok: false, code: "unsupported", reason: `contentEditable ${inputType} failed` }
+    }
+  } catch (err) {
+    return { ok: false, code: "unsupported", reason: `contentEditable ${inputType} failed: ${String(err)}` }
+  }
+  return { ok: true }
+}
+
 export function handleKey(k: KeyPayload): InputOutcome {
   const target = deepActiveElement()
   if (!target) return { ok: true }
@@ -531,7 +585,7 @@ export function handleKey(k: KeyPayload): InputOutcome {
     selectAllTarget = null
   }
   const mods = modFlags(k.modifiers)
-  const kc = keyCodeFor(k.key)
+  const kc = keyCodeFor(k.key, k.code)
   const init = {
     key: k.key,
     code: k.code || "",
@@ -627,6 +681,8 @@ export function handleKey(k: KeyPayload): InputOutcome {
       target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: window, detail: 1, ...mods }))
     } else if (isInstance(target, globalThis.HTMLTextAreaElement)) {
       return insertIntoEditable(target, "\n")
+    } else if (isEditableElement(target) && !isTextInput(target)) {
+      return breakContentEditable(target, mods.shiftKey ? "insertLineBreak" : "insertParagraph")
     } else if (isInstance(target, globalThis.HTMLInputElement) && target.form) {
       try {
         target.form.requestSubmit()

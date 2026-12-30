@@ -475,12 +475,7 @@ pub fn package_install(global: &Global, version: &str) -> anyhow::Result<Install
             };
             let mut message = format!("{words} failed: {gist}");
             if text.contains("EACCES") || text.contains("EPERM") {
-                message.push_str(&format!(
-                    " ({} can't write to {}: run `{}` yourself, or `browse install` to switch to the self-updating binary)",
-                    global.manager.name(),
-                    plain(global.manager.folder()).display(),
-                    global.manager.words(dist_tag(VERSION)),
-                ));
+                message.push_str(&format!(" ({})", unwritable_hint(&global.manager, VERSION)));
             }
             bail!(message);
         }
@@ -492,6 +487,20 @@ pub fn package_install(global: &Global, version: &str) -> anyhow::Result<Install
         bail!("{words} left {installed}, not the requested {version}");
     }
     Ok(Installed::Version(installed))
+}
+
+/// What to do when the package manager can't write to its global folder (installed with sudo, say): update it yourself,
+/// or remove the global package and install the self-updating binary. `browse install` alone keeps a global install.
+fn unwritable_hint(manager: &Manager, version: &str) -> String {
+    let tag = dist_tag(version);
+    format!(
+        "{} can't write to {}: run `{}` yourself, or switch to the self-updating binary: remove this install with `{}` (as the user that installed it), then run `{} install`",
+        manager.name(),
+        plain(manager.folder()).display(),
+        manager.words(tag),
+        manager.removal_words(),
+        manager.runner().run(tag),
+    )
 }
 
 /// The gist of npm's (or pnpm's) error output: its error code and the first line that explains it.
@@ -781,13 +790,27 @@ pub fn status_json() -> Value {
             status[key] = json!(iso(ms));
         }
     }
-    if let Some(error) = state.get("lastError") {
+    if let Some(error) = install_failure(&state) {
         status["lastError"] = error.clone();
     }
     if let Some(failed) = check_failure(&state) {
         status["checkFailed"] = json!(failed);
     }
     status
+}
+
+/// The stored failed install (`lastError`) while it still matters: not when the version running now is the latest
+/// (installed some other way since), nor when it is about a version the channel's latest release superseded.
+/// Matches the extension's `cliUpdateNotice` (src/shared/protocol.ts).
+fn install_failure(state: &Value) -> Option<&Value> {
+    let latest = state.get("latest").and_then(Value::as_str);
+    if latest == Some(VERSION) {
+        return None;
+    }
+    state.get("lastError").filter(|e| match e.get("version").and_then(Value::as_str) {
+        Some(version) => version != VERSION && latest.is_none_or(|l| l == version),
+        None => true,
+    })
 }
 
 pub fn describe_mode(mode: Mode) -> &'static str {
@@ -836,7 +859,7 @@ fn describe_for(install: &Install, state: &Value, mode: Mode, exe: &Path) -> Str
     if let Some(latest) = latest {
         line.push_str(&format!(", {latest} available"));
     }
-    if let Some(error) = state.get("lastError").and_then(|e| e.get("message")).and_then(Value::as_str) {
+    if let Some(error) = install_failure(state).and_then(|e| e.get("message")).and_then(Value::as_str) {
         line.push_str(&format!(", last attempt failed: {error}"));
     } else if let Some(failed) = check_failure(state) {
         line.push_str(&format!(", last check failed: {failed}"));
@@ -1056,16 +1079,22 @@ fn record_check(found: Option<&str>) -> anyhow::Result<()> {
                 }
                 s["latest"] = json!(version);
                 let stale_pending = s.pointer("/pending/version").and_then(Value::as_str) != Some(version);
+                // A failed install of an older release is superseded; the same release keeps its attempts for the backoff.
+                let stale_error = s.pointer("/lastError/version").and_then(Value::as_str).is_some_and(|v| v != version);
                 if let Some(o) = s.as_object_mut() {
                     o.remove("failed");
                     if stale_pending {
                         o.remove("pending");
                     }
+                    if stale_error {
+                        o.remove("lastError");
+                    }
                 }
             }
             None => {
+                // Nothing to install, so a failed install of an earlier release is no longer worth telling.
                 if let Some(o) = s.as_object_mut() {
-                    for key in ["latest", "latestAt", "failed", "pending"] {
+                    for key in ["latest", "latestAt", "failed", "pending", "lastError"] {
                         o.remove(key);
                     }
                 }
@@ -1089,6 +1118,18 @@ mod tests {
     fn parse(words: &[&str]) -> anyhow::Result<Options> {
         let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         super::parse(&args)
+    }
+
+    #[test]
+    fn unwritable_hint_names_a_switch_that_works() {
+        let npm = Manager::Npm { prefix: "/usr".into() };
+        let hint = super::unwritable_hint(&npm, "0.5.2");
+        assert!(!hint.contains("or `browse install`"), "{hint}");
+        assert!(hint.contains("run `npm install -g @opencode/browse@latest` yourself"), "{hint}");
+        assert!(hint.contains("`npm rm -g @opencode/browse`"), "{hint}");
+        assert!(hint.ends_with("then run `npx @opencode/browse install`"), "{hint}");
+        let bun = super::unwritable_hint(&Manager::Bun { root: "/opt/bun".into() }, "0.6.0-dev.3");
+        assert!(bun.contains("`bun remove -g @opencode/browse`") && bun.ends_with("`bunx @opencode/browse@dev install`"), "{bun}");
     }
 
     #[test]
@@ -1194,6 +1235,28 @@ mod tests {
             Some("couldn't get https://anoma.ly/release/browse/cli/stable.json: invalid peer certificate: UnknownIssuer")
         );
         assert_eq!(super::check_failure(&serde_json::json!({ "lastError": { "message": "npm failed" } })), None);
+    }
+
+    /// A failed install stops being told once its version is running, installed some other way.
+    #[test]
+    fn a_failed_install_of_the_running_version_is_not_told() {
+        let npm = Install::Global(Global { package: "/nowhere/@opencode/browse".into(), platform: "browse-linux-x64".into(), manager: Manager::Npm { prefix: "/nowhere".into() }, launcher: crate::method::Launcher::default() });
+        let exe = std::path::Path::new("/nowhere/bin/browse");
+        let failed = |version: &str| serde_json::json!({ "lastError": { "message": "npm failed", "version": version } });
+        assert!(super::describe_for(&npm, &failed("999.0.0"), Mode::On, exe).contains("last attempt failed: npm failed"));
+        assert!(!super::describe_for(&npm, &failed(super::VERSION), Mode::On, exe).contains("last attempt failed"));
+        assert!(super::install_failure(&failed(super::VERSION)).is_none());
+        assert!(super::install_failure(&serde_json::json!({ "lastError": { "message": "npm failed" } })).is_some());
+        // Superseded: the running version is the latest, or a newer release replaced the one that failed.
+        let superseded = |latest: &str| serde_json::json!({ "latest": latest, "lastError": { "message": "npm failed", "version": "0.0.1" } });
+        for latest in [super::VERSION, "999.0.0"] {
+            assert!(super::install_failure(&superseded(latest)).is_none(), "{latest}");
+            assert!(!super::describe_for(&npm, &superseded(latest), Mode::On, exe).contains("last attempt failed"), "{latest}");
+        }
+        assert!(super::install_failure(&serde_json::json!({ "latest": super::VERSION, "lastError": { "message": "npm failed" } })).is_none());
+        let current = serde_json::json!({ "latest": "999.0.0", "lastError": { "message": "npm failed", "version": "999.0.0" } });
+        assert!(super::install_failure(&current).is_some());
+        assert!(super::describe_for(&npm, &current, Mode::On, exe).contains("last attempt failed: npm failed"));
     }
 
     /// Only a checkout build skips the updater; a global install whose binary can't be found still checks in, and

@@ -130,3 +130,78 @@ pub async fn choose_port(paths: &Paths, configured: u16, pinned: bool, host: IpA
         ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::paths::Paths;
+
+    /// A candidate held by a browse relay stops the start with EADDRINUSE without probing it with this install's token.
+    #[tokio::test]
+    async fn an_occupied_browse_port_fails_closed_without_sending_the_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let held = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                }
+                let request = String::from_utf8_lossy(&raw).into_owned();
+                let (status, body) = if request.starts_with("GET /version ") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "version": "0.5.2",
+                            "buildId": "x",
+                            "instanceId": "theirs",
+                            "startedAt": "2026-12-01T00:00:00.000Z",
+                            "pid": 1,
+                            "managed": true,
+                            "shutdownProtocol": 2,
+                            "runtime": "rust"
+                        }),
+                    )
+                } else {
+                    ("401 Unauthorized", serde_json::json!({ "error": "no", "code": "unauthorized" }))
+                };
+                seen.lock().unwrap().push(request);
+                let body = body.to_string();
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-occupied-{}", browse_core::rand::random_hex(6))));
+        let token = crate::secrets::relay_token(&paths).unwrap();
+        assert!(paths.relay_token().is_file());
+
+        let host = IpAddr::from([127, 0, 0, 1]);
+        let error = super::choose_port(&paths, held, false, host, Some(vec![held, free])).await.unwrap_err();
+        let _ = std::fs::remove_dir_all(&paths.data);
+        server.abort();
+
+        assert!(error.to_string().contains("EADDRINUSE"), "expected EADDRINUSE, got: {error}");
+        let recorded = requests.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "unexpected requests: {recorded:?}");
+        assert!(recorded[0].starts_with("GET /version "), "unexpected request: {:?}", recorded[0]);
+        for request in &recorded {
+            let lower = request.to_ascii_lowercase();
+            assert!(!lower.contains("authorization:"), "sent Authorization header: {request:?}");
+            assert!(!lower.contains("/instructions"), "requested /instructions: {request:?}");
+            assert!(!request.contains(&token), "leaked relay token: {request:?}");
+        }
+    }
+}

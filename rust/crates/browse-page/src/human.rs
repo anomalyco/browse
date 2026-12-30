@@ -5,7 +5,7 @@
 //! travels a curved, eased path from the pointer's last position (a cubic Bezier with a perpendicular bow,
 //! minimum-jerk velocity, ~60-120 Hz samples, tremor that nudges whole pixels, an occasional overshoot), its
 //! duration growing with distance (Fitts' law); presses land a few pixels off center, settle before pressing and
-//! hold 60-140 ms; key presses are spaced 30-110 ms; wheel scrolls glide in eased ~60 Hz bursts.
+//! hold 60-140 ms; key presses are spaced 30-110 ms; wheel scrolls step in discrete integer notches.
 
 use std::time::{Duration, Instant};
 
@@ -31,8 +31,11 @@ pub struct InputState {
     pub buttons: i64,
     /// Pressed buttons left behind by a cancelled input future that bypassed `reset()`.
     pub(crate) abandoned_buttons: i64,
-    /// Where a failed drag started, while its left button is still abandoned: the pointer goes back there before
-    /// the release, so the drag doesn't drop on its target.
+    /// Exact modifier keys (including physical `code`, such as `ShiftLeft` or `ShiftRight`) left down or uncertain
+    /// by a cancelled, timed-out, or failed release, in press order.
+    pub(crate) abandoned_modifiers: Vec<crate::keys::KeyDef>,
+    /// Set while a failed or cancelled drag's left button is still abandoned: the pointer moves outside the
+    /// viewport before releasing, so it neither drops on the page nor clicks where the drag started.
     pub(crate) drag_start: Option<Point>,
     aim: Option<Aim>,
     pre_aimed: Option<Point>,
@@ -150,6 +153,12 @@ pub fn trajectory(from: Point, to: Point) -> Vec<(Point, f64)> {
             out.push((rounded, d));
         }
     }
+    // Drop trailing samples that already round to `to` so the caller's final arrival `mouseMoved` is not
+    // suppressed by Blink as a duplicate integer-pixel move.
+    let target = Point { x: to.x.round(), y: to.y.round() };
+    while out.last().is_some_and(|(p, _)| p.x == target.x && p.y == target.y) {
+        out.pop();
+    }
     out
 }
 
@@ -162,20 +171,67 @@ pub fn clamp_point(point: Point, bounds: Option<(f64, f64)>) -> Point {
     Point { x: clamp(point.x, bounds.map(|b| b.0)), y: clamp(point.y, bounds.map(|b| b.1)) }
 }
 
-/// Per-frame wheel deltas for one scroll gesture: a quick start that eases out, at ~60 Hz.
-pub fn glide(dx: f64, dy: f64) -> Vec<Point> {
-    let distance = dx.hypot(dy);
-    if distance < 40.0 {
-        return vec![Point { x: dx, y: dy }];
+/// Standard Chromium CSS-pixel step for one 120-unit discrete mouse-wheel notch (`deltaMode = 0`).
+pub const WHEEL_NOTCH_PX: f64 = 100.0;
+/// Remainders smaller than this fold into the preceding notch so a full wheel tick never carries a tiny delta.
+const WHEEL_MIN_TAIL_PX: f64 = 25.0;
+/// Maximum notches emitted for a single `glide` call; larger scrolls widen each integer notch evenly.
+pub const WHEEL_MAX_NOTCHES: usize = 10;
+
+fn split_wheel_axis(delta: f64) -> Vec<f64> {
+    if !delta.is_finite() || delta == 0.0 {
+        return Vec::new();
     }
-    let frames = (((140.0 + distance * 0.45).min(650.0) * random(0.85, 1.15)) / 16.7).round().max(4.0) as usize;
-    let ease = |t: f64| 1.0 - (1.0 - t).powi(3);
-    (0..frames)
-        .map(|i| {
-            let a = ease((i + 1) as f64 / frames as f64) - ease(i as f64 / frames as f64);
-            Point { x: dx * a, y: dy * a }
+    let sign = if delta < 0.0 { -1.0 } else { 1.0 };
+    let total = if delta.abs() < 1.0 { 1.0 } else { delta.abs().round() };
+    let max = WHEEL_MAX_NOTCHES as f64;
+    let steps = if total <= WHEEL_NOTCH_PX {
+        vec![total]
+    } else if total > WHEEL_NOTCH_PX * max {
+        let base = (total / max).floor();
+        let rem = total - base * max;
+        (0..WHEEL_MAX_NOTCHES)
+            .map(|i| if (i as f64) < rem { base + 1.0 } else { base })
+            .collect()
+    } else {
+        let full = (total / WHEEL_NOTCH_PX).floor() as usize;
+        let rem = total - (full as f64) * WHEEL_NOTCH_PX;
+        let mut out = vec![WHEEL_NOTCH_PX; full];
+        if rem > 0.0 {
+            if rem < WHEEL_MIN_TAIL_PX {
+                if let Some(last) = out.last_mut() {
+                    *last += rem;
+                }
+            } else {
+                out.push(rem);
+            }
+        }
+        out
+    };
+    steps.into_iter().map(|step| step * sign).collect()
+}
+
+/// Discrete integer wheel-notch deltas for one scroll gesture.
+///
+/// Chromium's CDP `Input.dispatchMouseEvent(mouseWheel)` reports a full `±1.0` wheel tick (`wheelDelta = ∓120 / dpr`)
+/// per non-zero axis on every dispatched event regardless of delta magnitude, so each axis is split into whole-pixel
+/// `WHEEL_NOTCH_PX` notches (folding remainders under 25 px into the prior notch, capped at `WHEEL_MAX_NOTCHES` with
+/// evenly widened integer steps) that preserve sign and sum to `delta.round()` (or `delta.signum()` when `0 < |delta| < 0.5`).
+pub fn glide(dx: f64, dy: f64) -> Vec<Point> {
+    let xs = split_wheel_axis(dx);
+    let ys = split_wheel_axis(dy);
+    let len = xs.len().max(ys.len());
+    (0..len)
+        .map(|i| Point {
+            x: xs.get(i).copied().unwrap_or(0.0),
+            y: ys.get(i).copied().unwrap_or(0.0),
         })
         .collect()
+}
+
+/// Pause between consecutive discrete wheel notches in ms (40-85 ms).
+pub fn wheel_notch_pause_ms() -> f64 {
+    random(40.0, 85.0)
 }
 
 pub async fn sleep_ms(ms: f64) {
@@ -283,6 +339,14 @@ impl InputState {
         }
         self.last_key_at = Some(Instant::now());
     }
+
+    /// Awaits the pending inter-key delay and clears prior key timestamps so the next [`Self::before_key`]
+    /// dispatches without sleeping a second time.
+    pub(crate) async fn wait_key_gap(&mut self) {
+        self.before_key().await;
+        self.last_key_at = None;
+        self.last_key_up_at = None;
+    }
 }
 
 #[cfg(test)]
@@ -310,11 +374,118 @@ mod tests {
     }
 
     #[test]
-    fn glide_sums_to_the_requested_delta() {
-        let frames = glide(0.0, 600.0);
-        let total: f64 = frames.iter().map(|p| p.y).sum();
-        assert!((total - 600.0).abs() < 1e-6);
-        assert_eq!(glide(0.0, 10.0).len(), 1);
+    fn trajectory_drops_trailing_rounded_duplicates_of_target() {
+        let cases = [
+            (Point { x: 10.0, y: 10.0 }, Point { x: 12.0, y: 10.0 }),
+            (Point { x: 10.0, y: 10.0 }, Point { x: 35.0, y: 20.0 }),
+            (Point { x: 10.0, y: 10.0 }, Point { x: 400.0, y: 300.0 }),
+            (Point { x: 3.4, y: 7.2 }, Point { x: 480.4, y: 320.6 }),
+        ];
+        for (from, to) in cases {
+            let target = Point { x: to.x.round(), y: to.y.round() };
+            for _ in 0..50 {
+                let path = trajectory(from, to);
+                if let Some((last, _)) = path.last() {
+                    assert_ne!(*last, target, "trailing sample duplicates rounded target for {from:?} -> {to:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glide_emits_discrete_integer_notches_with_exact_sum() {
+        let cases = [
+            (0.0, 100.0),
+            (0.0, 103.0),
+            (0.0, 124.0),
+            (0.0, 125.0),
+            (0.0, 240.0),
+            (0.0, 300.0),
+            (0.0, 600.0),
+            (0.0, -600.0),
+            (0.0, 1000.0),
+            (0.0, 1003.0),
+            (0.0, 1200.0),
+            (0.0, 5000.0),
+            (0.0, -5003.0),
+            (300.0, -400.0),
+            (103.0, -240.0),
+            (100.0, 1000.0),
+            (40.0, 0.0),
+            (-45.0, 2.0),
+            (2.0, 400.0),
+        ];
+        for (dx, dy) in cases {
+            let frames = glide(dx, dy);
+            assert!(!frames.is_empty(), "empty glide for ({dx}, {dy})");
+            assert!(frames.len() <= WHEEL_MAX_NOTCHES, "too many notches for ({dx}, {dy}): {frames:?}");
+            for p in &frames {
+                assert_eq!(p.x.fract(), 0.0, "non-integer x in {frames:?}");
+                assert_eq!(p.y.fract(), 0.0, "non-integer y in {frames:?}");
+                assert!(p.x != 0.0 || p.y != 0.0, "zero frame in {frames:?}");
+                if p.x == 0.0 {
+                    assert!(!p.x.is_sign_negative(), "negative zero x in {frames:?}");
+                } else {
+                    assert_eq!(p.x.signum(), dx.signum(), "x sign flipped in {frames:?}");
+                    let min_x = if dx.abs() >= WHEEL_NOTCH_PX { WHEEL_MIN_TAIL_PX } else { 1.0 };
+                    assert!(p.x.abs() >= min_x, "tiny x notch in {frames:?}");
+                }
+                if p.y == 0.0 {
+                    assert!(!p.y.is_sign_negative(), "negative zero y in {frames:?}");
+                } else {
+                    assert_eq!(p.y.signum(), dy.signum(), "y sign flipped in {frames:?}");
+                    let min_y = if dy.abs() >= WHEEL_NOTCH_PX { WHEEL_MIN_TAIL_PX } else { 1.0 };
+                    assert!(p.y.abs() >= min_y, "tiny y notch in {frames:?}");
+                }
+            }
+            let sum_x: f64 = frames.iter().map(|p| p.x).sum();
+            let sum_y: f64 = frames.iter().map(|p| p.y).sum();
+            assert_eq!(sum_x, dx, "x sum mismatch for ({dx}, {dy})");
+            assert_eq!(sum_y, dy, "y sum mismatch for ({dx}, {dy})");
+        }
+
+        let ys = |dy: f64| -> Vec<f64> { glide(0.0, dy).into_iter().map(|p| p.y).collect() };
+        assert_eq!(ys(103.0), vec![103.0]);
+        assert_eq!(ys(124.0), vec![124.0]);
+        assert_eq!(ys(125.0), vec![100.0, 25.0]);
+        assert_eq!(ys(240.0), vec![100.0, 100.0, 40.0]);
+        assert_eq!(ys(-240.0), vec![-100.0, -100.0, -40.0]);
+        assert_eq!(ys(300.0), vec![100.0, 100.0, 100.0]);
+        assert_eq!(ys(5000.0), vec![500.0; 10]);
+        assert_eq!(ys(1003.0), vec![101.0, 101.0, 101.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]);
+        assert_eq!(
+            glide(300.0, -400.0),
+            vec![
+                Point { x: 100.0, y: -100.0 },
+                Point { x: 100.0, y: -100.0 },
+                Point { x: 100.0, y: -100.0 },
+                Point { x: 0.0, y: -100.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn glide_handles_zero_tiny_and_fractional_deltas() {
+        assert!(glide(0.0, 0.0).is_empty());
+        assert!(glide(-0.0, 0.0).is_empty());
+        assert!(glide(f64::NAN, f64::INFINITY).is_empty());
+        assert_eq!(glide(0.0, 1.0), vec![Point { x: 0.0, y: 1.0 }]);
+        assert_eq!(glide(0.0, 2.0), vec![Point { x: 0.0, y: 2.0 }]);
+        assert_eq!(glide(0.0, -3.0), vec![Point { x: 0.0, y: -3.0 }]);
+        assert_eq!(glide(0.0, 10.0), vec![Point { x: 0.0, y: 10.0 }]);
+        assert_eq!(glide(0.0, 0.4), vec![Point { x: 0.0, y: 1.0 }]);
+        assert_eq!(glide(0.0, -0.4), vec![Point { x: 0.0, y: -1.0 }]);
+        assert_eq!(glide(0.0, 0.5), vec![Point { x: 0.0, y: 1.0 }]);
+        let frac: Vec<f64> = glide(0.0, 612.4).into_iter().map(|p| p.y).collect();
+        assert_eq!(frac, vec![100.0, 100.0, 100.0, 100.0, 100.0, 112.0]);
+    }
+
+    #[test]
+    fn wheel_notch_pause_stays_in_range() {
+        for _ in 0..100 {
+            let ms = wheel_notch_pause_ms();
+            assert!((40.0..=85.0).contains(&ms), "pause {ms} out of [40, 85] ms");
+        }
     }
 
     #[test]

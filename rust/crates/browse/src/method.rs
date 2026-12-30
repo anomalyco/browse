@@ -233,6 +233,27 @@ impl Manager {
         }
     }
 
+    /// How its command that removes the global package reads in messages: `npm rm -g @opencode/browse`.
+    pub fn removal_words(&self) -> &'static str {
+        match self {
+            Manager::Npm { .. } => "npm rm -g @opencode/browse",
+            Manager::Bun { .. } => "bun remove -g @opencode/browse",
+            Manager::Pnpm { .. } => "pnpm remove -g @opencode/browse",
+            Manager::Yarn { .. } => "yarn global remove @opencode/browse",
+            Manager::Volta { .. } => "volta uninstall @opencode/browse",
+        }
+    }
+
+    /// The one-off runner of the same package manager (npx for yarn and volta), whose `install` copies the
+    /// self-updating binary once no global package is installed.
+    pub fn runner(&self) -> Runner {
+        match self {
+            Manager::Bun { .. } => Runner::Bunx,
+            Manager::Pnpm { .. } => Runner::PnpmDlx,
+            Manager::Npm { .. } | Manager::Yarn { .. } | Manager::Volta { .. } => Runner::Npx,
+        }
+    }
+
     /// The same manager with its folder as a plain, not verbatim, Windows path.
     fn plain(&self) -> Manager {
         match self {

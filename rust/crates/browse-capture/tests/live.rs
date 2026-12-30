@@ -57,6 +57,27 @@ async fn live_capture_tools() {
     let labels = text(&labelled)["labels"].as_array().unwrap().clone();
     assert!(labels.iter().any(|label| label["selector"] == "#go" && label["role"] == "button"), "{labels:?}");
     assert!(evaluate(&cdp, "document.querySelectorAll('div').length").await == json!(2), "labels left nothing in the page");
+    // Only elements seen at their rect are labelled: not rows scrolled out of a list (whose rects lie over the next
+    // button) nor buttons in a closed <details>.
+    evaluate(
+        &cdp,
+        r#"document.body.insertAdjacentHTML("beforeend", `<div id="clip" style="position:fixed;left:0;top:0;z-index:9;background:#fff">
+            <style>#clip button{display:block;height:40px;width:200px;margin:0}</style>
+            <div style="height:120px;overflow:auto">${[1, 2, 3, 4, 5, 6].map((n) => `<button id="row${n}">Row ${n}</button>`).join("")}</div>
+            <button id="pay" style="height:200px">Pay now</button>
+            <details><summary id="more">More</summary><button id="hidden">Hidden</button></details></div>`)"#,
+    )
+    .await;
+    let clipped = text(&call(&ctx, "screenshot", json!({ "labels": true })).await)["labels"].as_array().unwrap().clone();
+    let rect = |selector: &str| clipped.iter().find(|label| label["selector"] == selector).map(|label| label["rect"].clone());
+    for row in ["#row1", "#row2", "#row3", "#pay", "#more"] {
+        assert!(rect(row).is_some(), "{row} is labelled: {clipped:?}");
+    }
+    for unseen in ["#row4", "#row5", "#row6", "#hidden"] {
+        assert!(rect(unseen).is_none(), "{unseen} isn't labelled: {clipped:?}");
+    }
+    assert_eq!(rect("#pay"), Some(json!([0.0, 120.0, 200.0, 200.0])));
+    evaluate(&cdp, "document.getElementById('clip').remove()").await;
     evaluate(&cdp, "document.getElementById('spin').style.animationPlayState = 'paused'").await;
     let saved = text(&call(&ctx, "screenshot", json!({ "path": "shots/base.png" })).await);
     assert_eq!(saved["path"], json!(root.join("shots/base.png")));
@@ -194,6 +215,25 @@ async fn screenshots_inside_the_viewport_do_not_resize_the_page() {
     let saved = text(&call(&ctx, "screenshot", json!({ "fullPage": true, "path": "tall.png" })).await);
     assert_eq!(saved["height"], json!(12000), "{saved}");
     assert_eq!(evaluate(&cdp, "[innerWidth, innerHeight]").await, before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// An element scrolled out of its own scroll box is scrolled into it before capture, even though its box is inside the
+/// viewport; otherwise the capture is whatever paints there instead (#779).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn element_screenshots_scroll_hidden_elements_into_their_scroll_box() {
+    let Some((_chrome, cdp)) = launch().await else {
+        eprintln!("skipping: no Chromium found");
+        return;
+    };
+    let port = serve().await;
+    let (ctx, root, _) = context(&cdp);
+    goto(&cdp, &format!("http://127.0.0.1:{port}/scrollbox")).await;
+    call(&ctx, "screenshot", json!({ "selector": "#row9", "path": "row9.png" })).await;
+    assert!(evaluate(&cdp, "list.scrollTop").await.as_f64().unwrap() > 0.0, "the list was not scrolled to the row");
+    evaluate(&cdp, "list.scrollTop = 0; row9.style.background = 'yellow'").await;
+    let changed = text(&call(&ctx, "screenshot_diff", json!({ "baseline": "row9.png", "selector": "#row9" })).await);
+    assert_eq!(changed["matches"], json!(false), "{changed}");
     std::fs::remove_dir_all(root).unwrap();
 }
 

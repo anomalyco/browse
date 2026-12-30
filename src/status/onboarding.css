@@ -54,6 +54,11 @@
   margin: 0;
 }
 
+.guide-prompt {
+  display: grid;
+  gap: 12px;
+}
+
 /* "· Connected" fades in next to the title once the agent connects. */
 .guide-connected {
   display: inline-flex;

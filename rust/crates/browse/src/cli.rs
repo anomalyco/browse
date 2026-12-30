@@ -178,9 +178,13 @@ fn tab_id(value: &str) -> anyhow::Result<Value> {
 }
 
 /// A command-line value for an option with `schema`: JSON when that fits the schema, else the raw string when a
-/// string fits, else an error naming what the option takes.
+/// string fits, else an error naming what the option takes. String-only options skip JSON parsing so a quoted
+/// value like `'"exact phrase"'` keeps its quotes; untyped and multi-type options still parse JSON strings so
+/// callers can pass `'"42"'` or `'"true"'` as strings.
 fn coerce(key: &str, schema: &Value, raw: String) -> anyhow::Result<Value> {
-    if let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+    let string_only = variants(schema).into_iter().all(|variant| types(variant) == ["string"]);
+    if !string_only
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
         && matches(schema, &parsed)
     {
         return Ok(parsed);
@@ -240,7 +244,7 @@ enum ParseResult {
     Call(ParsedCall),
 }
 
-/// Turns a tool's argv into its arguments. `--help` asks for the help text instead of a call.
+/// Turns a tool's argv into its arguments. `--help` or `-h` asks for the help text instead of a call.
 fn parse(spec: &ToolSpec, args: &[String]) -> anyhow::Result<ParseResult> {
     let name = spec.name.as_str();
     let properties = properties(spec);
@@ -256,6 +260,10 @@ fn parse(spec: &ToolSpec, args: &[String]) -> anyhow::Result<ParseResult> {
     while i < args.len() {
         let arg = &args[i];
         i += 1;
+        // `-h` asks for help as `--help` does; a value after an option (`--text -h`) was already taken below.
+        if arg == "-h" {
+            return Ok(ParseResult::Help);
+        }
         let Some(flag) = arg.strip_prefix("--").filter(|f| !f.is_empty()) else {
             positional.push(arg.clone());
             continue;
@@ -523,6 +531,16 @@ mod tests {
     }
 
     #[test]
+    fn dash_h_asks_for_help_unless_it_is_an_option_value() {
+        let words = |w: &[&str]| w.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        for args in [&["-h"][..], &["--help"], &["https://example.com", "-h"], &["--readOnly", "-h"]] {
+            assert!(matches!(parse(&navigate(), &words(args)).unwrap(), ParseResult::Help), "{args:?}");
+        }
+        assert!(matches!(parse(&snapshot(), &words(&["-h"])).unwrap(), ParseResult::Help));
+        assert_eq!(parse_arguments(&navigate(), &["--url", "-h"]).unwrap()["url"], json!("-h"));
+    }
+
+    #[test]
     fn boolean_flags_take_a_following_true_or_false() {
         let navigate = navigate();
         let parsed = parse_arguments(&navigate, &["https://example.com", "--keepVisible", "true"]).unwrap();
@@ -663,11 +681,60 @@ mod tests {
         assert!(coerce("timeout", &integer, "1.5".into()).is_err());
         let string = json!({ "type": "string" });
         assert_eq!(coerce("text", &string, "42".into()).unwrap(), json!("42"));
+        assert_eq!(coerce("text", &string, "\"exact phrase\"".into()).unwrap(), json!("\"exact phrase\""));
         let either = json!({ "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] });
         assert_eq!(coerce("key", &either, "[\"a\"]".into()).unwrap(), json!(["a"]));
         let choice = json!({ "type": "string", "enum": ["load", "settle"] });
         assert!(coerce("waitUntil", &choice, "soon".into()).is_err());
         assert!(coerce("flag", &json!({ "type": "boolean" }), "maybe".into()).is_err());
+    }
+
+    #[test]
+    fn coercion_of_quoted_strings() {
+        let any = json!({ "description": "A JSON value." });
+        assert_eq!(coerce("arg", &any, "\"42\"".into()).unwrap(), json!("42"));
+        assert_eq!(coerce("arg", &any, "\"true\"".into()).unwrap(), json!("true"));
+        assert_eq!(coerce("arg", &any, "\"null\"".into()).unwrap(), json!("null"));
+        assert_eq!(coerce("arg", &any, "\"[1]\"".into()).unwrap(), json!("[1]"));
+        assert_eq!(coerce("arg", &any, "\"hello\"".into()).unwrap(), json!("hello"));
+        assert_eq!(coerce("arg", &any, "42".into()).unwrap(), json!(42));
+        assert_eq!(coerce("arg", &any, "hello".into()).unwrap(), json!("hello"));
+
+        let eval = named(
+            "eval",
+            json!({
+                "properties": {
+                    "expression": { "type": "string" },
+                    "arg": { "description": "A JSON value." }
+                },
+                "required": ["expression"]
+            }),
+        );
+        let parsed = parse_arguments(&eval, &["\"exact phrase\"", "--arg", "\"42\""]).unwrap();
+        assert_eq!(parsed["expression"], json!("\"exact phrase\""));
+        assert_eq!(parsed["arg"], json!("42"));
+
+        let tab = json!({ "type": ["integer", "string"] });
+        assert_eq!(coerce("tab", &tab, "123".into()).unwrap(), json!(123));
+        assert_eq!(coerce("tab", &tab, "\"123\"".into()).unwrap(), json!("123"));
+        assert_eq!(coerce("tab", &tab, "work-mail".into()).unwrap(), json!("work-mail"));
+
+        let values = json!({ "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": ["string", "integer"] } }] });
+        assert_eq!(coerce("values", &values, "\"[1]\"".into()).unwrap(), json!("[1]"));
+        assert_eq!(coerce("values", &values, "\"foo\"".into()).unwrap(), json!("foo"));
+        assert_eq!(coerce("values", &values, "foo".into()).unwrap(), json!("foo"));
+        assert_eq!(coerce("values", &values, "[\"a\"]".into()).unwrap(), json!(["a"]));
+
+        let viewport = json!({ "anyOf": [{ "type": "string", "enum": ["reset"] }, { "type": "object" }] });
+        assert_eq!(coerce("viewport", &viewport, "reset".into()).unwrap(), json!("reset"));
+        assert_eq!(coerce("viewport", &viewport, "\"reset\"".into()).unwrap(), json!("reset"));
+
+        let mixed_untyped = json!({ "anyOf": [{ "type": "string" }, {}] });
+        assert_eq!(coerce("arg", &mixed_untyped, "\"42\"".into()).unwrap(), json!("42"));
+
+        let choice = json!({ "type": "string", "enum": ["load", "settle"] });
+        assert_eq!(coerce("waitUntil", &choice, "load".into()).unwrap(), json!("load"));
+        assert!(coerce("waitUntil", &choice, "\"load\"".into()).is_err());
     }
 
     #[test]

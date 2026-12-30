@@ -33,6 +33,7 @@ const MAX_FIND_CANDIDATES: i64 = 20_000;
 const MAX_FIND_CANDIDATES_CHILD: i64 = 5_000;
 /// In the error of a command the debugger detached under, which the extension didn't send again because it may have
 /// run (INTERRUPTED_COMMAND in the extension's wire.ts). A capture only reads the page, so it can go again.
+#[cfg(test)]
 pub(crate) const INTERRUPTED_COMMAND: &str = "was cut off when another extension's UI took the debugger";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -772,7 +773,8 @@ async fn capture_main(
                     *captured_frame.lock().unwrap() = frame;
                     return serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"));
                 }
-                if (is_stale(&error) || message.contains("navigated or re-rendered") || message.contains(INTERRUPTED_COMMAND)) && !diff && Instant::now() + RETRY_DELAY < deadline {
+                let interrupted = crate::page::is_reattached_interrupt(&error);
+                if (is_stale(&error) || interrupted) && !diff && Instant::now() + RETRY_DELAY < deadline {
                     let _ = with_deadline(deadline, page.refresh_frames()).await;
                     // A frame that stays gone isn't coming back: say so instead of retrying until the deadline.
                     let next = if scope.follows_main { page.main_frame() } else { scope.frame.clone() };
@@ -799,7 +801,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     if options.aria {
         return aria_snapshot(page, tab_state, options).await;
     }
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     if options.diff && options.delta {
         bail!("snapshot accepts either diff or delta, not both");
     }
@@ -990,17 +992,15 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let baseline_previous = refs.baseline.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
         let compatible_previous = baseline_previous.clone().filter(|p| p.signature == signature);
         let mut next_ref = refs.next_ref.max(1);
-        // The latest snapshot first, then the baseline: a find snapshot shows only part of the page, and an element
-        // it left out keeps the ref the full snapshot gave it.
+        // The latest snapshot first, then the baseline, then the refs known since the last complete snapshot: a find,
+        // within or maxItems snapshot shows only part of the page, and an element it left out keeps the ref it had.
         let mut reusable: HashMap<String, VecDeque<String>> = HashMap::new();
         let mut seen_ids = std::collections::HashSet::new();
-        for previous in [&latest_previous, &baseline_previous].into_iter().flatten() {
-            for entry in &previous.entries {
-                if let (Some(id), Some(key)) = (&entry.ref_id, ref_identity(entry))
-                    && seen_ids.insert(id.clone())
-                {
-                    reusable.entry(key).or_default().push_back(id.clone());
-                }
+        let earlier = [&latest_previous, &baseline_previous].into_iter().flatten().flat_map(|p| &p.entries);
+        let earlier = earlier.filter_map(|entry| Some((entry.ref_id.clone()?, ref_identity(entry)?)));
+        for (id, key) in earlier.chain(refs.known_refs(page.tab(), document).iter().cloned()) {
+            if seen_ids.insert(id.clone()) {
+                reusable.entry(key).or_default().push_back(id);
             }
         }
         // Each line's ref as a full snapshot would give it, so find matches the line as it renders (ref=e5 included).
@@ -1067,6 +1067,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let use_diff = options.diff || (options.delta && compatible_previous.is_some());
         // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline. A page read
         // becomes the last outline shown instead, leaving the baseline (and aria refs) as they were.
+        // A complete snapshot is what the document's refs are now; a partial or cut-short one only adds to them.
+        let cut_short = capture.truncated || omitted > 0 || budget.skipped_items + budget.skipped_budget + budget.skipped_deadline > 0;
+        refs.remember_known(page.tab(), document, &rendered, !partial && !cut_short);
         let latest = Baseline { tab: page.tab(), document, signature, entries: rendered.clone() };
         refs.latest = Some(latest.clone());
         let compatible_previous = if page_read {
@@ -1127,7 +1130,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
 /// Playwright's AI-mode aria snapshot with refs, iframe documents merged under their iframe nodes. Refs are shown
 /// as `a<n>` (`f<frame>a<n>` inside iframes) so they never collide with compact snapshot refs.
 async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<String> {
-    page.ensure_no_dialog()?;
+    page.ensure_no_dialog().await?;
     if options.diff || options.delta {
         bail!("diff and delta work with the compact snapshot only; leave mode unset");
     }
@@ -1647,7 +1650,7 @@ mod tests {
         async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
         async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> { Ok(()) }
         async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> { Ok(()) }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> { Ok(browse_core::DragOutcome::NotDraggable) }
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DragDelivery { browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable) }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> { Err(browse_core::DriverError::NoDialog) }
         async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { Err(browse_core::DriverError::Unsupported("viewport")) }
         async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { Err(browse_core::DriverError::Unsupported("screenshot")) }

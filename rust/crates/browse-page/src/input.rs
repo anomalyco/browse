@@ -3,14 +3,15 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use browse_core::{
-    DragOutcome, DriverError, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep, TabDriver,
+    Delivery, DragDelivery, DragOutcome, DriverError, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep,
+    SideEffect, TabDriver,
 };
 use tokio::sync::MutexGuard;
 
 use crate::human::{self, InputState, Point};
-use crate::page::TabPage;
+use crate::page::{Element, TabPage};
 
 /// Input stopped because a JavaScript dialog opened; the action's result reports the dialog.
 #[derive(Debug)]
@@ -24,181 +25,120 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeyDef {
-    pub key: String,
-    pub code: String,
-    pub text: String,
-}
-
-fn def(key: &str, code: &str, text: &str) -> KeyDef {
-    KeyDef { key: key.into(), code: code.into(), text: text.into() }
-}
-
-/// A US keyboard layout key (pure DOM key/code/text).
-pub fn key_definition(name: &str) -> Option<KeyDef> {
-    let named = match name {
-        "Enter" | "Return" => Some(def("Enter", "Enter", "\r")),
-        "Tab" => Some(def("Tab", "Tab", "")),
-        "Backspace" => Some(def("Backspace", "Backspace", "")),
-        "Escape" | "Esc" => Some(def("Escape", "Escape", "")),
-        "Delete" => Some(def("Delete", "Delete", "")),
-        "Insert" => Some(def("Insert", "Insert", "")),
-        "Home" => Some(def("Home", "Home", "")),
-        "End" => Some(def("End", "End", "")),
-        "PageUp" => Some(def("PageUp", "PageUp", "")),
-        "PageDown" => Some(def("PageDown", "PageDown", "")),
-        "ArrowLeft" => Some(def("ArrowLeft", "ArrowLeft", "")),
-        "ArrowUp" => Some(def("ArrowUp", "ArrowUp", "")),
-        "ArrowRight" => Some(def("ArrowRight", "ArrowRight", "")),
-        "ArrowDown" => Some(def("ArrowDown", "ArrowDown", "")),
-        "Space" | " " => Some(def(" ", "Space", " ")),
-        "CapsLock" => Some(def("CapsLock", "CapsLock", "")),
-        "ContextMenu" => Some(def("ContextMenu", "ContextMenu", "")),
-        "Shift" => Some(def("Shift", "ShiftLeft", "")),
-        "Control" => Some(def("Control", "ControlLeft", "")),
-        "Alt" => Some(def("Alt", "AltLeft", "")),
-        "Meta" => Some(def("Meta", "MetaLeft", "")),
-        _ => None,
-    };
-    if named.is_some() {
-        return named;
-    }
-    if let Some(number) = name.strip_prefix('F').and_then(|n| n.parse::<i64>().ok())
-        && (1..=12).contains(&number)
-    {
-        return Some(def(name, name, ""));
-    }
-    if let Some(rest) = name.strip_prefix("Key")
-        && rest.len() == 1
-        && rest.chars().all(|c| c.is_ascii_uppercase())
-    {
-        return key_definition(&rest.to_ascii_lowercase());
-    }
-    if let Some(rest) = name.strip_prefix("Digit")
-        && rest.len() == 1
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return key_definition(rest);
-    }
-    let mut chars = name.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-    char_definition(c).map(|(def, _)| def)
-}
-
-/// The key for a typed character and whether it needs Shift.
-pub fn char_definition(c: char) -> Option<(KeyDef, bool)> {
-    let s = c.to_string();
-    if c.is_ascii_lowercase() {
-        let upper = c.to_ascii_uppercase();
-        return Some((def(&s, &format!("Key{upper}"), &s), false));
-    }
-    if c.is_ascii_uppercase() {
-        return Some((def(&s, &format!("Key{c}"), &s), true));
-    }
-    if c.is_ascii_digit() {
-        return Some((def(&s, &format!("Digit{c}"), &s), false));
-    }
-    let shifted_digits = [(')', '0'), ('!', '1'), ('@', '2'), ('#', '3'), ('$', '4'), ('%', '5'), ('^', '6'), ('&', '7'), ('*', '8'), ('(', '9')];
-    if let Some((_, digit)) = shifted_digits.iter().find(|(symbol, _)| *symbol == c) {
-        return Some((def(&s, &format!("Digit{digit}"), &s), true));
-    }
-    let punctuation: [(char, char, &str); 11] = [
-        ('`', '~', "Backquote"),
-        ('-', '_', "Minus"),
-        ('=', '+', "Equal"),
-        ('[', '{', "BracketLeft"),
-        (']', '}', "BracketRight"),
-        ('\\', '|', "Backslash"),
-        (';', ':', "Semicolon"),
-        ('\'', '"', "Quote"),
-        (',', '<', "Comma"),
-        ('.', '>', "Period"),
-        ('/', '?', "Slash"),
-    ];
-    for (plain, shifted, code) in punctuation {
-        if c == plain {
-            return Some((def(&s, code, &s), false));
-        }
-        if c == shifted {
-            return Some((def(&s, code, &s), true));
-        }
-    }
-    match c {
-        ' ' => Some((def(" ", "Space", " "), false)),
-        '\n' | '\r' => Some((def("Enter", "Enter", "\r"), false)),
-        '\t' => Some((def("Tab", "Tab", ""), false)),
-        _ => None,
-    }
-}
-
-pub fn modifier_flag(key: &str) -> Modifiers {
-    match key {
-        "Alt" => Modifiers::ALT,
-        "Control" => Modifiers::CONTROL,
-        "Meta" => Modifiers::META,
-        "Shift" => Modifiers::SHIFT,
-        _ => Modifiers::NONE,
-    }
-}
-
-/// Splits "Control+Shift+K" into modifiers and the key; "ControlOrMeta" is Meta on macOS.
-pub fn parse_combo(combo: &str, mac: bool) -> Result<(Vec<String>, String)> {
-    let combo = combo.trim();
-    if combo.is_empty() {
-        bail!("Empty key");
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for c in combo.chars() {
-        if c == '+' && !current.is_empty() {
-            parts.push(std::mem::take(&mut current));
-        } else {
-            current.push(c);
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    let key = parts.pop().ok_or_else(|| anyhow!("Empty key"))?;
-    let mut modifiers = Vec::new();
-    for part in parts {
-        let name = match part.as_str() {
-            "ControlOrMeta" | "CmdOrCtrl" => if mac { "Meta" } else { "Control" },
-            "Ctrl" => "Control",
-            "Cmd" | "Command" | "Super" => "Meta",
-            "Option" => "Alt",
-            other => other,
-        };
-        if modifier_flag(name) == Modifiers::NONE {
-            bail!("Unknown modifier {part:?} in {combo:?}; use Shift, Control, Alt, Meta or ControlOrMeta");
-        }
-        modifiers.push(name.to_string());
-    }
-    let key = match key.as_str() {
-        "ControlOrMeta" => if mac { "Meta".into() } else { "Control".into() },
-        _ => key,
-    };
-    if key_definition(&key).is_none() {
-        bail!("Unknown key {key:?}. Use a character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, F5");
-    }
-    Ok((modifiers, key))
-}
+pub(crate) use crate::keys::LAYOUTS_LAB;
+pub use crate::keys::{
+    KeyChord, KeyDef, KeySpec, Modifier, char_definition, char_definition_in, key_definition, key_definition_in,
+    modifier_flag, parse_combo, parse_combo_in,
+};
 
 /// Input on one tab; holding it serializes input, so a press never overtakes the movement before it.
 pub struct Input<'a> {
     page: &'a Arc<TabPage>,
+    driver: Arc<dyn TabDriver>,
     state: MutexGuard<'a, InputState>,
     human: bool,
     mac: bool,
+    layouts: bool,
+    /// On a read-only tab: the browser to ask before each wheel gesture, which goes out without moving the pointer.
+    read_only: Option<Arc<dyn browse_core::Browser>>,
+    shift_enter: bool,
     viewport: Option<(f64, f64)>,
     pub modifiers: Modifiers,
     bounded: bool,
     pressed: bool,
     released: bool,
+    /// Monotonic count of side-effecting dispatches (accepted or cut off mid-flight) on this `Input`.
+    dispatches: u64,
+    /// Element target that `actions::reach` just hit-tested at `point` (non-forced), awaiting compositor routing
+    /// verification when `timeout` is set and post-move hit-test revalidation after probing or a human drag approach.
+    target_frame: Option<ExpectedFrame>,
+}
+
+pub(crate) struct ExpectedFrame {
+    element: Element,
+    name: String,
+    point: Point,
+    local: Point,
+    /// Present when `actions::reach` scrolled a child frame and compositor routing must be synced before pressing.
+    timeout: Option<std::time::Duration>,
+}
+
+/// Scoped input step tracking phase-local dispatches without clearing cumulative `Input` delivery state.
+pub(crate) struct InputPhase<'b, 'a> {
+    input: &'b mut Input<'a>,
+    effect: SideEffect,
+    start_dispatches: u64,
+}
+
+impl<'a> std::ops::Deref for InputPhase<'_, 'a> {
+    type Target = Input<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.input
+    }
+}
+
+impl std::ops::DerefMut for InputPhase<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.input
+    }
+}
+
+impl InputPhase<'_, '_> {
+    /// Whether this phase (including any nested phase) dispatched a side effect.
+    pub(crate) fn phase_dispatched(&self) -> bool {
+        self.input.dispatches > self.start_dispatches
+    }
+
+    /// Wraps the step's result in a [`Delivery`] using whether this phase dispatched a side effect.
+    ///
+    /// Cumulative dispatch on the underlying [`Input`] is preserved; callers surfacing a `NotSent`
+    /// error after an earlier step on the same [`Input`] should use [`Self::finish_with_prior`] or
+    /// check [`Input::dispatched`].
+    pub(crate) fn finish<T>(self, result: Result<T>) -> Delivery<T, anyhow::Error> {
+        match result {
+            Ok(value) => Delivery::Acked(value),
+            Err(err) if self.phase_dispatched() => Delivery::Uncertain { err, effect: self.effect },
+            Err(err) => Delivery::NotSent(err),
+        }
+    }
+
+    /// Like [`Self::finish`], but upgrades a phase-local `NotSent` to `Uncertain` with `prior` when an
+    /// earlier step on the same [`Input`] already dispatched a side effect.
+    pub(crate) fn finish_with_prior<T>(self, result: Result<T>, prior: SideEffect) -> Delivery<T, anyhow::Error> {
+        let had_prior = self.start_dispatches > 0;
+        match self.finish(result) {
+            Delivery::NotSent(err) if had_prior => Delivery::Uncertain { err, effect: prior },
+            other => other,
+        }
+    }
+}
+
+/// RAII guard that routes [`Input`] dispatches through an eviction-scoped driver and restores the prior driver on
+/// drop (including early `?` returns and future cancellation).
+pub(crate) struct ScopedInput<'i, 'a> {
+    input: &'i mut Input<'a>,
+    prev: Option<Arc<dyn TabDriver>>,
+}
+
+impl<'a> std::ops::Deref for ScopedInput<'_, 'a> {
+    type Target = Input<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.input
+    }
+}
+
+impl std::ops::DerefMut for ScopedInput<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.input
+    }
+}
+
+impl Drop for ScopedInput<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.input.driver = prev;
+        }
+    }
 }
 
 struct CancelButtonGuard<'b> {
@@ -216,6 +156,65 @@ impl Drop for CancelButtonGuard<'_> {
     }
 }
 
+/// Tracks exact modifier keys acquired by [`Input::press`] and [`Input::type_text`] so cancellation or a failed release leaves them in
+/// [`InputState::abandoned_modifiers`] for reconciliation before further input.
+struct HeldModifiersGuard<'b, 'a> {
+    input: &'b mut Input<'a>,
+    held: Vec<KeyDef>,
+}
+
+impl HeldModifiersGuard<'_, '_> {
+    async fn acquire(&mut self, def: KeyDef) -> Result<()> {
+        if self.input.human {
+            self.input.state.before_key().await;
+        }
+        if self.input.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        // Record before dispatching so cancelling an in-flight or acknowledged key_down still reconciles it.
+        self.held.push(def.clone());
+        match self.input.dispatch_key_down(&def).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if !lost_contact(&err) && err.downcast_ref::<Interrupted>().is_none() {
+                    self.held.pop();
+                    self.input.modifiers.remove(modifier_flag(&def.key));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn release_all(&mut self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut idx = self.held.len();
+        while idx > 0 {
+            idx -= 1;
+            let def = self.held[idx].clone();
+            match self.input.release_modifier(&def).await {
+                Ok(()) => {
+                    self.held.remove(idx);
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for HeldModifiersGuard<'_, '_> {
+    fn drop(&mut self) {
+        for def in self.held.drain(..) {
+            self.input.record_abandoned_modifier(def);
+        }
+    }
+}
+
 enum DispatchOutcome {
     Acked,
     TimedOut,
@@ -225,8 +224,9 @@ const BOUNDED_REPLY: std::time::Duration = std::time::Duration::from_millis(800)
 /// Hidden Chromium tabs pause BeginMainFrame so `mouseMoved` stalls 5 s until `mousePressed` flushes it;
 /// active tabs ack in ~1–3 ms so `mouseenter` dialogs still pause before `down`.
 const MOVE_ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(15);
-/// How long input waits for a dialog browse answers itself to close before treating it as paused.
-const AUTO_DIALOG_CLOSE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Just outside the viewport, so releasing a cancelled press or failed drag neither clicks the pressed element nor
+/// drops onto anything inside the page.
+const CANCEL_RELEASE: Point = Point { x: -1.0, y: -1.0 };
 
 impl<'a> Input<'a> {
     pub async fn new(page: &'a Arc<TabPage>, human: bool) -> Input<'a> {
@@ -235,22 +235,108 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
+        let driver = page.driver().clone();
+        let mut modifiers = Modifiers::NONE;
+        for def in &state.abandoned_modifiers {
+            modifiers.insert(modifier_flag(&def.key));
+        }
+        let mut input = Input { page, driver, state, human, mac, layouts: false, read_only: None, shift_enter: false, viewport: None, modifiers, bounded: false, pressed: false, released: false, dispatches: 0, target_frame: None };
         let _ = input.release_abandoned().await;
         input
     }
 
-    /// Releases any mouse buttons left down or uncertain by a cancelled, timed-out, or failed press before the next input action.
+    /// Temporarily scopes input dispatches to `budget` (when `Some`), restoring the previous driver on drop.
+    pub(crate) fn with_eviction(&mut self, budget: Option<&browse_core::EvictionBudget>) -> ScopedInput<'_, 'a> {
+        let prev = budget.map(|b| {
+            let next = browse_core::scoped_driver(self.page.driver(), b.clone());
+            std::mem::replace(&mut self.driver, next)
+        });
+        ScopedInput { input: self, prev }
+    }
+
+    fn record_abandoned_modifier(&mut self, def: KeyDef) {
+        self.modifiers.insert(modifier_flag(&def.key));
+        if !self.state.abandoned_modifiers.iter().any(|m| m.code == def.code) {
+            self.state.abandoned_modifiers.push(def);
+        }
+    }
+
+    /// Releases any modifier keys left down or uncertain by a cancelled, timed-out, or failed release, in reverse press order.
+    async fn release_abandoned_modifiers(&mut self) -> Result<()> {
+        let pending: Vec<KeyDef> = self.state.abandoned_modifiers.iter().rev().cloned().collect();
+        let driver = self.driver.clone();
+        let mut first_err: Option<anyhow::Error> = None;
+        for def in pending {
+            if self.page.blocking_dialog().is_some() {
+                return Err(Interrupted.into());
+            }
+            let flag = modifier_flag(&def.key);
+            let mut next_modifiers = self.modifiers;
+            if !self.state.abandoned_modifiers.iter().any(|m| m.code != def.code && modifier_flag(&m.key) == flag) {
+                next_modifiers.remove(flag);
+            }
+            let event = KeyEvent {
+                down: false,
+                key: def.key.clone(),
+                code: def.code.clone(),
+                text: String::new(),
+                modifiers: next_modifiers,
+                mac: self.mac,
+            };
+            let outcome = tokio::select! {
+                biased;
+                result = driver.key(event) => result.map_err(crate::page::driver_error),
+                _ = self.page.dialog_pauses() => Err(Interrupted.into()),
+                _ = tokio::time::sleep(BOUNDED_REPLY) => Err(anyhow::Error::new(DriverError::Timeout(BOUNDED_REPLY))
+                    .context(format!("timed out releasing abandoned {} modifier", def.code))),
+            };
+            match outcome {
+                Ok(()) => {
+                    self.state.abandoned_modifiers.retain(|m| m.code != def.code);
+                    self.modifiers = next_modifiers;
+                }
+                Err(error) if error.downcast_ref::<Interrupted>().is_some() => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    first_err.get_or_insert(error);
+                }
+            }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Releases any modifiers or mouse buttons left down or uncertain by a cancelled, timed-out, or failed press before the next input action.
     async fn release_abandoned(&mut self) -> Result<()> {
         if self.state.abandoned_buttons & Self::button_bit("left") == 0 {
             self.state.drag_start = None;
         }
-        if self.state.abandoned_buttons == 0 {
+        if self.state.abandoned_buttons == 0 && self.state.abandoned_modifiers.is_empty() {
             return Ok(());
         }
-        let abandoned = self.state.abandoned_buttons;
-        let driver = self.page.driver().clone();
         let mut first_err: Option<anyhow::Error> = None;
+        if !self.state.abandoned_modifiers.is_empty()
+            && let Err(error) = self.release_abandoned_modifiers().await
+        {
+            if error.downcast_ref::<Interrupted>().is_some() {
+                let remaining = std::mem::take(&mut self.state.abandoned_buttons);
+                self.state.buttons &= !remaining;
+                self.state.drag_start = None;
+                return Err(error);
+            }
+            first_err.get_or_insert(error);
+        }
+        if self.state.abandoned_buttons == 0 {
+            return match first_err {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        let abandoned = self.state.abandoned_buttons;
+        let driver = self.driver.clone();
         for name in ["left", "right", "middle", "back", "forward"] {
             let bit = Self::button_bit(name);
             if abandoned & bit == 0 {
@@ -272,17 +358,16 @@ impl<'a> Input<'a> {
                 let remaining = std::mem::take(&mut self.state.abandoned_buttons);
                 self.state.buttons &= !remaining;
                 self.state.drag_start = None;
-                return if self.page.blocking_dialog().is_some() { Err(Interrupted.into()) } else { Ok(()) };
+                return if self.page.blocking_dialog().is_some() { Err(Interrupted.into()) } else { first_err.map_or(Ok(()), Err) };
             }
-            let at = self.state.pointer.unwrap_or(Point { x: 0.0, y: 0.0 });
             let event = PointerEvent::Up {
-                x: at.x, y: at.y, button: MouseButton::from_name(name).unwrap_or(MouseButton::Left),
-                click_count: 1, modifiers: self.modifiers,
+                x: CANCEL_RELEASE.x, y: CANCEL_RELEASE.y, button: MouseButton::from_name(name).unwrap_or(MouseButton::Left),
+                click_count: 0, modifiers: self.modifiers,
             };
             let outcome = tokio::select! {
                 biased;
                 result = driver.pointer(event) => result.map_err(crate::page::driver_error),
-                _ = Self::dialog_pauses_on(self.page) => {
+                _ = self.page.dialog_pauses() => {
                     let remaining = std::mem::take(&mut self.state.abandoned_buttons);
                     self.state.buttons &= !remaining;
                     self.state.drag_start = None;
@@ -294,6 +379,8 @@ impl<'a> Input<'a> {
                 Ok(()) => {
                     self.state.abandoned_buttons &= !bit;
                     self.state.buttons &= !bit;
+                    // Clear rather than storing (-1, -1), so later curves and scrolls pick an in-viewport point.
+                    self.state.pointer = None;
                 }
                 Err(error) => {
                     if first_err.is_none() {
@@ -308,41 +395,47 @@ impl<'a> Input<'a> {
         }
     }
 
-    /// Releases the left button a failed drag left down back where the drag started: first a move there with the
-    /// button still held, then the release. Pages that drop wherever the pointer last moved need the move, not just
-    /// a release somewhere else. Ok(false) when no failed drag is waiting, so the caller releases as usual.
+    /// Releases the left button a failed or cancelled drag left down just outside the viewport: first a move there
+    /// with the button still held, then a release with `click_count: 0`. Pages that drop wherever the pointer last
+    /// moved need the move, and leaving the viewport avoids both dropping on the page and clicking where the drag
+    /// started. Ok(false) when no failed drag is waiting, so the caller releases as usual.
     ///
     /// Hidden tabs can stall a move for seconds until a press or release flushes it, so a slow move is not a failure:
     /// the release goes out after it (CDP keeps input in order). Only a move that errors (a popup or dialog took the
     /// page) keeps the button down, so it isn't released over the target.
     async fn release_failed_drag(&mut self) -> Result<bool> {
         let bit = Self::button_bit("left");
-        let Some(start) = self.state.drag_start else { return Ok(false) };
+        if self.state.drag_start.is_none() {
+            return Ok(false);
+        }
         if (self.state.buttons | self.state.abandoned_buttons) & bit == 0 {
             self.state.drag_start = None;
             return Ok(false);
         }
         let modifiers = self.modifiers;
-        let driver = self.page.driver().clone();
-        let mut move_fut = driver.pointer(PointerEvent::Move { x: start.x, y: start.y, modifiers });
+        let driver = self.driver.clone();
+        let mut move_fut = driver.pointer(PointerEvent::Move { x: CANCEL_RELEASE.x, y: CANCEL_RELEASE.y, modifiers });
         let mut move_done = tokio::select! {
             biased;
-            _ = Self::dialog_pauses_on(self.page) => return Err(Interrupted.into()),
+            _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
             result = &mut move_fut => { result.map_err(crate::page::driver_error)?; true }
             _ = tokio::time::sleep(MOVE_ACK_WAIT) => false,
         };
-        self.state.pointer = Some(start);
-        let mut up_fut = driver.pointer(PointerEvent::Up { x: start.x, y: start.y, button: MouseButton::Left, click_count: 1, modifiers });
+        // Clear rather than storing (-1, -1), so later curves and scrolls pick an in-viewport point.
+        self.state.pointer = None;
+        let mut up_fut = driver.pointer(PointerEvent::Up {
+            x: CANCEL_RELEASE.x, y: CANCEL_RELEASE.y, button: MouseButton::Left, click_count: 0, modifiers,
+        });
         let deadline = tokio::time::sleep(BOUNDED_REPLY);
         tokio::pin!(deadline);
         let released = loop {
             tokio::select! {
                 biased;
-                _ = Self::dialog_pauses_on(self.page) => return Err(Interrupted.into()),
+                _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
                 // Polled only to drive it; the release's answer is what counts, and it comes after the move's.
                 _ = &mut move_fut, if !move_done => move_done = true,
                 result = &mut up_fut => break result.map_err(crate::page::driver_error),
-                _ = &mut deadline => break Err(anyhow!("timed out releasing the left mouse button where the failed drag started")),
+                _ = &mut deadline => break Err(anyhow!("timed out releasing the left mouse button after a failed drag")),
             }
         };
         released?;
@@ -354,6 +447,20 @@ impl<'a> Input<'a> {
 
     pub fn human(&self) -> bool {
         self.human
+    }
+
+    /// Types Cyrillic and Greek letters as keys on their layout's physical keys (Labs), instead of inserting them.
+    pub fn set_layouts(&mut self, layouts: bool) {
+        self.layouts = layouts;
+    }
+
+    pub fn layouts(&self) -> bool {
+        self.layouts
+    }
+
+    /// Types newlines as Shift+Enter (Labs), the line break web chats take without sending the message.
+    pub fn set_shift_enter(&mut self, shift_enter: bool) {
+        self.shift_enter = shift_enter;
     }
 
     pub fn mac(&self) -> bool {
@@ -374,19 +481,48 @@ impl<'a> Input<'a> {
         self.released
     }
 
-    /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
-    /// is not the caller's to answer and closes on its own: wait for that and keep going, so the action finishes
-    /// and reports what it did. A dialog the caller must answer stops input; so does one that never closes.
-    async fn dialog_pauses_on(page: &TabPage) {
-        loop {
-            page.dialog_opened().await;
-            if page.blocking_dialog().is_some() {
-                return;
-            }
-            if !page.wait_until(AUTO_DIALOG_CLOSE, std::time::Duration::from_millis(25), |page| page.dialog().is_none()).await {
-                return;
-            }
+    /// Whether any side-effecting input (press, click, key, text, or drag) was accepted or cut off mid-flight.
+    pub fn dispatched(&self) -> bool {
+        self.dispatches > 0
+    }
+
+    /// Marks that a DOM-mutating helper (e.g. `selectOptions` or value-setting `fill`) ran or may have run.
+    pub fn mark_dispatched(&mut self) {
+        self.dispatches = self.dispatches.saturating_add(1);
+    }
+
+    /// Starts one input step with a phase-local dispatch baseline while preserving cumulative dispatch state.
+    pub(crate) fn phase(&mut self, effect: SideEffect) -> InputPhase<'_, 'a> {
+        let start_dispatches = self.dispatches;
+        InputPhase { input: self, effect, start_dispatches }
+    }
+
+    /// Classifies a single side-effecting command's result into a [`Delivery`] and records it whenever
+    /// the command succeeded or may have reached the page (interruption, timeout, or disconnect).
+    fn record_delivery<T>(&mut self, result: Result<T>, effect: SideEffect) -> Delivery<T, anyhow::Error> {
+        let delivery = match result {
+            Ok(value) => Delivery::Acked(value),
+            Err(err) if lost_contact(&err) => Delivery::Uncertain { err, effect },
+            Err(err) => Delivery::NotSent(err),
+        };
+        if !matches!(delivery, Delivery::NotSent(_)) {
+            self.mark_dispatched();
         }
+        delivery
+    }
+
+    /// Wraps a step result in a [`Delivery`] using whether this `Input` already dispatched a side effect.
+    pub(crate) fn delivery<T>(&self, result: Result<T>, effect: SideEffect) -> Delivery<T, anyhow::Error> {
+        match result {
+            Ok(value) => Delivery::Acked(value),
+            Err(err) if self.dispatched() => Delivery::Uncertain { err, effect },
+            Err(err) => Delivery::NotSent(err),
+        }
+    }
+
+    /// Wraps a step result in a [`Delivery`] and resolves post-dispatch uncertainty.
+    pub(crate) fn finish<T>(&self, result: Result<T>, effect: SideEffect) -> Result<T> {
+        after_dispatch(self.delivery(result, effect))
     }
 
     async fn dispatch<F, Fut>(&self, send: F) -> Result<()>
@@ -394,10 +530,10 @@ impl<'a> Input<'a> {
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), DriverError>> + Send + 'static,
     {
-        Self::dispatch_on(self.page, self.bounded, send).await.map(|_| ())
+        Self::dispatch_on(self.page, self.driver.clone(), self.bounded, send).await.map(|_| ())
     }
 
-    async fn dispatch_on<F, Fut>(page: &TabPage, bounded: bool, send: F) -> Result<DispatchOutcome>
+    async fn dispatch_on<F, Fut>(page: &TabPage, driver: Arc<dyn TabDriver>, bounded: bool, send: F) -> Result<DispatchOutcome>
     where
         F: FnOnce(Arc<dyn TabDriver>) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), DriverError>> + Send + 'static,
@@ -405,7 +541,6 @@ impl<'a> Input<'a> {
         if page.blocking_dialog().is_some() {
             return Err(Interrupted.into());
         }
-        let driver = page.driver().clone();
         let fut = send(driver);
         tokio::pin!(fut);
         let held = async move {
@@ -418,7 +553,7 @@ impl<'a> Input<'a> {
         tokio::select! {
             biased;
             result = &mut fut => result.map_err(crate::page::driver_error).map(|()| DispatchOutcome::Acked),
-            _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
+            _ = page.dialog_pauses() => Err(Interrupted.into()),
             _ = held => Ok(DispatchOutcome::TimedOut),
         }
     }
@@ -432,7 +567,7 @@ impl<'a> Input<'a> {
             return Err(Interrupted.into());
         }
         let started = std::time::Instant::now();
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         // Await the event in place so timed-out calls don't outlive the step as detached tasks.
         let gap = std::time::Duration::from_micros((gap_ms * 1000.0) as u64);
         let _ = tokio::time::timeout(gap, send(driver)).await;
@@ -447,7 +582,7 @@ impl<'a> Input<'a> {
 
     async fn viewport(&mut self) -> Option<(f64, f64)> {
         if self.viewport.is_none()
-            && let Ok(metrics) = self.page.driver().viewport().await
+            && let Ok(metrics) = self.driver.viewport().await
             && let (Some(w), Some(h)) = (metrics.layout_width, metrics.layout_height)
             && w > 0.0
             && h > 0.0
@@ -476,8 +611,160 @@ impl<'a> Input<'a> {
         self.state.mark_aimed(point);
     }
 
+    /// Records the child-frame `element` that `actions::reach` scrolled and hit-tested at `point` (`local` in
+    /// frame-local client CSS pixels), so the next pointer action targeting `point` verifies compositor routing and
+    /// revalidates the element and ancestor iframe hit tests before pressing.
+    pub(crate) fn expect_frame(&mut self, element: Element, name: String, point: Point, local: Point, timeout: std::time::Duration) {
+        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: Some(timeout) });
+    }
+
+    /// Records a non-forced element that `actions::reach` hit-tested at `point` without scrolling a child frame, so a
+    /// human drag can revalidate it after approaching `point` before pressing.
+    pub(crate) fn expect_hit_target(&mut self, element: Element, name: String, point: Point, local: Point) {
+        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: None });
+    }
+
+    /// Removes and returns the pending element expectation so an unrelated pointer move cannot consume or trigger it.
+    pub(crate) fn take_expected_target(&mut self) -> Option<ExpectedFrame> {
+        self.target_frame.take()
+    }
+
+    /// Restores a pending element expectation previously removed with [`Self::take_expected_target`].
+    pub(crate) fn restore_expected_target(&mut self, target: Option<ExpectedFrame>) {
+        self.target_frame = target;
+    }
+
+    /// Moves a pending element expectation for `element` to a newly hit-tested point on the same element, keeping its
+    /// label and any child-frame compositor-sync timeout armed.
+    pub(crate) fn retarget_expected_point(&mut self, element: &Element, point: Point, local: Point) {
+        if let Some(target) = self.target_frame.as_mut()
+            && target.element.frame == element.frame
+            && target.element.handle == element.handle
+        {
+            target.point = point;
+            target.local = local;
+        }
+    }
+
+    async fn revalidate_target(&self, target: &ExpectedFrame, expected_local: Point, landed: Point) -> Result<()> {
+        tokio::task::yield_now().await;
+        if self.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        // Moving or probing dispatches `mouseMoved`, so re-check that no enclosing iframe shifted and that neither a
+        // local nor an ancestor overlay now covers (or replaced) the target.
+        let (rechecked, chain) = self.page.offset_to_page(&target.element, expected_local).await?;
+        let aligned = (rechecked.x - landed.x).abs() <= 2.0 && (rechecked.y - landed.y).abs() <= 2.0;
+        if !aligned {
+            return Err(crate::target::miss(format!(
+                "Can't reach {}: its iframe moved while waiting for pointer routing at ({:.0}, {:.0}), so nothing was clicked. Retry, or pass force: true to send the input anyway.",
+                target.name, landed.x, landed.y
+            )));
+        }
+        if let Some(cover) = crate::actions::hit_test(self.page, &target.element, expected_local, &chain).await? {
+            return Err(crate::actions::covered_error(&target.name, &cover, landed, false));
+        }
+        if self.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        Ok(())
+    }
+
+    /// Verifies compositor hit-test routing when the immediately preceding `reach` scrolled a child frame at
+    /// `requested`, then revalidates the target element and its enclosing iframes after probing. Returns `true` when
+    /// the driver moved the pointer to `landed` and confirmed arrival.
+    async fn sync_target_frame(&mut self, requested: Point, landed: Point) -> Result<bool> {
+        self.sync_target_frame_inner(requested, landed, false).await
+    }
+
+    async fn sync_target_frame_inner(&mut self, requested: Point, landed: Point, revalidate_unsynced: bool) -> Result<bool> {
+        let Some(target) = self.target_frame.take() else {
+            return Ok(false);
+        };
+        if (target.point.x - requested.x).hypot(target.point.y - requested.y) >= 0.5 {
+            return Ok(false);
+        }
+        let expected_local = Point {
+            x: target.local.x + (landed.x - requested.x),
+            y: target.local.y + (landed.y - requested.y),
+        };
+        let Some(timeout) = target.timeout else {
+            if revalidate_unsynced {
+                self.revalidate_target(&target, expected_local, landed).await?;
+            }
+            return Ok(false);
+        };
+        self.release_abandoned().await?;
+        if self.page.blocking_dialog().is_some() {
+            return Err(Interrupted.into());
+        }
+        let driver = self.driver.clone();
+        let frame_id = FrameId::from(target.element.frame.as_str());
+        let modifiers = self.modifiers;
+        let synced = tokio::select! {
+            biased;
+            _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
+            result = driver.sync_hit_test(&frame_id, (landed.x, landed.y), (expected_local.x, expected_local.y), modifiers, timeout) => result,
+        };
+        match synced {
+            Ok(moved) => {
+                if moved {
+                    self.state.pointer = Some(landed);
+                }
+                if moved || revalidate_unsynced {
+                    self.revalidate_target(&target, expected_local, landed).await?;
+                }
+                Ok(moved)
+            }
+            Err(DriverError::Timeout(waited)) => Err(crate::target::miss(format!(
+                "The browser did not finish routing pointer input to the iframe at ({:.0}, {:.0}) within {} ms (the tab may be hidden or busy scrolling), so nothing was clicked. Retry, bring the tab to the front, or pass force: true to send the input anyway.",
+                landed.x,
+                landed.y,
+                waited.as_millis()
+            ))),
+            Err(error) => Err(crate::page::driver_error(error)),
+        }
+    }
+
+    /// Walks a human-paced trajectory toward `target`, stopping short of its rounded pixel (including after viewport
+    /// clamping) so the caller's final arrival `Move` is not suppressed as a duplicate. Returns `true` if any `Move`
+    /// was dispatched.
+    async fn approach(&mut self, target: Point) -> Result<bool> {
+        let bounds = self.viewport().await;
+        let from = self.state.start_point(target, bounds);
+        let modifiers = self.modifiers;
+        let rounded = Point { x: target.x.round(), y: target.y.round() };
+        let mut path: Vec<(Point, f64)> = human::trajectory(from, target)
+            .into_iter()
+            .map(|(point, delay)| (human::clamp_point(point, bounds), delay))
+            .collect();
+        while path.last().is_some_and(|(p, _)| p.x == rounded.x && p.y == rounded.y) {
+            path.pop();
+        }
+        let moved = !path.is_empty();
+        for (p, delay) in path {
+            let event = PointerEvent::Move { x: p.x, y: p.y, modifiers };
+            self.pace(delay, move |d| async move { d.pointer(event).await }).await?;
+        }
+        self.state.arrived();
+        Ok(moved)
+    }
+
+    /// A read-only tab takes wheel events but no pointer moves, so aiming only picks where the wheel goes.
+    pub(crate) fn set_read_only(&mut self, browser: Arc<dyn browse_core::Browser>) {
+        self.read_only = Some(browser);
+    }
+
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
         self.release_abandoned().await?;
+        if self.read_only.is_some() {
+            if self.page.blocking_dialog().is_some() {
+                return Err(Interrupted.into());
+            }
+            self.target_frame = None;
+            self.state.pointer = Some(to);
+            return Ok(to);
+        }
         let target = if self.human {
             self.state.take_pre_aimed(to).unwrap_or_else(|| self.state.aim(to))
         } else {
@@ -485,15 +772,9 @@ impl<'a> Input<'a> {
         };
         let modifiers = self.modifiers;
         if self.human {
-            let bounds = self.viewport().await;
-            let from = self.state.start_point(target, bounds);
-            for (point, delay) in human::trajectory(from, target) {
-                let p = human::clamp_point(point, bounds);
-                let event = PointerEvent::Move { x: p.x, y: p.y, modifiers };
-                self.pace(delay, move |d| async move { d.pointer(event).await }).await?;
-            }
-            self.state.arrived();
+            self.approach(target).await?;
         } else if steps > 1 {
+            let sync_armed = self.target_frame.as_ref().is_some_and(|t| t.timeout.is_some() && (t.point.x - to.x).hypot(t.point.y - to.y) < 0.5);
             let from = self.state.pointer.unwrap_or(target);
             for i in 1..steps {
                 let t = i as f64 / steps as f64;
@@ -502,12 +783,16 @@ impl<'a> Input<'a> {
                     y: from.y + (target.y - from.y) * t,
                     modifiers,
                 };
-                self.dispatch(move |d| async move { d.pointer(event).await }).await?;
+                Self::dispatch_on(self.page, self.driver.clone(), self.bounded || sync_armed, move |d| async move { d.pointer(event).await }).await?;
             }
         }
-        let event = PointerEvent::Move { x: target.x, y: target.y, modifiers };
-        self.dispatch(move |d| async move { d.pointer(event).await }).await?;
-        self.state.pointer = Some(target);
+        // When `sync_target_frame` is armed for an OOPIF, let it issue the bounded final move instead of awaiting an
+        // unbounded `Move` ack first (hidden tabs can stall it until a compositor frame runs).
+        if !self.sync_target_frame(to, target).await? {
+            let event = PointerEvent::Move { x: target.x, y: target.y, modifiers };
+            self.dispatch(move |d| async move { d.pointer(event).await }).await?;
+            self.state.pointer = Some(target);
+        }
         Ok(target)
     }
 
@@ -517,11 +802,11 @@ impl<'a> Input<'a> {
         self.release_abandoned().await?;
         if self.page.blocking_dialog().is_some() { return Err(Interrupted.into()); }
         let modifiers = self.modifiers;
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         let mut move_fut = driver.pointer(PointerEvent::Move { x: at.x, y: at.y, modifiers });
         let move_pending = tokio::select! {
             biased;
-            _ = Self::dialog_pauses_on(self.page) => return Err(Interrupted.into()),
+            _ = self.page.dialog_pauses() => return Err(Interrupted.into()),
             result = &mut move_fut => { result.map_err(crate::page::driver_error)?; false }
             _ = tokio::time::sleep(MOVE_ACK_WAIT) => true,
         };
@@ -553,7 +838,7 @@ impl<'a> Input<'a> {
             };
             tokio::select! {
                 biased;
-                _ = Self::dialog_pauses_on(page) => {
+                _ = page.dialog_pauses() => {
                     down_armed.store(false, std::sync::atomic::Ordering::Relaxed);
                     // Only mark pressed if Move finished cleanly before the dialog; otherwise pointer arrival
                     // (e.g. mouseenter) opened the dialog before the press.
@@ -603,21 +888,33 @@ impl<'a> Input<'a> {
                     down_armed.store(false, std::sync::atomic::Ordering::Relaxed);
                     cancel_guard.state.buttons |= bit;
                     cancel_guard.state.abandoned_buttons |= bit;
+                    self.pressed = true;
+                    self.dispatches = self.dispatches.saturating_add(1);
                     return Err(move_err.unwrap_or_else(|| anyhow!("pointer move did not complete after press")));
                 }
             }
         }
         down_armed.store(false, std::sync::atomic::Ordering::Relaxed);
+        // A Down that went out may have reached the page even if it failed or its Move did: count it as a press, as
+        // `down` does, so a caller never presses a second time.
+        self.pressed |= down_done;
         if let Some(error) = move_err {
             if down_done && down_err.is_none() {
                 cancel_guard.state.buttons |= bit;
                 cancel_guard.state.abandoned_buttons |= bit;
+                self.dispatches = self.dispatches.saturating_add(1);
+            } else if down_err.as_ref().is_some_and(lost_contact) {
+                self.dispatches = self.dispatches.saturating_add(1);
             }
             return Err(error);
         }
-        if let Some(error) = down_err { return Err(error); }
+        if let Some(error) = down_err {
+            drop(cancel_guard);
+            return self.record_delivery(Err(error), SideEffect::Click).into_result();
+        }
         cancel_guard.state.buttons |= bit;
         self.pressed = true;
+        self.dispatches = self.dispatches.saturating_add(1);
         Ok(())
     }
 
@@ -639,22 +936,25 @@ impl<'a> Input<'a> {
             modifiers: self.modifiers,
         };
         let page = self.page.as_ref();
+        let driver = self.driver.clone();
         let bounded = self.bounded;
         let armed = std::sync::atomic::AtomicBool::new(true);
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
         self.pressed = true;
-        let outcome = Self::dispatch_on(page, bounded, move |d| async move { d.pointer(event).await }).await;
+        let outcome = Self::dispatch_on(page, driver, bounded, move |d| async move { d.pointer(event).await }).await;
         armed.store(false, std::sync::atomic::Ordering::Relaxed);
         if outcome.is_ok() {
             cancel_guard.state.buttons |= bit;
         }
-        outcome.map(|_| ())
+        drop(cancel_guard);
+        self.record_delivery(outcome.map(|_| ()), SideEffect::Click).into_result()
     }
 
     pub async fn up(&mut self, button: &str, click_count: i64) -> Result<()> {
         let at = self.state.pointer.unwrap_or(Point { x: 0.0, y: 0.0 });
         let bit = Self::button_bit(button);
         let page = self.page.as_ref();
+        let driver = self.driver.clone();
         let bounded = self.bounded;
         let was_pressed = self.state.buttons & bit != 0 || self.state.abandoned_buttons & bit != 0;
         let armed = std::sync::atomic::AtomicBool::new(was_pressed);
@@ -670,7 +970,7 @@ impl<'a> Input<'a> {
             modifiers: self.modifiers,
         };
         self.released = true;
-        let outcome = match Self::dispatch_on(page, bounded, move |d| async move { d.pointer(event).await }).await {
+        let outcome = match Self::dispatch_on(page, driver, bounded, move |d| async move { d.pointer(event).await }).await {
             // The release was delivered and the page closed its own tab in response (`window.close()` in a click
             // handler): the click happened. Chrome drops the command's answer with the tab; Firefox answers first.
             Err(error)
@@ -686,6 +986,7 @@ impl<'a> Input<'a> {
                 armed.store(false, std::sync::atomic::Ordering::Relaxed);
                 cancel_guard.state.buttons &= !bit;
                 cancel_guard.state.abandoned_buttons &= !bit;
+                self.dispatches = self.dispatches.saturating_add(1);
                 Ok(())
             }
             Ok(DispatchOutcome::TimedOut) => {
@@ -696,6 +997,7 @@ impl<'a> Input<'a> {
                     cancel_guard.state.buttons &= !bit;
                     cancel_guard.state.abandoned_buttons &= !bit;
                 }
+                self.dispatches = self.dispatches.saturating_add(1);
                 Ok(())
             }
             Err(error) => {
@@ -704,7 +1006,8 @@ impl<'a> Input<'a> {
                     cancel_guard.state.buttons &= !bit;
                     cancel_guard.state.abandoned_buttons &= !bit;
                 }
-                Err(error)
+                drop(cancel_guard);
+                self.record_delivery(Err(error), SideEffect::Click).into_result()
             }
         }
     }
@@ -716,7 +1019,11 @@ impl<'a> Input<'a> {
     pub async fn click(&mut self, at: Point, button: &str, count: i64) -> Result<()> {
         if !self.human && self.page.driver().flushes_move_on_down() {
             let new_tab = Self::is_new_tab_click(button, self.modifiers);
-            self.move_and_down(at, button, 1).await?;
+            if self.sync_target_frame(at, at).await? {
+                self.down(button, 1).await?;
+            } else {
+                self.move_and_down(at, button, 1).await?;
+            }
             self.bounded |= new_tab;
             self.up(button, 1).await?;
             for n in 2..=count.max(1) {
@@ -733,7 +1040,11 @@ impl<'a> Input<'a> {
     /// Presses `button` at `at`, keeps it down for `ms` milliseconds, then releases it: a long press (click's `hold`).
     pub async fn hold(&mut self, at: Point, button: &str, ms: u64) -> Result<()> {
         if !self.human && self.page.driver().flushes_move_on_down() {
-            self.move_and_down(at, button, 1).await?;
+            if self.sync_target_frame(at, at).await? {
+                self.down(button, 1).await?;
+            } else {
+                self.move_and_down(at, button, 1).await?;
+            }
         } else {
             self.move_to(at, 1).await?;
             self.down(button, 1).await?;
@@ -747,7 +1058,7 @@ impl<'a> Input<'a> {
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
         let paused = tokio::select! {
             biased;
-            _ = Self::dialog_pauses_on(page) => true,
+            _ = page.dialog_pauses() => true,
             _ = human::sleep_ms(ms as f64) => false,
         };
         armed.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -763,7 +1074,9 @@ impl<'a> Input<'a> {
     /// Presses and releases at the pointer's current position, after a caller has moved it there.
     pub async fn click_after_move(&mut self, button: &str, count: i64) -> Result<()> {
         let new_tab = Self::is_new_tab_click(button, self.modifiers);
-        for n in 1..=count.max(1) {
+        // A driver that makes every click of a double or triple click from one press and release gets just that.
+        let (first, count) = if count > 1 && self.page.driver().clicks_at_once() { (count, count) } else { (1, count.max(1)) };
+        for n in first..=count {
             self.down(button, n).await?;
             self.bounded |= new_tab;
             self.up(button, n).await?;
@@ -775,28 +1088,39 @@ impl<'a> Input<'a> {
     }
 
     pub async fn wheel(&mut self, at: Point, dx: f64, dy: f64) -> Result<()> {
-        let at = self.move_to(at, 1).await?;
+        self.wheel_timed(at, dx, dy).await.map(|_| ())
+    }
+
+    /// Sends a wheel gesture, waits for every notch's ack, and reports whether any ack was slow (throttled tab).
+    pub(crate) async fn wheel_timed(&mut self, at: Point, dx: f64, dy: f64) -> Result<bool> {
+        let landed = self.move_to(at, 1).await?;
+        self.wheel_timed_at(landed, dx, dy).await
+    }
+
+    /// Sends a wheel gesture at an already-landed coordinate without re-aiming or moving the pointer again,
+    /// preserving pacing and slow-ack detection.
+    pub(crate) async fn wheel_timed_at(&mut self, at: Point, dx: f64, dy: f64) -> Result<bool> {
+        self.release_abandoned().await?;
+        // Without a move first, this is what keeps a handoff that began meanwhile undisturbed.
+        if let Some(browser) = &self.read_only {
+            browser.check_input(self.page.tab(), "scroll").await.map_err(anyhow::Error::msg)?;
+        }
         let modifiers = self.modifiers;
         if self.human {
-            for frame in human::glide(dx, dy) {
-                let event = PointerEvent::Wheel {
-                    x: at.x,
-                    y: at.y,
-                    delta_x: (frame.x * 100.0).round() / 100.0,
-                    delta_y: (frame.y * 100.0).round() / 100.0,
-                    modifiers,
-                };
-                self.pace(human::random(15.5, 18.0), move |d| async move { d.pointer(event).await })
-                    .await?;
-            }
-            Ok(())
+            let wait = if self.bounded { BOUNDED_REPLY } else { crate::scrolling::WHEEL_DRAIN_WAIT };
+            crate::scrolling::send_glide(self.page, &self.driver, at, (dx, dy), modifiers, wait).await
         } else {
+            let started = tokio::time::Instant::now();
             let event = PointerEvent::Wheel { x: at.x, y: at.y, delta_x: dx, delta_y: dy, modifiers };
-            self.dispatch(move |d| async move { d.pointer(event).await }).await
+            self.dispatch(move |d| async move { d.pointer(event).await }).await?;
+            Ok(started.elapsed() >= crate::scrolling::WHEEL_SLOW_ACK)
         }
     }
 
     pub async fn wheel_direct(&mut self, at: Point, dx: f64, dy: f64) -> Result<()> {
+        if self.human {
+            return self.wheel(at, dx, dy).await;
+        }
         self.release_abandoned().await?;
         let modifiers = self.modifiers;
         let mv = PointerEvent::Move { x: at.x, y: at.y, modifiers };
@@ -806,10 +1130,27 @@ impl<'a> Input<'a> {
         self.dispatch(move |d| async move { d.pointer(wh).await }).await
     }
 
+    /// Awaits and consumes the pending human inter-key delay so callers can revalidate focus and document state
+    /// right before dispatching the next key without sleeping a second time.
+    pub(crate) async fn wait_key_gap(&mut self) {
+        if self.human {
+            self.state.wait_key_gap().await;
+        }
+    }
+
     pub async fn key_down(&mut self, key: &KeyDef) -> Result<()> {
+        self.release_abandoned().await?;
+        self.send_key_down(key).await
+    }
+
+    async fn send_key_down(&mut self, key: &KeyDef) -> Result<()> {
         if self.human {
             self.state.before_key().await;
         }
+        self.dispatch_key_down(key).await
+    }
+
+    async fn dispatch_key_down(&mut self, key: &KeyDef) -> Result<()> {
         self.modifiers.insert(modifier_flag(&key.key));
         let event = KeyEvent {
             down: true,
@@ -822,104 +1163,124 @@ impl<'a> Input<'a> {
         self.dispatch(move |d| async move { d.key(event).await }).await
     }
 
-    pub async fn key_up(&mut self, key: &KeyDef) -> Result<()> {
-        self.modifiers.remove(modifier_flag(&key.key));
+    async fn dispatch_key_up(&mut self, key: &KeyDef, bounded: bool) -> Result<DispatchOutcome> {
+        let mut next_modifiers = self.modifiers;
+        next_modifiers.remove(modifier_flag(&key.key));
         let event = KeyEvent {
             down: false,
             key: key.key.clone(),
             code: key.code.clone(),
             text: String::new(),
-            modifiers: self.modifiers,
+            modifiers: next_modifiers,
             mac: self.mac,
         };
-        self.dispatch(move |d| async move { d.key(event).await }).await
+        let outcome = Self::dispatch_on(self.page, self.driver.clone(), bounded, move |d| async move { d.key(event).await }).await?;
+        if matches!(outcome, DispatchOutcome::Acked) {
+            self.modifiers = next_modifiers;
+        }
+        Ok(outcome)
     }
 
-    /// Releases Shift when a run held it, before a character that doesn't need it.
-    async fn release_shift(&mut self, shift: &mut Option<KeyDef>) -> Result<()> {
-        if let Some(def) = shift.clone() {
-            self.key_up(&def).await?;
-            *shift = None;
+    pub async fn key_up(&mut self, key: &KeyDef) -> Result<()> {
+        self.dispatch_key_up(key, self.bounded).await.map(|_| ())
+    }
+
+    async fn release_modifier(&mut self, key: &KeyDef) -> Result<()> {
+        // Bound modifier-release cleanup independently of mouse-click `bounded` mode so a stalled
+        // release after delivery yields a typed timeout instead of hitting the whole-tool timeout.
+        match self.dispatch_key_up(key, true).await? {
+            DispatchOutcome::Acked => Ok(()),
+            DispatchOutcome::TimedOut => Err(anyhow::Error::new(DriverError::Timeout(BOUNDED_REPLY))
+                .context(format!("timed out releasing {} modifier", key.code))),
         }
-        Ok(())
     }
 
     pub async fn press(&mut self, combo: &str) -> Result<()> {
+        self.release_abandoned().await?;
         let mut chars = combo.chars();
         if let (Some(c), None) = (chars.next(), chars.next())
-            && char_definition(c).is_none()
-            && key_definition(combo).is_none()
+            && char_definition_in(c, self.layouts).is_none()
+            && key_definition_in(combo, self.layouts).is_none()
         {
             if self.human {
                 self.state.before_key().await;
             }
             return self.insert_text(combo).await;
         }
-        let (modifiers, key) = parse_combo(combo, self.mac)?;
-        let mut held = Vec::new();
-        for modifier in &modifiers {
-            let def = key_definition(modifier).unwrap();
-            self.key_down(&def).await?;
-            held.push(def);
-        }
-        let mut def = key_definition(&key).unwrap();
-        if self.modifiers.contains(Modifiers::SHIFT)
-            && def.key.chars().count() == 1
-            && let Some(upper) = shifted(&def.key)
-        {
-            def.key = upper.clone();
-            def.text = upper;
-        }
-        let outcome = async {
-            self.key_down(&def).await?;
-            if self.human {
-                self.state.before_key_up().await;
+        let chord = KeyChord::parse_with_held(combo, self.mac, self.layouts, self.modifiers)?;
+        let mut guard = HeldModifiersGuard { input: self, held: Vec::with_capacity(chord.held().len() + 1) };
+        for &modifier in chord.held() {
+            let def = if modifier == Modifier::Shift && chord.auto_shift() {
+                shift_definition(guard.input.human)
+            } else {
+                modifier.key_def()
+            };
+            let acquired = guard.acquire(def).await;
+            if let Err(err) = guard.input.record_delivery(acquired, SideEffect::Press).into_result() {
+                let _ = guard.release_all().await;
+                return Err(err);
             }
-            self.key_up(&def).await
         }
-        .await;
-        // Modifiers come up even when the key itself failed, so none is left stuck on the page.
-        for modifier in held.iter().rev() {
-            let _ = self.key_up(modifier).await;
-        }
-        outcome
+        let def = chord.key().def();
+        let primary_is_mod = modifier_flag(&def.key) != Modifiers::NONE;
+        let down = if primary_is_mod {
+            guard.acquire(def.clone()).await
+        } else {
+            guard.input.send_key_down(def).await
+        };
+        let outcome = match guard.input.record_delivery(down, SideEffect::Press) {
+            Delivery::Acked(()) => {
+                if guard.input.human {
+                    guard.input.state.before_key_up().await;
+                }
+                if primary_is_mod { Ok(()) } else { guard.input.key_up(def).await }
+            }
+            failed => failed.into_result(),
+        };
+        // Modifiers come up even when the key itself failed; any failed release stays tracked and surfaces as an error.
+        let cleanup = guard.release_all().await;
+        drop(guard);
+        outcome.and(cleanup)
     }
 
     pub async fn type_text(&mut self, text: &str, delay_ms: f64) -> Result<()> {
-        let mut shift: Option<KeyDef> = None;
-        let outcome = self.type_run(text, delay_ms, &mut shift).await;
+        self.release_abandoned().await?;
+        let mut guard = HeldModifiersGuard { input: self, held: Vec::with_capacity(1) };
+        let outcome = Self::type_run(&mut guard, text, delay_ms).await;
         // Shift always comes up, even when typing stopped part-way (a dialog, a failed command).
-        if let Some(def) = shift {
-            let _ = self.key_up(&def).await;
-        }
-        outcome
+        let cleanup = guard.release_all().await;
+        drop(guard);
+        outcome.and(cleanup)
     }
 
     /// Types a run of characters, holding Shift down across neighbouring shifted keys as a person does.
-    async fn type_run(&mut self, text: &str, delay_ms: f64, shift: &mut Option<KeyDef>) -> Result<()> {
+    async fn type_run(guard: &mut HeldModifiersGuard<'_, 'a>, text: &str, delay_ms: f64) -> Result<()> {
         for c in text.chars() {
-            match char_definition(c) {
+            match char_definition_in(c, guard.input.layouts) {
                 Some((def, needs_shift)) => {
-                    if needs_shift && shift.is_none() && !self.modifiers.contains(Modifiers::SHIFT) {
-                        let held = shift_definition(self.human);
-                        self.key_down(&held).await?;
-                        *shift = Some(held);
-                    } else if !needs_shift && shift.is_some() {
-                        self.release_shift(shift).await?;
+                    let needs_shift = needs_shift || (guard.input.shift_enter && def.key == "Enter");
+                    if needs_shift && guard.held.is_empty() && !guard.input.modifiers.contains(Modifiers::SHIFT) {
+                        let held = shift_definition(guard.input.human);
+                        guard.acquire(held).await?;
+                    } else if !needs_shift && !guard.held.is_empty() {
+                        guard.release_all().await?;
                     }
-                    self.key_down(&def).await?;
-                    if self.human {
-                        self.state.before_key_up().await;
+                    let down = guard.input.send_key_down(&def).await;
+                    guard.input.record_delivery(down, SideEffect::Type).into_result()?;
+                    if guard.input.human {
+                        guard.input.state.before_key_up().await;
                     }
-                    self.key_up(&def).await?;
+                    guard.input.key_up(&def).await?;
                 }
                 None => {
                     // Inserted text is not a key: Shift must be up first.
-                    self.release_shift(shift).await?;
-                    if self.human {
-                        self.state.before_key().await;
+                    if !guard.held.is_empty() {
+                        guard.release_all().await?;
                     }
-                    self.insert_text(&c.to_string()).await?;
+                    if guard.input.human {
+                        guard.input.state.before_key().await;
+                    }
+                    guard.input.insert_text(&c.to_string()).await?;
                 }
             }
             if delay_ms > 0.0 {
@@ -940,13 +1301,29 @@ impl<'a> Input<'a> {
     }
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
+        self.release_abandoned().await?;
         let text = text.to_string();
-        self.dispatch(move |d| async move { d.insert_text(&text).await }).await
+        let res = self.dispatch(move |d| async move { d.insert_text(&text).await }).await;
+        self.record_delivery(res, SideEffect::Type).into_result()
     }
 
     /// Performs a drag from `from` to `to`, delegating HTML5 drag interception to the driver.
     pub async fn drag(&mut self, from: Point, to: Point, steps: usize) -> Result<DragOutcome> {
         self.release_abandoned().await?;
+        let settled = if self.human {
+            // Approach short of `from` without calling `move_to`'s final `Move` or re-aiming, so `sync_target_frame`
+            // (for an OOPIF) or `driver.drag` issues the single arrival move to the already-located `from`.
+            self.approach(from).await?;
+            // Settle before revalidating so a hover menu opening during the pause cannot receive the press.
+            self.state.before_press().await;
+            if self.page.blocking_dialog().is_some() {
+                return Err(Interrupted.into());
+            }
+            true
+        } else {
+            false
+        };
+        let synced = self.sync_target_frame_inner(from, from, settled).await?;
         let path: Vec<PointerStep> = if self.human {
             let bounds = self.viewport().await;
             human::trajectory(from, to)
@@ -975,61 +1352,75 @@ impl<'a> Input<'a> {
         }
         let bit = Self::button_bit("left");
         let page = self.page.as_ref();
-        let driver = self.page.driver().clone();
+        let driver = self.driver.clone();
         let modifiers = self.modifiers;
         let armed = std::sync::atomic::AtomicBool::new(false);
         let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
-        let mut raw_drag_fut = driver.drag((from.x, from.y), (to.x, to.y), &path, modifiers);
+        cancel_guard.state.drag_start = Some(from);
+        let mut raw_drag_fut = if synced {
+            driver.drag_from_current((from.x, from.y), (to.x, to.y), &path, modifiers)
+        } else {
+            driver.drag((from.x, from.y), (to.x, to.y), &path, modifiers)
+        };
         let drag_fut = std::pin::pin!(std::future::poll_fn(|cx| {
-            // Arm before polling drag so a mid-drag error, failed Up, or cancellation forces a reconciling Up.
+            // Arm before polling drag so cancellation mid-flight forces a reconciling Up.
             armed.store(true, std::sync::atomic::Ordering::Relaxed);
             raw_drag_fut.as_mut().poll(cx)
         }));
         let outcome = tokio::select! {
             biased;
-            result = drag_fut => result.map_err(crate::page::driver_error),
-            _ = Self::dialog_pauses_on(page) => Err(Interrupted.into()),
+            delivery = drag_fut => Ok(delivery),
+            _ = page.dialog_pauses() => Err(anyhow::Error::new(Interrupted)),
         };
-        match outcome {
-            Ok(drag_outcome) => {
+        let (result, dispatched) = match outcome {
+            Ok(DragDelivery::Acked(drag_outcome)) => {
                 armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.drag_start = None;
                 cancel_guard.state.pointer = Some(to);
-                Ok(drag_outcome)
+                (Ok(drag_outcome), true)
             }
-            Err(error) => {
-                if error.downcast_ref::<Interrupted>().is_some() {
-                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    // The button is released later, by reset() or the next input action. Releasing it over the target
-                    // would drop a drag already reported as failed, so the pointer goes back to the start first.
+            Ok(DragDelivery::NotSent(err)) => {
+                armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.drag_start = None;
+                (Err(crate::page::driver_error(err)), false)
+            }
+            Ok(DragDelivery::Uncertain { err, button_may_be_held }) => {
+                if button_may_be_held {
+                    // The button is released later, by reset() or the next input action, outside the viewport so it
+                    // neither drops on the target nor clicks where the drag started.
                     cancel_guard.state.pointer = Some(to);
                     cancel_guard.state.drag_start = Some(from);
+                } else {
+                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                    cancel_guard.state.drag_start = None;
                 }
-                Err(error)
+                (Err(crate::page::driver_error(err)), true)
             }
+            Err(error) => {
+                armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                cancel_guard.state.drag_start = None;
+                (Err(error), false)
+            }
+        };
+        drop(cancel_guard);
+        if dispatched {
+            self.dispatches = self.dispatches.saturating_add(1);
         }
+        result
     }
 
     pub async fn reset(&mut self) {
+        self.target_frame = None;
         for name in ["Shift", "Control", "Alt", "Meta"] {
-            if self.modifiers.contains(modifier_flag(name)) {
+            let flag = modifier_flag(name);
+            if self.modifiers.contains(flag) && !self.state.abandoned_modifiers.iter().any(|m| modifier_flag(&m.key) == flag) {
                 let def = key_definition(name).unwrap();
                 let _ = self.key_up(&def).await;
             }
         }
-        for button in ["left", "right", "middle", "back", "forward"] {
-            let bit = Self::button_bit(button);
-            if (self.state.buttons | self.state.abandoned_buttons) & bit != 0 {
-                if button == "left" && self.page.dialog().is_none() {
-                    match self.release_failed_drag().await {
-                        Ok(false) => {}
-                        // Released at the start, or still abandoned: the next input action tries again, never at the target.
-                        Ok(true) | Err(_) => continue,
-                    }
-                }
-                let _ = self.up(button, 1).await;
-            }
-        }
+        let held = self.state.buttons;
+        self.state.abandoned_buttons |= held;
+        let _ = self.release_abandoned().await;
     }
 
     pub fn set_pointer(&mut self, point: Point) {
@@ -1037,29 +1428,40 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Another extension's popup (an autofill menu the click itself opened, say) can take the debugger while the release
-/// is in flight. The page may already have the click, so don't pass on advice to retry, which would click it twice.
-pub(crate) fn after_release(error: anyhow::Error, released: bool) -> anyhow::Error {
-    let message = error.to_string();
-    if !released || !(crate::navigation::is_protected_ui_error(&error) || message.contains(crate::snapshot::INTERRUPTED_COMMAND)) {
-        return error;
-    }
-    anyhow!(
-        "The click was sent, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back, so the page may already have handled it. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before clicking again: a blind retry could click twice."
-    )
+#[cfg(test)]
+pub(crate) fn is_interrupted(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<DriverError>().is_some_and(DriverError::is_interrupted))
 }
 
-fn shifted(key: &str) -> Option<String> {
-    let c = key.chars().next()?;
-    if c.is_ascii_lowercase() {
-        return Some(c.to_ascii_uppercase().to_string());
+pub(crate) fn lost_contact(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<DriverError>().is_some_and(DriverError::is_uncertain_delivery))
+}
+
+/// Whether a dispatched DOM-mutating helper call may already have fired `input`/`change` before failing.
+pub(crate) fn may_have_run(error: &anyhow::Error) -> bool {
+    lost_contact(error) || crate::target::is_input_interrupt(error)
+}
+
+/// Resolves a [`Delivery`] into a tool result. Once a side effect is uncertain, never pass on a popup,
+/// interruption, stale-context, timeout, or disconnect message that could invite a blind retry.
+pub(crate) fn after_dispatch<T>(delivery: Delivery<T, anyhow::Error>) -> Result<T> {
+    match delivery {
+        Delivery::Acked(value) => Ok(value),
+        Delivery::NotSent(err) => Err(err),
+        Delivery::Uncertain { err, effect } => {
+            let protected_ui = crate::navigation::is_protected_ui_error(&err);
+            if protected_ui || may_have_run(&err) {
+                Err(anyhow!("{}", effect.uncertain_message(protected_ui)))
+            } else {
+                Err(err)
+            }
+        }
     }
-    None
 }
 
 /// The Shift key a run of shifted characters holds: people use either hand; without human input, the left one.
 fn shift_definition(human: bool) -> KeyDef {
-    let mut def = key_definition("Shift").unwrap();
+    let mut def = Modifier::Shift.key_def();
     if human && human::unit() < 0.5 {
         def.code = "ShiftRight".into();
     }
@@ -1072,44 +1474,43 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::broadcast;
 
-    #[test]
-    fn combos_parse() {
-        let (mods, key) = parse_combo("Control+Shift+K", false).unwrap();
-        assert_eq!(mods, vec!["Control", "Shift"]);
-        assert_eq!(key, "K");
-        let (mods, key) = parse_combo("ControlOrMeta+a", true).unwrap();
-        assert_eq!(mods, vec!["Meta"]);
-        assert_eq!(key, "a");
-        let (mods, key) = parse_combo("Shift++", false).unwrap();
-        assert_eq!(mods, vec!["Shift"]);
-        assert_eq!(key, "+");
-        assert!(parse_combo("Hyper+a", false).is_err());
-        assert!(parse_combo("NotAKey", false).is_err());
-    }
-
-    #[test]
-    fn characters_map_to_us_keys() {
-        assert_eq!(char_definition('A').unwrap().0.code, "KeyA");
-        assert!(char_definition('A').unwrap().1);
-        assert_eq!(char_definition('?').unwrap().0.code, "Slash");
-        assert_eq!(char_definition('é'), None);
-        assert_eq!(key_definition("F5").unwrap().code, "F5");
-        assert_eq!(key_definition("Enter").unwrap().text, "\r");
-    }
-
     #[derive(Clone, Copy)]
     enum MoveBehavior { Immediate, FlushOnDown, DelayOk(std::time::Duration), DelayError(std::time::Duration) }
+
+    enum KeyBehavior {
+        Ok,
+        Err(&'static str),
+        /// Notifies once the key dispatch starts, then stays pending until cancelled.
+        Pending(Arc<tokio::sync::Notify>),
+    }
 
     /// A tab that records keys, text, and pointer ordering for input tests.
     struct RecordingTab {
         events: broadcast::Sender<browse_core::PageEvent>,
         keys: Mutex<Vec<KeyEvent>>,
         key_times: Mutex<Vec<std::time::Instant>>,
+        key_behaviors: Mutex<std::collections::VecDeque<KeyBehavior>>,
         inserts: Mutex<Vec<String>>,
         order: Mutex<Vec<&'static str>>,
+        moves: Mutex<Vec<(f64, f64)>>,
+        moves_before_sync: Mutex<Vec<usize>>,
         flush: tokio::sync::Notify,
         flushes_on_down: bool,
         move_behavior: MoveBehavior,
+        drag_result: Mutex<Option<DragDelivery>>,
+        drag_arrived: Mutex<Vec<bool>>,
+        sync_result: Mutex<Option<browse_core::DriverResult<bool>>>,
+        sync_calls: Mutex<Vec<((f64, f64), Modifiers)>>,
+        frame_offset: Mutex<(f64, f64)>,
+        hit_results: Mutex<std::collections::VecDeque<&'static str>>,
+        hit_calls: Mutex<Vec<String>>,
+        wheel_delay: Mutex<std::time::Duration>,
+        wheel_sent: std::sync::atomic::AtomicUsize,
+        wheel_acked: std::sync::atomic::AtomicUsize,
+        wheels: Mutex<Vec<(f64, f64, f64, f64)>>,
+        scroll_point: Mutex<Option<serde_json::Value>>,
+        scroll_point_calls: Mutex<Vec<serde_json::Value>>,
+        scroll_into_view_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1131,13 +1532,22 @@ mod tests {
             self.events.subscribe()
         }
         async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
-            Ok(vec![browse_core::Frame {
-                id: browse_core::FrameId::from("top"),
-                parent: None,
-                url: "about:blank".into(),
-                name: String::new(),
-                document: browse_core::DocumentId(1),
-            }])
+            Ok(vec![
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("top"),
+                    parent: None,
+                    url: "about:blank".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(1),
+                },
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("sub"),
+                    parent: Some(browse_core::FrameId::from("top")),
+                    url: "about:blank".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(2),
+                },
+            ])
         }
         async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
             Err(DriverError::Unsupported("navigate"))
@@ -1148,17 +1558,157 @@ mod tests {
         async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
             Ok(false)
         }
-        async fn evaluate(&self, _: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+        async fn evaluate(&self, realm: &browse_core::Realm, _: &str, opts: browse_core::CallOptions) -> browse_core::Eval {
+            if opts.returns == browse_core::Returns::Ref {
+                let doc = if realm.frame.as_str() == "sub" { browse_core::DocumentId(2) } else { browse_core::DocumentId(1) };
+                return Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                    realm.frame.clone(),
+                    browse_core::World::Isolated,
+                    doc,
+                    "helpers",
+                ))));
+            }
             Err(DriverError::Unsupported("evaluate"))
         }
-        async fn call(&self, _: &browse_core::Receiver, _: &str, _: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+        async fn call(&self, receiver: &browse_core::Receiver, decl: &str, args: &[browse_core::Arg], _: browse_core::CallOptions) -> browse_core::Eval {
+            let token = match args.get(1) {
+                Some(browse_core::Arg::Ref(r)) => r.token(),
+                _ => "",
+            };
+            if decl.contains("return this.query(...args)") {
+                let spec = match args.first() {
+                    Some(browse_core::Arg::Json(serde_json::Value::String(s))) => s.as_str(),
+                    _ => "",
+                };
+                let id = if spec.contains("#src") { Some("src") } else if spec.contains("#dst") { Some("dst") } else { None };
+                if let Some(id) = id {
+                    return Ok(Ok(browse_core::Evaluated::Node(browse_core::RemoteRef::new(
+                        FrameId::from("top"),
+                        browse_core::World::Isolated,
+                        browse_core::DocumentId(1),
+                        id,
+                    ))));
+                }
+            }
+            if decl.contains("return this.checkStates(...args)") {
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!("ok"))));
+            }
+            if decl.contains("return this.pageScrollPoint(...args)") {
+                if let Some(browse_core::Arg::Json(serde_json::Value::String(spec))) = args.first() {
+                    let parsed: serde_json::Value = serde_json::from_str(spec).unwrap_or(serde_json::Value::Null);
+                    self.scroll_point_calls.lock().unwrap().push(parsed);
+                }
+                if let Some(res) = self.scroll_point.lock().unwrap().clone() {
+                    return Ok(Ok(browse_core::Evaluated::Json(res)));
+                }
+            }
+            if decl.contains("return this.viewport(...args)") {
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "width": 800.0, "height": 600.0 }))));
+            }
+            if decl.contains("return this.scrollIntoView(...args)") {
+                self.scroll_into_view_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::Value::Bool(false))));
+            }
+            if decl.contains("return this.scrollChain(...args)") && matches!(token, "nested" | "nested-far" | "nested-covered") {
+                let (start_y, max_scroll) = if token == "nested-far" { (2000.0, 2000.0) } else { (450.0, 400.0) };
+                let scrolled_y: f64 = self
+                    .wheels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(x, y, _, _)| (50.0..=350.0).contains(x) && (100.0..=300.0).contains(y))
+                    .map(|(_, _, _, dy)| *dy)
+                    .sum::<f64>()
+                    .clamp(0.0, max_scroll);
+                let elem_y = start_y - scrolled_y;
+                let visible = elem_y >= 100.0 && elem_y + 30.0 <= 300.0;
+                let point = if token == "nested-covered" {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({ "x": 200.0, "y": 200.0 })
+                };
+                let scroller = if visible {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({
+                        "dx": 0.0,
+                        "dy": (elem_y + 15.0) - 200.0,
+                        "rect": { "x": 50.0, "y": 100.0, "width": 300.0, "height": 200.0 },
+                        "box": { "x": 50.0, "y": 100.0, "width": 300.0, "height": 200.0 },
+                        "point": point,
+                        "hidden": false,
+                    })
+                };
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({
+                    "x": [0.0, 0.0],
+                    "y": [scrolled_y, 0.0],
+                    "visible": visible,
+                    "scroller": scroller,
+                }))));
+            }
+            if decl.contains("return this.rect(...args)") {
+                let rect = match token {
+                    "src" => serde_json::json!({ "x": 80.0, "y": 80.0, "width": 40.0, "height": 40.0 }),
+                    "dst" if self.wheel_sent.load(std::sync::atomic::Ordering::SeqCst) == 0 => {
+                        serde_json::json!({ "x": 200.0, "y": 1200.0, "width": 40.0, "height": 40.0 })
+                    }
+                    "dst" => serde_json::json!({ "x": 200.0, "y": 300.0, "width": 40.0, "height": 40.0 }),
+                    "nested" | "nested-far" | "nested-covered" => {
+                        let (start_y, max_scroll) = if token == "nested-far" { (2000.0, 2000.0) } else { (450.0, 400.0) };
+                        let scrolled_y: f64 = self
+                            .wheels
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(x, y, _, _)| (50.0..=350.0).contains(x) && (100.0..=300.0).contains(y))
+                            .map(|(_, _, _, dy)| *dy)
+                            .sum::<f64>()
+                            .clamp(0.0, max_scroll);
+                        serde_json::json!({ "x": 60.0, "y": start_y - scrolled_y, "width": 120.0, "height": 30.0 })
+                    }
+                    _ => return Err(DriverError::Unsupported("call")),
+                };
+                return Ok(Ok(browse_core::Evaluated::Json(rect)));
+            }
+            if decl.contains("return this.clickPoint(...args)") {
+                let pt = match token {
+                    "src" => serde_json::json!({ "x": 100.0, "y": 100.0, "width": 40.0, "height": 40.0, "inViewport": true }),
+                    "dst" => serde_json::json!({ "x": 220.0, "y": 320.0, "width": 40.0, "height": 40.0, "inViewport": true }),
+                    _ => return Err(DriverError::Unsupported("call")),
+                };
+                return Ok(Ok(browse_core::Evaluated::Json(pt)));
+            }
+            if decl.contains("return this.frameOffset(...args)") {
+                let (x, y) = *self.frame_offset.lock().unwrap();
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "x": x, "y": y, "scaleX": 1.0, "scaleY": 1.0 }))));
+            }
+            if decl.contains("return this.hitTest(...args)") {
+                let frame = match receiver {
+                    browse_core::Receiver::Ref(r) => r.frame.as_str().to_string(),
+                    browse_core::Receiver::Global(r) => r.frame.as_str().to_string(),
+                };
+                self.hit_calls.lock().unwrap().push(frame);
+                let res = self.hit_results.lock().unwrap().pop_front().unwrap_or("done");
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!(res))));
+            }
+            if crate::scripts::parse_install_injected_frame_seq(decl).is_some() {
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::Value::Bool(true))));
+            }
             Err(DriverError::Unsupported("call"))
         }
         async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
         async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
             Err(DriverError::Unsupported("adopt"))
         }
-        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+        async fn frame_element(&self, frame: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            if frame.as_str() == "sub" {
+                return Ok(browse_core::RemoteRef::new(
+                    FrameId::from("top"),
+                    browse_core::World::Isolated,
+                    browse_core::DocumentId(1),
+                    "iframe-sub",
+                ));
+            }
             Err(DriverError::Unsupported("frame_element"))
         }
         async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
@@ -1168,9 +1718,16 @@ mod tests {
             Err(DriverError::Unsupported("set_files"))
         }
         fn flushes_move_on_down(&self) -> bool { self.flushes_on_down }
+        async fn sync_hit_test(&self, _: &FrameId, _: (f64, f64), local: (f64, f64), modifiers: Modifiers, _: std::time::Duration) -> browse_core::DriverResult<bool> {
+            let count = self.moves.lock().unwrap().len();
+            self.moves_before_sync.lock().unwrap().push(count);
+            self.sync_calls.lock().unwrap().push((local, modifiers));
+            self.sync_result.lock().unwrap().take().unwrap_or(Ok(false))
+        }
         async fn pointer(&self, event: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
             match event {
-                browse_core::PointerEvent::Move { .. } => {
+                browse_core::PointerEvent::Move { x, y, .. } => {
+                    self.moves.lock().unwrap().push((x, y));
                     self.order.lock().unwrap().push("move-sent");
                     match self.move_behavior {
                         MoveBehavior::Immediate => {}
@@ -1182,21 +1739,43 @@ mod tests {
                 }
                 browse_core::PointerEvent::Down { .. } => { self.order.lock().unwrap().push("down"); self.flush.notify_waiters(); }
                 browse_core::PointerEvent::Up { .. } => self.order.lock().unwrap().push("up"),
-                _ => {}
+                browse_core::PointerEvent::Wheel { x, y, delta_x, delta_y, .. } => {
+                    self.wheels.lock().unwrap().push((x, y, delta_x, delta_y));
+                    self.wheel_sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let delay = *self.wheel_delay.lock().unwrap();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    self.wheel_acked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             Ok(())
         }
         async fn key(&self, event: KeyEvent) -> browse_core::DriverResult<()> {
             self.keys.lock().unwrap().push(event);
             self.key_times.lock().unwrap().push(std::time::Instant::now());
-            Ok(())
+            let behavior = self.key_behaviors.lock().unwrap().pop_front().unwrap_or(KeyBehavior::Ok);
+            match behavior {
+                KeyBehavior::Ok => Ok(()),
+                KeyBehavior::Err(msg) => Err(DriverError::Protocol(msg.into())),
+                KeyBehavior::Pending(entered) => {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
             self.inserts.lock().unwrap().push(text.to_string());
             Ok(())
         }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> {
-            Ok(browse_core::DragOutcome::NotDraggable)
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> DragDelivery {
+            self.drag_arrived.lock().unwrap().push(false);
+            self.drag_result.lock().unwrap().take().unwrap_or(DragDelivery::Acked(browse_core::DragOutcome::NotDraggable))
+        }
+        async fn drag_from_current(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: Modifiers) -> DragDelivery {
+            self.drag_arrived.lock().unwrap().push(true);
+            self.drag_result.lock().unwrap().take().unwrap_or(DragDelivery::Acked(browse_core::DragOutcome::NotDraggable))
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
             Err(DriverError::NoDialog)
@@ -1215,12 +1794,270 @@ mod tests {
     async fn recording_page_with(flushes_on_down: bool, move_behavior: MoveBehavior) -> (Arc<TabPage>, Arc<RecordingTab>) {
         let tab = Arc::new(RecordingTab {
             events: broadcast::channel(16).0, keys: Mutex::new(Vec::new()), key_times: Mutex::new(Vec::new()),
-            inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()), flush: tokio::sync::Notify::new(),
-            flushes_on_down, move_behavior,
+            key_behaviors: Mutex::new(std::collections::VecDeque::new()),
+            inserts: Mutex::new(Vec::new()), order: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()), moves_before_sync: Mutex::new(Vec::new()),
+            flush: tokio::sync::Notify::new(),
+            flushes_on_down, move_behavior, drag_result: Mutex::new(None), drag_arrived: Mutex::new(Vec::new()),
+            sync_result: Mutex::new(None), sync_calls: Mutex::new(Vec::new()),
+            frame_offset: Mutex::new((50.0, 100.0)),
+            hit_results: Mutex::new(std::collections::VecDeque::new()),
+            hit_calls: Mutex::new(Vec::new()),
+            wheel_delay: Mutex::new(std::time::Duration::ZERO),
+            wheel_sent: std::sync::atomic::AtomicUsize::new(0),
+            wheel_acked: std::sync::atomic::AtomicUsize::new(0),
+            wheels: Mutex::new(Vec::new()),
+            scroll_point: Mutex::new(None),
+            scroll_point_calls: Mutex::new(Vec::new()),
+            scroll_into_view_calls: std::sync::atomic::AtomicUsize::new(0),
         });
         (TabPage::attach(1, tab.clone()).await.unwrap(), tab)
     }
     async fn recording_page() -> (Arc<TabPage>, Arc<RecordingTab>) { recording_page_with(false, MoveBehavior::Immediate).await }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_wheel_waits_for_every_frame_ack_and_reports_slow() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let slow = input.wheel_timed(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        let sent = tab.wheel_sent.load(std::sync::atomic::Ordering::SeqCst);
+        let acked = tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(sent >= 4, "expected multi-frame glide, got {sent}");
+        assert_eq!(acked, sent, "wheel returned with unacked frames");
+        assert!(slow, "150 ms wheel acks should be reported as slow");
+
+        tab.wheel_sent.store(0, std::sync::atomic::Ordering::SeqCst);
+        tab.wheel_acked.store(0, std::sync::atomic::Ordering::SeqCst);
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::ZERO;
+        let fast = input.wheel_timed(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        let sent = tab.wheel_sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst), sent);
+        assert!(!fast, "immediate wheel acks should not be reported as slow");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_direct_preserves_human_glide_and_non_human_determinism() {
+        let (page, tab) = recording_page().await;
+        let mut human_input = Input::new(&page, true).await;
+        human_input.wheel_direct(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        let wheels = tab.wheels.lock().unwrap().clone();
+        assert_eq!(wheels.len(), 5, "expected five 100 px notches on human wheel_direct, got {wheels:?}");
+        assert_eq!(tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst), wheels.len());
+        assert!(wheels.iter().all(|&(_, _, dx, dy)| dx == 0.0 && dy == 100.0), "{wheels:?}");
+        assert_eq!(wheels.iter().map(|&(_, _, _, dy)| dy).sum::<f64>(), 500.0);
+        drop(human_input);
+
+        let (page, tab) = recording_page().await;
+        let mut plain_input = Input::new(&page, false).await;
+        plain_input.wheel_direct(Point { x: 100.0, y: 100.0 }, 0.0, 500.0).await.unwrap();
+        assert_eq!(*tab.moves.lock().unwrap(), vec![(100.0, 100.0)]);
+        assert_eq!(*tab.wheels.lock().unwrap(), vec![(100.0, 100.0, 0.0, 500.0)]);
+        let slow = plain_input.wheel_timed(Point { x: 120.0, y: 140.0 }, 15.5, -250.0).await.unwrap();
+        assert!(!slow);
+        assert_eq!(*tab.wheels.lock().unwrap(), vec![(100.0, 100.0, 0.0, 500.0), (120.0, 140.0, 15.5, -250.0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_retry_reuses_landed_coordinate_without_reaiming() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        let target = Point { x: 250.0, y: 180.0 };
+        input.mark_aimed(target);
+        let first_slow = input.wheel_timed(target, 0.0, 300.0).await.unwrap();
+        assert!(!first_slow);
+        let landed = input.pointer().unwrap();
+        assert_eq!(landed, target);
+        let moves_after_first = tab.moves.lock().unwrap().len();
+        assert_eq!(tab.wheels.lock().unwrap().len(), 3);
+
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let retry_slow = input.wheel_timed_at(landed, 0.0, 300.0).await.unwrap();
+        assert!(retry_slow, "retry should preserve slow-ack detection");
+        assert_eq!(tab.moves.lock().unwrap().len(), moves_after_first, "retry must not move or re-aim");
+        let all_wheels = tab.wheels.lock().unwrap().clone();
+        assert_eq!(all_wheels.len(), 6, "retry should preserve discrete notch pacing");
+        assert!(
+            all_wheels.iter().all(|&(x, y, dx, dy)| x == landed.x && y == landed.y && dx == 0.0 && dy == 100.0),
+            "expected identical landed coordinates across both attempts: {all_wheels:?}"
+        );
+        assert_eq!(tab.wheel_acked.load(std::sync::atomic::Ordering::SeqCst), 6);
+
+        // When the first attempt was not pre-aimed (so `aim()` applied jitter), the retry keeps that exact pixel.
+        tab.wheels.lock().unwrap().clear();
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::ZERO;
+        let _ = input.wheel_timed(Point { x: 400.0, y: 300.0 }, 0.0, 200.0).await.unwrap();
+        let jittered = input.pointer().unwrap();
+        let moves_before_retry = tab.moves.lock().unwrap().len();
+        let _ = input.wheel_timed_at(jittered, 0.0, 200.0).await.unwrap();
+        assert_eq!(tab.moves.lock().unwrap().len(), moves_before_retry);
+        let retry_wheels = tab.wheels.lock().unwrap().clone();
+        assert_eq!(retry_wheels.len(), 4);
+        assert!(retry_wheels.iter().all(|&(x, y, _, _)| x == jittered.x && y == jittered.y), "{retry_wheels:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_scroll_point_falls_back_to_center_when_all_candidates_rejected() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+
+        // Fresh page-level scroll sends a null preferred pointer and a varied central anchor.
+        *tab.scroll_point.lock().unwrap() = Some(serde_json::json!({ "x": 420.0, "y": 310.0 }));
+        let mut anchors = std::collections::HashSet::new();
+        for _ in 0..12 {
+            let picked = crate::scrolling::page_scroll_point(&page, "top", &mut input).await.unwrap();
+            assert_eq!(picked, Point { x: 420.0, y: 310.0 });
+            let call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
+            assert_eq!(call[0]["v"], serde_json::Value::Null);
+            let fx = call[1]["v"][0].as_f64().unwrap();
+            let fy = call[1]["v"][1].as_f64().unwrap();
+            assert!((0.35..=0.65).contains(&fx) && (0.35..=0.65).contains(&fy), "anchor out of band: {call}");
+            anchors.insert(((fx * 800.0).round() as i64, (fy * 600.0).round() as i64));
+        }
+        assert!(anchors.len() >= 4, "expected varied central anchors, got {}", anchors.len());
+
+        // Move pointer to (200, 150); when pageScrollPoint accepts it, reuse it.
+        input.mark_aimed(Point { x: 200.0, y: 150.0 });
+        input.move_to(Point { x: 200.0, y: 150.0 }, 1).await.unwrap();
+        *tab.scroll_point.lock().unwrap() = Some(serde_json::json!({ "x": 200.0, "y": 150.0 }));
+        let reused = crate::scrolling::page_scroll_point(&page, "top", &mut input).await.unwrap();
+        assert_eq!(reused, Point { x: 200.0, y: 150.0 });
+        let call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(call[0]["v"], serde_json::json!({ "x": 200.0, "y": 150.0 }));
+
+        assert_eq!(
+            crate::scrolling::find_page_scroll_point(&page, "top", &mut input).await,
+            Some(Point { x: 200.0, y: 150.0 }),
+        );
+
+        // When pageScrollPoint returns null (preferred and every grid candidate rejected), edge-scroll lookup
+        // preserves None while normal page_scroll_point falls back to center instead of reusing the rejected pointer.
+        *tab.scroll_point.lock().unwrap() = Some(serde_json::Value::Null);
+        assert_eq!(crate::scrolling::find_page_scroll_point(&page, "top", &mut input).await, None);
+        let fallback = crate::scrolling::page_scroll_point(&page, "top", &mut input).await.unwrap();
+        assert_eq!(fallback, Point { x: 400.0, y: 300.0 });
+        drop(input);
+
+        // With human input off, no extra arguments are sent and null still falls back to center.
+        let mut plain = Input::new(&page, false).await;
+        let plain_fallback = crate::scrolling::page_scroll_point(&page, "top", &mut plain).await.unwrap();
+        assert_eq!(plain_fallback, Point { x: 400.0, y: 300.0 });
+        let last_call = tab.scroll_point_calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last_call, serde_json::json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scroll_into_view_wheels_nested_scroller_and_stops_when_slow() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        let make_el = |id: &str| Element {
+            frame: "top".into(),
+            handle: browse_core::RemoteRef::new(
+                FrameId::from("top"),
+                browse_core::World::Isolated,
+                browse_core::DocumentId(1),
+                id,
+            ),
+        };
+
+        let nested = make_el("nested");
+        crate::actions::scroll_into_view(&page, &mut input, &nested).await.unwrap();
+        let wheels = tab.wheels.lock().unwrap().clone();
+        assert!(!wheels.is_empty(), "expected wheel flicks over the nested scroller");
+        for (x, y, _, _) in &wheels {
+            assert!((51.0..=349.0).contains(x) && (101.0..=299.0).contains(y), "wheel ({x}, {y}) missed nested box");
+        }
+        // Foreground tabs still call helpers.scrollIntoView so IntersectionObserver confirms visibility.
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Already visible now: no wheel flick runs, and helpers.scrollIntoView still confirms via IntersectionObserver.
+        let before = wheels.len();
+        crate::actions::scroll_into_view(&page, &mut input, &nested).await.unwrap();
+        assert_eq!(tab.wheels.lock().unwrap().len(), before);
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Covered nested scroller (point: null): even with the pointer already inside the box, sends no wheel and
+        // defers straight to native scrollIntoView.
+        tab.wheels.lock().unwrap().clear();
+        assert_eq!(input.pointer(), Some(Point { x: 200.0, y: 200.0 }));
+        let covered = make_el("nested-covered");
+        crate::actions::scroll_into_view(&page, &mut input, &covered).await.unwrap();
+        assert!(tab.wheels.lock().unwrap().is_empty(), "must not wheel a covered nested scroller");
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Throttled tab (slow wheel ack): stops after a single flick and lets scrollIntoView finish.
+        tab.wheels.lock().unwrap().clear();
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let far = make_el("nested-far");
+        crate::actions::scroll_into_view(&page, &mut input, &far).await.unwrap();
+        let total_dy: f64 = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((450.0..=900.0).contains(&total_dy), "expected one bounded flick before slow break, got {total_dy}");
+        assert_eq!(tab.scroll_into_view_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_to_edge_uses_bounded_flicks_and_falls_back_when_far_stuck_or_slow() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        let at = Point { x: 400.0, y: 300.0 };
+        let state_of = |y: f64, height: f64| {
+            serde_json::json!({
+                "x": 0.0,
+                "y": y,
+                "width": 800.0,
+                "height": height,
+                "clientWidth": 800.0,
+                "clientHeight": 600.0,
+                "hidden": false,
+            })
+        };
+
+        // Already at top: no wheel and no fallback needed.
+        let top = state_of(0.0, 2000.0);
+        let read_top = || std::future::ready(Ok(state_of(0.0, 2000.0)));
+        assert!(crate::scrolling::wheel_to_edge(&mut input, at, "top", &top, &read_top).await.unwrap());
+        assert!(tab.wheels.lock().unwrap().is_empty());
+
+        // Reachable bottom (1400 px): wheels across flicks at one landed coordinate without fallback.
+        let read_2000 = || {
+            let y = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum::<f64>().clamp(0.0, 1400.0);
+            std::future::ready(Ok(state_of(y, 2000.0)))
+        };
+        assert!(crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &top, &read_2000).await.unwrap());
+        let wheels = tab.wheels.lock().unwrap().clone();
+        assert!(!wheels.is_empty());
+        let (first_x, first_y, _, _) = wheels[0];
+        assert!(wheels.iter().all(|(x, y, _, _)| *x == first_x && *y == first_y), "re-aimed between flicks: {wheels:?}");
+        let sum_dy: f64 = wheels.iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((sum_dy - 1400.0).abs() <= 2.0, "expected ~1400 px, got {sum_dy}");
+
+        // Too far (> EDGE_MAX_WHEEL_PX): returns false immediately without sending wheels.
+        tab.wheels.lock().unwrap().clear();
+        let huge = state_of(0.0, 20_000.0);
+        let read_huge = || std::future::ready(Ok(state_of(0.0, 20_000.0)));
+        assert!(!crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &huge, &read_huge).await.unwrap());
+        assert!(tab.wheels.lock().unwrap().is_empty());
+
+        // Stuck scroller: stops after one flick and returns false.
+        let stuck = state_of(0.0, 3000.0);
+        let read_stuck = || std::future::ready(Ok(state_of(0.0, 3000.0)));
+        assert!(!crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &stuck, &read_stuck).await.unwrap());
+        let stuck_dy: f64 = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((700.0..=1000.0).contains(&stuck_dy), "expected one flick when stuck, got {stuck_dy}");
+
+        // Slow/throttled ack: stops after one flick and returns false when still short of bottom.
+        tab.wheels.lock().unwrap().clear();
+        *tab.wheel_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let slow_start = state_of(0.0, 4000.0);
+        let read_4000 = || {
+            let y = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum::<f64>().clamp(0.0, 3400.0);
+            std::future::ready(Ok(state_of(y, 4000.0)))
+        };
+        assert!(!crate::scrolling::wheel_to_edge(&mut input, at, "bottom", &slow_start, &read_4000).await.unwrap());
+        let slow_dy: f64 = tab.wheels.lock().unwrap().iter().map(|(_, _, _, dy)| *dy).sum();
+        assert!((700.0..=1000.0).contains(&slow_dy), "expected one flick when slow, got {slow_dy}");
+    }
 
     #[tokio::test]
     async fn shift_is_held_across_a_run_of_shifted_keys() {
@@ -1238,6 +2075,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newlines_are_shift_enter_only_when_asked() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.type_text("a\n", 0.0).await.unwrap();
+        assert!(tab.keys.lock().unwrap().iter().all(|key| key.modifiers == Modifiers::NONE), "a plain Enter by default");
+        tab.keys.lock().unwrap().clear();
+        input.set_shift_enter(true);
+        input.type_text("a\n\nb", 0.0).await.unwrap();
+        let keys = tab.keys.lock().unwrap();
+        let codes: Vec<&str> = keys.iter().map(|key| key.code.as_str()).collect();
+        let shift = codes[2];
+        assert!(matches!(shift, "ShiftLeft" | "ShiftRight"), "{codes:?}");
+        assert_eq!(codes, ["KeyA", "KeyA", shift, "Enter", "Enter", "Enter", "Enter", shift, "KeyB", "KeyB"]);
+        assert!(keys.iter().filter(|key| key.code == "Enter").all(|key| key.modifiers.contains(Modifiers::SHIFT)));
+        assert_eq!(keys[9].modifiers, Modifiers::NONE, "Shift is up after the line breaks");
+    }
+
+    #[tokio::test]
     async fn shift_comes_up_before_inserted_text() {
         let (page, tab) = recording_page().await;
         let mut input = Input::new(&page, false).await;
@@ -1246,6 +2101,567 @@ mod tests {
         assert_eq!(codes.len(), 4, "{codes:?}");
         assert!(matches!(codes[3].as_str(), "ShiftLeft" | "ShiftRight"), "Shift is up before the insert");
         assert_eq!(*tab.inserts.lock().unwrap(), vec!["é".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn press_emits_consistent_shift_state_and_no_duplicate_shift() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let expected_bang = vec![
+            ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+            ev(true, "Digit1", "!", Modifiers::SHIFT),
+            ev(false, "Digit1", "!", Modifiers::SHIFT),
+            ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+        ];
+        for combo in ["!", "Shift+!", "Shift+1", "Shift+Digit1"] {
+            input.press(combo).await.unwrap();
+            assert_eq!(drain(&tab), expected_bang, "{combo}");
+            assert_eq!(input.modifiers, Modifiers::NONE, "{combo}");
+        }
+
+        input.press("Control+A").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ControlLeft", "Control", Modifiers::CONTROL),
+                ev(true, "KeyA", "a", Modifiers::CONTROL),
+                ev(false, "KeyA", "a", Modifiers::CONTROL),
+                ev(false, "ControlLeft", "Control", Modifiers::NONE),
+            ]
+        );
+
+        let alt_shift = Modifiers(Modifiers::ALT.bits() | Modifiers::SHIFT.bits());
+        input.press("Alt+!").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "AltLeft", "Alt", Modifiers::ALT),
+                ev(true, "ShiftLeft", "Shift", alt_shift),
+                ev(true, "Digit1", "!", alt_shift),
+                ev(false, "Digit1", "!", alt_shift),
+                ev(false, "ShiftLeft", "Shift", Modifiers::ALT),
+                ev(false, "AltLeft", "Alt", Modifiers::NONE),
+            ]
+        );
+
+        input.press("Shift").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+
+        input.press("Shift+Tab").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Tab", "Tab", Modifiers::SHIFT),
+                ev(false, "Tab", "Tab", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+
+        // When Shift is already held, press("!") neither double-presses nor releases it.
+        input.key_down(&Modifier::Shift.key_def()).await.unwrap();
+        drain(&tab);
+        input.press("!").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+                ev(false, "Digit1", "!", Modifiers::SHIFT),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+    }
+
+    #[tokio::test]
+    async fn press_cancelled_after_shift_down_reconciles_before_next_key() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().extend([KeyBehavior::Ok, KeyBehavior::Pending(entered.clone())]);
+        {
+            let mut input = Input::new(&page, false).await;
+            {
+                let press = input.press("!");
+                tokio::pin!(press);
+                tokio::select! {
+                    biased;
+                    res = &mut press => panic!("press unexpectedly completed: {res:?}"),
+                    _ = entered.notified() => {}
+                }
+            }
+            assert_eq!(input.modifiers, Modifiers::SHIFT);
+            let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+            assert_eq!(codes, vec!["ShiftLeft"]);
+        }
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+            ]
+        );
+
+        // A new Input reconciles the exact abandoned Shift code before dispatching the next unshifted key.
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+        next.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        drop(next);
+
+        // Exact physical code (e.g. ShiftRight from human-mode auto-shift) is preserved on reconciliation.
+        page.input.lock().await.abandoned_modifiers.push(KeyDef {
+            key: "Shift".into(),
+            code: "ShiftRight".into(),
+            text: String::new(),
+        });
+        let mut right = Input::new(&page, false).await;
+        right.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftRight", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn press_rejected_shift_up_surfaces_error_and_reconciles_before_next_key() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        // Reused Input: rejected Shift up returns an error, keeps the local bit and code, and reconciles before "a".
+        let mut input = Input::new(&page, false).await;
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Err("shift up boom"),
+        ]);
+        let err = input.press("!").await.unwrap_err();
+        assert!(err.to_string().contains("shift up boom"), "{err}");
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        assert_eq!(input.state.abandoned_modifiers.len(), 1);
+        assert_eq!(input.state.abandoned_modifiers[0].code, "ShiftLeft");
+        drain(&tab);
+
+        input.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::NONE);
+        assert!(input.state.abandoned_modifiers.is_empty());
+
+        // New Input: if Input::new's reconcile also fails, Shift remains tracked and is released before "a".
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Err("shift up boom 2"),
+            KeyBehavior::Err("reconcile boom"),
+        ]);
+        let err = input.press("!").await.unwrap_err();
+        assert!(err.to_string().contains("shift up boom 2"), "{err}");
+        drop(input);
+        drain(&tab);
+
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::SHIFT);
+        assert_eq!(next.state.abandoned_modifiers.len(), 1);
+        assert_eq!(drain(&tab), vec![ev(false, "ShiftLeft", "Shift", Modifiers::NONE)]);
+
+        next.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn press_dialog_after_shift_down_retains_shift_until_dismissed() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+        let open_dialog = |tab: &RecordingTab| {
+            let dialog = browse_core::Dialog {
+                kind: browse_core::DialogKind::Confirm,
+                message: "sure?".into(),
+                default_prompt: String::new(),
+                url: "about:blank".into(),
+            };
+            let _ = tab.events.send(browse_core::PageEvent::DialogOpened(dialog));
+        };
+
+        // ShiftLeft down succeeds, then a dialog opens while "!" down is in flight.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().extend([KeyBehavior::Ok, KeyBehavior::Pending(entered.clone())]);
+        let mut input = Input::new(&page, false).await;
+        let (res, ()) = tokio::join!(input.press("!"), async {
+            entered.notified().await;
+            open_dialog(&tab);
+        });
+        assert!(res.unwrap_err().downcast_ref::<Interrupted>().is_some());
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+        assert_eq!(codes, vec!["ShiftLeft"]);
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+            ]
+        );
+        drop(input);
+
+        // Reconciliation while the dialog is still open must retain the held Shift code.
+        let mut during = Input::new(&page, false).await;
+        assert_eq!(during.modifiers, Modifiers::SHIFT);
+        assert_eq!(during.state.abandoned_modifiers.len(), 1);
+        assert_eq!(during.state.abandoned_modifiers[0].code, "ShiftLeft");
+        assert!(drain(&tab).is_empty());
+
+        // Once dismissed, the exact ShiftLeft up precedes the next unshifted key.
+        let _ = tab.events.send(browse_core::PageEvent::DialogClosed { accepted: false });
+        assert!(page.wait_until(std::time::Duration::from_secs(2), std::time::Duration::from_millis(5), |p| p.dialog().is_none()).await);
+        during.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(during.modifiers, Modifiers::NONE);
+        assert!(during.state.abandoned_modifiers.is_empty());
+        drop(during);
+
+        // A dialog opening while an abandoned ShiftRight release is in flight also retains that exact code.
+        page.input.lock().await.abandoned_modifiers.push(KeyDef {
+            key: "Shift".into(),
+            code: "ShiftRight".into(),
+            text: String::new(),
+        });
+        let releasing = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().push_back(KeyBehavior::Pending(releasing.clone()));
+        let (mut right, ()) = tokio::join!(Input::new(&page, false), async {
+            releasing.notified().await;
+            open_dialog(&tab);
+        });
+        assert_eq!(right.modifiers, Modifiers::SHIFT);
+        assert_eq!(right.state.abandoned_modifiers.len(), 1);
+        assert_eq!(right.state.abandoned_modifiers[0].code, "ShiftRight");
+        assert_eq!(drain(&tab), vec![ev(false, "ShiftRight", "Shift", Modifiers::NONE)]);
+
+        let _ = tab.events.send(browse_core::PageEvent::DialogClosed { accepted: false });
+        assert!(page.wait_until(std::time::Duration::from_secs(2), std::time::Duration::from_millis(5), |p| p.dialog().is_none()).await);
+        right.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftRight", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(right.modifiers, Modifiers::NONE);
+        assert!(right.state.abandoned_modifiers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn type_text_rejected_final_shift_up_blocks_submit_and_reconciles() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let mut input = Input::new(&page, false).await;
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Err("shift up boom"),
+        ]);
+        let budget = browse_core::EvictionBudget::new(page.tab());
+        let err = crate::actions::type_and_submit(&budget, &mut input, "A", 0.0, false, true).await.unwrap_err();
+        assert!(err.to_string().contains("shift up boom"), "{err}");
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+        assert_eq!(codes, vec!["ShiftLeft"]);
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "KeyA", "A", Modifiers::SHIFT),
+                ev(false, "KeyA", "A", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+
+        // Once the driver accepts the release, Enter is preceded by ShiftLeft up rather than sent as Shift+Enter.
+        input.press("Enter").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "Enter", "Enter", Modifiers::NONE),
+                ev(false, "Enter", "Enter", Modifiers::NONE),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::NONE);
+        assert!(input.state.abandoned_modifiers.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn press_stalled_shift_up_times_out_when_unbounded_and_warns_against_replay() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().extend([
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Ok,
+            KeyBehavior::Pending(stalled),
+        ]);
+
+        let mut input = Input::new(&page, false).await;
+        assert!(!input.bounded, "normal press calls run with bounded = false");
+        let started = tokio::time::Instant::now();
+        let mut phase = input.phase(SideEffect::Press);
+        let res = tokio::time::timeout(BOUNDED_REPLY * 4, phase.press("!"))
+            .await
+            .expect("modifier release must time out even when bounded = false");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= BOUNDED_REPLY && elapsed < BOUNDED_REPLY * 4, "unexpected elapsed: {elapsed:?}");
+
+        let err = res.as_ref().unwrap_err();
+        assert!(
+            err.chain().any(|e| matches!(e.downcast_ref::<DriverError>(), Some(DriverError::Timeout(d)) if *d == BOUNDED_REPLY)),
+            "expected typed DriverError::Timeout, got: {err:?}"
+        );
+        assert!(lost_contact(err), "expected lost_contact for modifier release timeout: {err:?}");
+
+        let surfaced = after_dispatch(phase.finish(res)).unwrap_err().to_string();
+        assert!(surfaced.contains("may already have handled it"), "{surfaced}");
+        let lower = surfaced.to_ascii_lowercase();
+        assert!(!lower.contains("try again") && !lower.contains("retry"), "{surfaced}");
+
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
+        let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+        assert_eq!(codes, vec!["ShiftLeft"]);
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "Digit1", "!", Modifiers::SHIFT),
+                ev(false, "Digit1", "!", Modifiers::SHIFT),
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+            ]
+        );
+        drop(input);
+
+        // Next Input reconciles the unacknowledged ShiftLeft before dispatching the next key.
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+        next.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn type_text_cancelled_during_delay_retains_shift_for_next_input() {
+        let (page, tab) = recording_page().await;
+        let drain = |tab: &RecordingTab| -> Vec<(bool, String, String, Modifiers)> {
+            let mut keys = tab.keys.lock().unwrap();
+            let out = keys.iter().map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers)).collect();
+            keys.clear();
+            out
+        };
+        let ev = |down: bool, code: &str, key: &str, modifiers: Modifiers| {
+            (down, code.to_string(), key.to_string(), modifiers)
+        };
+
+        // Cancel type_text("A", 2000.0) during the post-character delay after KeyA up, while ShiftLeft is still held.
+        {
+            let mut input = Input::new(&page, false).await;
+            let cancelled = tokio::time::timeout(std::time::Duration::from_millis(500), input.type_text("A", 2000.0)).await;
+            assert!(cancelled.is_err(), "type_text should still be sleeping in the 2000 ms delay");
+            assert_eq!(input.modifiers, Modifiers::SHIFT);
+            let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+            assert_eq!(codes, vec!["ShiftLeft"]);
+        }
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT),
+                ev(true, "KeyA", "A", Modifiers::SHIFT),
+                ev(false, "KeyA", "A", Modifiers::SHIFT),
+            ]
+        );
+
+        // The next Input releases the retained ShiftLeft before dispatching its own key.
+        let mut next = Input::new(&page, false).await;
+        assert_eq!(next.modifiers, Modifiers::NONE);
+        assert!(next.state.abandoned_modifiers.is_empty());
+        next.type_text("a", 0.0).await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+        drop(next);
+
+        // Cancelling while ShiftLeft down itself is still in flight also retains ShiftLeft for reconciliation.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        tab.key_behaviors.lock().unwrap().push_back(KeyBehavior::Pending(entered.clone()));
+        {
+            let mut input = Input::new(&page, false).await;
+            {
+                let typing = input.type_text("A", 0.0);
+                tokio::pin!(typing);
+                tokio::select! {
+                    biased;
+                    res = &mut typing => panic!("type_text unexpectedly completed: {res:?}"),
+                    _ = entered.notified() => {}
+                }
+            }
+            assert_eq!(input.modifiers, Modifiers::SHIFT);
+            let codes: Vec<&str> = input.state.abandoned_modifiers.iter().map(|k| k.code.as_str()).collect();
+            assert_eq!(codes, vec!["ShiftLeft"]);
+        }
+        assert_eq!(drain(&tab), vec![ev(true, "ShiftLeft", "Shift", Modifiers::SHIFT)]);
+
+        let mut after = Input::new(&page, false).await;
+        assert_eq!(after.modifiers, Modifiers::NONE);
+        assert!(after.state.abandoned_modifiers.is_empty());
+        after.press("a").await.unwrap();
+        assert_eq!(
+            drain(&tab),
+            vec![
+                ev(false, "ShiftLeft", "Shift", Modifiers::NONE),
+                ev(true, "KeyA", "a", Modifiers::NONE),
+                ev(false, "KeyA", "a", Modifiers::NONE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn press_rejects_already_held_primary_modifier_without_dispatch() {
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.key_down(&Modifier::Shift.key_def()).await.unwrap();
+        tab.keys.lock().unwrap().clear();
+
+        for combo in ["Shift", "Control+Shift", "Shift+Shift"] {
+            let err = input.press(combo).await.unwrap_err();
+            assert!(err.to_string().contains("already held"), "{combo}: {err}");
+            assert!(tab.keys.lock().unwrap().is_empty(), "{combo} must not dispatch any key event");
+            assert_eq!(input.modifiers, Modifiers::SHIFT, "{combo}");
+        }
+
+        // A different primary modifier still presses cleanly while preserving the caller's Shift.
+        input.press("Control").await.unwrap();
+        let ctrl_shift = Modifiers(Modifiers::CONTROL.bits() | Modifiers::SHIFT.bits());
+        let recorded: Vec<(bool, String, String, Modifiers)> = tab
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|k| (k.down, k.code.clone(), k.key.clone(), k.modifiers))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                (true, "ControlLeft".to_string(), "Control".to_string(), ctrl_shift),
+                (false, "ControlLeft".to_string(), "Control".to_string(), Modifiers::SHIFT),
+            ]
+        );
+        assert_eq!(input.modifiers, Modifiers::SHIFT);
     }
 
     #[tokio::test]
@@ -1485,7 +2901,8 @@ mod tests {
         ] {
             let (cdp, page) = RealPointerCdp::attach(case).await;
             let (err, (pressed, btns), after_reset) = click_err(&page).await;
-            assert!(err.to_string().contains(msg) && !pressed && btns == expected_btns && after_reset == 0, "{err}");
+            // The Down went out, so the click counts as pressed and a caller doesn't press again (#745).
+            assert!(err.to_string().contains(msg) && pressed && btns == expected_btns && after_reset == 0, "{err}");
             assert_eq!(cdp.mouse_events.lock().unwrap().iter().any(|e| e["type"] == "mouseReleased"), released);
             cdp.assert_next_move_clean(&page).await;
         }
@@ -1713,20 +3130,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_drag_moves_back_to_its_start_before_releasing() {
+    async fn abandoned_press_releases_outside_viewport_without_poisoning_pointer() {
+        let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
+        {
+            let mut input = Input::new(&page, false).await;
+            let stopped = tokio::time::timeout(std::time::Duration::from_millis(60), input.hold(Point { x: 10.0, y: 20.0 }, "left", 30_000)).await;
+            assert!(stopped.is_err());
+        }
+        let input = Input::new(&page, false).await;
+        assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, None));
+        drop(input);
+        {
+            let events = cdp.mouse_events.lock().unwrap();
+            let released = events.iter().find(|e| e["type"] == "mouseReleased").expect("missing release");
+            assert_eq!((&released["x"], &released["y"], &released["clickCount"]),
+                (&serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(0)));
+            assert!(events.iter().all(|e| e["type"] != "mouseMoved" || e["buttons"] == 0), "{events:?}");
+        }
+
+        // reset() after a failed click also releases outside the viewport rather than clicking the pressed point.
+        let (cdp, page) = RealPointerCdp::attach(RealCdpCase::MoveErrorAfterDown).await;
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.click(Point { x: 10.0, y: 20.0 }, "left", 1).await.is_err());
+            input.reset().await;
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, None));
+        }
+        let events = cdp.mouse_events.lock().unwrap();
+        let released = events.iter().find(|e| e["type"] == "mouseReleased").expect("missing release");
+        assert_eq!((&released["x"], &released["y"], &released["clickCount"]),
+            (&serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(0)));
+    }
+
+    #[tokio::test]
+    async fn failed_drag_moves_outside_viewport_before_releasing() {
         // A popup took over before the release at the target went out. Neither the cleanup nor the next action
-        // (Escape, say) may drop it there: the pointer goes back to the start with the button held, then releases.
-        fn assert_returned_to_start(events: &[serde_json::Value]) {
+        // (Escape, say) may drop it on the target or click the start: move outside the viewport, then release.
+        fn assert_released_outside(events: &[serde_json::Value]) {
             let after: Vec<_> = events.iter().skip_while(|e| e["type"] != "mousePressed").skip(1).collect();
             let release = after.iter().rposition(|e| e["type"] == "mouseReleased").expect("no release");
             assert!(release > 0, "{after:?}");
             let (moved, released) = (after[release - 1], after[release]);
             assert_eq!((&moved["type"], &moved["x"], &moved["y"], &moved["buttons"]),
-                (&serde_json::json!("mouseMoved"), &serde_json::json!(10.0), &serde_json::json!(20.0), &serde_json::json!(1)), "{after:?}");
-            assert_eq!((&released["x"], &released["y"]), (&serde_json::json!(10.0), &serde_json::json!(20.0)));
-            // After the drag's own failed release, nothing else goes out at the target.
+                (&serde_json::json!("mouseMoved"), &serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(1)), "{after:?}");
+            assert_eq!((&released["x"], &released["y"], &released["clickCount"]),
+                (&serde_json::json!(-1.0), &serde_json::json!(-1.0), &serde_json::json!(0)));
+            // After the drag's own failed release, nothing else goes out at the target or start.
             let drag_release = after.iter().position(|e| e["type"] == "mouseReleased").unwrap();
-            assert!(after[drag_release + 1..].iter().all(|e| (&e["x"], &e["y"]) != (&serde_json::json!(80.0), &serde_json::json!(90.0))), "{after:?}");
+            assert!(after[drag_release + 1..].iter().all(|e| {
+                let pt = (&e["x"], &e["y"]);
+                pt != (&serde_json::json!(80.0), &serde_json::json!(90.0))
+                    && pt != (&serde_json::json!(10.0), &serde_json::json!(20.0))
+            }), "{after:?}");
         }
         let (from, to) = (Point { x: 10.0, y: 20.0 }, Point { x: 80.0, y: 90.0 });
 
@@ -1738,8 +3193,8 @@ mod tests {
             assert!(input.drag(from, to, 1).await.is_err());
         }
         drop(Input::new(&page, false).await);
-        assert_returned_to_start(&cdp.mouse_events.lock().unwrap());
-        assert_eq!(page.input.lock().await.pointer, Some(from));
+        assert_released_outside(&cdp.mouse_events.lock().unwrap());
+        assert_eq!(page.input.lock().await.pointer, None);
 
         // reset() after the failed drag releases it.
         let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
@@ -1748,11 +3203,11 @@ mod tests {
             let mut input = Input::new(&page, false).await;
             assert!(input.drag(from, to, 1).await.is_err());
             input.reset().await;
-            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, Some(from)));
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.pointer), (0, 0, None));
         }
-        assert_returned_to_start(&cdp.mouse_events.lock().unwrap());
+        assert_released_outside(&cdp.mouse_events.lock().unwrap());
 
-        // In a hidden tab the move back can stall: the release still goes out at the start, so the button isn't stuck.
+        // In a hidden tab the move out can stall: the release still goes out outside the viewport, so the button isn't stuck.
         for use_reset in [false, true] {
             let (cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
             cdp.queue_up(&[UpAction::Fail]);
@@ -1765,13 +3220,315 @@ mod tests {
                 }
             }
             drop(Input::new(&page, false).await);
-            assert_returned_to_start(&cdp.mouse_events.lock().unwrap());
+            assert_released_outside(&cdp.mouse_events.lock().unwrap());
             {
                 let st = page.input.lock().await;
-                assert_eq!((st.abandoned_buttons, st.buttons, st.pointer), (0, 0, Some(from)), "reset: {use_reset}");
+                assert_eq!((st.abandoned_buttons, st.buttons, st.pointer), (0, 0, None), "reset: {use_reset}");
             }
             cdp.held_moves_pend.store(false, std::sync::atomic::Ordering::SeqCst);
             cdp.assert_next_move_clean(&page).await;
         }
+    }
+
+    #[test]
+    fn after_dispatch_hides_retry_advice_for_stale_uncertain_delivery() {
+        let err = anyhow::Error::new(crate::page::StaleContext)
+            .context("The page navigated or re-rendered while browse was reading it; try again.");
+        let out = after_dispatch::<()>(Delivery::Uncertain { err, effect: SideEffect::Fill }).unwrap_err();
+        let text = out.to_string();
+        let lower = text.to_ascii_lowercase();
+        assert!(text.contains("may already have handled it"), "{text}");
+        assert!(!lower.contains("try again") && !lower.contains("retry"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn scoped_phases_preserve_cumulative_dispatch() {
+        let (_cdp, page) = RealPointerCdp::attach(RealCdpCase::ImmediateOk).await;
+        let mut input = Input::new(&page, false).await;
+        assert!(!input.dispatched());
+
+        // Nested phase: an inner phase that dispatches nothing must not erase an outer dispatch
+        // (e.g. fill's focus click or Select All followed by a first-key popup refusal).
+        let mut outer = input.phase(SideEffect::Fill);
+        outer.mark_dispatched();
+        let inner = outer.phase(SideEffect::Fill);
+        assert!(!inner.phase_dispatched());
+        let inner_delivery = inner.finish::<()>(Err(anyhow!("popup")));
+        assert!(matches!(inner_delivery, Delivery::NotSent(_)));
+        assert!(outer.phase_dispatched());
+        let outer_delivery = outer.finish(inner_delivery.into_result());
+        assert!(matches!(outer_delivery, Delivery::Uncertain { effect: SideEffect::Fill, .. }));
+        assert!(input.dispatched());
+
+        // Sequential phase: stays phase-local for retry checks, while finish_with_prior preserves
+        // the earlier step's delivery and never downgrades to NotSent.
+        let next = input.phase(SideEffect::Type);
+        assert!(!next.phase_dispatched());
+        assert!(matches!(next.finish::<()>(Err(anyhow!("popup"))), Delivery::NotSent(_)));
+        assert!(input.dispatched());
+
+        let next = input.phase(SideEffect::Type);
+        let delivery = next.finish_with_prior::<()>(Err(anyhow!("popup")), SideEffect::Click);
+        assert!(matches!(delivery, Delivery::Uncertain { effect: SideEffect::Click, .. }));
+
+        // Once the later phase itself dispatches, its own SideEffect wins.
+        let mut next = input.phase(SideEffect::Type);
+        next.mark_dispatched();
+        let delivery = next.finish_with_prior::<()>(Err(anyhow!("popup")), SideEffect::Click);
+        assert!(matches!(delivery, Delivery::Uncertain { effect: SideEffect::Type, .. }));
+    }
+
+    #[tokio::test]
+    async fn uncertain_drag_only_reconciles_when_button_may_be_held() {
+        let (from, to) = (Point { x: 10.0, y: 20.0 }, Point { x: 80.0, y: 90.0 });
+
+        let (page, tab) = recording_page().await;
+        *tab.drag_result.lock().unwrap() = Some(DragDelivery::Uncertain {
+            err: DriverError::Unsupported("a drag the page cancelled or did not accept"),
+            button_may_be_held: false,
+        });
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.drag(from, to, 1).await.is_err());
+            assert!(input.dispatched());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start, input.state.pointer), (0, 0, None, None));
+            input.reset().await;
+        }
+        drop(Input::new(&page, false).await);
+        let order = tab.order.lock().unwrap().clone();
+        assert!(order.is_empty(), "unexpected cleanup pointer events: {order:?}");
+
+        let (page, tab) = recording_page().await;
+        *tab.drag_result.lock().unwrap() = Some(DragDelivery::Uncertain {
+            err: DriverError::Interrupted { message: "cut off".into(), reattached: false },
+            button_may_be_held: true,
+        });
+        {
+            let mut input = Input::new(&page, false).await;
+            assert!(input.drag(from, to, 1).await.is_err());
+            assert!(input.dispatched());
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start), (1, 1, Some(from)));
+            input.reset().await;
+            assert_eq!((input.state.abandoned_buttons, input.state.buttons, input.state.drag_start, input.state.pointer), (0, 0, None, None));
+        }
+        assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "move-ack", "up"]);
+    }
+
+    fn sub_element() -> Element {
+        Element {
+            frame: "sub".into(),
+            handle: browse_core::RemoteRef::new(FrameId::from("sub"), browse_core::World::Isolated, browse_core::DocumentId(2), "el"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_timeout_and_stale_never_press_and_hover_skips_unbounded_move() {
+        let (at, local) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 });
+        let wait = std::time::Duration::from_millis(250);
+
+        for (failure, check_msg) in [(DriverError::Timeout(wait), true), (DriverError::Stale, false)] {
+            let (page, tab) = recording_page_with(true, MoveBehavior::Immediate).await;
+            *tab.sync_result.lock().unwrap() = Some(Err(failure));
+            let mut input = Input::new(&page, false).await;
+            input.modifiers = Modifiers::SHIFT;
+            input.expect_frame(sub_element(), "Buy".into(), at, local, wait);
+            let err = input.click(at, "left", 1).await.unwrap_err();
+            if check_msg {
+                assert!(err.to_string().contains("nothing was clicked"), "{err}");
+            }
+            assert!(!input.pressed());
+            assert!(!tab.order.lock().unwrap().contains(&"down"));
+            assert_eq!(*tab.sync_calls.lock().unwrap(), vec![((100.0, 200.0), Modifiers::SHIFT)]);
+        }
+
+        let (page, tab) = recording_page_with(true, MoveBehavior::FlushOnDown).await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(true));
+        let mut input = Input::new(&page, false).await;
+        input.expect_frame(sub_element(), "Buy".into(), at, local, wait);
+        tokio::time::timeout(std::time::Duration::from_millis(200), input.move_to(at, 1)).await.unwrap().unwrap();
+        assert!(tab.order.lock().unwrap().is_empty(), "armed OOPIF hover must not await an unbounded initial move");
+        assert_eq!(*tab.hit_calls.lock().unwrap(), vec!["sub", "top"]);
+    }
+
+    #[tokio::test]
+    async fn sync_hit_test_revalidates_element_and_ancestor_before_pressing() {
+        let (at, local) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 });
+        let wait = std::time::Duration::from_millis(250);
+
+        for (hits, offset, needle) in [
+            (vec!["<div>local overlay</div>"], (50.0, 100.0), "local overlay"),
+            (vec!["done", "<div>parent modal</div>"], (50.0, 100.0), "parent modal"),
+            (vec!["notconnected"], (50.0, 100.0), "document changed"),
+            (vec!["done", "notconnected"], (50.0, 100.0), "document changed"),
+            (vec!["done", "done"], (50.0, 140.0), "iframe moved"),
+        ] {
+            let (page, tab) = recording_page_with(true, MoveBehavior::Immediate).await;
+            *tab.sync_result.lock().unwrap() = Some(Ok(true));
+            *tab.frame_offset.lock().unwrap() = offset;
+            *tab.hit_results.lock().unwrap() = hits.into();
+            let mut input = Input::new(&page, false).await;
+            input.expect_frame(sub_element(), "Buy".into(), at, local, wait);
+            let err = input.click(at, "left", 1).await.unwrap_err();
+            assert!(err.to_string().contains(needle), "expected {needle:?} in {err}");
+            assert!(!input.pressed());
+            assert!(!tab.order.lock().unwrap().contains(&"down"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_drag_approaches_before_sync_without_duplicate_arrival() {
+        let (from, local, to) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 }, Point { x: 260.0, y: 340.0 });
+        let wait = std::time::Duration::from_millis(250);
+
+        let (page, tab) = recording_page().await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(true));
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+        input.drag(from, to, 1).await.unwrap();
+        let moves = tab.moves.lock().unwrap().clone();
+        assert!(!moves.is_empty(), "expected human approach moves before OOPIF sync");
+        assert_eq!(*tab.moves_before_sync.lock().unwrap(), vec![moves.len()]);
+        assert_ne!(moves.last(), Some(&(from.x, from.y)), "approach must stop short of from: {moves:?}");
+        assert_eq!(*tab.sync_calls.lock().unwrap(), vec![((100.0, 200.0), Modifiers::NONE)]);
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![true], "synced drag must skip driver's initial move to from");
+
+        // Same-process iframe / non-OOPIF driver: sync returns false, so driver.drag issues the arrival move to from.
+        let (page, tab) = recording_page().await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(false));
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+        input.drag(from, to, 1).await.unwrap();
+        let moves = tab.moves.lock().unwrap().clone();
+        assert!(!moves.is_empty() && moves.last() != Some(&(from.x, from.y)));
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![false]);
+
+        // Unarmed (point or forced) drag: approach stops short of from and driver.drag sends the arrival move.
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.drag(from, to, 1).await.unwrap();
+        let moves = tab.moves.lock().unwrap().clone();
+        assert!(!moves.is_empty(), "expected human approach moves before drag");
+        assert_ne!(moves.last(), Some(&(from.x, from.y)), "driver.drag sends the final move to from: {moves:?}");
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_drag_revalidates_origin_after_approach() {
+        let (from, local, to) = (Point { x: 150.0, y: 300.0 }, Point { x: 100.0, y: 200.0 }, Point { x: 260.0, y: 340.0 });
+        let wait = std::time::Duration::from_millis(250);
+        let top_element = || Element {
+            frame: "top".into(),
+            handle: browse_core::RemoteRef::new(FrameId::from("top"), browse_core::World::Isolated, browse_core::DocumentId(1), "card"),
+        };
+
+        // Main-frame element covered by a hover menu or detached during approach is rejected before dragging.
+        for (hit, needle) in [("<div>hover menu</div>", "hover menu"), ("notconnected", "document changed")] {
+            let (page, tab) = recording_page().await;
+            *tab.hit_results.lock().unwrap() = vec![hit].into();
+            let mut input = Input::new(&page, true).await;
+            input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+            input.expect_hit_target(top_element(), "Card".into(), from, from);
+            let err = input.drag(from, to, 1).await.unwrap_err();
+            assert!(err.to_string().contains(needle), "expected {needle:?} in {err}");
+            assert!(tab.drag_arrived.lock().unwrap().is_empty(), "must not start drag after failed revalidation");
+            assert!(tab.sync_calls.lock().unwrap().is_empty(), "unscrolled target must not call sync_hit_test");
+        }
+
+        // Unscrolled child frame shifted during approach is rejected before dragging.
+        let (page, tab) = recording_page().await;
+        *tab.frame_offset.lock().unwrap() = (50.0, 140.0);
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_hit_target(sub_element(), "Card".into(), from, local);
+        let err = input.drag(from, to, 1).await.unwrap_err();
+        assert!(err.to_string().contains("iframe moved"), "{err}");
+        assert!(tab.drag_arrived.lock().unwrap().is_empty());
+
+        // Scrolled same-process / non-OOPIF frame (sync returns false) still revalidates after approach.
+        let (page, tab) = recording_page().await;
+        *tab.sync_result.lock().unwrap() = Some(Ok(false));
+        *tab.hit_results.lock().unwrap() = vec!["<div>menu</div>"].into();
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 10.0, y: 10.0 });
+        input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+        let err = input.drag(from, to, 1).await.unwrap_err();
+        assert!(err.to_string().contains("menu"), "{err}");
+        assert!(tab.drag_arrived.lock().unwrap().is_empty());
+
+        // Source covered mid-settle (before_press) is rejected without pressing for both unsynced and synced drags.
+        for synced in [false, true] {
+            let (page, tab) = recording_page().await;
+            let mut input = Input::new(&page, true).await;
+            input.state.pointer = Some(from);
+            if synced {
+                *tab.sync_result.lock().unwrap() = Some(Ok(true));
+                input.expect_frame(sub_element(), "Card".into(), from, local, wait);
+            } else {
+                input.expect_hit_target(top_element(), "Card".into(), from, from);
+            }
+            let mut drag = std::pin::pin!(input.drag(from, to, 1));
+            tokio::select! {
+                biased;
+                res = &mut drag => panic!("drag finished before settle completed (synced={synced}): {res:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+            assert!(tab.hit_calls.lock().unwrap().is_empty(), "revalidation must run after settle (synced={synced})");
+            *tab.hit_results.lock().unwrap() = vec!["<div>hover menu</div>"].into();
+            let err = drag.await.unwrap_err();
+            assert!(err.to_string().contains("hover menu"), "expected cover rejection (synced={synced}), got {err}");
+            assert!(tab.drag_arrived.lock().unwrap().is_empty(), "must not press when covered during settle (synced={synced})");
+        }
+
+        // Non-human drag skips approach and therefore does not issue an extra hit-test.
+        let (page, tab) = recording_page().await;
+        let mut input = Input::new(&page, false).await;
+        input.expect_hit_target(top_element(), "Card".into(), from, from);
+        input.drag(from, to, 1).await.unwrap();
+        assert!(tab.hit_calls.lock().unwrap().is_empty());
+        assert_eq!(*tab.drag_arrived.lock().unwrap(), vec![false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drag_ends_preserves_source_expectation_across_destination_scroll() {
+        let (page, tab) = recording_page().await;
+        let ctx = browse_core::ToolContext {
+            browser: Arc::new(browse_core::testing::SingleTabBrowser::new(tab.clone())),
+            file_roots: vec![],
+        };
+        let tab_state = crate::state::tab(&ctx, 1).await.unwrap();
+        // Initial source hit-test passes; post-approach revalidation during drag sees a cover over the fixed source.
+        *tab.hit_results.lock().unwrap() = vec!["done", "<div>hover menu</div>"].into();
+        let mut input = Input::new(&page, true).await;
+        input.state.pointer = Some(Point { x: 400.0, y: 300.0 });
+        let from_spec = crate::target::Spec::Selector("#src".into());
+        let to_spec = crate::target::Spec::Selector("#dst".into());
+        let options = crate::actions::PointerOptions {
+            timeout: std::time::Duration::from_secs(2),
+            force: false,
+            position: None,
+            hit_test: true,
+            enabled: false,
+        };
+
+        let (from, to) = crate::actions::drag_ends(
+            &page,
+            &tab_state,
+            &mut input,
+            (Some(&from_spec), None),
+            (Some(&to_spec), None),
+            options,
+        )
+        .await
+        .unwrap();
+        assert!(tab.wheel_sent.load(std::sync::atomic::Ordering::SeqCst) > 0, "expected destination lookup to scroll");
+        assert!(input.target_frame.is_some(), "source expectation must survive destination wheel scroll");
+
+        let err = input.drag(from.at, to.at, 1).await.unwrap_err();
+        assert!(err.to_string().contains("hover menu"), "expected cover rejection, got {err}");
+        assert_eq!(tab.hit_calls.lock().unwrap().len(), 2, "expected initial hit-test and post-approach revalidation");
+        assert!(tab.drag_arrived.lock().unwrap().is_empty(), "must not press when source is covered during approach");
     }
 }

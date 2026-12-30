@@ -131,7 +131,8 @@ pub(crate) fn type_schema() -> Value {
             "text": { "type": "string" },
             "delay": { "type": "number", "description": "Extra milliseconds between keys." },
             "submit": { "type": "boolean" },
-            "timeout": { "type": "integer" },
+            "shiftEnter": { "type": "boolean", "description": "Labs: type each newline in text as Shift+Enter instead of Enter, a line break in web chats and rich-text editors that send on Enter." },
+            "timeout": { "type": "integer", "description": "Milliseconds to wait for the element (default 10000). Typing itself gets extra time for every character." },
         })))),
         &["text"],
     )
@@ -146,7 +147,7 @@ pub(crate) fn press_schema() -> Value {
         with_frame(target_props(props(json!({
             "key": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
             "count": { "type": "integer", "description": "Repeat the key(s), e.g. 3 x ArrowDown." },
-            "timeout": { "type": "integer" },
+            "timeout": { "type": "integer", "description": "Milliseconds to wait for the element (default 10000). Each key press gets extra time." },
         })))),
         &["key"],
     )
@@ -180,7 +181,7 @@ pub(crate) fn hover_schema() -> Value {
     )
 }
 
-pub(crate) const DRAG: &str = "Drag from one element or point to another with the mouse (HTML5 drag and drop included). from/to are a ref or selector string, or { ref | selector | x, y }.";
+pub(crate) const DRAG: &str = "Drag from one element or point to another with the mouse (HTML5 drag and drop included). from/to are a ref or selector string, or { ref | selector | x, y }. Both elements must fit on screen together; when scrolling to one moves the other out of view, it fails and drags nothing.";
 
 pub(crate) fn drag_schema() -> Value {
     let end = json!({ "anyOf": [{ "type": "string" }, { "type": "object", "properties": { "ref": { "type": "string" }, "selector": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" } }, "additionalProperties": false }] });
@@ -211,7 +212,7 @@ pub(crate) fn scroll_schema() -> Value {
     )
 }
 
-pub(crate) const EVAL: &str = "Run JavaScript in the page and return its result as { value } (JSON). An expression's value is returned (promises are awaited, await works). Statements (const/let, loops, several lines) return the value of their last expression statement, like a console (`const a = 3; a` gives 3), or what they `return`. Declarations stay local to the call and never leak into the page. DOM nodes come back as \"<tag#id.class>\", Map as an object, Set as an array, Date as an ISO string, Errors as {name, message}, cycles as \"[Circular]\". A script still running at the timeout is stopped. By default it runs in browse's isolated world: it sees the DOM but not the page's own JS globals, and the page can't see it. world \"main\" runs in the page's own world (window variables, frameworks) and is visible to it. With ref/selector or arg, expression must be a function, called as (element, arg) => ...; e.g. expression \"(el) => el.href\" with ref \"e5\". Without them, a function written as the whole expression is called with no arguments, so \"() => document.title\" works like \"document.title\". frame (a selector of an <iframe>) runs in that frame. Results over 100k characters are cut (value is then null and truncated says why). Results are returned as-is, without secret redaction.";
+pub(crate) const EVAL: &str = "Run JavaScript in the page and return its result as { value } (JSON). An expression's value is returned (promises are awaited, await works). Statements (const/let, loops, several lines) return the value of their last expression statement, like a console (`const a = 3; a` gives 3), or what they `return`. Declarations stay local to the call and never leak into the page. DOM nodes come back as \"<tag#id.class>\", Map as an object, Set as an array, Date as an ISO string, Errors as {name, message}, cycles as \"[Circular]\". A script still running at the timeout is stopped. By default it runs in browse's isolated world: it sees the DOM but not the page's own JS globals, and the page can't see it. world \"main\" runs in the page's own world (window variables, frameworks) and is visible to it. With ref/selector or arg, expression must be a function, called as (element, arg) => ...; e.g. expression \"(el) => el.href\" with ref \"e5\". Without them, a function written as the whole expression is called with no arguments, so \"() => document.title\" works like \"document.title\". frame (a selector of an <iframe>) runs in that frame. Results over 100k characters or 100k values (each typed array element counts) are cut (value is then null and truncated says why). Results are returned as-is, without secret redaction.";
 
 /// What a page tool returns, as an MCP outputSchema. snapshot (text) and webmcp (whatever the page's tool returns) have
 /// none. Actions share what changed on the page (`aftermath`).
@@ -247,7 +248,7 @@ pub(crate) fn output_schema(name: &str) -> Option<Value> {
         "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &[]),
         "type" => browse_core::output_schema(with(json!({ "target": string(), "typed": { "type": "integer" } })), &[]),
         "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string(), "dismissed": string() })), &[]),
-        "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &["selected"]),
+        "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &[]),
         "hover" => browse_core::output_schema(with(json!({ "hovered": string() })), &[]),
         "drag" => browse_core::output_schema(with(json!({ "from": {}, "to": {}, "html5": { "type": "boolean" } })), &[]),
         "scroll" => browse_core::output_schema(

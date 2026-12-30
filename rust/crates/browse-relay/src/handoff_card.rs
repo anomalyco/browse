@@ -1,5 +1,5 @@
 //! The handoff card in a directly driven tab (no extension to show one): drawn by browse's isolated world in a closed
-//! shadow root at the end of the document, built with DOM calls alone (no markup, no style sheets) so a strict CSP or
+//! shadow root at the end of the document, built with DOM calls and a constructable `:host` sheet (no markup) so a strict CSP or
 //! Trusted Types can't stop it. A click counts only when it is the user's (trusted), lands on the card itself, and the
 //! card is shown as drawn: nothing over it, nothing fading, moving or filtering it or the page.
 

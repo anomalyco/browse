@@ -4,28 +4,37 @@
 //! of them; and the binary wires everything together.
 
 pub mod driver;
+pub mod features_gen;
 pub mod files;
 pub mod image;
+pub mod protocol_gen;
 pub mod rand;
 pub mod sys;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod time;
+pub mod wire_error;
+#[cfg(feature = "ws")]
+pub mod ws;
+
+pub use wire_error::{Delivery, SideEffect, WireError};
 
 pub use driver::{
     Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent,
-    Dialog, DialogKind, DocumentId, DragOutcome, DriverError, DriverInfo, DriverResult, Emulation, Eval, Evaluated,
+    Dialog, DialogKind, DocumentId, DragDelivery, DragOutcome, DriverError, DriverInfo, DriverResult, Emulation, Eval, Evaluated,
     FileChooser, FileChooserArm, Frame, FrameId, Geolocation, GuardedTabDriver, Image, ImageFormat, JsError, KeyEvent,
     LoadState, MediaFeature, MediaOverride, Modifiers, MouseButton, NavigationError, NavigationErrorKind, NavigationId,
     NetQuiet, NetQuietDisarm, NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,
     RequestId,
     ResponseHead, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription,
     TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, WindowPlacement, World, is_fragment_change, order_frames,
+    scoped_driver,
 };
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A tool's failure the agent can act on, returned as a tool error result instead of a transport error.
 #[derive(Debug, thiserror::Error)]
@@ -46,82 +55,152 @@ use tokio::sync::Mutex;
 
 pub type TabId = i64;
 
-/// An active eviction authorization: the tab, how many times foreign UI was evicted in it since input last reached
-/// the page, and whether it evicted any at all. Nested scopes for the same tab share both.
-#[derive(Clone)]
-struct EvictionScope {
+/// Why a string is not a valid [`SessionId`] or [`ScopeId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{0} id must be 1 to 128 ASCII letters, digits or any of '_', '.', ':', '-'")]
+pub struct InvalidId(&'static str);
+
+fn id_str(kind: &'static str, raw: &str) -> Result<Arc<str>, InvalidId> {
+    let valid = (1..=128).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+    if valid { Ok(raw.into()) } else { Err(InvalidId(kind)) }
+}
+
+/// Validated string ids: 1 to 128 ASCII bytes in `[A-Za-z0-9_.:-]`, checked when parsed or deserialized.
+macro_rules! validated_id {
+    ($(#[$meta:meta])* $name:ident, $kind:literal) => {
+        $(#[$meta])*
+        #[derive(Deserialize)]
+        #[serde(try_from = "String")]
+        pub struct $name(Arc<str>);
+
+        impl $name {
+            pub fn parse(raw: &str) -> Result<Self, InvalidId> {
+                id_str($kind, raw).map(Self)
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = InvalidId;
+            fn from_str(raw: &str) -> Result<Self, InvalidId> {
+                Self::parse(raw)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = InvalidId;
+            fn try_from(raw: &str) -> Result<Self, InvalidId> {
+                Self::parse(raw)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = InvalidId;
+            fn try_from(raw: String) -> Result<Self, InvalidId> {
+                Self::parse(&raw)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+    };
+}
+
+validated_id!(
+    /// The id of the agent session a call comes from (see [`SESSION_HEADER`]).
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    SessionId, "session"
+);
+
+validated_id!(
+    /// The scope a host browser groups sessions under: sessions in one scope share its tabs.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    ScopeId, "scope"
+);
+
+/// How many times one [`EvictionBudget`] may evict foreign extension UI without substantive input reaching the page
+/// in between. A popup that reopens each time the page regains focus would otherwise loop.
+pub const PROTECTED_UI_EVICTION_LIMIT: u32 = 3;
+
+/// Explicit capability authorizing eviction of another extension's UI in one `tab` (used only for explicit `Escape`
+/// dismissal and autofill menus that open mid-`fill`/`type`). Clones share the counter and dismissal flag; concurrent
+/// operations without this handle cannot inherit it.
+#[derive(Debug, Clone)]
+pub struct EvictionBudget {
     tab: TabId,
     evictions: Arc<std::sync::atomic::AtomicU32>,
     evicted: Arc<std::sync::atomic::AtomicBool>,
 }
 
-tokio::task_local! {
-    static PROTECTED_UI_EVICTION: EvictionScope;
-}
-
-/// How many times one eviction scope may evict foreign extension UI without any input reaching the page in between.
-/// A popup that reopens each time the page regains focus would otherwise be evicted and reattached in a loop.
-pub const PROTECTED_UI_EVICTION_LIMIT: u32 = 3;
-
-/// Runs `fut` with explicit authorization to evict another extension's UI in `tab` (used only for
-/// explicit `Escape` dismissal and autofill menus that open mid-`fill`/`type`). Scoped lexically to
-/// the polled future so concurrent operations on the same tab cannot inherit it.
-pub async fn with_protected_ui_eviction<F: std::future::Future>(tab: TabId, fut: F) -> F::Output {
-    let evicted = PROTECTED_UI_EVICTION
-        .try_with(|scope| (scope.tab == tab).then(|| scope.evicted.clone()))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    with_protected_ui_eviction_tracked(tab, evicted, fut).await
-}
-
-/// [with_protected_ui_eviction], setting `evicted` once the scope actually evicts foreign UI (see
-/// [note_protected_ui_evicted]), so the caller can tell a dismissal apart from a plain action.
-pub async fn with_protected_ui_eviction_tracked<F: std::future::Future>(
-    tab: TabId,
-    evicted: Arc<std::sync::atomic::AtomicBool>,
-    fut: F,
-) -> F::Output {
-    let evictions = PROTECTED_UI_EVICTION
-        .try_with(|scope| (scope.tab == tab).then(|| scope.evictions.clone()))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    PROTECTED_UI_EVICTION.scope(EvictionScope { tab, evictions, evicted }, fut).await
-}
-
-/// Whether the currently polled async operation is authorized to evict foreign extension UI in `tab`.
-pub fn protected_ui_eviction_allowed(tab: TabId) -> bool {
-    PROTECTED_UI_EVICTION.try_with(|scope| scope.tab == tab).unwrap_or(false)
-}
-
-/// Counts one eviction in the current scope for `tab`. False once the scope has evicted
-/// [`PROTECTED_UI_EVICTION_LIMIT`] times without input reaching the page, so the caller stops evicting.
-pub fn take_protected_ui_eviction(tab: TabId) -> bool {
-    use std::sync::atomic::Ordering;
-    PROTECTED_UI_EVICTION
-        .try_with(|scope| {
-            scope.tab == tab && scope.evictions.fetch_add(1, Ordering::SeqCst) < PROTECTED_UI_EVICTION_LIMIT
-        })
-        .unwrap_or(false)
-}
-
-/// Input reached the page in `tab`: a popup evicted before it isn't looping, so the current scope's count restarts.
-pub fn protected_ui_input_delivered(tab: TabId) {
-    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
-        if scope.tab == tab {
-            scope.evictions.store(0, std::sync::atomic::Ordering::SeqCst);
+impl EvictionBudget {
+    pub fn new(tab: TabId) -> Self {
+        Self {
+            tab,
+            evictions: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            evicted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
-    });
-}
+    }
 
-/// Records that the current eviction scope for `tab` removed foreign extension UI.
-pub fn note_protected_ui_evicted(tab: TabId) {
-    let _ = PROTECTED_UI_EVICTION.try_with(|scope| {
-        if scope.tab == tab {
-            scope.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
+    pub fn allows(&self, tab: TabId) -> bool {
+        self.tab == tab
+    }
+
+    /// Consumes one eviction slot for `tab`. Returns `false` for another tab or once
+    /// [`PROTECTED_UI_EVICTION_LIMIT`] evictions ran without substantive input reaching the page.
+    pub fn take(&self, tab: TabId) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.tab != tab {
+            return false;
         }
-    });
+        self.evictions
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < PROTECTED_UI_EVICTION_LIMIT).then_some(current + 1)
+            })
+            .is_ok()
+    }
+
+    /// Substantive input reached `tab`: restart the eviction count so a later popup isn't treated as a loop.
+    pub fn reset_on_input(&self, tab: TabId) {
+        if self.tab == tab {
+            self.evictions.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Records that an eviction under this budget removed foreign extension UI in `tab`.
+    pub fn note_evicted(&self, tab: TabId) {
+        if self.tab == tab {
+            self.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether any eviction under this budget removed foreign extension UI.
+    pub fn evicted(&self) -> bool {
+        self.evicted.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// How an agent tab is opened, kept with it for its life (and across relay restarts). Popups a tab opens inherit
@@ -153,6 +232,10 @@ pub struct TabOptions {
     /// Open this one tab in the window another tab is in (its numeric or chosen id, as given). Not kept with the tab.
     #[serde(skip)]
     pub window_of: Option<String>,
+    /// The URL this one new tab is about to load, for routing and checking it before the tab opens. Set only in code.
+    /// Not kept with the tab.
+    #[serde(skip)]
+    pub initial_url: Option<String>,
 }
 
 impl TabOptions {
@@ -200,6 +283,7 @@ impl TabOptions {
                 Some(Value::String(text)) => Some(text.trim().to_string()).filter(|t| !t.is_empty()),
                 Some(other) => anyhow::bail!("windowOf must be a tab id (a number or a chosen id like `work-mail`), not {other}"),
             },
+            initial_url: None,
         })
     }
 
@@ -259,9 +343,16 @@ impl TabInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffInfo {
+    #[serde(rename = "handoffId", default, skip_serializing_if = "String::is_empty")]
+    pub handoff_id: String,
     pub message: String,
     #[serde(rename = "startedAt")]
     pub started_at: String,
+}
+
+/// Whether a tool call withdraws a waiting handoff (`handoff` with `action: "cancel"`) instead of waiting on the user.
+pub fn is_handoff_cancel(name: &str, args: &Value) -> bool {
+    name == "handoff" && args.get("action").and_then(Value::as_str) == Some("cancel")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +436,11 @@ pub trait Browser: Send + Sync {
     async fn open_tab(&self, url: Option<&str>, options: &TabOptions) -> anyhow::Result<TabInfo>;
     async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>>;
     async fn close_tab(&self, tab: TabId) -> anyhow::Result<()>;
+    /// Closes a tab [`Self::open_tab`] just returned, before anyone was told its id. Unlike `close_tab`, this may
+    /// still work after the caller lost access to where that tab opened.
+    async fn abandon_new_tab(&self, tab: TabId) -> anyhow::Result<()> {
+        self.close_tab(tab).await
+    }
     async fn tab_driver(&self, tab: TabId) -> anyhow::Result<Arc<dyn TabDriver>>;
     async fn state(&self, tab: TabId) -> anyhow::Result<Arc<TabState>>;
     async fn handoff(&self, tab: TabId, message: &str) -> anyhow::Result<HandoffResult>;
@@ -370,6 +466,27 @@ pub trait Browser: Send + Sync {
     fn set_busy(&self, _tab: TabId, _key: &str, _busy: bool) {}
     fn resolve_tab(&self, value: &Value) -> anyhow::Result<TabId> {
         tab_arg(value)
+    }
+    /// Like [`Self::resolve_tab`], but also resolves a caller-chosen id whose browser is temporarily disconnected
+    /// without waiting for reconnect (for `handoff` `cancel`).
+    fn resolve_tab_for_cancel(&self, value: &Value) -> anyhow::Result<TabId> {
+        self.resolve_tab(value)
+    }
+    /// The harness host's own handle behind this browser, for tools that host registered to downcast.
+    fn host(&self) -> Option<&dyn Any> {
+        None
+    }
+    /// Whether navigate may open URLs of `scheme` (lowercase, without `:`) beyond the usual web schemes.
+    fn accepts_scheme(&self, _scheme: &str) -> bool {
+        false
+    }
+    /// Called once before a tool opens a new tab, ahead of [`Self::accepts_scheme`] and [`Self::open_grace`], with the
+    /// `browser` asked for and the URL as given. It may wait briefly for that browser to become available.
+    async fn prepare_open(&self, _browser: Option<&str>, _url: Option<&str>) {}
+    /// Extra time a call that opens a new tab gets for `open_tab`, given the `browser` asked for and the URL the tab
+    /// will load.
+    fn open_grace(&self, _browser: Option<&str>, _url: Option<&str>) -> Duration {
+        Duration::ZERO
     }
 }
 
@@ -535,6 +652,8 @@ pub const CLIENT_HEADER: &str = "OpenCode-Browser-Client";
 /// The tools an MCP client asked for (`browse mcp --tools plain|execute|all`); OPENCODE_BROWSER_TOOLS on the relay wins.
 pub const TOOLS_HEADER: &str = "OpenCode-Browser-Tools";
 pub const CALL_HEADER: &str = "OpenCode-Browser-Call";
+/// The [`SessionId`] of the agent session a call comes from.
+pub const SESSION_HEADER: &str = "OpenCode-Browser-Session";
 
 #[cfg(test)]
 mod tests {
@@ -592,5 +711,35 @@ mod tests {
             assert!(tab_argument(&value).is_err(), "{value} must not be a tab id");
         }
         assert!(tab_argument(&json!("99999999999999999999")).unwrap_err().to_string().contains("too large"));
+    }
+
+    #[test]
+    fn session_and_scope_ids_are_validated_when_parsed_or_deserialized() {
+        let longest = "a".repeat(128);
+        for id in ["s", "ses_01J-x.y:z", longest.as_str()] {
+            assert_eq!(SessionId::parse(id).unwrap().as_str(), id);
+            let session: SessionId = serde_json::from_value(json!(id)).unwrap();
+            assert_eq!(serde_json::to_value(&session).unwrap(), json!(id));
+            assert_eq!(id.parse::<ScopeId>().unwrap().to_string(), id);
+        }
+        let sessions: HashMap<SessionId, ScopeId> = serde_json::from_value(json!({ "ses_child": "ses_root" })).unwrap();
+        assert_eq!(sessions.get("ses_child").map(ScopeId::as_str), Some("ses_root"));
+        let too_long = "a".repeat(129);
+        for id in ["", " a", "a b", "a/b", "a\n", "é", too_long.as_str()] {
+            assert!(SessionId::parse(id).is_err() && ScopeId::parse(id).is_err(), "{id:?} must be refused");
+            assert!(serde_json::from_value::<SessionId>(json!(id)).is_err());
+            assert!(serde_json::from_value::<HashMap<SessionId, ScopeId>>(json!({ id: "root" })).is_err());
+            assert!(serde_json::from_value::<HashMap<SessionId, ScopeId>>(json!({ "s": id })).is_err());
+        }
+        assert!(serde_json::from_value::<SessionId>(json!(7)).is_err());
+    }
+
+    #[test]
+    fn initial_url_is_never_serialized_or_read_from_arguments() {
+        let options = TabOptions { initial_url: Some("https://example.com/".into()), ..TabOptions::default() };
+        assert_eq!(serde_json::to_value(&options).unwrap(), json!({}));
+        let args = json!({ "initialUrl": "https://example.com/", "url": "https://example.com/" });
+        assert_eq!(serde_json::from_value::<TabOptions>(args.clone()).unwrap().initial_url, None);
+        assert_eq!(TabOptions::from_args(&args).unwrap().initial_url, None);
     }
 }

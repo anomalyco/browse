@@ -93,6 +93,8 @@
   const clickOffsets = []
   const downUpPairs = []
   let pendingDown = null
+  const pendingKeydowns = new Map()
+  const keyDwells = []
 
   const record = (event) => {
     const now = performance.now()
@@ -161,6 +163,17 @@
     } else if (event.type === "mouseup" && pendingDown) {
       downUpPairs.push({ same: pendingDown.x === event.clientX && pendingDown.y === event.clientY })
       pendingDown = null
+    }
+    if (event.type === "keydown" && !event.repeat) {
+      const keyId = event.code || event.key
+      if (keyId) pendingKeydowns.set(keyId, event.timeStamp)
+    } else if (event.type === "keyup") {
+      const keyId = event.code || event.key
+      const downAt = keyId ? pendingKeydowns.get(keyId) : undefined
+      if (downAt !== undefined) {
+        pendingKeydowns.delete(keyId)
+        if (event.timeStamp >= downAt) keyDwells.push(event.timeStamp - downAt)
+      }
     }
 
     if (events.length >= maxEvents) return
@@ -259,13 +272,15 @@
 
   // ---- main-world traps: calls the page didn't make -------------------------------------------------
   const trapped = []
+  const stackFramePattern = /^\s*at\b|^[^@]*@.+:\d+(?::\d+)?\s*$/
   const trap = (owner, name, label) => {
     const original = owner[name]
     if (typeof original !== "function") return
     const wrapper = {
       [name](...args) {
         const stack = new Error().stack || ""
-        const foreign = stack.split("\n").slice(2).filter((line) => /\bat\b/.test(line) && !line.includes(pageScriptUrl))
+        const frames = stack.split("\n").filter((line) => stackFramePattern.test(line))
+        const foreign = frames.slice(1).filter((line) => !line.includes(pageScriptUrl))
         if (foreign.length > 0 && trapped.length < 50) {
           trapped.push({ api: label, stack: foreign.slice(0, 4).map((line) => line.trim().slice(0, 200)) })
         }
@@ -333,21 +348,40 @@
   const evictedDecoys = []
   const handoffNodes = []
   const unexpectedNodes = []
-  const decoyIframe = document.createElement("iframe")
-  decoyIframe.className = "decoy"
-  decoyIframe.id = "decoy-ext-frame"
-  decoyIframe.src = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/probe.html"
+  const unexpectedAttributes = []
+  const includeDecoyIframe = new URLSearchParams(location.search).get("decoy") === "1"
+  if (includeDecoyIframe) {
+    const decoyIframe = document.createElement("iframe")
+    decoyIframe.className = "decoy"
+    decoyIframe.id = "decoy-ext-frame"
+    decoyIframe.src = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/probe.html"
+    decoys.push(decoyIframe)
+  }
   const decoyBitwarden = document.createElement("div")
   decoyBitwarden.className = "decoy"
   decoyBitwarden.id = "bitwarden-decoy"
   const decoy1Password = document.createElement("com-1password-decoy")
   decoy1Password.className = "decoy"
   decoy1Password.id = "decoy-1p"
-  decoys.push(decoyIframe, decoyBitwarden, decoy1Password)
+  decoys.push(decoyBitwarden, decoy1Password)
   for (const node of decoys) document.body.appendChild(node)
 
   new MutationObserver((records) => {
     for (const rec of records) {
+      if (rec.type === "attributes") {
+        const target = rec.target
+        if (!target || target.nodeType !== 1) continue
+        if (target.closest && target.closest("#report, #ready, #drag-dst")) continue
+        if (target.dataset && target.dataset.probeInternal === "1") continue
+        const tag = target.tagName.toLowerCase()
+        if (rec.attributeName === "popover" && target.getAttribute("popover") === "manual") {
+          handoffNodes.push({ tag, popover: "manual", id: target.id || undefined })
+        }
+        if (unexpectedAttributes.length < 20) {
+          unexpectedAttributes.push({ tag, id: target.id || undefined, attr: rec.attributeName || undefined })
+        }
+        continue
+      }
       for (const node of rec.removedNodes) {
         if (decoys.includes(node)) {
           evictedDecoys.push({ tag: node.tagName.toLowerCase(), id: node.id || undefined, t: Math.round(performance.now() - started) })
@@ -367,7 +401,7 @@
         }
       }
     }
-  }).observe(document.documentElement, { childList: true, subtree: true })
+  }).observe(document.documentElement, { childList: true, subtree: true, attributes: true })
 
   // ---- environment snapshots (window + workers) -----------------------------------------------------
   const snapshotUrl = `${location.origin}/snapshot.js`
@@ -462,6 +496,7 @@
     out.sandboxed = await withTimeout(new Promise((resolve) => {
       try {
         const f = document.createElement("iframe")
+        f.dataset.probeInternal = "1"
         f.style.display = "none"
         f.setAttribute("sandbox", "allow-scripts")
         const onMsg = (ev) => {
@@ -518,8 +553,8 @@
   }
 
   // ---- globals, extension surface and DOM artifacts -------------------------------------------------
-  const knownAutomationGlobals = /^(cdc_|\$cdc_|\$wdc_|__playwright|__pw|__pwInitScripts|playwright|__webdriver|_selenium|callSelenium|_Selenium_IDE_Recorder|__nightmare|domAutomation|domAutomationController|__puppeteer|puppeteer|__lastWatirAlert|__driver_evaluate|__webdriver_evaluate|__selenium_evaluate|__fxdriver|_phantom|callPhantom|__stagehand|__browserUse|__opencode|marionette|__marionette|__bidi|__webdriver_script_fn|__webdriverFuncgeb)/i
-  const sourceUrlLeakPattern = /(pptr:|puppeteer_evaluation_script|__playwright|__pwInitScripts|debugger:\/\/\/VM|chrome-extension:\/\/|browse-prelude|injected-script)/i
+  const knownAutomationGlobals = /^(cdc_|\$cdc_|\$wdc_|__playwright|__pw|__pwInitScripts|playwright|__webdriver|_selenium|callSelenium|_Selenium_IDE_Recorder|__nightmare|domAutomation|domAutomationController|__puppeteer|puppeteer|__lastWatirAlert|__driver_evaluate|__webdriver_evaluate|__selenium_evaluate|__fxdriver|_phantom|callPhantom|__stagehand|__browserUse|__browse|__opencode|marionette|__marionette|__bidi|__webdriver_script_fn|__webdriverFuncgeb)/i
+  const sourceUrlLeakPattern = /(pptr:|puppeteer_evaluation_script|__playwright|__pwInitScripts|debugger:\/\/\/VM|chrome-extension:\/\/|moz-extension:\/\/|browse-prelude|injected-script)/i
   const globalArtifacts = () => {
     const frame = document.createElement("iframe")
     frame.dataset.probeInternal = "1"
@@ -545,9 +580,10 @@
       : null
     return {
       extraGlobals: extra.slice(0, 50),
-      automationGlobals: own.filter((name) => knownAutomationGlobals.test(name)),
+      automationGlobals: own.filter((name) => !pageGlobals.has(name) && knownAutomationGlobals.test(name)),
       documentAutomationKeys: Object.getOwnPropertyNames(document).filter((name) => knownAutomationGlobals.test(name)),
       htmlAttributes: Array.from(document.documentElement.attributes, (attribute) => attribute.name).filter((name) => name !== "lang"),
+      decoyIframeIncluded: includeDecoyIframe,
       evictedDecoys,
       handoffNodes,
       sourceUrlLeaks,
@@ -647,11 +683,8 @@
     const rawUpdates = events.filter((entry) => entry.type === "pointerrawupdate")
     const clicks = events.filter((entry) => entry.type === "click")
     const keydowns = events.filter((entry) => entry.type === "keydown")
-    const keyups = events.filter((entry) => entry.type === "keyup")
     const chromeX = (window.outerWidth - window.innerWidth) / 2
     const chromeY = window.outerHeight - window.innerHeight - chromeX
-    const dwell = []
-    for (let index = 0; index < Math.min(keydowns.length, keyups.length); index++) dwell.push(keyups[index].t - keydowns[index].t)
     const pressedPointer = events.filter((entry) => (entry.type === "pointerdown" || (entry.type === "pointermove" && entry.buttons > 0)) && typeof entry.pressure === "number")
     const decimalTenth = pointerMoves.filter((m) => {
       const isTenth = (v) => Math.abs(v * 10 - Math.round(v * 10)) < 0.002 && Math.abs(v - Math.round(v)) > 0.01
@@ -695,7 +728,7 @@
       clickDetail: clicks.map((entry) => entry.detail),
       mousemoveIntervalMs: stats(intervals(moves)),
       keyIntervalMs: stats(intervals(keydowns)),
-      keyDwellMs: stats(dwell),
+      keyDwellMs: stats(keyDwells),
       rafAlignmentMs: stats(rafDeltas),
       kinematics: computeKinematics(moves),
       firstEvents: events.slice(0, 12),
@@ -769,6 +802,7 @@
       artifacts: {
         ...globalArtifacts(),
         unexpectedNodes,
+        unexpectedAttributes,
         trappedForeignCalls: trapped,
         consoleSerializedStack,
       },

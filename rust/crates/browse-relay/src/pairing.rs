@@ -16,7 +16,7 @@ use crate::paths::{self, Paths};
 use browse_core::rand::{b64url, from_b64url, random_bytes};
 use browse_core::time::now_ms;
 
-pub const CONTEXT: &str = "opencode-browser-pairing-v3";
+pub const CONTEXT: &str = crate::protocol::PAIRING_SCHEME;
 const LEGACY_CONTEXT: &str = "opencode-browser-pairing-v2";
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LENGTH: usize = 8;

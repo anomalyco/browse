@@ -67,6 +67,15 @@ pub fn probe_at(endpoint: &str) -> Probe {
     }
 }
 
+/// Why no relay can start, when another program holds a pinned port: `ensure` fails with this message, and an
+/// unpinned relay would take a fallback port instead.
+pub fn blocked(probe: &Probe) -> Option<&str> {
+    match probe {
+        Probe::Foreign(message) if browse_relay::port::pinned() => Some(message),
+        _ => None,
+    }
+}
+
 /// The running relay's /version, starting one when none is listening.
 pub fn ensure() -> anyhow::Result<Value> {
     let (endpoint, found) = probe_endpoint();
@@ -330,12 +339,16 @@ fn detach_flags(command: &mut Command, breakaway: bool) {
 }
 
 fn send(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> Result<http::Response, http::Error> {
+    send_at(&relay_api::endpoint(), method, path, extra, body, timeout)
+}
+
+fn send_at(endpoint: &str, method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> Result<http::Response, http::Error> {
     let auth = format!("Bearer {}", relay_api::token().unwrap_or_default());
     // The relay stops the calls of a process that is gone.
     let pid = std::process::id().to_string();
     let mut headers = vec![("Authorization", auth.as_str()), ("OpenCode-Browser-Client-Pid", pid.as_str())];
     headers.extend_from_slice(extra);
-    http::request(&relay_api::endpoint(), method, path, &headers, body, timeout)
+    http::request(endpoint, method, path, &headers, body, timeout)
 }
 
 /// An authorized request to the relay. A relay that is gone (restarted for an update, crashed) is started again and
@@ -390,19 +403,36 @@ fn client_header<'a>(client: Option<&'a str>, requested: Option<&'a str>) -> Vec
     headers
 }
 
-/// The tools the relay offers `client` (every tool for None, the CLI), given the tools it asked for.
-pub fn tools(client: Option<&str>, requested: Option<&str>) -> anyhow::Result<Vec<ToolSpec>> {
-    Ok(serde_json::from_value(authorized("GET", "/tools", &client_header(client, requested), None, Some(Duration::from_secs(30)))?)?)
+/// A running relay's tools for `client`, without starting a relay if none is running or it stops mid-request.
+pub fn tools_if_running(client: Option<&str>, requested: Option<&str>) -> Option<Vec<ToolSpec>> {
+    let (endpoint, Probe::Running(_)) = probe_endpoint() else {
+        return None;
+    };
+    let response = send_at(&endpoint, "GET", "/tools", &client_header(client, requested), None, Some(Duration::from_secs(10))).ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    serde_json::from_slice(&response.body).ok()
+}
+
+/// Names the OpenCode session a request comes from. The relay reads it only beside a client header saying OpenCode,
+/// so nobody else's requests carry it.
+fn session_headers<'a>(client: Option<&'a str>, session: Option<&'a browse_core::SessionId>) -> Vec<(&'static str, &'a str)> {
+    let mut headers = client_header(client, None);
+    if let Some(session) = session.filter(|_| client.is_some_and(browse_relay::surface::is_opencode)) {
+        headers.push((browse_core::SESSION_HEADER, session.as_str()));
+    }
+    headers
 }
 
 pub fn call(request: &ToolCallRequest, client: Option<&str>) -> anyhow::Result<ToolOutput> {
-    call_keyed(request, client, None)
+    call_keyed(request, client, None, None)
 }
 
 /// [call], with a key for the call (browse_core::CALL_HEADER) that [cancel] can stop it by.
-pub fn call_keyed(request: &ToolCallRequest, client: Option<&str>, key: Option<&str>) -> anyhow::Result<ToolOutput> {
+pub fn call_keyed(request: &ToolCallRequest, client: Option<&str>, session: Option<&browse_core::SessionId>, key: Option<&str>) -> anyhow::Result<ToolOutput> {
     let body = serde_json::to_vec(request)?;
-    let mut headers = client_header(client, None);
+    let mut headers = session_headers(client, session);
     if let Some(key) = key {
         headers.push((browse_core::CALL_HEADER, key));
     }
@@ -418,6 +448,7 @@ pub fn cancel(key: &str) -> anyhow::Result<()> {
 
 /// Polls `GET /events/handoff` on the running relay for finished handoff events.
 pub fn poll_handoff_events(
+    from: Option<(&str, &browse_core::SessionId)>,
     cursor: Option<&str>,
     handoff_id: Option<&str>,
     tab: Option<i64>,
@@ -440,7 +471,8 @@ pub fn poll_handoff_events(
     query.push(format!("waitMs={wait_ms}"));
     let path = format!("/events/handoff?{}", query.join("&"));
     let timeout = Duration::from_millis(wait_ms.saturating_add(10_000));
-    authorized("GET", &path, &[], None, Some(timeout))
+    let headers = from.map(|(client, session)| session_headers(Some(client), Some(session))).unwrap_or_default();
+    authorized("GET", &path, &headers, None, Some(timeout))
 }
 
 fn percent_encode(input: &str) -> String {
@@ -543,12 +575,12 @@ pub fn local_specs() -> Vec<ToolSpec> {
 /// A running relay's tools for `client` (authoritative), else this build's, without starting a relay. `requested` is
 /// the tools the client asked for (`browse mcp --tools`).
 pub fn specs(client: Option<&str>, requested: Option<&str>) -> Vec<ToolSpec> {
-    // Without a relay no browser says which Labs features are on: they're off.
-    let local = || browse_relay::surface::labs(browse_relay::surface::tools(client, requested, local_specs()), |_| false);
-    match probe() {
-        Probe::Running(_) => tools(client, requested).unwrap_or_else(|_| local()),
-        _ => local(),
-    }
+    // Without a relay no browser says which Labs features are on, so only OPENCODE_BROWSER_LABS applies.
+    let local = || {
+        let enabled = browse_relay::settings::labs_override();
+        browse_relay::surface::labs(browse_relay::surface::tools(client, requested, local_specs()), |lab| enabled.contains(&lab))
+    };
+    tools_if_running(client, requested).unwrap_or_else(local)
 }
 
 /// [specs] for the CLI, with the Labs tools a tool list leaves out while they're off: a CLI call still reaches the
@@ -572,7 +604,7 @@ fn with_labs(mut specs: Vec<ToolSpec>, local: Vec<ToolSpec>) -> Vec<ToolSpec> {
         }
     }
     for spec in local {
-        if browse_relay::settings::LABS.contains(&spec.name.as_str()) && !specs.iter().any(|s| s.name == spec.name) {
+        if browse_relay::settings::LAB_TOOLS.iter().any(|&(tool, _)| spec.name == tool) && !specs.iter().any(|s| s.name == spec.name) {
             specs.push(spec);
         }
     }
@@ -640,6 +672,10 @@ mod tests {
         let click = |list: &[ToolSpec]| list.iter().find(|s| s.name == "click").unwrap().input_schema["properties"].get("hold").is_some();
         assert!(!click(&browse_relay::surface::labs(local_specs(), |_| false)), "a tool list hides a Labs argument that's off");
         assert!(click(&cli), "the CLI still takes it");
+        let type_keys: Vec<&str> = cli.iter().find(|s| s.name == "type").unwrap().input_schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        let shift_enter = type_keys.iter().position(|&k| k == "shiftEnter").expect("type has shiftEnter");
+        let frame = type_keys.iter().position(|&k| k == "frame").expect("type has frame");
+        assert!(shift_enter < frame, "type.shiftEnter must precede type.frame: {type_keys:?}");
         let restrict = |list: &[ToolSpec]| list.iter().find(|s| s.name == "tabs").unwrap().input_schema["properties"]["action"]["enum"].as_array().unwrap().iter().any(|v| v == "restrict");
         assert!(!restrict(&browse_relay::surface::labs(local_specs(), |_| false)), "a tool list hides a Labs action that's off");
         assert!(restrict(&cli), "the CLI still takes it");
@@ -652,6 +688,15 @@ mod tests {
         assert!(crate::legacy::is_legacy(&serde_json::from_slice(OLD_BROWSE).unwrap()));
         assert!(browse(RUST_BROWSE));
         assert!(!crate::legacy::is_legacy(&serde_json::from_slice(RUST_BROWSE).unwrap()));
+    }
+
+    #[test]
+    fn a_session_travels_only_beside_an_opencode_client() {
+        let session = browse_core::SessionId::parse("ses_1").unwrap();
+        let both = [(browse_core::CLIENT_HEADER, "opencode"), (browse_core::SESSION_HEADER, "ses_1")];
+        assert_eq!(session_headers(Some("opencode"), Some(&session)), both);
+        assert_eq!(session_headers(Some("claude-code"), Some(&session)), [(browse_core::CLIENT_HEADER, "claude-code")]);
+        assert!(session_headers(None, Some(&session)).is_empty());
     }
 
     #[test]

@@ -17,7 +17,7 @@ import { cliUpdateText } from "./describe"
 import { firstRunStep, shouldProbe, type FirstRunStep } from "./first-run"
 import { pairingLink } from "./pairing-link"
 import { TRY_PROMPT, checklist } from "./checklist"
-import { installCommand, installMethod, installMethods, remoteInstallMethod, remoteInstallMethods, type InstallMethod } from "./install"
+import { agentPrompt, installCommand, installMethod, installMethods, remoteInstallMethod, remoteInstallMethods, type InstallMethod } from "./install"
 import { RelayForm } from "./relay-form"
 import { applyColorScheme, Brand, createFlash, createRelay, Note, Rich, type Relay } from "./ui"
 import "./onboarding.css"
@@ -33,7 +33,8 @@ if (link !== undefined || /^#(code|ticket|pair)=/.test(location.hash))
   history.replaceState(null, "", location.pathname + location.search)
 
 const settingsUrl = () => chrome.runtime.getURL("settings.html")
-const AGENT_PROMPT = `Set up browse so you can use my Chrome: run ${installCommand}`
+// The toolbar menu's "Copy agent setup prompt" opens the page with ?prompt when the browser wouldn't copy it.
+const showPrompt = new URLSearchParams(location.search).has("prompt")
 
 type Where = "here" | "remote"
 type How = "agent" | "manual"
@@ -159,7 +160,7 @@ function Onboarding() {
           step={step()}
           command={
             how === "agent" ? (
-              <Prompt text={AGENT_PROMPT} />
+              <Prompt text={agentPrompt} />
             ) : (
               <Command
                 text={method().command}
@@ -208,6 +209,13 @@ function Onboarding() {
               </Note>
             </div>
           )}
+        </Show>
+
+        <Show when={showPrompt}>
+          <div class="guide-notice guide-prompt">
+            <Note tone="warn">browse couldn't copy the setup prompt. Copy it here, then paste it into the agent you want to add:</Note>
+            <Prompt text={agentPrompt} />
+          </div>
         </Show>
 
         <Show

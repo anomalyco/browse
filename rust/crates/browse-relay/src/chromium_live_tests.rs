@@ -15,59 +15,85 @@ use tokio::sync::oneshot;
 
 use super::*;
 
-fn chromium() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("BROWSE_TEST_CHROME") {
-        return Some(PathBuf::from(path));
-    }
-    let cache = PathBuf::from(std::env::var("HOME").ok()?).join(".cache/ms-playwright");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(cache)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("chromium-")))
-        .flat_map(|dir| [dir.join("chrome-linux64/chrome"), dir.join("chrome-linux/chrome"), dir.join("chrome-mac/Chromium.app/Contents/MacOS/Chromium")])
-        .filter(|path| path.exists())
-        .collect();
-    found.sort();
-    found.pop()
+fn chromium() -> Option<browse_core::testing::ChromiumBinary> {
+    let explicit = std::env::var_os("BROWSE_TEST_CHROME").is_some();
+    browse_core::testing::chromium_binary().filter(|binary| explicit || !binary.headless_shell)
 }
 
 struct Chromium {
-    _child: tokio::process::Child,
+    child: tokio::process::Child,
     profile: PathBuf,
     ws: String,
 }
 
 impl Drop for Chromium {
     fn drop(&mut self) {
+        let _ = self.child.start_kill();
         let _ = std::fs::remove_dir_all(&self.profile);
     }
 }
 
-async fn launch(binary: PathBuf) -> Option<Chromium> {
+async fn launch(binary: browse_core::testing::ChromiumBinary, required: bool) -> Option<Chromium> {
     let profile = std::env::temp_dir().join(format!("browse-relay-chromium-{}", browse_core::rand::random_hex(6)));
-    let mut child = tokio::process::Command::new(binary)
-        .args(["--headless", "--no-sandbox", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+    std::fs::create_dir_all(&profile).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut command = tokio::process::Command::new(&binary.path);
+    command.arg(if binary.headless_shell { "--headless" } else { "--headless=new" }).args([
+        "--no-sandbox",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+    ]);
+    command.args(browse_core::testing::CHROMIUM_EXTRA_ARGS);
+    #[cfg(target_os = "linux")]
+    command.arg("--disable-dev-shm-usage");
+    #[cfg(target_os = "macos")]
+    command.arg("--use-mock-keychain");
+    command
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut lines = BufReader::new(child.stderr.take()?).lines();
-    let ws = tokio::time::timeout(Duration::from_secs(30), async {
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if required => panic!("Chromium at {} did not start: {error}", binary.path.display()),
+        Err(_) => return None,
+    };
+    let mut lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
+    let mut seen = Vec::new();
+    let timeout = browse_core::testing::CHROMIUM_LAUNCH_TIMEOUT;
+    let waited = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix("DevTools listening on ") {
                 return Some(url.trim().to_string());
             }
+            if seen.len() < 40 {
+                seen.push(line);
+            }
         }
         None
     })
-    .await
-    .ok()??;
+    .await;
+    let timed_out = waited.is_err();
+    let Some(ws) = waited.ok().flatten() else {
+        let reason = browse_core::testing::launch_failure_reason(timed_out, timeout, child.try_wait());
+        assert!(
+            !required,
+            "Chromium at {} never printed a DevTools WebSocket URL ({reason}); stderr:\n{}",
+            binary.path.display(),
+            seen.join("\n")
+        );
+        return None;
+    };
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    Some(Chromium { _child: child, profile, ws })
+    Some(Chromium { child, profile, ws })
 }
 
 type Pending = Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
@@ -279,11 +305,13 @@ fn assert_delivered(result: &Value, setup: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn execute_input_reaches_an_idle_background_tab_in_chromium() {
+    let required = browse_core::testing::browser_required("BROWSE_TEST_CHROME");
     let Some(binary) = chromium() else {
+        assert!(!required, "no full Chromium found (set BROWSE_TEST_CHROME)");
         eprintln!("no Chromium found; skipping");
         return;
     };
-    let Some(chromium) = launch(binary).await else {
+    let Some(chromium) = launch(binary, required).await else {
         eprintln!("Chromium didn't start; skipping");
         return;
     };
@@ -300,17 +328,19 @@ async fn execute_input_reaches_an_idle_background_tab_in_chromium() {
     let code = format!("await page.goto({url:?});\nawait page.waitForTimeout(2500);\n{CHECK}");
     assert_delivered(&run(&relay, json!({ "code": code, "timeoutMs": 40000 })).await, "the script's own tab");
 
-    // A tab an earlier call just worked in (focused, the page's notes cleared), used right after: execute waits
-    // before its first command, past the moment the earlier call's tab would go idle.
-    let opened = tool(&relay, "tabs", json!({ "action": "new", "url": url })).await;
+    // A tab an earlier interactive call just worked in (focused, the page's notes cleared), used right after: execute
+    // waits before its first command, past the moment the earlier call's status goes idle.
+    let opened = tool(&relay, "tabs", json!({ "action": "new" })).await;
     let tab = text(&serde_json::to_value(&opened).unwrap())["tab"].as_i64().unwrap();
+    let navigated = tool(&relay, "navigate", json!({ "tab": tab, "url": url })).await;
+    assert!(!navigated.is_error, "{}", tool_text(&navigated));
     let reset = r#"document.documentElement.dataset.hid = "false"; document.documentElement.dataset.log = """#;
     let output = tool(&relay, "eval", json!({ "tab": tab, "expression": reset })).await;
     assert!(!output.is_error, "{}", tool_text(&output));
     let code = format!("await page.waitForTimeout(2500);\n{CHECK}");
     assert_delivered(&run(&relay, json!({ "code": code, "tab": tab, "timeoutMs": 40000 })).await, "an open tab used right away");
 
-    // The same tab after more than 2 s idle (hidden again): the script's first command brings focus back for good.
+    // The same tab after more than 2 s idle: an agent-owned tab keeps focus emulation across short pauses.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let code = format!("{RESET}\nawait page.waitForTimeout(2500);\n{CHECK}");
     assert_delivered(&run(&relay, json!({ "code": code, "tab": tab, "timeoutMs": 40000 })).await, "an open tab after 2 s idle");

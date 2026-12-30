@@ -6,20 +6,25 @@
 //! - Keys and text go to the context holding focus (following focused `<iframe>`s down).
 //! - A press is held back until its release, and both go out in one `input.performActions` (with the time between
 //!   them as a pause): Firefox only counts consecutive clicks (`dblclick`) within one action sequence.
+//! - A release with a click count of n repeats the click n times in that same `input.performActions`: Firefox resets
+//!   its click count at the start of every command, so clicks sent one command each never count past 2.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use browse_core::{DragOutcome, DriverError, DriverResult, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep};
+use browse_core::{DragDelivery, DragOutcome, DriverError, DriverResult, FrameId, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerStep};
 use serde_json::{Value, json};
 
 use crate::BiDiError;
 use crate::tab::Shared;
 
-const HIT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const HIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A press with no release by then is sent on its own, so the page sees it.
 const LONE_PRESS: Duration = Duration::from_millis(1_000);
 const MAX_HOLD_MS: u128 = 10_000;
+const MIN_VARIED_HOLD_MS: u64 = 20;
+/// Pause between consecutive clicks when `hold > 0`, matching `browse-page` and well below Firefox's 500 ms threshold.
+const INTER_CLICK_MS: (u64, u64) = (70, 140);
 const MAX_FRAME_DEPTH: usize = 8;
 
 /// Where pointer input goes: a browsing context and the offset of its viewport in the page's.
@@ -40,6 +45,12 @@ impl Route {
     /// Page coordinates in this context's viewport, kept inside it (Firefox refuses moves outside the viewport).
     fn local(&self, x: f64, y: f64) -> (f64, f64) {
         (clamp(x - self.dx, self.width), clamp(y - self.dy, self.height))
+    }
+
+    /// Page coordinates relative to this context's viewport, unclamped for synthetic events whose point may lie
+    /// outside the frame (such as cross-frame `dragend`).
+    fn local_unclamped(&self, x: f64, y: f64) -> (f64, f64) {
+        (x - self.dx, y - self.dy)
     }
 }
 
@@ -69,6 +80,8 @@ pub(crate) struct InputState {
     at: Option<(FrameId, f64, f64)>,
     /// Cached top-frame viewport dimensions on frameless tabs so moves skip per-step `HIT_TEST` evals.
     viewport: Option<(f64, f64)>,
+    /// Documents whose focus behavior browse's sandbox fills in while they have no focus.
+    pub(crate) watched: crate::focus::Watched,
 }
 
 impl InputState {
@@ -111,6 +124,39 @@ fn button_action(kind: &str, button: u8) -> Value {
     json!({ "type": kind, "button": button })
 }
 
+fn rand_range(min: u64, max: u64) -> u64 {
+    if min >= max {
+        return min;
+    }
+    let span = max - min + 1;
+    min + u64::from_le_bytes(browse_core::rand::random_bytes::<8>()) % span
+}
+
+/// `count` clicks of `button` for one action sequence (so Firefox counts them up to `count`). When `hold > 0`,
+/// inserts a jittered pause between clicks and varies each subsequent hold around `hold` (±25%, at least 20 ms);
+/// `hold == 0` stays immediate and deterministic.
+fn clicks(button: u8, hold: u64, count: u32) -> Vec<Value> {
+    let count = count.max(1) as usize;
+    let mut actions = Vec::with_capacity(if hold > 0 { count * 4 - 1 } else { count * 3 });
+    for i in 0..count {
+        let dwell = if i > 0 && hold > 0 {
+            actions.push(json!({ "type": "pause", "duration": rand_range(INTER_CLICK_MS.0, INTER_CLICK_MS.1) }));
+            let spread = hold / 4;
+            let low = hold.saturating_sub(spread).clamp(MIN_VARIED_HOLD_MS, MAX_HOLD_MS as u64);
+            let high = hold.saturating_add(spread).clamp(low, MAX_HOLD_MS as u64);
+            rand_range(low, high)
+        } else {
+            hold
+        };
+        actions.extend([
+            button_action("pointerDown", button),
+            json!({ "type": "pause", "duration": dwell }),
+            button_action("pointerUp", button),
+        ]);
+    }
+    actions
+}
+
 fn keyboard(actions: Vec<Value>) -> Value {
     json!({ "type": "key", "id": "keyboard", "actions": actions })
 }
@@ -144,6 +190,31 @@ async fn perform(shared: &Shared, context: &FrameId, actions: Vec<Value>) -> Dri
         .map_err(|error| map_perform_error(shared, context, error))
 }
 
+/// Sends keyboard `actions` while keeping `guard` held until the transport finishes the command, even if the caller
+/// drops its future. An already-queued `input.performActions` cannot be retracted, so releasing `guard` early would
+/// let a later caller arm the sandbox before the remaining key ticks land. The detached waiter holds only the reply
+/// future, `guard`, and `tx`, so a stalled command never keeps the transport alive past its last caller.
+async fn perform_keys(
+    shared: &Shared,
+    context: &FrameId,
+    actions: Vec<Value>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> DriverResult<tokio::sync::OwnedMutexGuard<()>> {
+    let reply = shared
+        .transport
+        .send_detached("input.performActions", json!({ "context": context.as_str(), "actions": actions }))
+        .map_err(|error| map_perform_error(shared, context, error))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = reply.await;
+        let _ = tx.send((result, guard));
+    });
+    let (result, guard) = rx
+        .await
+        .map_err(|_| DriverError::Protocol("keyboard input task ended unexpectedly".into()))?;
+    result.map(|_| guard).map_err(|error| map_perform_error(shared, context, error))
+}
+
 const VIEWPORT_SIZE: &str = "function () { return [innerWidth, innerHeight]; }";
 
 const HIT_TEST: &str = "function (x, y) { const w = innerWidth, h = innerHeight; const cx = Math.min(Math.max(x, 0), Math.max(w - 1, 0)), cy = Math.min(Math.max(y, 0), Math.max(h - 1, 0)); let el = document.elementFromPoint(cx, cy); while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(cx, cy); if (!inner || inner === el) break; el = inner; } if (el && (el.localName === \"iframe\" || el.localName === \"frame\") && el.contentWindow) { const r = el.getBoundingClientRect(), s = getComputedStyle(el); return [w, h, el.contentWindow, r.left + el.clientLeft + (parseFloat(s.paddingLeft) || 0), r.top + el.clientTop + (parseFloat(s.paddingTop) || 0)]; } return [w, h]; }";
@@ -156,7 +227,17 @@ const DRAGGABLE: &str = "function (x, y) { let el = document.elementFromPoint(x,
 
 /// HTML5 drag and drop with one shared `DataTransfer`: synthetic, because Firefox never ends a native drag that
 /// `input.performActions` starts.
-const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
+const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: type !== \"dragend\", composed: true, view: v, clientX: x, clientY: y, screenX: Math.round(ox + x), screenY: Math.round(oy + y), dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
+
+/// The first half of a drag between two documents: `dragstart` on the source, which is kept (with its `DataTransfer`)
+/// for `DRAG_END`. Answers the status, then `effectAllowed` and the data as type/value pairs for `DRAG_DROP`.
+const DRAG_START: &str = "function (fx, fy) { let src = document.elementFromPoint(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return [\"not-draggable\"]; const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; const dt = new DataTransfer(); if (!src.dispatchEvent(new DragEvent(\"dragstart\", { bubbles: true, cancelable: true, composed: true, view: v, clientX: fx, clientY: fy, screenX: Math.round(ox + fx), screenY: Math.round(oy + fy), dataTransfer: dt }))) return [\"cancelled\"]; globalThis.__browseDrag = { src, dt }; const out = [\"started\", dt.effectAllowed]; for (const type of dt.types) if (type !== \"Files\") out.push(type, dt.getData(type)); return out; }";
+
+/// The drop in the target document, with a `DataTransfer` carrying the source's data.
+const DRAG_DROP: &str = "function (tx, ty, effect, data) { const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; const dt = new DataTransfer(); for (let i = 0; i + 1 < data.length; i += 2) dt.setData(data[i], data[i + 1]); try { dt.effectAllowed = effect; } catch {} const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, view: v, clientX: tx, clientY: ty, screenX: Math.round(ox + tx), screenY: Math.round(oy + ty), dataTransfer: dt })); const dst = document.elementFromPoint(tx, ty) || document.body; fire(dst, \"dragenter\"); const accepted = !fire(dst, \"dragover\"); if (accepted) fire(dst, \"drop\"); return accepted ? \"dropped\" : \"rejected\"; }";
+
+/// `dragend` on the source `DRAG_START` kept.
+const DRAG_END: &str = "function (x, y) { const drag = globalThis.__browseDrag; delete globalThis.__browseDrag; if (!drag) return; const v = document.defaultView, ox = Number.isFinite(v?.mozInnerScreenX) ? v.mozInnerScreenX : Number.isFinite(v?.screenX) ? v.screenX : 0, oy = Number.isFinite(v?.mozInnerScreenY) ? v.mozInnerScreenY : Number.isFinite(v?.screenY) ? v.screenY : 0; drag.src.dispatchEvent(new DragEvent(\"dragend\", { bubbles: true, cancelable: false, composed: true, view: v, clientX: x, clientY: y, screenX: Math.round(ox + x), screenY: Math.round(oy + y), dataTransfer: drag.dt })); }";
 
 /// Cached top-frame viewport dimensions, read once via a lightweight eval (no `elementFromPoint`/`getComputedStyle`).
 async fn top_viewport(shared: &Shared, refresh: bool) -> Option<(f64, f64)> {
@@ -177,11 +258,21 @@ async fn top_viewport(shared: &Shared, refresh: bool) -> Option<(f64, f64)> {
     }
 }
 
+/// Whether `(x, y)` falls outside a viewport of `(width, height)`.
+fn outside((width, height): (f64, f64), x: f64, y: f64) -> bool {
+    x >= width || y >= height
+}
+
 /// The context under page point `(x, y)`, descending into iframes.
 async fn route(shared: &Shared, x: f64, y: f64) -> Route {
     if !shared.has_child_frames() {
         let mut route = Route::top(&shared.top);
-        if let Some((width, height)) = top_viewport(shared, false).await {
+        let mut size = top_viewport(shared, false).await;
+        if size.is_some_and(|size| outside(size, x, y)) {
+            // The window may have grown since the size was read: clamping to the old size would click elsewhere.
+            size = top_viewport(shared, true).await.or(size);
+        }
+        if let Some((width, height)) = size {
             route.width = width;
             route.height = height;
         }
@@ -288,6 +379,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
             flush(shared).await?;
             let Some(button) = button_code(button) else { return Ok(()) };
             let route = route(shared, x, y).await;
+            crate::focus::watch(shared, &route.context).await;
             let (lx, ly) = route.local(x, y);
             let seq = {
                 let mut state = shared.input.lock().unwrap();
@@ -317,7 +409,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
             });
             Ok(())
         }
-        PointerEvent::Up { x, y, button, .. } => {
+        PointerEvent::Up { x, y, button, click_count, .. } => {
             let Some(button) = button_code(button) else { return Ok(()) };
             let press = {
                 let mut state = shared.input.lock().unwrap();
@@ -333,26 +425,47 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
                 }
             };
             if let Some(press) = press {
+                if click_count == 0 {
+                    // Cancelling release for a press that was never sent to Firefox: drop it without clicking.
+                    return Ok(());
+                }
                 let hold = press.at.elapsed().as_millis().min(MAX_HOLD_MS) as u64;
                 let mut actions: Vec<Value> =
                     shared.input.lock().unwrap().move_to(&press.route.context, press.x, press.y).into_iter().collect();
-                actions.extend([
-                    button_action("pointerDown", button),
-                    json!({ "type": "pause", "duration": hold }),
-                    button_action("pointerUp", button),
-                ]);
+                actions.extend(clicks(button, hold, click_count));
                 return perform(shared, &press.route.context, vec![mouse(actions)]).await;
             }
             flush(shared).await?;
-            let held = shared.input.lock().unwrap().held.take();
+            let (held, held_seq) = {
+                let state = shared.input.lock().unwrap();
+                (state.held.clone(), state.seq)
+            };
             let route = match held {
                 Some(route) => route,
                 None => route(shared, x, y).await,
             };
             let (x, y) = route.local(x, y);
-            let mut actions: Vec<Value> = shared.input.lock().unwrap().move_to(&route.context, x, y).into_iter().collect();
+            let target = (route.context.clone(), x, y);
+            let mut actions = Vec::with_capacity(2);
+            if shared.input.lock().unwrap().at.as_ref() != Some(&target) {
+                actions.push(move_to(x, y, 0));
+            }
             actions.push(button_action("pointerUp", button));
-            perform(shared, &route.context, vec![mouse(actions)]).await
+            let result = perform(shared, &route.context, vec![mouse(actions)]).await;
+            if matches!(result, Ok(()) | Err(DriverError::Stale)) {
+                let mut state = shared.input.lock().unwrap();
+                // Keep `held` and `at` across transient failures so retries still move and release in the pressed
+                // frame; clear `held` on `Stale` so a detached iframe cannot pin all future input.
+                if state.seq == held_seq {
+                    state.held = None;
+                }
+                if result.is_ok() {
+                    state.at = Some(target);
+                } else if state.at.as_ref().is_some_and(|(ctx, ..)| ctx == &route.context) {
+                    state.at = None;
+                }
+            }
+            result
         }
         PointerEvent::Wheel { x, y, delta_x, delta_y, .. } => {
             flush(shared).await?;
@@ -453,13 +566,21 @@ pub(crate) async fn key(shared: &Arc<Shared>, event: &KeyEvent) -> DriverResult<
     flush(shared).await?;
     let value = key_value(event)?;
     let context = focused(shared).await;
+    crate::focus::watch(shared, &context).await;
+    let guard = crate::focus::lock_keys(shared, &context).await;
+    let armed = crate::focus::arm(shared, &context, event).await;
     let kind = if event.down { "keyDown" } else { "keyUp" };
-    perform(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])]).await
+    let _guard = perform_keys(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])], guard).await?;
+    if let Some(token) = armed {
+        crate::focus::activate(shared, &context, &token).await;
+    }
+    Ok(())
 }
 
 pub(crate) async fn insert_text(shared: &Arc<Shared>, text: &str) -> DriverResult<()> {
     flush(shared).await?;
     let context = focused(shared).await;
+    crate::focus::watch(shared, &context).await;
     let inserted = shared.sandbox_call(&context, INSERT_TEXT, &[json!(text)]).await;
     if matches!(&inserted, Ok(result) if result.get("value") == Some(&Value::Bool(true))) {
         return Ok(());
@@ -477,7 +598,8 @@ pub(crate) async fn insert_text(shared: &Arc<Shared>, text: &str) -> DriverResul
     if actions.is_empty() {
         return Ok(());
     }
-    perform(shared, &context, vec![keyboard(actions)]).await
+    let guard = crate::focus::lock_keys(shared, &context).await;
+    perform_keys(shared, &context, vec![keyboard(actions)], guard).await.map(|_| ())
 }
 
 pub(crate) async fn drag(
@@ -486,8 +608,10 @@ pub(crate) async fn drag(
     to: (f64, f64),
     steps: &[PointerStep],
     _modifiers: Modifiers,
-) -> DriverResult<DragOutcome> {
-    flush(shared).await?;
+) -> DragDelivery {
+    if let Err(err) = flush(shared).await {
+        return DragDelivery::NotSent(err);
+    }
     {
         let mut state = shared.input.lock().unwrap();
         state.held = None;
@@ -509,18 +633,84 @@ pub(crate) async fn drag(
         }
         actions.push(move_to(tx, ty, 0));
         actions.push(button_action("pointerUp", 0));
-        perform(shared, &route.context, vec![mouse(actions)]).await?;
-        return Ok(DragOutcome::NotDraggable);
+        return match perform(shared, &route.context, vec![mouse(actions)]).await {
+            Ok(()) => DragDelivery::Acked(DragOutcome::NotDraggable),
+            Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_) | DriverError::Stale)) => {
+                DragDelivery::NotSent(err)
+            }
+            Err(err) => DragDelivery::Uncertain { err, button_may_be_held: true },
+        };
     }
-    perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await?;
-    let outcome = shared
-        .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
-        .await?;
-    perform(shared, &route.context, vec![mouse(vec![move_to(tx, ty, 0)])]).await?;
-    Ok(match outcome.get("value").and_then(Value::as_str) {
-        Some("not-draggable") => DragOutcome::NotDraggable,
-        _ => DragOutcome::Dropped,
-    })
+    if let Err(err) = perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await {
+        return DragDelivery::NotSent(err);
+    }
+    // Synthetic HTML5 drag dispatches DragEvents only and never presses a mouse button.
+    let end = if shared.has_child_frames() { self::route(shared, to.0, to.1).await } else { route.clone() };
+    let outcome = if end.context == route.context {
+        match shared
+            .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
+            .await
+        {
+            Ok(outcome) => outcome.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
+            Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_))) => return DragDelivery::NotSent(err),
+            Err(err) => return DragDelivery::Uncertain { err, button_may_be_held: false },
+        }
+    } else {
+        match cross_frame_drag(shared, &route, &end, (fx, fy), to).await {
+            Ok(outcome) => outcome,
+            Err(delivery) => return delivery,
+        }
+    };
+    let (ex, ey) = end.local(to.0, to.1);
+    if let Err(err) = perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await {
+        return DragDelivery::Uncertain { err, button_may_be_held: false };
+    }
+    match drag_outcome(&outcome) {
+        Ok(outcome) => DragDelivery::Acked(outcome),
+        // `dragstart` already fired for cancelled/rejected drops, so the page may have observed the drag.
+        Err(err) => DragDelivery::Uncertain { err, button_may_be_held: false },
+    }
+}
+
+/// A drag whose drop target is in another document than its source: each document gets its own `DataTransfer`, the
+/// target's carrying the data the source's `dragstart` set (files aside).
+async fn cross_frame_drag(shared: &Shared, from: &Route, to: &Route, (fx, fy): (f64, f64), page_to: (f64, f64)) -> Result<String, DragDelivery> {
+    let started = match shared.sandbox_call(&from.context, DRAG_START, &[json!(fx), json!(fy)]).await {
+        Ok(started) => started,
+        Err(err @ (DriverError::Unsupported(_) | DriverError::Refused(_))) => return Err(DragDelivery::NotSent(err)),
+        Err(err) => return Err(DragDelivery::Uncertain { err, button_may_be_held: false }),
+    };
+    let items: Vec<String> = started
+        .get("value")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(|item| item.get("value").and_then(Value::as_str).unwrap_or_default().to_string()).collect())
+        .unwrap_or_default();
+    let Some((status, rest)) = items.split_first() else { return Ok(String::new()) };
+    if status != "started" {
+        return Ok(status.clone());
+    }
+    let (effect, data) = rest.split_first().map(|(effect, data)| (effect.clone(), data.to_vec())).unwrap_or_default();
+    let (tx, ty) = to.local(page_to.0, page_to.1);
+    let dropped = shared.sandbox_call(&to.context, DRAG_DROP, &[json!(tx), json!(ty), json!(effect), json!(data)]).await;
+    // Synthetic `dragend` does not need WebDriver pointer bounds; keep drops outside the source frame unclamped.
+    let (sx, sy) = from.local_unclamped(page_to.0, page_to.1);
+    let ended = shared.sandbox_call(&from.context, DRAG_END, &[json!(sx), json!(sy)]).await;
+    // `dragstart` already ran on the source, so any failure in drop or dragend is uncertain.
+    let dropped = dropped.map_err(|err| DragDelivery::Uncertain { err, button_may_be_held: false })?;
+    ended.map_err(|err| DragDelivery::Uncertain { err, button_may_be_held: false })?;
+    Ok(dropped.get("value").and_then(Value::as_str).unwrap_or_default().to_string())
+}
+
+/// What the drag scripts answered, as the caller sees it: a drop the page cancelled or didn't accept is an error, not a
+/// drop.
+fn drag_outcome(outcome: &str) -> DriverResult<DragOutcome> {
+    match outcome {
+        "dropped" => Ok(DragOutcome::Dropped),
+        "not-draggable" => Ok(DragOutcome::NotDraggable),
+        "cancelled" => Err(DriverError::Refused("the page cancelled the drag".into())),
+        "rejected" => Err(DriverError::Refused("nothing under the drop point accepted the drop".into())),
+        _ => Err(DriverError::Protocol("unexpected drag outcome".into())),
+    }
 }
 
 #[cfg(test)]
@@ -555,12 +745,118 @@ mod tests {
     }
 
     #[test]
+    fn only_accepted_drops_count_as_dropped() {
+        assert_eq!(drag_outcome("dropped").unwrap(), DragOutcome::Dropped);
+        assert_eq!(drag_outcome("not-draggable").unwrap(), DragOutcome::NotDraggable);
+        assert!(matches!(drag_outcome("rejected"), Err(DriverError::Refused(_))));
+        assert!(matches!(drag_outcome("cancelled"), Err(DriverError::Refused(_))));
+        assert!(matches!(drag_outcome(""), Err(DriverError::Protocol(_))));
+    }
+
+    #[test]
+    fn fallback_drag_scripts_set_spec_event_fields() {
+        assert!(SYNTHETIC_DRAG.contains("cancelable: type !== \"dragend\""));
+        assert!(!SYNTHETIC_DRAG.contains("cancelable: true"));
+        assert!(DRAG_START.contains("cancelable: true"));
+        assert!(DRAG_DROP.contains("cancelable: true"));
+        assert!(DRAG_END.contains("cancelable: false"));
+
+        for (name, script) in [
+            ("SYNTHETIC_DRAG", SYNTHETIC_DRAG),
+            ("DRAG_START", DRAG_START),
+            ("DRAG_DROP", DRAG_DROP),
+            ("DRAG_END", DRAG_END),
+        ] {
+            for needle in [
+                "document.defaultView",
+                "view: v",
+                "mozInnerScreenX",
+                "mozInnerScreenY",
+                "screenX: Math.round(ox + ",
+                "screenY: Math.round(oy + ",
+            ] {
+                assert!(script.contains(needle), "{name} missing {needle}");
+            }
+        }
+    }
+
+    #[test]
     fn routes_keep_points_in_the_viewport() {
         let route = Route { context: FrameId::from("c"), dx: 100.0, dy: 50.0, width: 300.0, height: 150.0 };
         assert_eq!(route.local(150.0, 60.0), (50.0, 10.0));
         assert_eq!(route.local(10.0, 10.0), (0.0, 0.0));
         assert_eq!(route.local(1000.0, 1000.0), (299.0, 149.0));
         assert_eq!(Route::top(&FrameId::from("t")).local(5000.0, -3.0), (5000.0, 0.0));
+    }
+
+    #[test]
+    fn routes_leave_cross_frame_drag_end_points_unclamped() {
+        let route = Route { context: FrameId::from("c"), dx: 100.0, dy: 200.0, width: 300.0, height: 150.0 };
+        assert_eq!(route.local_unclamped(120.0, 50.0), (20.0, -150.0));
+        assert_eq!(route.local_unclamped(25.0, 50.0), (-75.0, -150.0));
+        assert_eq!(route.local_unclamped(500.0, 400.0), (400.0, 200.0));
+    }
+
+    #[test]
+    fn a_click_count_repeats_the_click_in_one_sequence() {
+        let types = |hold, count| {
+            clicks(0, hold, count).into_iter().map(|a| a["type"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        // Zero hold stays fast and deterministic with no pause between clicks.
+        assert_eq!(types(0, 1), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(0, 0), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(0, 3).len(), 9);
+        assert_eq!(types(0, 3)[6..], ["pointerDown", "pause", "pointerUp"]);
+        assert!(clicks(2, 0, 2).iter().all(|a| a["type"] == "pause" && a["duration"] == 0 || a["button"] == 2));
+
+        // A single held click keeps its exact hold and adds no trailing pause.
+        for count in [0, 1] {
+            let seq = clicks(0, 40, count);
+            assert_eq!(seq.len(), 3);
+            assert_eq!(seq[0]["type"], "pointerDown");
+            assert_eq!(seq[1]["duration"], 40);
+            assert_eq!(seq[2]["type"], "pointerUp");
+        }
+
+        // Repeated held clicks add a 70..=140 ms gap between clicks and vary subsequent holds within ±25%.
+        let expected = [
+            "pointerDown", "pause", "pointerUp", "pause",
+            "pointerDown", "pause", "pointerUp", "pause",
+            "pointerDown", "pause", "pointerUp",
+        ];
+        for _ in 0..32 {
+            let seq = clicks(2, 40, 3);
+            let actual: Vec<&str> = seq.iter().map(|a| a["type"].as_str().unwrap()).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(seq.last().unwrap()["type"], "pointerUp");
+            assert!(seq.iter().all(|a| a["type"] == "pause" || a["button"] == 2));
+            assert_eq!(seq[1]["duration"].as_u64(), Some(40));
+            for gap in [3, 7] {
+                let ms = seq[gap]["duration"].as_u64().unwrap();
+                assert!((70..=140).contains(&ms), "inter-click pause {ms} ms out of 70..=140");
+            }
+            for hold_idx in [5, 9] {
+                let ms = seq[hold_idx]["duration"].as_u64().unwrap();
+                assert!((30..=50).contains(&ms), "varied hold {ms} ms out of 30..=50");
+            }
+        }
+
+        // Short positive holds still keep subsequent holds at or above 20 ms.
+        let short = clicks(0, 10, 2);
+        assert_eq!(short.len(), 7);
+        assert_eq!(short[1]["duration"].as_u64(), Some(10));
+        assert!((70..=140).contains(&short[3]["duration"].as_u64().unwrap()));
+        assert_eq!(short[5]["duration"].as_u64(), Some(20));
+        assert_eq!(short.last().unwrap()["type"], "pointerUp");
+    }
+
+    #[test]
+    fn points_past_a_cached_viewport_are_outside() {
+        assert!(!outside((500.0, 400.0), 0.0, 0.0));
+        assert!(!outside((500.0, 400.0), 499.0, 399.5));
+        assert!(outside((500.0, 400.0), 959.0, 728.0));
+        assert!(outside((500.0, 400.0), 500.0, 10.0));
+        assert!(outside((500.0, 400.0), 10.0, 400.0));
     }
 
     #[test]

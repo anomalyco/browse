@@ -163,6 +163,10 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     return toolValue(hostSync("tool", { name, args: clean(args) }))
   }
   const sleep = (ms) => hostAsync("sleep", { ms: Math.max(0, Number(ms) || 0) })
+  // As in Playwright, a timeout of 0 means no limit (the script's own timeoutMs still applies).
+  const deadlineAfter = (timeout) => (timeout === 0 ? Infinity : Date.now() + timeout)
+  // The time left before a deadline, as a tool timeout (0 again when there is no limit).
+  const remaining = (deadline, floor) => (deadline === Infinity ? 0 : Math.max(floor, deadline - Date.now()))
 
   // browse.<tool>() acts in `page`'s tab unless the call names one; browse.navigate() without a tab opens one for
   // `page` like page.goto().
@@ -246,7 +250,21 @@ return { __browsePrelude: function (host, configJson, stateJson) {
   // ---------------------------------------------------------------- selectors
 
   const escapeAttribute = (value, exact) => `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"${exact ? "s" : "i"}`
-  const regexSelector = (re) => String(re)
+  // A quote in the regex would open a quoted string for the selector parser, and a `>>` would split it, so both are
+  // escaped (the page drops the backslash before a quote again). u/v regexes reject `\'`, so they stay as written.
+  function regexSelector(re) {
+    const source = String(re)
+    if (re.unicode || re.unicodeSets) return source
+    let out = ""
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i]
+      if (ch === "\\") { out += ch + (source[i + 1] ?? ""); i++ }
+      else if (ch === "'" || ch === '"' || ch === "`") out += "\\" + ch
+      else if (ch === ">" && source[i + 1] === ">") { out += "\\>\\>"; i++ }
+      else out += ch
+    }
+    return out
+  }
   const textSelector = (text, exact) => text instanceof RegExp ? regexSelector(text) : JSON.stringify(String(text)) + (exact ? "s" : "i")
   const attributeValue = (value, exact) => value instanceof RegExp ? regexSelector(value) : escapeAttribute(value, exact)
   function roleSelector(role, options = {}) {
@@ -305,6 +323,16 @@ return { __browsePrelude: function (host, configJson, stateJson) {
 
   // ---------------------------------------------------------------- locators
 
+  // Playwright's "follow-label" retarget, as a function source evaluated in the page.
+  const followLabel = `(el) => {
+    if (!el.matches("input, textarea, select") && !el.isContentEditable)
+      el = el.closest("button, [role=button], [role=checkbox], [role=radio]") || el
+    if (!el.matches("a, input, textarea, button, select, [role=link], [role=button], [role=checkbox], [role=switch], [role=radio]") && !el.isContentEditable) {
+      const label = el.closest("label")
+      if (label && label.control) return label.control
+    }
+    return el
+  }`
   const pageOf = new WeakMap()
   class Locator {
     constructor(page, selector, ref) {
@@ -375,43 +403,65 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       return tool("eval", this._target({ expression, arg: box(arg), timeout: this._timeout(options) }))
     }
     _read(fn, options) { return this.evaluate(fn, undefined, options) }
+    // Like Playwright's follow-label retargeting: state reads on a label (or text inside one) go to its control.
+    _readControl(fn, options) { return this.evaluate(`(${fn})((${followLabel})(el))`, undefined, options) }
     textContent(options) { return this._read((el) => el.textContent, options) }
     innerText(options) { return this._read((el) => el.innerText, options) }
     innerHTML(options) { return this._read((el) => el.innerHTML, options) }
-    inputValue(options) { return this._read((el) => { if (!("value" in el)) throw new Error("Not an <input>, <textarea> or <select> element"); return el.value }, options) }
+    inputValue(options) { return this._readControl((el) => { if (!("value" in el)) throw new Error("Not an <input>, <textarea> or <select> element"); return el.value }, options) }
     getAttribute(name, options) { return this.evaluate((el, n) => el.getAttribute(n), name, options) }
-    isChecked(options) { return this._read((el) => el.checked !== undefined && el.type !== undefined ? !!el.checked : el.getAttribute("aria-checked") === "true", options) }
-    isDisabled(options) { return this._read((el) => !!el.disabled || el.getAttribute("aria-disabled") === "true", options) }
+    isChecked(options) { return this._readControl((el) => el.checked !== undefined && el.type !== undefined ? !!el.checked : el.getAttribute("aria-checked") === "true", options) }
+    // :disabled, not el.disabled: it includes controls disabled by an enclosing <fieldset disabled> (except in its first legend).
+    isDisabled(options) { return this._readControl((el) => el.matches(":disabled") || el.getAttribute("aria-disabled") === "true", options) }
     async isEnabled(options) { return !(await this.isDisabled(options)) }
-    isEditable(options) { return this._read((el) => !el.disabled && !el.readOnly && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)), options) }
+    isEditable(options) { return this._readControl((el) => !el.matches(":disabled") && !el.readOnly && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)), options) }
     focus(options) { return this._read((el) => { el.focus() }, options) }
     blur(options) { return this._read((el) => { el.blur() }, options) }
-    dispatchEvent(type, init, options) { return this.evaluate((el, [t, i]) => { el.dispatchEvent(new Event(t, { bubbles: true, cancelable: true, ...(i || {}) })) }, [type, init || {}], options) }
-    boundingBox(options) { return this._read((el) => { const r = el.getBoundingClientRect(); return r.width || r.height ? { x: r.x, y: r.y, width: r.width, height: r.height } : null }, options) }
+    // Like Playwright: the event class follows the type, so `key` reaches a keydown and a dispatched click runs its default
+    // action (submit, toggle), which browsers only do for a MouseEvent.
+    dispatchEvent(type, init, options) {
+      return this.evaluate((el, [t, i]) => {
+        const kinds = {
+          MouseEvent: ["auxclick", "click", "dblclick", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout", "mouseover", "mouseup", "contextmenu"],
+          KeyboardEvent: ["keydown", "keyup", "keypress"],
+          PointerEvent: ["pointerover", "pointerenter", "pointerdown", "pointermove", "pointerup", "pointercancel", "pointerout", "pointerleave", "gotpointercapture", "lostpointercapture"],
+          FocusEvent: ["focus", "blur", "focusin", "focusout"],
+          DragEvent: ["drag", "dragend", "dragenter", "dragexit", "dragleave", "dragover", "dragstart", "drop"],
+          WheelEvent: ["wheel"],
+          InputEvent: ["beforeinput", "input"],
+          TouchEvent: ["touchstart", "touchend", "touchmove", "touchcancel"],
+        }
+        const name = Object.keys(kinds).find((k) => kinds[k].includes(t))
+        const Kind = (name && typeof globalThis[name] === "function" && globalThis[name]) || Event
+        el.dispatchEvent(new Kind(t, { bubbles: true, cancelable: true, composed: true, ...(i || {}) }))
+      }, [type, init || {}], options)
+    }
+    // In main-frame viewport pixels, through any iframes, so it can go straight to page.mouse.
+    boundingBox(options) { return hostAsync("box", this._target({ timeout: this._timeout(options) })) }
     scrollIntoViewIfNeeded(options = {}) { return tool("scroll", this._target({ timeout: this._timeout(options) })) }
     highlight() { return Promise.resolve() }
     async isVisible() {
       if (this._ref) {
         try { return await tool("eval", this._target({ expression: "(el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' }", timeout: 1000 })) } catch { return false }
       }
-      return pageOf.get(this)._query(this._selector, "(els, a, h) => els.length > 0 && h.visible(els[0])")
+      return pageOf.get(this)._query(this._selector, "(els, a, h) => els.length > 0 && h.visible(els[0])", undefined, { ifMissing: false })
     }
     async isHidden() { return !(await this.isVisible()) }
     async count() {
       if (this._ref) { try { await tool("eval", this._target({ expression: "(el) => 1", timeout: 1000 })); return 1 } catch { return 0 } }
-      return pageOf.get(this)._query(this._selector, "(els) => els.length")
+      return pageOf.get(this)._query(this._selector, "(els) => els.length", undefined, { ifMissing: 0 })
     }
     async all() {
       if (this._ref) return [this]
       const n = await this.count()
       return Array.from({ length: n }, (_, i) => this.nth(i))
     }
-    allTextContents() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.textContent ?? '')") }
-    allInnerTexts() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.innerText ?? '')") }
+    allTextContents() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.textContent ?? '')", undefined, { ifMissing: [] }) }
+    allInnerTexts() { return pageOf.get(this)._query(selectorOf(this), "(els) => els.map((e) => e.innerText ?? '')", undefined, { ifMissing: [] }) }
     evaluateAll(fn, arg) {
       const src = source(fn)
       if (src === null) throw new TypeError("evaluateAll needs a function")
-      return pageOf.get(this)._query(selectorOf(this), `(els, __a) => (${src})(els, __a.v)`, box(arg))
+      return pageOf.get(this)._query(selectorOf(this), `(els, __a) => (${src})(els, __a.v)`, box(arg), { timeout: this._timeout() })
     }
     async waitFor(options = {}) {
       await tool("wait_for", this._target({ state: options.state, timeout: this._timeout(options) }))
@@ -467,9 +517,11 @@ return { __browsePrelude: function (host, configJson, stateJson) {
   class Response {
     constructor(result) { this._result = result || {} }
     url() { return this._result.url }
-    status() { return this._result.status ?? 200 }
+    // A navigation still loading when the timeout hit has no response yet: no status, and not ok. A finished one
+    // without an HTTP status (data:, file:, about:blank) counts as 200.
+    status() { return this._result.status ?? (this._result.pending ? null : 200) }
     statusText() { return "" }
-    ok() { const s = this.status(); return s >= 200 && s < 400 }
+    ok() { const s = this.status(); return s !== null && s >= 200 && s < 400 }
     headers() { return {} }
     allHeaders() { return Promise.resolve({}) }
     request() { unsupported("response.request()", "use network.start() / network.stop() to see requests") }
@@ -502,7 +554,9 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       if (!this._hasTab()) throw makeError(noTab)
       return clean({ ...args, tab: this._tab })
     }
-    _query(selector, fn, arg) { return hostAsync("query", { selector, function: fn, arg: arg ?? {}, tab: this._args({}).tab }) }
+    _query(selector, fn, arg, options = {}) {
+      return hostAsync("query", this._args({ selector, function: fn, arg: arg ?? {}, ifMissing: options.ifMissing, timeout: options.timeout }))
+    }
     toString() { return `Page(${this._hasTab() ? `tab ${this._tab}` : "no tab yet"})` }
 
     context() { return contextObject }
@@ -590,7 +644,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     async waitForURL(url, options = {}) {
       const timeout = options.timeout ?? this._navigationTimeout ?? 30000
       if (typeof url === "function") {
-        const deadline = Date.now() + timeout
+        const deadline = deadlineAfter(timeout)
         for (;;) {
           let current
           try { current = new URL(this.url()) } catch { current = this.url() }
@@ -611,16 +665,16 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     async waitForNavigation(options = {}) {
       const before = this.url()
       const timeout = options.timeout ?? this._navigationTimeout ?? 30000
-      const deadline = Date.now() + timeout
+      const deadline = deadlineAfter(timeout)
       while (this.url() === before && Date.now() < deadline) await sleep(100)
-      if (options.url) await this.waitForURL(options.url, { timeout: Math.max(1, deadline - Date.now()) })
-      await this.waitForLoadState(options.waitUntil || "load", { timeout: Math.max(1000, deadline - Date.now()) })
+      if (options.url) await this.waitForURL(options.url, { timeout: remaining(deadline, 1) })
+      await this.waitForLoadState(options.waitUntil || "load", { timeout: remaining(deadline, 1000) })
       return null
     }
     async waitForFunction(fn, arg, options = {}) {
       const timeout = options.timeout ?? this._timeout ?? 30000
       const interval = typeof options.polling === "number" ? options.polling : 100
-      const deadline = Date.now() + timeout
+      const deadline = deadlineAfter(timeout)
       for (;;) {
         const value = await this.evaluate(fn, arg)
         if (value) return value
@@ -939,7 +993,11 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       seen.add(v)
       try {
         if (Array.isArray(v) || v instanceof Set) return Array.from(v, (x) => { const w = walk(x, depth + 1); return w === undefined ? null : w })
-        if (ArrayBuffer.isView(v)) return Array.from(v.slice(0, 1000))
+        // Whole, as far as the result can go: past 100000 elements the text is over the result's cap, which says so.
+        if (ArrayBuffer.isView(v)) {
+          const items = typeof v.length === "number" ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+          return Array.from(items.length > 100001 ? items.subarray(0, 100001) : items, (n) => typeof n === "bigint" ? String(n) : n)
+        }
         if (v instanceof Map) { const o = {}; for (const [k, x] of v) { const w = walk(x, depth + 1); if (w !== undefined) o[String(k)] = w } return o }
         if (v instanceof Date) return v.toISOString()
         if (v instanceof Error) return { name: v.name, message: v.message }

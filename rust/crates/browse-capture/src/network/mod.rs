@@ -221,7 +221,9 @@ impl Shared {
                 if !self.matches(&req.url, &req.resource_type, &req.method) {
                     return;
                 }
-                if inner.entries.len() + inner.pending.len() >= MAX_ENTRIES {
+                // `next_id` counts every admission. A finished request leaves `pending` before its finalizer
+                // appends it to `entries`, so counting those two would free its slot in between.
+                if inner.next_id >= MAX_ENTRIES {
                     inner.dropped_entry_count += 1;
                     return;
                 }
@@ -472,10 +474,11 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     if network.active.is_some() {
         bail_user!("network capture is already active in tab {tab}; stop or cancel it first");
     }
-    let driver = ctx.browser.tab_driver(tab).await?;
+    let (page, driver) = crate::page::unpaused(ctx, tab).await?;
     let effective_bodies = explicit_bodies.unwrap_or_else(|| driver.capture().default_network_bodies());
     let filters = Filters { url, resource_types, methods, bodies: effective_bodies };
-    let mut sub = driver.capture().network(NetworkOptions { bodies: explicit_bodies }).await?;
+    let subscribe = async { Ok(driver.capture().network(NetworkOptions { bodies: explicit_bodies }).await?) };
+    let mut sub = crate::page::while_unpaused(&page, subscribe).await?;
     let shared = Arc::new(Shared {
         driver,
         filters,
@@ -712,6 +715,34 @@ mod tests {
         assert_eq!(stopped["exchanges"][0]["failure"], json!("net::ERR_ABORTED"), "{stopped}");
     }
 
+    /// Requests whose finalizers are still queued keep their slot: the cap holds and the overflow is counted.
+    #[tokio::test]
+    async fn entry_cap_counts_requests_waiting_on_finalizers() {
+        let cdp = FakeCdp::new();
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        let shared = state::get(&ctx, 1).await.unwrap().network.lock().await.active.as_ref().unwrap().shared.clone();
+        let busy = shared.finalizers.acquire_many(MAX_FINALIZERS as u32).await.unwrap();
+        let ok = json!({ "status": 200, "statusText": "OK", "headers": {} });
+        for i in 0..MAX_ENTRIES + 1 {
+            let id = i.to_string();
+            sent(&cdp, &id, &format!("http://a/api?x={i}"));
+            cdp.emit("Network.responseReceived", json!({ "requestId": id, "response": ok }), None);
+            cdp.emit("Network.loadingFinished", json!({ "requestId": id }), None);
+            if i % 50 == 0 {
+                settle().await;
+            }
+        }
+        settle().await;
+        drop(busy);
+        let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!error, "{stopped}");
+        assert!(stopped.get("missedEventCount").is_none(), "{}", stopped["missedEventCount"]);
+        assert_eq!(stopped["exchanges"].as_array().unwrap().len(), MAX_ENTRIES);
+        assert_eq!(stopped["droppedEntryCount"], json!(1), "{}", stopped["droppedEntryCount"]);
+    }
+
     /// An unfinished request must not make stop wait for the driver's extra-info grace.
     #[tokio::test]
     async fn stop_with_a_never_finishing_request_is_prompt() {
@@ -918,7 +949,7 @@ mod tests {
             async fn pointer(&self, _: PointerEvent) -> DriverResult<()> { Ok(()) }
             async fn key(&self, _: KeyEvent) -> DriverResult<()> { Ok(()) }
             async fn insert_text(&self, _: &str) -> DriverResult<()> { Ok(()) }
-            async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> DriverResult<DragOutcome> { Ok(DragOutcome::Dropped) }
+            async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> browse_core::DragDelivery { browse_core::DragDelivery::Acked(DragOutcome::Dropped) }
             async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> { Ok(()) }
             async fn viewport(&self) -> DriverResult<Viewport> { Err(DriverError::Unsupported("vp")) }
             async fn screenshot(&self, _: Screenshot) -> DriverResult<Image> { Err(DriverError::Unsupported("ss")) }

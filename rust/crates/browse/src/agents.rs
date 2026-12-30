@@ -309,11 +309,38 @@ pub fn mcp_flags(line: &[String]) -> Option<&[String]> {
 pub fn owned(server: &Value) -> bool {
     let line = command_line(server);
     let Some(flags) = mcp_flags(&line) else { return false };
-    let program = &line[..line.len() - flags.len() - 1];
-    !program.is_empty() && program.iter().any(|part| {
-        let name = Path::new(part).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs", "opencode-browser"].contains(&name) || part.starts_with("@opencode/browse")
-    })
+    browse_program(&line[..line.len() - flags.len() - 1], |_| false)
+}
+
+/// Whether the words before `mcp` start browse itself, and not a command that only mentions it (`ssh host browse`,
+/// `docker run browse`, `env A=1 browse`): a browse executable or entry script (or one `entry` accepts) on its own or
+/// after node, or a package runner with flags and `@opencode/browse`.
+pub fn browse_program(program: &[String], entry: impl Fn(&str) -> bool) -> bool {
+    let name = |part: &str| part.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    let browse = |part: &str| {
+        entry(part) || ["browse", "browse.exe", "browse.cmd", "opencode-browser.mjs", "opencode-browser", "opencode-browser.cmd"].contains(&name(part).as_str()) || legacy_entry(part)
+    };
+    let package = |part: &str| part == "@opencode/browse" || part.starts_with("@opencode/browse@");
+    match program {
+        [program] => browse(program),
+        [node, script] if ["node", "node.exe", "nodejs", "bun", "bun.exe"].contains(&name(node).as_str()) => browse(script),
+        [runner, rest @ ..] => {
+            ["npx", "npx.cmd", "bunx", "bunx.cmd"].contains(&name(runner).as_str())
+                && rest.iter().filter(|part| package(part)).count() == 1
+                && rest.iter().all(|part| package(part) || part.starts_with('-'))
+        }
+        [] => false,
+    }
+}
+
+/// Whether a path is a `cli.mjs` an older install pointed agents at: the npm package's `<browse>/dist/cli.mjs`
+/// (`@opencode/browse`, or the older unscoped `opencode-browser`), a checkout's `<browse>/cli/dist/cli.mjs`, or the
+/// native host's copy in browse's data folder (`<browse>/cli.mjs`). Any other `cli.mjs` is some other tool's.
+pub fn legacy_entry(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
+    let browse = |at: usize| parts.len() > at && ["browse", "opencode-browser"].contains(&parts[parts.len() - 1 - at]);
+    let at = |at: usize, name: &str| parts.len() > at && parts[parts.len() - 1 - at] == name;
+    at(0, "cli.mjs") && (browse(1) || (at(1, "dist") && (browse(2) || (at(2, "cli") && browse(3)))))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -372,10 +399,17 @@ fn kind(name: &str) -> &'static str {
     }
 }
 
+/// Fields browse only writes into a new entry: the user may turn the server off (Goose's `enabled`) or narrow which
+/// tools the agent may call (Copilot CLI's `tools`), and a later install keeps that.
+const DEFAULTS: [&str; 2] = ["enabled", "tools"];
+
 /// The entry with browse's fields set over what's there. An environment gains browse's variables and keeps the user's.
 fn merged(current: Option<&Value>, expected: &Value) -> Value {
     let mut server = current.filter(|c| c.is_object()).cloned().unwrap_or_else(|| json!({}));
     for (key, value) in expected.as_object().into_iter().flatten() {
+        if DEFAULTS.contains(&key.as_str()) && server.get(key).is_some() {
+            continue;
+        }
         let merge = matches!((server.get(key), value), (Some(Value::Object(_)), Value::Object(_)));
         if merge {
             if let (Some(Value::Object(existing)), Value::Object(added)) = (server.get_mut(key), value) {
@@ -494,12 +528,27 @@ fn fill(table: &mut toml_edit::Table, server: &Value) {
     }
 }
 
+/// Vibe's `mcp_servers` as a list of tables, whether written as `[[mcp_servers]]` or inline (`mcp_servers = []`,
+/// `mcp_servers = [{ name = "x", ... }]`).
+fn server_list(item: toml_edit::Item) -> Option<toml_edit::ArrayOfTables> {
+    if item.as_array().is_some_and(toml_edit::Array::is_empty) {
+        return Some(toml_edit::ArrayOfTables::new());
+    }
+    item.into_array_of_tables().ok()
+}
+
 fn edit_toml(before: &str, expected: &Value, remove: bool, list: bool) -> anyhow::Result<(Option<String>, Edit)> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
     let mut doc: DocumentMut = before.parse()?;
     if list {
-        if doc.get("mcp_servers").is_some_and(|i| !i.is_array_of_tables()) {
-            bail!("mcp_servers is not a list of tables");
+        // Vibe also writes the list inline, `mcp_servers = []` once its last server is removed.
+        if let Some(item) = doc.get_mut("mcp_servers").filter(|i| !i.is_array_of_tables()) {
+            let list = server_list(std::mem::take(item)).context("mcp_servers is not a list of tables")?;
+            *item = Item::ArrayOfTables(list);
+            // The spacing before ` = ` would otherwise end up inside `[[mcp_servers ]]`.
+            if let Some(mut key) = doc.key_mut("mcp_servers") {
+                key.leaf_decor_mut().clear();
+            }
         }
         let entries = doc.get("mcp_servers").and_then(Item::as_array_of_tables);
         let index = entries.and_then(|a| a.iter().position(|t| t.get("name").and_then(Item::as_str) == Some("browse")));
@@ -687,23 +736,54 @@ fn edit_yaml(before: &str, key: &str, expected: &Value, remove: bool) -> anyhow:
     Ok((Some(after), outcome))
 }
 
-/// The browse server in an agent's config (not OpenCode's), if it has one.
-pub fn current(location: &Location) -> Option<Value> {
-    let text = std::fs::read_to_string(&location.file).ok()?;
+/// The browse server in an agent's config (not OpenCode's), if it has one. Missing files return `Ok(None)`.
+pub fn read_current(location: &Location) -> anyhow::Result<Option<Value>> {
+    let text = match std::fs::read_to_string(&location.file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("can't read {}", location.file.display())),
+    };
+    let invalid = || format!("{} isn't valid {}", location.file.display(), kind(location.name));
     match format(location.name) {
-        Format::Json(key) => jsonc::parse(&text).ok()?.get(key)?.get("browse").cloned(),
+        Format::Json(key) => {
+            let doc = jsonc::parse(&text).with_context(invalid)?;
+            let Some(root) = doc.as_object() else { bail!(invalid()) };
+            match root.get(key) {
+                None => Ok(None),
+                Some(Value::Object(map)) => Ok(map.get("browse").cloned()),
+                Some(_) => bail!(invalid()),
+            }
+        }
         Format::Toml => {
-            let doc: toml_edit::DocumentMut = text.parse().ok()?;
-            doc.get("mcp_servers")?.get("browse").map(toml_to_json)
+            let doc: toml_edit::DocumentMut = text.parse().with_context(invalid)?;
+            match doc.get("mcp_servers") {
+                None => Ok(None),
+                Some(servers) if servers.is_table_like() => Ok(servers.get("browse").map(toml_to_json)),
+                Some(_) => bail!(invalid()),
+            }
         }
         Format::TomlList => {
-            let doc: toml_edit::DocumentMut = text.parse().ok()?;
-            let list = doc.get("mcp_servers")?.as_array_of_tables()?;
-            list.iter().find(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some("browse")).map(|t| toml_to_json(&toml_edit::Item::Table(t.clone())))
+            let doc: toml_edit::DocumentMut = text.parse().with_context(invalid)?;
+            let Some(item) = doc.get("mcp_servers") else { return Ok(None) };
+            let list = server_list(item.clone()).with_context(invalid)?;
+            Ok(list.iter().find(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some("browse")).map(|t| toml_to_json(&toml_edit::Item::Table(t.clone()))))
         }
-        Format::Yaml(key) => serde_json::to_value(yaml_value(&text).ok()?.get(key)?.get("browse")?).ok(),
-        Format::Dsh => crate::dsh::read(&text),
+        Format::Yaml(key) => {
+            let doc = yaml_value(&text).with_context(invalid)?;
+            let serde_yaml::Value::Mapping(map) = &doc else { bail!(invalid()) };
+            match map.get(key) {
+                None | Some(serde_yaml::Value::Null) => Ok(None),
+                Some(serde_yaml::Value::Mapping(servers)) => servers.get("browse").map(serde_json::to_value).transpose().with_context(invalid),
+                Some(_) => bail!(invalid()),
+            }
+        }
+        Format::Dsh => crate::dsh::read(&text).with_context(invalid),
     }
+}
+
+/// The browse server in an agent's config (not OpenCode's), if it has one.
+pub fn current(location: &Location) -> Option<Value> {
+    read_current(location).ok().flatten()
 }
 
 /// The MCP entry most stdio clients take, for an agent install doesn't know.
@@ -772,6 +852,15 @@ mod tests {
         let new = dir.join("new/.claude.json");
         assert_eq!(edit(&loc("claude", new.clone()), &command("/bin/browse"), false, None).unwrap(), Edit::Added);
         assert_eq!(jsonc::parse(&std::fs::read_to_string(&new).unwrap()).unwrap()["mcpServers"]["browse"]["type"], "stdio");
+        // Copilot CLI's tool list, narrowed by the user, stays narrowed.
+        let copilot = loc("copilot", dir.join("mcp-config.json"));
+        assert_eq!(edit(&copilot, &command("/bin/browse"), false, None).unwrap(), Edit::Added);
+        let narrowed = std::fs::read_to_string(&copilot.file).unwrap().replace("\"*\"", "\"status\", \"tabs\"");
+        std::fs::write(&copilot.file, narrowed).unwrap();
+        assert_eq!(edit(&copilot, &command("/bin/browse"), false, None).unwrap(), Edit::Unchanged);
+        assert_eq!(edit(&copilot, &command("/usr/bin/browse"), false, None).unwrap(), Edit::Updated);
+        let parsed = jsonc::parse(&std::fs::read_to_string(&copilot.file).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["browse"]["tools"], json!(["status", "tabs"]));
         std::fs::write(&file, "{ not json").unwrap();
         assert!(edit(&loc("claude", file), &command("/bin/browse"), false, None).is_err());
         let _ = std::fs::remove_dir_all(dir);
@@ -803,6 +892,19 @@ mod tests {
         assert_eq!(edit(&vibe, &command("/bin/browse"), false, None).unwrap(), Edit::Unchanged);
         assert_eq!(edit(&vibe, &command("/bin/browse"), true, None).unwrap(), Edit::Removed);
         assert!(!std::fs::read_to_string(&vibe.file).unwrap().contains("browse"));
+        // Vibe writes the list inline too: empty once its last server is removed, or with inline tables.
+        std::fs::write(&vibe.file, "mcp_servers = []\n").unwrap();
+        assert_eq!(edit(&vibe, &command("/bin/browse"), false, None).unwrap(), Edit::Added);
+        assert!(current(&vibe).is_some());
+        assert_eq!(edit(&vibe, &command("/bin/browse"), true, None).unwrap(), Edit::Removed);
+        std::fs::write(&vibe.file, "mcp_servers = [{ name = \"other\", transport = \"stdio\", command = \"x\" }]\n").unwrap();
+        assert_eq!(edit(&vibe, &command("/bin/browse"), false, None).unwrap(), Edit::Added);
+        let text = std::fs::read_to_string(&vibe.file).unwrap();
+        assert!(text.contains("[[mcp_servers]]") && text.contains("name = \"other\"") && text.contains("name = \"browse\""), "{text}");
+        assert_eq!(edit(&vibe, &command("/bin/browse"), true, None).unwrap(), Edit::Removed);
+        assert!(std::fs::read_to_string(&vibe.file).unwrap().contains("name = \"other\""));
+        std::fs::write(&vibe.file, "mcp_servers = [1]\n").unwrap();
+        assert!(edit(&vibe, &command("/bin/browse"), false, None).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -823,6 +925,13 @@ mod tests {
         assert_eq!(edit(&goose, &command("/usr/bin/browse"), false, None).unwrap(), Edit::Updated);
         let parsed: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(parsed["extensions"]["browse"]["cmd"].as_str(), Some("/usr/bin/browse"));
+        // Turned off in Goose: a later install leaves it off.
+        let off = std::fs::read_to_string(&file).unwrap().replace("name: browse\n    enabled: true", "name: browse\n    enabled: false");
+        std::fs::write(&file, &off).unwrap();
+        assert_eq!(edit(&goose, &command("/usr/bin/browse"), false, None).unwrap(), Edit::Unchanged);
+        assert_eq!(edit(&goose, &command("/bin/browse"), false, None).unwrap(), Edit::Updated);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(parsed["extensions"]["browse"]["enabled"].as_bool(), Some(false), "{off}");
         assert_eq!(edit(&goose, &command("x"), true, None).unwrap(), Edit::Removed);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         // No key yet, an empty mapping, a new file.
@@ -931,6 +1040,12 @@ mod tests {
     fn owned_entries() {
         assert!(owned(&json!({ "command": "/home/u/.local/bin/browse", "args": ["mcp"] })));
         assert!(owned(&json!({ "command": "node", "args": ["/x/@opencode/browse/dist/cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["C:\\npm\\node_modules\\@opencode\\browse\\dist\\cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["/home/u/src/browse/cli/dist/cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["/home/u/.local/share/opencode-browser/cli.mjs", "mcp"] })));
+        assert!(!owned(&json!({ "command": "node", "args": ["/opt/inventory/cli.mjs", "mcp"] })), "another tool's cli.mjs");
+        assert!(!owned(&json!({ "command": "node", "args": ["/opt/inventory/dist/cli.mjs", "mcp"] })));
+        assert!(!owned(&json!({ "command": "node", "args": ["/opt/inventory/cli/dist/cli.mjs", "mcp"] })));
         assert!(owned(&json!({ "command": "npx", "args": ["-y", "@opencode/browse@dev", "mcp"] })));
         assert!(owned(&json!({ "type": "local", "command": ["browse", "mcp"] })));
         assert!(owned(&json!({ "cmd": "browse", "args": ["mcp"] })));
@@ -941,6 +1056,20 @@ mod tests {
         assert!(!owned(&json!({ "command": "/bin/browse", "args": ["mcp", "--tools"] })), "a flag without its value");
         assert!(!owned(&json!({ "command": "/bin/browse", "args": ["mcp", "--verbose"] })));
         assert!(!owned(&json!({ "command": "mcp", "args": [] })));
+    }
+
+    #[test]
+    fn a_command_that_only_mentions_browse_is_not_owned() {
+        assert!(!owned(&json!({ "command": "ssh", "args": ["studio", "browse", "mcp"] })));
+        assert!(!owned(&json!({ "command": "ssh", "args": ["browse", "mcp"] })), "a host named browse");
+        assert!(!owned(&json!({ "command": "docker", "args": ["run", "-i", "--rm", "browse", "mcp"] })));
+        assert!(!owned(&json!({ "command": "docker", "args": ["exec", "-i", "browse", "node", "server.js", "mcp"] })));
+        assert!(!owned(&json!({ "command": "env", "args": ["A=1", "/opt/browse", "mcp"] })));
+        assert!(!owned(&json!({ "command": "npx", "args": ["-y", "@opencode/browser-tools", "mcp"] })));
+        assert!(!owned(&json!({ "command": "npx", "args": ["-y", "@opencode/browse", "other", "mcp"] })));
+        assert!(owned(&json!({ "command": "npx", "args": ["@opencode/browse", "mcp"] })));
+        assert!(owned(&json!({ "command": "C:\\Program Files\\nodejs\\node.exe", "args": ["C:\\npm\\node_modules\\@opencode\\browse\\dist\\cli.mjs", "mcp"] })));
+        assert!(owned(&json!({ "command": "node", "args": ["/home/u/.local/share/opencode-browser/bin/opencode-browser.mjs", "mcp"] })));
     }
 
     #[test]

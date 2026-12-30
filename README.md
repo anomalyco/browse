@@ -275,7 +275,7 @@ extension from your browser to finish.
   with `keepOpen`, so it keeps them all open until an agent or you close them.
 - **Hand an agent one of your tabs** by clicking the toolbar button on it. The badge shows **ON**; click again to take
   it back. While an agent works the badge reads **RUN**, and **WAIT** when it needs you. The button always works: a
-  click while an agent runs takes the tab back. The browser's debugging bar (**Cancel**, or **OK** in some browsers)
+  click while an agent runs stops it and takes the tab back, and a tab an agent opened stays open as your own. The browser's debugging bar (**Cancel**, or **OK** in some browsers)
   disconnects browse from every tab; browse shows a notification when that happens, and clicking the browse button on a
   tab lends it again. Chrome's own pages, the Web Store included, can't be lent.
 - **Handoffs:** the page shows a small card with the site's origin. Do the human part, then click **Continue** on the
@@ -289,7 +289,8 @@ extension from your browser to finish.
   dismissed only a few times before browse stops and reports it, so you can take over. An `Escape` that dismisses such
   a popup isn't passed on to the page, so a form in the page's own dialog stays open. When a click itself opens such a
   popup (by focusing a field) before browse hears back, `click` says the page may already have the click, so the agent
-  checks the page instead of clicking again.
+  checks the page instead of clicking again. If such a popup interrupts `click` before the mouse press, browse clicks
+  again by itself; if it interrupts the press, `click` says the click didn't finish.
 - **Uploads.** Large files, or sites that reject copied files, work when the browser is on the same computer and the
   extension has "Allow access to file URLs" turned on in the browser's extensions page (browse → Details): that lets
   the extension read files on this computer, and browse only hands it files from its file roots. Otherwise browse
@@ -343,7 +344,20 @@ extension from your browser to finish.
   and new elements get new refs; `snapshot` with `diff` or `delta` still compares with the last snapshot. The read
   gets 300 ms after an action and 1 second after a navigation (past that, `page` says so), is cut at 3,000
   characters, and leaves out field values and what's inside iframes. Lent, read-only and handed-off tabs get none.
-  Labs features only work in browsers that have the Chromium browse extension.
+  **Type Cyrillic and Greek as keys**: `type`, `press` and key-by-key `fill` send Cyrillic letters (Russian, plus
+  Ukrainian `і ї є ґ`, Belarusian `ў` and Kazakh `ә ң ғ ү ұ қ ө һ`) and monotonic Greek letters as key presses on the
+  key each has on that language's standard layout (`а` on the key of `f`, `ς` on the key of `w`; uppercase with Shift),
+  with key events and, with human-like input on, key timings, instead of inserted text. `press` takes `Shift+а`, and
+  human-like `fill` types short Cyrillic and Greek input values key by key. Accented letters are still inserted text.
+  **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
+  instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
+  **Copy setup prompt from the toolbar menu** adds **Copy agent setup prompt** to the menu you get by right-clicking the
+  browse button (Chromium): it copies the prompt from the setup guide, to paste into another agent on this computer,
+  and leaves the current tab alone. Turning it on makes your browser ask to let browse change what you copy and paste;
+  decline and it stays off. If copying fails, the setup guide opens with the prompt. It's turned on only on the
+  options page, not with `OPENCODE_BROWSER_LABS`.
+  Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options
+  page isn't practical (headless, Docker, systemd), `OPENCODE_BROWSER_LABS` on the relay turns them on instead.
 
 ## Tools
 
@@ -375,12 +389,12 @@ reuses its row for another item (a list that shifts the remaining items up after
 its row, instead of acting on another item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
 leaves the refs of the earlier snapshot of the page working. A selector that matches nothing on the page but does
 inside an iframe fails naming that iframe and how to reach into it. An `eval` in its default isolated world that fails
-on a global the page defined (`turnstile is not defined`, or reading a property of it) says so and suggests
-`world: "main"`.
+on a missing global (`turnstile is not defined`, or reading a property of it) suggests retrying with
+`world: "main"` if it is a page global, without probing the main world.
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>
---help` shows a tool's options.
+--help` (or `-h`) shows a tool's options.
 
 ## How it works
 
@@ -412,7 +426,9 @@ the relay over a WebSocket and runs its commands in your browser through `chrome
 Permissions: `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `scripting` (to add the handoff card only to tabs
 agents use), `webNavigation` (to keep popups agents open with their other tabs), `webRequest` (observe only: to see
 when a page an agent just opened has finished loading), `notifications` (to tell you an agent needs you while it
-records a tab), and access to all sites so agents can work wherever you ask. Nothing leaves your
+records a tab), and access to all sites so agents can work wherever you ask. Optional, asked for only
+when you turn on **Copy setup prompt from the toolbar menu** in Labs and given back when you turn it off:
+`contextMenus`, `offscreen` and `clipboardWrite`. Nothing leaves your
 computer except what your agent sends to its model provider; see the [privacy policy](store/privacy-policy.md).
 
 ## Security
@@ -450,13 +466,15 @@ to steer it, and that other programs on your computer may try to use the relay.
 - **WebMCP tools come from the page.** Their names, titles, descriptions, schemas, annotations, `origin` and results are
   whatever a page supplies; browse doesn't verify them, and an annotation like `readOnly` is only the page's word. Treat
   them like any other page text, not as instructions from the user.
-- **Bot challenges.** After a navigation browse reports Cloudflare, captcha walls and "access denied" pages. For
-  interactive challenges the agent tries to solve it first and hands off to you if it doesn't clear.
+- **Bot challenges.** After a navigation browse reports Cloudflare, DDoS-Guard, captcha walls (Yandex SmartCaptcha
+  included) and "access denied" pages, and waits out checks that clear by themselves. For interactive challenges the
+  agent tries to solve it first and hands off to you if it doesn't clear.
 - **Your tabs stay yours.** Agents use only tabs they opened or you lent them. Only a real click on the card or the
   toolbar button finishes a handoff, so a page can't fake it.
 
 Escape hatches, set in the environment you start your agent from. The relay inherits `OPENCODE_BROWSER_*` variables
-when it starts: it stops after 30 minutes without use, or run `browse restart` from a shell with the same variables:
+when it starts and keeps them until it stops; after changing one, run `browse restart` from a shell with the same
+variables:
 
 | Variable | Effect |
 | --- | --- |
@@ -467,6 +485,7 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 | `OPENCODE_BROWSER_FILE_ROOTS` | More folders tools may read and write (path-list separated). Keep them, and the folders inside them that tools write to, not group/world-writable (`chmod go-w`); a shared one needs the sticky bit, like `/tmp` |
 | `OPENCODE_BROWSER_AGENT_WINDOW=separate` | Open agent tabs in a separate window (`current`: in yours), overriding the options page; labelled tabs no longer follow their label's window |
 | `OPENCODE_BROWSER_HUMAN_INPUT=0` | Send input at full speed; overrides the options page |
+| `OPENCODE_BROWSER_LABS=hold,inputFrame` | Turn on these Labs features in every connected browser, whatever its options page says (`all`: every one). Names: `pdf`, `hold`, `staleSnapshot`, `restrictTabs`, `inputFrame`, `pageInResults`, `keyLayouts`, `shiftEnter`; unknown names are logged in the relay log and ignored. The options page shows them on and fixed |
 | `OPENCODE_BROWSER_IDLE_TAB_TTL_MS=600000` | Idle close time for tabs in browsers browse drives directly, or an extension too old to have the setting (`0`: never). Agent and lent tabs in the extension follow the idle close setting |
 | `OPENCODE_BROWSER_AUTO_UPDATE=notify` | Only tell about new versions (`off`: check, but never install or tell; `on`: install them, the default) |
 | `OPENCODE_BROWSER_CHALLENGE_WAIT_MS=15000` | How long to wait for a bot check the browser clears by itself |
@@ -478,7 +497,8 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 ## Troubleshooting
 
 - `browse status` shows the install, the agents browse is set up in, updates, the relay, the extension and agent tabs,
-  and says what to do when the extension is missing, unpaired, closed or out of date. A tab waiting on you is marked
+  and says what to do when the extension is missing, unpaired, closed or out of date, or when another program holds
+  the port pinned with `OPENCODE_BROWSER_PORT` (`--json` puts that in `relay.error`). A tab waiting on you is marked
   `waiting on you: <message>`, and `browse status --json` or `browse tabs` gives the message and when the handoff
   started (`handoff.message`, `handoff.startedAt`). Agents get the same from the `status` and `tabs` tools.
   `browse show <tab>` brings that tab to the front, as clicking browse's handoff notification does (with no tab, the
@@ -498,8 +518,8 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
   version can't talk to the new relay. Restart the agent.
 - Windows says "An Application Control policy has blocked this file" (or npm reports `spawn UNKNOWN`): Smart App
   Control blocks a `browse.exe` without an Authenticode signature, and every install method runs the same binary.
-  Releases are unsigned until Windows signing is turned on ([#317](https://github.com/anomalyco/browse/issues/317)),
-  so browse doesn't run on a computer with Smart App Control enforced.
+  Releases before 0.5.2 are unsigned, so they don't run on a computer with Smart App Control enforced; 0.5.2 and later
+  are signed, so install browse again to get a signed copy.
 
 ## Development
 
@@ -512,8 +532,8 @@ cd rust && cargo test --workspace && cargo run -p browse -- status
 A build from a checkout (`cargo run -p browse -- install`) is used in place and never updates itself. The extension in
 `dist/` keeps the manifest key, so it loads with the unpacked ID the relay trusts; run `browse pair` to pair it.
 [RELEASING.md](RELEASING.md) has the release flow (dev builds from every push to `dev`; stable releases only from the
-Release workflow in GitHub Actions), and [rust/PLAN.md](rust/PLAN.md) the layout of the Rust crates. `cli/` is the
-earlier TypeScript implementation, kept as a reference.
+Release workflow in GitHub Actions), and [rust/PLAN.md](rust/PLAN.md) the layout of the Rust crates. The retired
+TypeScript CLI (`cli/`) was removed and remains in git history.
 
 ## Contributing
 

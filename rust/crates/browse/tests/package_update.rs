@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use browse_core::testing::free_port;
 use sha2::{Digest, Sha256};
 
 const NEXT: &str = "99.0.0";
@@ -111,10 +112,6 @@ fn release_service_with(tarball: Option<Vec<u8>>) -> (String, Arc<Mutex<Vec<Requ
     (url, requests)
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !done() {
@@ -169,9 +166,24 @@ impl Scene {
         binary
     }
 
-    /// The new release's binary as a shell script: answers --version, and records how it was started.
+    /// True once the stub's `echo "$*" > started` has written its trailing newline, not merely created the file.
+    fn started_written(&self) -> bool {
+        std::fs::read_to_string(&self.started).is_ok_and(|text| text.ends_with('\n'))
+    }
+
+    /// The new release's binary as a shell script: answers --version, and records how it was started atomically.
+    /// On Linux with `systemd-run`, `start_from` checks `/proc/<pid>/exe` by inode, sees `/bin/sh` exit for this
+    /// script stub, and spawns it a second time directly; writing via a per-PID temp file and rename avoids
+    /// truncating `started` while the test reads it.
     fn next_binary(&self) -> String {
-        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {NEXT}; exit 0; fi\necho \"$*\" > '{}'\n", self.started.display())
+        let sh_quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+        let mv = browse_core::sys::on_path("mv")
+            .and_then(|p| std::path::absolute(p).ok())
+            .filter(|p| p.is_absolute() && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+            .unwrap_or_else(|| PathBuf::from("/bin/mv"));
+        let started = sh_quote(&self.started);
+        let mv = sh_quote(&mv);
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {NEXT}; exit 0; fi\ntmp={started}.$$\necho \"$*\" > \"$tmp\" && {mv} -f \"$tmp\" {started}\n")
     }
 
     /// A shell snippet that installs the new release's binary at `binary` and `package`'s package.json, as a package
@@ -260,7 +272,7 @@ impl Scene {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut relay = serve.spawn().unwrap();
-        wait_for("the relay to restart on the new binary", Duration::from_secs(60), || self.started.exists() && relay.try_wait().unwrap().is_some());
+        wait_for("the relay to restart on the new binary", Duration::from_secs(60), || self.started_written() && relay.try_wait().unwrap().is_some());
         assert!(relay.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&self.started).unwrap().trim(), "serve");
         assert_eq!(std::fs::read_to_string(&self.calls).unwrap().trim(), expected(REGISTRY));
@@ -374,7 +386,7 @@ fn npm_global_install_waits_quietly_when_npm_lags_the_release() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut relay = serve.spawn().unwrap();
-    wait_for("the relay to install on retry", Duration::from_secs(60), || scene.started.exists() && relay.try_wait().unwrap().is_some());
+    wait_for("the relay to install on retry", Duration::from_secs(60), || scene.started_written() && relay.try_wait().unwrap().is_some());
     assert!(relay.wait().unwrap().success());
     let calls = std::fs::read_to_string(&scene.calls).unwrap();
     let calls: Vec<&str> = calls.lines().collect();
@@ -525,7 +537,7 @@ fn a_relay_updates_without_curl() {
         symlink(found, bin.join(tool)).unwrap();
     }
     let mut relay = scene.serve(&binary, &service, port).env("PATH", &bin).env("OPENCODE_BROWSER_MANAGED_RELAY", "1").env("OPENCODE_BROWSER_AUTO_UPDATE_QUIET_MS", "0").spawn().unwrap();
-    wait_for("the relay to restart on the new binary", Duration::from_secs(60), || scene.started.exists() && relay.try_wait().unwrap().is_some());
+    wait_for("the relay to restart on the new binary", Duration::from_secs(60), || scene.started_written() && relay.try_wait().unwrap().is_some());
     assert!(relay.wait().unwrap().success());
     assert_eq!(std::fs::read_to_string(&scene.started).unwrap().trim(), "serve");
     assert!(manifest_requests(&requests, "binary") > 0);
