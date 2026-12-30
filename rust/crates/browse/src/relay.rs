@@ -415,14 +415,24 @@ pub fn tools_if_running(client: Option<&str>, requested: Option<&str>) -> Option
     serde_json::from_slice(&response.body).ok()
 }
 
+/// Names the OpenCode session a request comes from. The relay reads it only beside a client header saying OpenCode,
+/// so nobody else's requests carry it.
+fn session_headers<'a>(client: Option<&'a str>, session: Option<&'a browse_core::SessionId>) -> Vec<(&'static str, &'a str)> {
+    let mut headers = client_header(client, None);
+    if let Some(session) = session.filter(|_| client.is_some_and(browse_relay::surface::is_opencode)) {
+        headers.push((browse_core::SESSION_HEADER, session.as_str()));
+    }
+    headers
+}
+
 pub fn call(request: &ToolCallRequest, client: Option<&str>) -> anyhow::Result<ToolOutput> {
-    call_keyed(request, client, None)
+    call_keyed(request, client, None, None)
 }
 
 /// [call], with a key for the call (browse_core::CALL_HEADER) that [cancel] can stop it by.
-pub fn call_keyed(request: &ToolCallRequest, client: Option<&str>, key: Option<&str>) -> anyhow::Result<ToolOutput> {
+pub fn call_keyed(request: &ToolCallRequest, client: Option<&str>, session: Option<&browse_core::SessionId>, key: Option<&str>) -> anyhow::Result<ToolOutput> {
     let body = serde_json::to_vec(request)?;
-    let mut headers = client_header(client, None);
+    let mut headers = session_headers(client, session);
     if let Some(key) = key {
         headers.push((browse_core::CALL_HEADER, key));
     }
@@ -438,6 +448,7 @@ pub fn cancel(key: &str) -> anyhow::Result<()> {
 
 /// Polls `GET /events/handoff` on the running relay for finished handoff events.
 pub fn poll_handoff_events(
+    from: Option<(&str, &browse_core::SessionId)>,
     cursor: Option<&str>,
     handoff_id: Option<&str>,
     tab: Option<i64>,
@@ -460,7 +471,8 @@ pub fn poll_handoff_events(
     query.push(format!("waitMs={wait_ms}"));
     let path = format!("/events/handoff?{}", query.join("&"));
     let timeout = Duration::from_millis(wait_ms.saturating_add(10_000));
-    authorized("GET", &path, &[], None, Some(timeout))
+    let headers = from.map(|(client, session)| session_headers(Some(client), Some(session))).unwrap_or_default();
+    authorized("GET", &path, &headers, None, Some(timeout))
 }
 
 fn percent_encode(input: &str) -> String {
@@ -676,6 +688,15 @@ mod tests {
         assert!(crate::legacy::is_legacy(&serde_json::from_slice(OLD_BROWSE).unwrap()));
         assert!(browse(RUST_BROWSE));
         assert!(!crate::legacy::is_legacy(&serde_json::from_slice(RUST_BROWSE).unwrap()));
+    }
+
+    #[test]
+    fn a_session_travels_only_beside_an_opencode_client() {
+        let session = browse_core::SessionId::parse("ses_1").unwrap();
+        let both = [(browse_core::CLIENT_HEADER, "opencode"), (browse_core::SESSION_HEADER, "ses_1")];
+        assert_eq!(session_headers(Some("opencode"), Some(&session)), both);
+        assert_eq!(session_headers(Some("claude-code"), Some(&session)), [(browse_core::CLIENT_HEADER, "claude-code")]);
+        assert!(session_headers(None, Some(&session)).is_empty());
     }
 
     #[test]

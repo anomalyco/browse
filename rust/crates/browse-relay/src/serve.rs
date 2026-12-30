@@ -510,7 +510,13 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     let waiting = header(request, "x-browse-install") == Some("waiting");
     let client_pid = header(request, "opencode-browser-client-pid").and_then(|v| v.parse::<u32>().ok()).filter(|p| *p > 0);
     let client = header(request, &browse_core::CLIENT_HEADER.to_ascii_lowercase()).map(str::to_string);
-    let caller = Caller::Shared;
+    let caller = crate::in_app::caller(client.as_deref(), header(request, browse_core::SESSION_HEADER));
+    if path == crate::in_app::ROUTE {
+        return untouched(match crate::in_app::refusal(&method, request.headers()) {
+            Some((status, error)) => json_response(status, &json!({ "error": error })),
+            None => finish_ws_upgrade(request, |ws| crate::in_app::run(relay, ws)),
+        });
+    }
     let requested = header(request, &browse_core::TOOLS_HEADER.to_ascii_lowercase()).map(str::to_string);
     let call_key = header(request, &browse_core::CALL_HEADER.to_ascii_lowercase()).filter(|k| !k.is_empty() && k.len() <= 128).map(str::to_string);
     // The TypeScript client's HTTP client (Effect's) sends trace headers on every request; this build's never does.
@@ -730,7 +736,7 @@ fn upgrade_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<
         rlog!("extension.rejected", reason = error, origin = origin);
         return json_response(StatusCode::FORBIDDEN, &json!({ "error": error }));
     }
-    finish_ws_upgrade(relay, peer, request, origin, crate::handshake::Route::Chromium)
+    finish_ws_upgrade(request, move |ws| crate::handshake::run(relay, ws, peer, origin, crate::handshake::Route::Chromium))
 }
 
 fn upgrade_firefox_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incoming>) -> Response<Full<Bytes>> {
@@ -742,16 +748,13 @@ fn upgrade_firefox_extension(relay: Arc<Relay>, peer: SocketAddr, request: &mut 
         rlog!("extension.rejected", reason = error, origin = origin);
         return json_response(StatusCode::FORBIDDEN, &json!({ "error": error }));
     }
-    finish_ws_upgrade(relay, peer, request, origin, crate::handshake::Route::FirefoxWebExt)
+    finish_ws_upgrade(request, move |ws| crate::handshake::run(relay, ws, peer, origin, crate::handshake::Route::FirefoxWebExt))
 }
 
-fn finish_ws_upgrade(
-    relay: Arc<Relay>,
-    peer: SocketAddr,
-    request: &mut Request<Incoming>,
-    origin: Option<String>,
-    route: crate::handshake::Route,
-) -> Response<Full<Bytes>> {
+fn finish_ws_upgrade<F>(request: &mut Request<Incoming>, serve: impl FnOnce(WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> F + Send + 'static) -> Response<Full<Bytes>>
+where
+    F: Future<Output = ()> + Send,
+{
     let websocket = header(request, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     let Some(key) = header(request, "sec-websocket-key").filter(|_| websocket).map(|k| derive_accept_key(k.as_bytes())) else {
         return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "Expected a WebSocket upgrade" }));
@@ -761,7 +764,7 @@ fn finish_ws_upgrade(
         let Ok(upgraded) = upgrade.await else { return };
         let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-        crate::handshake::run(relay, ws, peer, origin, route).await;
+        serve(ws).await;
     });
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;

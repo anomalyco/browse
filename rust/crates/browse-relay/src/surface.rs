@@ -11,8 +11,21 @@ use browse_core::ToolSpec;
 /// don't read MCP resources.
 const INSTRUCTIONS: &str = "browse drives the user's real browser. Read `skill://browse/SKILL.md` before acting. Open a tab with `navigate` (pass its `tab` to later calls), inspect with `snapshot`, try a visible page check once before `handoff`, complete logins and 2FA yourself when you have credentials or codes, and close tabs you opened when done.";
 const EXECUTE_INSTRUCTIONS: &str = "browse drives the user's real browser via `execute` (`page`, `snapshot()`, `ref()`, `handoff()`, `state`, `browse.<tool>()`). Read `skill://browse/SKILL.md` before calling it. Pass the returned `tab` between calls, try a visible page check once before `handoff()`, complete logins and 2FA yourself when you have credentials or codes, and close tabs you opened when done.";
-const SKILL: &str = concat!(include_str!("skill-plain.md"), "\n", include_str!("skill-rules.md"));
-const EXECUTE_SKILL: &str = concat!(include_str!("skill-execute.md"), "\n", include_str!("skill-rules.md"));
+macro_rules! skill_text {
+    ($file:literal $(, $extra:expr)*) => {
+        concat!(include_str!($file), "\n", include_str!("skill-rules.md") $(, $extra)*)
+    };
+}
+/// One OpenCode MCP server serves every kind of session, with or without an in-app browser.
+macro_rules! in_app_rule {
+    () => {
+        concat!(r#"- **In-app browser (OpenCode Desktop).** Omit `browser` by default; in Desktop sessions, `file:` and `artifact:` URLs open in the session's `in-app` pane automatically, and pass `browser: "in-app"` for a preview beside the chat or a remote server's `localhost`. In-app tabs are private to the session and have no external-browser logins; if unavailable (e.g., TUI/CLI), omit `browser`."#, "\n")
+    };
+}
+const SKILL: &str = skill_text!("skill-plain.md");
+const EXECUTE_SKILL: &str = skill_text!("skill-execute.md");
+const OPENCODE_SKILL: &str = skill_text!("skill-plain.md", in_app_rule!());
+const OPENCODE_EXECUTE_SKILL: &str = skill_text!("skill-execute.md", in_app_rule!());
 const EXECUTE: &str = "execute";
 /// What clients without a code mode see: `execute` for the browser work, and the tools to look around and clean up.
 const EXECUTE_SURFACE: &[&str] = &[EXECUTE, "status", "tabs"];
@@ -48,8 +61,13 @@ fn choose(global: Option<&str>, requested: Option<&str>, client: &str) -> Surfac
     if let Some(surface) = global.and_then(Surface::parse).or_else(|| requested.and_then(Surface::parse)) {
         return surface;
     }
-    // OpenCode sends clientInfo { name: "opencode" }.
-    if client.to_ascii_lowercase().contains("opencode") { Surface::Plain } else { Surface::Execute }
+    if is_opencode(client) { Surface::Plain } else { Surface::Execute }
+}
+
+/// OpenCode sends clientInfo { name: "opencode" }, and its desktop app "opencode-desktop".
+pub fn is_opencode(client: &str) -> bool {
+    let name = client.trim().to_ascii_lowercase();
+    name == "opencode" || name.starts_with("opencode-")
 }
 
 /// The tools a client sees; `client` None (the CLI, a health check) sees them all.
@@ -102,9 +120,11 @@ pub fn instructions(client: &str, requested: Option<&str>) -> &'static str {
 
 /// The MCP skill body for a client (the proxy adds frontmatter).
 pub fn skill(client: &str, requested: Option<&str>) -> &'static str {
-    match for_client(client, requested) {
-        Surface::Plain => SKILL,
-        Surface::Execute | Surface::All => EXECUTE_SKILL,
+    match (for_client(client, requested), is_opencode(client)) {
+        (Surface::Plain, false) => SKILL,
+        (Surface::Plain, true) => OPENCODE_SKILL,
+        (Surface::Execute | Surface::All, false) => EXECUTE_SKILL,
+        (Surface::Execute | Surface::All, true) => OPENCODE_EXECUTE_SKILL,
     }
 }
 
@@ -172,6 +192,18 @@ mod tests {
             assert!(skill("cursor", Some("plain")).contains("## Page verification screens"));
         }
         assert_eq!(names(tools(None, None, all())).len(), 6, "the CLI sees every tool");
+    }
+
+    #[test]
+    fn only_opencode_hears_of_the_in_app_browser() {
+        assert!(is_opencode(" OpenCode ") && is_opencode("opencode-desktop"));
+        assert!(["", "my-opencode", "opencode2", "not opencode"].iter().all(|name| !is_opencode(name)));
+        if std::env::var_os("OPENCODE_BROWSER_TOOLS").is_none() {
+            for (surface, base) in [("plain", SKILL), ("execute", EXECUTE_SKILL)] {
+                assert!(skill("opencode", Some(surface)).strip_prefix(base).is_some_and(|rule| rule.starts_with("- **In-app browser")));
+                assert_eq!(skill("codex", Some(surface)), base);
+            }
+        }
     }
 
     #[test]

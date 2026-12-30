@@ -5,8 +5,6 @@
 mod attach;
 mod calls;
 mod driver_entry;
-// TODO: drop this allow once the in-app transport installs panes and reads caller sessions.
-#[cfg_attr(not(test), allow(dead_code))]
 mod panes;
 mod tab_ids;
 mod tab_table;
@@ -745,6 +743,10 @@ pub struct Relay {
     pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Wakes long-polling `GET /events/handoff` readers to inspect the ordered ring buffer.
     pub handoff_events_notify: Notify,
+    /// Serializes in-app hosts taking over from one another.
+    pub(crate) in_app_lock: tokio::sync::Mutex<()>,
+    /// Wakes calls waiting for the in-app host to announce their session.
+    pub(crate) sessions_notify: Notify,
 }
 
 pub struct RelayConfig {
@@ -851,6 +853,8 @@ impl Relay {
             ffext_transports: Mutex::new(HashMap::new()),
             ffext_profile_locks: Mutex::new(HashMap::new()),
             handoff_events_notify: Notify::new(),
+            in_app_lock: tokio::sync::Mutex::new(()),
+            sessions_notify: Notify::new(),
         }))
     }
 

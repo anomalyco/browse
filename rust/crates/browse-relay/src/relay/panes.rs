@@ -175,6 +175,8 @@ pub struct PaneHost {
 /// Bookkeeping beside `State.panes`.
 pub struct PaneRegistry {
     pub host: Option<PaneHost>,
+    /// The connection behind `host`.
+    pub(crate) in_app: Option<Arc<crate::in_app::InAppHost>>,
     session_to_pane: HashMap<SessionId, PaneId>,
     next_pane: u32,
     /// Swallows writes for tabs of panes that are gone.
@@ -186,7 +188,7 @@ pub struct PaneRegistry {
 impl Default for PaneRegistry {
     fn default() -> Self {
         let seed = u32::from_le_bytes(browse_core::rand::random_bytes::<4>()) % 0x00FF_FFFF + 1;
-        Self { host: None, session_to_pane: HashMap::new(), next_pane: seed, sink: TabTable::new(), revoked_seqs: VecDeque::new() }
+        Self { host: None, in_app: None, session_to_pane: HashMap::new(), next_pane: seed, sink: TabTable::new(), revoked_seqs: VecDeque::new() }
     }
 }
 
@@ -221,7 +223,7 @@ struct RevokedPane {
 }
 
 impl PaneChanges {
-    fn merge(&mut self, mut other: Self) {
+    pub(crate) fn merge(&mut self, mut other: Self) {
         self.started.append(&mut other.started);
         self.revoked.append(&mut other.revoked);
     }
@@ -345,8 +347,8 @@ impl State {
     }
 
     fn remove_pane_host(&mut self, instance: &str) -> PaneChanges {
-        self.pane_registry.host = None;
-        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let Some(host) = self.pane_registry.host.take() else { return PaneChanges::default() };
+        let ids: Vec<PaneId> = self.panes.values().filter(|pane| pane.host_reg_id == host.reg_id).map(|pane| pane.id).collect();
         let mut changes = PaneChanges::default();
         for id in ids {
             changes.merge(self.take_pane(instance, id, false));
@@ -512,6 +514,7 @@ impl Relay {
             }
         }
         self.handoff_events_notify.notify_waiters();
+        self.sessions_notify.notify_waiters();
         self.browsers_changed();
         for revoked in changes.revoked {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
@@ -577,9 +580,24 @@ impl Relay {
     /// `caller`'s pane entry, waiting briefly for a host that may be about to announce the session.
     pub(crate) async fn await_pane(&self, caller: &Caller) -> Option<Arc<DriverEntry>> {
         caller.session()?;
-        self.wait_until(LATE_SESSION_WAIT, |st| st.pane_registry.host.is_none() || st.pane_of(caller).is_some()).await;
+        let wait = async {
+            loop {
+                let changed = self.sessions_notify.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let st = self.st();
+                    if st.pane_registry.host.is_none() || st.pane_of(caller).is_some() {
+                        return;
+                    }
+                }
+                changed.await;
+            }
+        };
+        let _ = tokio::time::timeout(LATE_SESSION_WAIT, wait).await;
         self.st().pane_entry(caller)
     }
+
     /// Opens a blank tab in the pane `entry` drives, for exactly `session` while it still belongs there.
     pub(crate) async fn open_in_pane(&self, entry: &DriverEntry, options: &TabOptions, session: Option<&SessionId>) -> anyhow::Result<TargetId> {
         let TabOwner::Pane(id) = entry.owner else { bail!("Browser '{}' disconnected.", entry.id) };
@@ -608,6 +626,7 @@ impl Relay {
         });
         futures_util::future::join_all(each).await;
         self.st().pane_registry.host = None;
+        crate::in_app::shutdown(self, limit).await;
     }
 }
 
