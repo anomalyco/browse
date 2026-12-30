@@ -39,6 +39,8 @@ pub struct Input<'a> {
     human: bool,
     mac: bool,
     layouts: bool,
+    /// On a read-only tab: the browser to ask before each wheel gesture, which goes out without moving the pointer.
+    read_only: Option<Arc<dyn browse_core::Browser>>,
     shift_enter: bool,
     viewport: Option<(f64, f64)>,
     pub modifiers: Modifiers,
@@ -238,7 +240,7 @@ impl<'a> Input<'a> {
         for def in &state.abandoned_modifiers {
             modifiers.insert(modifier_flag(&def.key));
         }
-        let mut input = Input { page, driver, state, human, mac, layouts: false, shift_enter: false, viewport: None, modifiers, bounded: false, pressed: false, released: false, dispatches: 0, target_frame: None };
+        let mut input = Input { page, driver, state, human, mac, layouts: false, read_only: None, shift_enter: false, viewport: None, modifiers, bounded: false, pressed: false, released: false, dispatches: 0, target_frame: None };
         let _ = input.release_abandoned().await;
         input
     }
@@ -748,8 +750,21 @@ impl<'a> Input<'a> {
         Ok(moved)
     }
 
+    /// A read-only tab takes wheel events but no pointer moves, so aiming only picks where the wheel goes.
+    pub(crate) fn set_read_only(&mut self, browser: Arc<dyn browse_core::Browser>) {
+        self.read_only = Some(browser);
+    }
+
     pub async fn move_to(&mut self, to: Point, steps: usize) -> Result<Point> {
         self.release_abandoned().await?;
+        if self.read_only.is_some() {
+            if self.page.blocking_dialog().is_some() {
+                return Err(Interrupted.into());
+            }
+            self.target_frame = None;
+            self.state.pointer = Some(to);
+            return Ok(to);
+        }
         let target = if self.human {
             self.state.take_pre_aimed(to).unwrap_or_else(|| self.state.aim(to))
         } else {
@@ -1086,6 +1101,10 @@ impl<'a> Input<'a> {
     /// preserving pacing and slow-ack detection.
     pub(crate) async fn wheel_timed_at(&mut self, at: Point, dx: f64, dy: f64) -> Result<bool> {
         self.release_abandoned().await?;
+        // Without a move first, this is what keeps a handoff that began meanwhile undisturbed.
+        if let Some(browser) = &self.read_only {
+            browser.check_input(self.page.tab(), "scroll").await.map_err(anyhow::Error::msg)?;
+        }
         let modifiers = self.modifiers;
         if self.human {
             let wait = if self.bounded { BOUNDED_REPLY } else { crate::scrolling::WHEEL_DRAIN_WAIT };

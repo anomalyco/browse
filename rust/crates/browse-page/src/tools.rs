@@ -897,8 +897,12 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             bail!("to must be top, bottom, left or right");
         }
     let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
+    let read_only = ctx.browser.read_only(c.page.tab()).await;
     run_action(&c, AfterOptions { expect_navigation: false, ..AfterOptions::default() }, move |c, input, out| {
         Box::pin(async move {
+            if read_only {
+                input.set_read_only(c.ctx.browser.clone());
+            }
             let main = c.page.main_frame();
             let element = match &spec {
                 Some(spec) => Some(target::resolve(&c.page, &c.tab_state, spec, ResolveOptions { timeout, act: true }).await?),
