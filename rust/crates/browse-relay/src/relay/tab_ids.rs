@@ -48,15 +48,25 @@ impl TabIdMap {
         if let Some(id) = self.to_relay.get(&(key.to_string(), tab)) {
             return *id;
         }
-        let mut id = tab;
         // The direct and pane ranges are never an extension tab's.
-        while id >= DIRECT_TAB_BASE || self.from_relay.contains_key(&id) {
-            id = self.next_tab_id;
-            self.next_tab_id += 1;
-        }
+        let id = if tab >= DIRECT_TAB_BASE || self.from_relay.contains_key(&tab) { self.alloc_synthetic() } else { tab };
         self.to_relay.insert((key.to_string(), tab), id);
         self.from_relay.insert(id, (key.to_string(), tab));
         id
+    }
+
+    /// A free id in the synthetic range, wrapping around at its end.
+    fn alloc_synthetic(&mut self) -> i64 {
+        // With no more ids taken than probes allowed, one of the probes finds a free id whenever any is left.
+        let probes = (self.from_relay.len() as i64).saturating_add(1).min(DIRECT_TAB_BASE - SYNTHETIC_TAB_BASE);
+        for _ in 0..probes {
+            let id = in_synthetic_range(self.next_tab_id);
+            self.next_tab_id = in_synthetic_range(id + 1);
+            if !self.from_relay.contains_key(&id) {
+                return id;
+            }
+        }
+        panic!("no synthetic tab ids left");
     }
 
     pub fn owner_key(&self, tab: i64) -> Option<&str> {
@@ -72,11 +82,11 @@ impl TabIdMap {
     }
 
     pub fn seed(&mut self, relay_tab: i64, browser_key: &str, local: Option<i64>) {
-        if relay_tab >= PANE_TAB_BASE {
+        if relay_tab >= DIRECT_TAB_BASE {
             return;
         }
-        if relay_tab >= self.next_tab_id && relay_tab < DIRECT_TAB_BASE {
-            self.next_tab_id = relay_tab + 1;
+        if relay_tab >= self.next_tab_id {
+            self.next_tab_id = in_synthetic_range(relay_tab + 1);
         }
         if let Some(local) = local {
             let pair = (browser_key.to_string(), local);
@@ -107,5 +117,51 @@ impl TabIdMap {
         for tab in stale {
             self.release_seeded(tab, false);
         }
+    }
+}
+
+/// `id`, or the start of the synthetic range when `id` is outside it.
+fn in_synthetic_range(id: i64) -> i64 {
+    if (SYNTHETIC_TAB_BASE..DIRECT_TAB_BASE).contains(&id) { id } else { SYNTHETIC_TAB_BASE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_ids_wrap_around_inside_their_range() {
+        let mut ids = TabIdMap::new();
+        ids.seed(DIRECT_TAB_BASE - 1, "a", Some(1));
+        assert_eq!(ids.relay_tab_id("b", 5), 5);
+        assert_eq!(ids.relay_tab_id("c", 5), SYNTHETIC_TAB_BASE, "a collision wraps");
+        assert_eq!(ids.relay_tab_id("c", DIRECT_TAB_BASE + 7), SYNTHETIC_TAB_BASE + 1);
+
+        let mut ids = TabIdMap::new();
+        ids.seed(SYNTHETIC_TAB_BASE, "a", Some(1));
+        ids.seed(DIRECT_TAB_BASE - 2, "a", Some(2));
+        assert_eq!(ids.relay_tab_id("b", i64::MAX), DIRECT_TAB_BASE - 1);
+        assert_eq!(ids.relay_tab_id("b", 1_i64 << 40), SYNTHETIC_TAB_BASE + 1, "taken ids are skipped after wrapping");
+
+        // An allocator left past the end starts over too.
+        let mut ids = TabIdMap::new();
+        ids.seed(DIRECT_TAB_BASE - 1, "a", None);
+        assert_eq!(ids.relay_tab_id("a", PANE_TAB_BASE), SYNTHETIC_TAB_BASE);
+        ids.next_tab_id = DIRECT_TAB_BASE;
+        assert_eq!(ids.relay_tab_id("a", PANE_TAB_BASE + 1), SYNTHETIC_TAB_BASE + 1);
+    }
+
+    #[test]
+    fn saved_mappings_in_the_direct_range_are_ignored() {
+        let mut ids = TabIdMap::new();
+        for saved in [DIRECT_TAB_BASE, DIRECT_TAB_BASE + 100, PANE_TAB_BASE, i64::MAX] {
+            ids.seed(saved, "a", Some(9));
+            assert_eq!(ids.owner_key(saved), None);
+            assert!(ids.to_relay.is_empty());
+        }
+        assert_eq!(ids.next_tab_id, SYNTHETIC_TAB_BASE);
+        assert_eq!(ids.relay_tab_id("a", 9), 9);
+        ids.seed(DIRECT_TAB_BASE + 1, "a", Some(DIRECT_TAB_BASE + 1));
+        assert_eq!(ids.relay_tab_id("a", DIRECT_TAB_BASE + 1), SYNTHETIC_TAB_BASE);
     }
 }

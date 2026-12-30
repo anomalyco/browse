@@ -38,23 +38,34 @@ fn place(params: &mut Value, new_window: bool, beside: Option<i64>, follow: Vec<
 
 const WINDOW_TAB_GONE: &str = "The tab named for the window is gone or in a window tabs can't open in";
 
-/// Where a pane caller's new tab, or one explicitly asking for in-app, goes.
+/// Where a new tab goes.
 pub(crate) enum Route {
     Pane(Arc<DriverEntry>),
-    /// An external browser. `named`: the `browser` a pane caller asked for. `target`: decided already.
+    /// An external browser for a pane caller. `named`: the `browser` asked for. `target`: decided already.
     External { hint: bool, named: Option<String>, target: Option<BrowserRef> },
+    /// An external browser for a caller without a pane, as it always opened.
+    Shared,
+    /// Beside the tab `windowOf` names. `pinned`: that tab, as `claim_chosen` resolved it. `scoped`: the caller has
+    /// a pane.
+    Beside { scoped: bool, pinned: Option<i64> },
 }
 
-/// Holds a `tabs new` reservation in the table it was made in.
+/// Holds a `tabs new` reservation in the table it was made in, with the route that leads to that same table.
 pub(crate) struct Reservation<'a> {
     relay: &'a Relay,
     owner: TabOwner,
     claim: Option<ChosenClaim>,
+    route: Option<Route>,
 }
 
 impl Reservation<'_> {
     pub(crate) fn chosen(&self) -> Option<ChosenId> {
         self.claim.clone().map(ChosenId::Reserved)
+    }
+
+    /// Where the reserved tab opens, whatever changed in the panes since it was reserved.
+    pub(crate) fn route(&mut self) -> Option<Route> {
+        self.route.take()
     }
 }
 
@@ -66,7 +77,8 @@ impl Drop for Reservation<'_> {
     }
 }
 
-fn navigation_target<'a>(url: &'a str, options: &'a TabOptions) -> &'a str {
+/// The URL a new tab is bound for.
+pub(crate) fn navigation_target<'a>(url: &'a str, options: &'a TabOptions) -> &'a str {
     if url == "about:blank" { options.initial_url.as_deref().unwrap_or(url) } else { url }
 }
 
@@ -78,17 +90,16 @@ fn wants_pane(browser: Option<&str>, url: Option<&str>) -> bool {
     }
 }
 
-impl Relay {
-    /// Before a tool runs: an explicit in-app or artifact: request from a session the host may be about to announce
-    /// waits for that, since `Browser::accepts_scheme` can't.
-    pub(crate) async fn await_late_session(&self, caller: &Caller, tool: &str, args: &Value) {
-        let new_tab = (tool == "navigate" && args.get("tab").is_none_or(Value::is_null)) || (tool == "tabs" && args["action"].as_str().map(str::trim) == Some("new"));
-        let browser = args["browser"].as_str().map(str::trim).filter(|b| !b.is_empty());
-        if new_tab && caller.session().is_some() && browser.map_or_else(|| args["url"].as_str().and_then(local_scheme) == Some("artifact"), is_reserved_name) {
-            self.await_pane(caller).await;
-        }
+/// Whether opening this tab is worth a brief wait for a session its host may be about to announce: it asks for the
+/// in-app browser, or for an artifact: page, which opens nowhere else.
+pub(crate) fn waits_for_session(browser: Option<&str>, url: Option<&str>) -> bool {
+    match browser {
+        Some(name) => is_reserved_name(name),
+        None => url.and_then(local_scheme) == Some("artifact"),
     }
+}
 
+impl Relay {
     /// Whether this open would go to the caller's pane now, without waiting.
     pub(crate) fn routes_to_pane(&self, caller: &Caller, browser: Option<&str>, url: Option<&str>) -> bool {
         if self.st().pane_of(caller).is_none() {
@@ -97,38 +108,25 @@ impl Relay {
         wants_pane(browser, url) || (browser.is_none() && self.pane_default_for(caller))
     }
 
-    /// None: the caller has nothing to do with panes, and creation goes as it always did.
-    async fn route(&self, caller: &Caller, url: &str, options: &TabOptions) -> anyhow::Result<Option<Route>> {
+    /// Decides by the panes there are now: waiting for a late session comes earlier, in `Browser::prepare_open`.
+    fn route(&self, caller: &Caller, url: &str, options: &TabOptions) -> anyhow::Result<Route> {
         let target = navigation_target(url, options);
         let browser = options.browser.as_deref();
-        let wanted = match browser {
-            _ if options.window_of.is_some() => false,
-            Some(name) => {
-                if is_reserved_name(name) {
-                    return match self.await_pane(caller).await {
-                        Some(entry) => Ok(Some(Route::Pane(entry))),
-                        None => bail!(IN_APP_UNAVAILABLE),
-                    };
-                }
-                false
-            }
-            None => wants_pane(None, Some(target)),
-        };
-        if caller.session().is_none() {
-            return Ok(None);
-        }
-        let entry = if wanted && local_scheme(target) == Some("artifact") { self.await_pane(caller).await } else { self.st().pane_entry(caller) };
-        let Some(entry) = entry else { return Ok(None) };
+        let entry = if caller.session().is_some() { self.st().pane_entry(caller) } else { None };
         if options.window_of.is_some() {
-            return Ok(Some(Route::External { hint: false, named: browser.map(str::to_string), target: None }));
+            return Ok(Route::Beside { scoped: entry.is_some(), pinned: None });
         }
-        if wanted || (browser.is_none() && self.pane_default_for(caller)) {
-            return Ok(Some(Route::Pane(entry)));
+        if browser.is_some_and(is_reserved_name) {
+            return entry.map(Route::Pane).ok_or_else(|| anyhow::anyhow!(IN_APP_UNAVAILABLE));
+        }
+        let Some(entry) = entry else { return Ok(Route::Shared) };
+        if wants_pane(browser, Some(target)) || (browser.is_none() && self.pane_default_for(caller)) {
+            return Ok(Route::Pane(entry));
         }
         if let Some(refusal) = navigation_guard("Target.createTarget", target, TabOwner::Shared, Some(browser.unwrap_or_default())) {
             bail!(refusal);
         }
-        Ok(Some(Route::External { hint: browser.is_none(), named: browser.map(str::to_string), target: None }))
+        Ok(Route::External { hint: browser.is_none(), named: browser.map(str::to_string), target: None })
     }
 
     async fn external_target(self: &Arc<Self>, browser: Option<&str>, hint: bool) -> anyhow::Result<BrowserRef> {
@@ -144,65 +142,57 @@ impl Relay {
         id: &str,
         url: Option<&str>,
         options: &TabOptions,
-    ) -> anyhow::Result<Result<(Reservation<'_>, Option<Route>), ReserveChosen>> {
-        let claim = |owner: TabOwner, outcome: ReserveChosen, route: Option<Route>| match outcome {
-            ReserveChosen::Reserved(token) => Ok((Reservation { relay: self, owner, claim: Some(ChosenClaim { id: id.to_string(), token }) }, route)),
+    ) -> anyhow::Result<Result<Reservation<'_>, ReserveChosen>> {
+        let claim = |owner: TabOwner, outcome: ReserveChosen, route: Route| match outcome {
+            ReserveChosen::Reserved(token) => Ok(Reservation { relay: self, owner, claim: Some(ChosenClaim { id: id.to_string(), token }), route: Some(route) }),
             other => Err(other),
         };
         let url = url.filter(|u| !u.is_empty()).unwrap_or("about:blank");
         let explicit = options.browser.as_deref();
-        if explicit.is_some_and(is_reserved_name) {
-            self.await_pane(caller).await;
-        }
         let pane = self.st().pane_of(caller).map(|pane| pane.id);
         let Some(pane) = pane else {
-            if explicit.is_some_and(is_reserved_name) {
-                bail!(IN_APP_UNAVAILABLE);
-            }
+            let route = self.route(&Caller::Shared, url, options)?;
             self.await_chosen_tab(id).await;
             let outcome = self.st().tabs.reserve_chosen(id);
-            return Ok(claim(TabOwner::Shared, outcome, None));
+            return Ok(claim(TabOwner::Shared, outcome, route));
         };
-        let mut route = None;
-        let owner = if options.window_of.is_some() {
-            let named = self.named_window_tab(caller, options.window_of.as_deref().unwrap_or_default()).await?;
-            if !self.st().may_name(caller, named) || (TabOwner::of(named).is_pane() && self.direct_tab_of(named).is_none()) {
+        let picks_freely = explicit.is_none() && options.window_of.is_none();
+        let (owner, route) = if let Some(named) = options.window_of.as_deref() {
+            let tab = self.named_window_tab(caller, named).await?;
+            let usable = {
+                let st = self.st();
+                st.may_name(caller, tab) && (!TabOwner::of(tab).is_pane() || st.table_of(tab).get_open(tab).is_some_and(Tab::is_direct))
+            };
+            if !usable {
                 bail!(WINDOW_TAB_GONE);
             }
-            TabOwner::of(named)
-        } else if explicit.is_some_and(is_reserved_name) {
-            TabOwner::Pane(pane)
-        } else if explicit.is_some() {
-            TabOwner::Shared
+            (TabOwner::of(tab), Route::Beside { scoped: true, pinned: Some(tab) })
         } else {
-            self.await_chosen_tab_for(caller, id).await;
-            {
-                let mut guard = self.st();
-                let st = &mut *guard;
-                if let Some(existing) = existing_chosen(st, pane, id)? {
+            if picks_freely {
+                self.await_chosen_tab_for(caller, id).await;
+                if let Some(existing) = existing_chosen(&mut self.st(), pane, id)? {
                     return Ok(Err(existing));
                 }
             }
-            let mut picked = self.route(caller, url, &Self::normalize_options(options)?).await?.context("The tab went away")?;
+            let mut picked = if picks_freely { self.route(caller, url, &Self::normalize_options(options)?)? } else { self.route(caller, url, options)? };
             let owner = match &mut picked {
                 Route::Pane(entry) => entry.owner,
                 Route::External { hint, target, .. } => {
-                    *target = Some(self.external_target(None, *hint).await?);
+                    if picks_freely {
+                        *target = Some(self.external_target(None, *hint).await?);
+                    }
                     TabOwner::Shared
                 }
+                Route::Shared | Route::Beside { .. } => bail!(IN_APP_UNAVAILABLE),
             };
-            route = Some(picked);
-            owner
+            (owner, picked)
         };
-        if owner == TabOwner::Shared && (explicit.is_some() || options.window_of.is_some()) {
+        if owner == TabOwner::Shared && !picks_freely {
             self.await_chosen_tab(id).await;
         }
         let mut guard = self.st();
         let st = &mut *guard;
-        if explicit.is_none()
-            && options.window_of.is_none()
-            && let Some(existing) = existing_chosen(st, pane, id)?
-        {
+        if picks_freely && let Some(existing) = existing_chosen(st, pane, id)? {
             return Ok(Err(existing));
         }
         if let TabOwner::Pane(pane) = owner
@@ -276,7 +266,7 @@ impl Relay {
         self.create_tab_for(&Caller::Shared, url, options, opener, chosen.map(|id| ChosenId::Unreserved(id.to_string())), None).await
     }
 
-    /// `create_tab_reserved` for `caller`, optionally along a route `claim_chosen` already picked.
+    /// `create_tab` for `caller`, along the route `claim_chosen` pinned when there is one.
     pub(crate) async fn create_tab_for(
         self: &Arc<Self>,
         caller: &Caller,
@@ -289,20 +279,18 @@ impl Relay {
         let url = url.filter(|u| !u.is_empty()).unwrap_or("about:blank");
         let mut options = Self::normalize_options(options)?;
         let target = navigation_target(url, &options).to_string();
-        let route = match routed {
-            Some(route) => Some(route),
-            None => self.route(caller, url, &options).await?,
-        };
-        if let Some(Route::Pane(entry)) = route {
-            if options.new_window && options.window_of.is_some() {
-                bail!("Give newWindow or windowOf, not both.");
+        // Decided once: the reservation's table must be the one the tab opens in.
+        let (scoped, hint, named, decided, pinned) = match routed.map_or_else(|| self.route(caller, url, &options), Ok)? {
+            Route::Pane(entry) => {
+                if options.new_window && options.window_of.is_some() {
+                    bail!("Give newWindow or windowOf, not both.");
+                }
+                let placement = if options.new_window { DirectPlacement::NewWindow } else { DirectPlacement::Auto };
+                return self.open_pane_tab(entry, caller, url, &options, chosen, placement).await;
             }
-            let placement = if options.new_window { DirectPlacement::NewWindow } else { DirectPlacement::Auto };
-            return self.open_pane_tab(entry, caller, url, &options, chosen, placement).await;
-        }
-        let (scoped, hint, named, decided) = match route {
-            Some(Route::External { hint, named, target }) => (true, hint, named, target),
-            _ => (false, false, None, None),
+            Route::External { hint, named, target } => (true, hint, named, target, None),
+            Route::Shared => (false, false, None, None, None),
+            Route::Beside { scoped, pinned } => (scoped, false, options.browser.clone().filter(|_| scoped), None, pinned),
         };
         // With a pane, which schemes may open depends on where the tab goes.
         if !scoped {
@@ -333,9 +321,10 @@ impl Relay {
         }
         let placed = new_window || window_of.is_some();
         // windowOf names a tab: the new one goes in its browser, beside it.
-        let named_tab = match &window_of {
-            Some(named) => Some((named.to_string(), self.named_window_tab(caller, named).await?)),
-            None => None,
+        let named_tab = match (&window_of, pinned) {
+            (Some(named), Some(tab)) => Some((named.to_string(), tab)),
+            (Some(named), None) => Some((named.to_string(), self.named_window_tab(caller, named).await?)),
+            (None, _) => None,
         };
         let opener = opener.filter(|o| !TabOwner::of(*o).is_pane());
         let direct_opener = opener.and_then(|o| self.st().tabs.get(&o).and_then(Tab::direct).map(|d| d.entry.clone()));

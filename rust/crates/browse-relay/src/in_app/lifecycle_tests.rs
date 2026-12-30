@@ -231,7 +231,7 @@ async fn removing_the_last_session_ends_the_pane_for_good() {
     let opening = a.spawn("navigate", json!({ "url": PAGE }));
     host.held().await;
     sleep(Duration::from_secs(50)).await;
-    assert!(rig.relay.st().calls.running.values().any(|c| c.opening_pane == Some(pane)));
+    assert!(rig.relay.st().calls.running.values().any(|c| c.opening_panes.contains(&pane)));
 
     host.sync(true, json!({})).await;
     assert!(opening.await.unwrap().err().contains(REVOKED));

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use browse_core::{Frame, FrameId, PageEvent, TargetId};
+use browse_core::{DriverError, Frame, FrameId, PageEvent, TabDriver, TargetId};
 
 use crate::relay::{DriverEntry, Relay};
 
@@ -62,6 +62,36 @@ impl MainFrameTracker {
             }
             _ => false,
         }
+    }
+}
+
+const FRAMES_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAMES_RETRY: Duration = Duration::from_millis(100);
+
+/// The frames of a tab about to be published. An in-app tab's main frame has an id of its own, so without a real
+/// root its commits would go unnoticed: a brief failure is retried once, and then the tab is refused. Elsewhere only
+/// a closed tab stops it.
+pub(super) async fn first_frames(entry: &DriverEntry, raw: &dyn TabDriver) -> anyhow::Result<Vec<Frame>> {
+    let refused = |why: &dyn std::fmt::Display| anyhow::anyhow!("Couldn't attach to the new tab in {}: {why}", entry.name);
+    let mut retried = false;
+    loop {
+        let read = tokio::time::timeout(FRAMES_TIMEOUT, raw.frames()).await;
+        if let Ok(Err(error @ DriverError::Closed(_))) = &read {
+            return Err(refused(error));
+        }
+        if !entry.owner.is_pane() {
+            return Ok(read.ok().and_then(Result::ok).unwrap_or_default());
+        }
+        let failure = match read {
+            Ok(Ok(frames)) if frames.first().is_some_and(|root| root.parent.is_none() && !root.id.as_str().is_empty()) => return Ok(frames),
+            Ok(Ok(_)) => "the page reported no main frame".to_string(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => return Err(refused(&DriverError::Timeout(FRAMES_TIMEOUT))),
+        };
+        if std::mem::replace(&mut retried, true) {
+            return Err(refused(&failure));
+        }
+        tokio::time::sleep(FRAMES_RETRY).await;
     }
 }
 

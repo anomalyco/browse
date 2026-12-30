@@ -13,7 +13,6 @@ use tokio::sync::broadcast;
 
 use super::{CallTracker, DriverEntry, HANDOFF_EVENT_CAP, HandoffEvent, KnownBrowser, Owner, Relay, State, Tab, TabTable};
 use crate::config::{IN_APP, IN_APP_KEY, IN_APP_NAME, is_reserved_name};
-use crate::registry::RunningCall;
 
 /// Pane tab ids start here, far above direct ids, and stay inside JavaScript's safe integers.
 pub const PANE_TAB_BASE: i64 = 10_000_000_000_000;
@@ -122,7 +121,7 @@ impl HandoffRing {
 }
 
 /// The browser behind one pane, which the host's transport implements. Calls made under the relay's state lock
-/// (`is_target_live`, `revoke`) must not block or take that lock.
+/// (`is_target_live`, `revoke`, `detach`) must not block or take that lock.
 #[async_trait]
 pub trait PaneDriver: BrowserDriver {
     /// Opens a blank tab for exactly this session.
@@ -131,6 +130,10 @@ pub trait PaneDriver: BrowserDriver {
     fn is_target_live(&self, target: &TargetId) -> bool;
     /// The pane is gone for good: every later command for its tabs fails.
     fn revoke(&self);
+    /// The revoked pane's tabs are forgotten here without asking the host to close them.
+    fn detach(&self) {
+        self.revoke();
+    }
     /// Brings `target` to the front; `Unsupported` when the host can't.
     async fn focus(&self, _target: &TargetId) -> DriverResult<()> {
         Err(DriverError::Unsupported("tabs.focus"))
@@ -198,10 +201,10 @@ impl PaneRegistry {
     }
 
     fn note_revoked(&mut self, pane: PaneId, seq: u64) {
-        self.revoked_seqs.retain(|(id, _)| *id != pane);
         if seq == 0 {
             return;
         }
+        self.revoked_seqs.retain(|(id, _)| *id != pane);
         if self.revoked_seqs.len() >= HANDOFF_EVENT_CAP {
             self.revoked_seqs.pop_front();
         }
@@ -209,7 +212,8 @@ impl PaneRegistry {
     }
 }
 
-/// What a change to the panes leaves to do once the state lock is released.
+/// What a change to the panes leaves to do once the state lock is released. It carries the revoked panes whole, since
+/// dropping what tools kept for a tab can take that lock: drop this only outside it.
 #[must_use]
 #[derive(Default)]
 pub struct PaneChanges {
@@ -217,9 +221,18 @@ pub struct PaneChanges {
     revoked: Vec<RevokedPane>,
 }
 
+/// What becomes of a revoked pane's tabs in its host.
+enum Remains {
+    /// They are only forgotten here.
+    Forgotten,
+    /// These close there, with any the relay never published.
+    Closed(Vec<(Owner, TargetId)>),
+}
+
 struct RevokedPane {
-    driver: Arc<dyn PaneDriver>,
-    close: Vec<(Owner, TargetId)>,
+    /// Its tabs' states and drivers included.
+    pane: Pane,
+    remains: Remains,
 }
 
 impl PaneChanges {
@@ -229,16 +242,16 @@ impl PaneChanges {
     }
 }
 
-fn touches(call: &RunningCall, pane: PaneId) -> bool {
-    call.opening_pane == Some(pane) || call.tabs.iter().any(|tab| TabOwner::of(*tab) == TabOwner::Pane(pane))
-}
-
-fn stop_pane_calls(calls: &mut CallTracker, pane: PaneId, session: Option<&SessionId>) {
-    let held = |id: &u64| [calls.chosen.get(id), calls.user_waits.get(id)].into_iter().flatten().any(|tab| TabOwner::of(*tab) == TabOwner::Pane(pane));
+fn stop_pane_calls(calls: &mut CallTracker, gone: &HashSet<PaneId>, session: Option<&SessionId>) {
+    if gone.is_empty() || calls.running.is_empty() {
+        return;
+    }
+    let hit = |tab: &i64| matches!(TabOwner::of(*tab), TabOwner::Pane(pane) if gone.contains(&pane));
+    let held = |id: &u64| [calls.chosen.get(id), calls.user_waits.get(id)].into_iter().flatten().any(hit);
     let picked: Vec<u64> = calls
         .running
         .iter()
-        .filter(|(id, call)| session.is_none_or(|s| call.session.as_ref() == Some(s)) && (touches(call, pane) || held(id)))
+        .filter(|(id, call)| session.is_none_or(|s| call.session.as_ref() == Some(s)) && (call.opening_panes.iter().any(|p| gone.contains(p)) || call.tabs.iter().any(hit) || held(id)))
         .map(|(id, _)| *id)
         .collect();
     calls.stop_ids(&picked, REVOKED);
@@ -348,12 +361,8 @@ impl State {
 
     fn remove_pane_host(&mut self, instance: &str) -> PaneChanges {
         let Some(host) = self.pane_registry.host.take() else { return PaneChanges::default() };
-        let ids: Vec<PaneId> = self.panes.values().filter(|pane| pane.host_reg_id == host.reg_id).map(|pane| pane.id).collect();
-        let mut changes = PaneChanges::default();
-        for id in ids {
-            changes.merge(self.take_pane(instance, id, false));
-        }
-        changes
+        let ids = self.panes.values().filter(|pane| pane.host_reg_id == host.reg_id).map(|pane| pane.id).collect();
+        self.retire_panes(instance, &ids, false)
     }
 
     /// The host registered as `reg_id` went away; its panes go with it. Nothing happens for an older host.
@@ -374,33 +383,32 @@ impl State {
         sessions: &HashMap<SessionId, ScopeId>,
         mut make: impl FnMut(PaneId, &ScopeId) -> Arc<dyn PaneDriver>,
     ) -> PaneChanges {
-        let mut changes = PaneChanges::default();
-        let Some(host) = self.pane_registry.host.as_mut().filter(|host| host.reg_id == reg_id) else { return changes };
+        let Some(host) = self.pane_registry.host.as_mut().filter(|host| host.reg_id == reg_id) else { return PaneChanges::default() };
         host.prefer_in_app = prefer_in_app;
         let version = host.version.clone();
         let mut wanted: HashMap<&ScopeId, BTreeSet<SessionId>> = HashMap::new();
         for (session, scope) in sessions {
             wanted.entry(scope).or_default().insert(session.clone());
         }
-        let mut live = HashSet::new();
-        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
-        for id in ids {
-            let pane = self.panes.get_mut(&id).expect("listed above");
-            let Some(members) = wanted.get(&pane.scope) else {
-                changes.merge(self.take_pane(instance, id, true));
+        let (mut gone, mut joined) = (HashSet::new(), Vec::new());
+        for pane in self.panes.values_mut() {
+            let Some(members) = wanted.remove(&pane.scope) else {
+                gone.insert(pane.id);
                 continue;
             };
-            for gone in pane.members.difference(members) {
-                stop_pane_calls(&mut self.calls, id, Some(gone));
-            }
-            pane.members = members.clone();
-            live.insert(pane.scope.clone());
-        }
-        self.pane_registry.session_to_pane.clear();
-        for (scope, members) in wanted {
-            if live.contains(scope) {
+            if pane.members == members {
                 continue;
             }
+            let here = HashSet::from([pane.id]);
+            for left in pane.members.difference(&members) {
+                stop_pane_calls(&mut self.calls, &here, Some(left));
+                self.pane_registry.session_to_pane.remove(left);
+            }
+            joined.extend(members.difference(&pane.members).map(|session| (session.clone(), pane.id)));
+            pane.members = members;
+        }
+        let mut changes = self.retire_panes(instance, &gone, true);
+        for (scope, members) in wanted {
             let Some(id) = NonZeroU32::new(self.pane_registry.next_pane).map(PaneId) else { break };
             // After u32::MAX no pane is made again, so an id is never reused.
             self.pane_registry.next_pane = id.0.get().checked_add(1).unwrap_or(0);
@@ -420,6 +428,7 @@ impl State {
             entry.transport = "in-app".into();
             let entry = Arc::new(entry);
             changes.started.push((entry.clone(), events));
+            joined.extend(members.iter().map(|session| (session.clone(), id)));
             let pane = Pane {
                 id,
                 scope: scope.clone(),
@@ -433,40 +442,59 @@ impl State {
             };
             self.panes.insert(id, pane);
         }
-        for pane in self.panes.values() {
-            self.pane_registry.session_to_pane.extend(pane.members.iter().map(|session| (session.clone(), pane.id)));
-        }
+        // Only now, once every session that moved has left its old pane.
+        self.pane_registry.session_to_pane.extend(joined);
         changes
     }
 
-    fn take_pane(&mut self, instance: &str, id: PaneId, close_remote: bool) -> PaneChanges {
-        let Some(mut pane) = self.panes.remove(&id) else { return PaneChanges::default() };
-        self.pane_registry.session_to_pane.retain(|_, pane| *pane != id);
+    fn retire_panes(&mut self, instance: &str, ids: &HashSet<PaneId>, close_remote: bool) -> PaneChanges {
+        let all = ids.len() == self.panes.len();
+        if all {
+            self.pane_registry.session_to_pane.clear();
+        }
+        let mut revoked = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(pane) = self.panes.remove(id) else { continue };
+            if !all {
+                for member in &pane.members {
+                    self.pane_registry.session_to_pane.remove(member);
+                }
+            }
+            revoked.push(self.take_pane(instance, pane, close_remote));
+        }
+        stop_pane_calls(&mut self.calls, ids, None);
+        PaneChanges { started: Vec::new(), revoked }
+    }
+
+    /// Ends a pane already out of `panes`. Its tabs stay in its table, which goes with the result.
+    fn take_pane(&mut self, instance: &str, mut pane: Pane, close_remote: bool) -> RevokedPane {
         pane.entry.disconnect();
         pane.driver.revoke();
-        let tabs: Vec<i64> = pane.tabs.values().map(Tab::id).collect();
+        if !close_remote {
+            pane.driver.detach();
+        }
         let mut close = Vec::new();
-        for tab in tabs {
-            let Some(removed) = pane.tabs.remove(tab, "closed") else { continue };
-            if let Some(observer) = removed.tab.direct().and_then(|direct| direct.observer.as_ref()) {
+        for tab in pane.tabs.values() {
+            if let Some(observer) = tab.direct().and_then(|direct| direct.observer.as_ref()) {
                 observer.abort();
             }
-            if let Some(mut handoff) = removed.handoff {
-                if handoff.terminal.set("closed").is_ok() {
-                    let event = pane.handoffs.record(&TabOwner::Pane(id).cursor_scope(instance), handoff.id, tab, "closed");
-                    push_capped(&mut self.pane_handoff_index, event);
-                }
-                if let Some(done) = handoff.done.take() {
-                    let _ = done.send("closed");
-                }
-            }
             if close_remote {
-                close.push((removed.tab.owner, TargetId::from(removed.tab.target_id())));
+                close.push((tab.owner, TargetId::from(tab.target_id())));
             }
         }
-        self.pane_registry.note_revoked(id, pane.handoffs.seq);
-        stop_pane_calls(&mut self.calls, id, None);
-        PaneChanges { started: Vec::new(), revoked: vec![RevokedPane { driver: pane.driver, close }] }
+        let waiting: Vec<i64> = pane.tabs.handoffs().map(|handoff| handoff.tab).collect();
+        let scope = TabOwner::Pane(pane.id).cursor_scope(instance);
+        for tab in waiting {
+            let Some(mut handoff) = pane.tabs.take_handoff(tab) else { continue };
+            if handoff.terminal.set("closed").is_ok() {
+                push_capped(&mut self.pane_handoff_index, pane.handoffs.record(&scope, handoff.id, tab, "closed"));
+            }
+            if let Some(done) = handoff.done.take() {
+                let _ = done.send("closed");
+            }
+        }
+        self.pane_registry.note_revoked(pane.id, pane.handoffs.seq);
+        RevokedPane { pane, remains: if close_remote { Remains::Closed(close) } else { Remains::Forgotten } }
     }
 
     /// Driver entry of `caller`'s live pane.
@@ -474,12 +502,15 @@ impl State {
         self.pane_of(caller).map(|pane| pane.entry.clone())
     }
 
-    /// A new id for a tab `entry` drives.
-    pub(crate) fn alloc_tab_for(&mut self, entry: &DriverEntry, target: &TargetId) -> anyhow::Result<i64> {
+    /// A new id for a tab `entry` drives, opened for `session` if that one still belongs to its pane.
+    pub(crate) fn alloc_tab_for(&mut self, entry: &DriverEntry, target: &TargetId, session: Option<&SessionId>) -> anyhow::Result<i64> {
         match entry.owner {
             TabOwner::Shared => Ok(self.alloc_direct_tab_id(&entry.key)),
             TabOwner::Pane(pane) => {
                 let pane = self.panes.get_mut(&pane).filter(|_| entry.connected()).ok_or_else(|| anyhow!("Browser '{}' disconnected.", entry.id))?;
+                if session.is_some_and(|session| !pane.members.contains(session)) {
+                    bail!(IN_APP_UNAVAILABLE);
+                }
                 if !pane.driver.is_target_live(target) {
                     return Err(DriverError::Closed(browse_core::CloseReason::Closed).into());
                 }
@@ -493,9 +524,18 @@ impl State {
         let mut taken: HashSet<String> = known.values().map(|k| k.id.clone()).collect();
         taken.insert(IN_APP.into());
         for browser in known.values_mut().filter(|k| is_reserved_name(&k.id)) {
-            let base = browser.id.trim().to_ascii_lowercase();
-            browser.id = (2..).map(|n| format!("{base}-{n}")).find(|id| !taken.contains(id)).expect("a free id");
-            taken.insert(browser.id.clone());
+            let mut base = browser.id.trim().to_ascii_lowercase();
+            // A suffix doesn't free an id that is reserved by its prefix.
+            if is_reserved_name(&format!("{base}-2")) {
+                base = IN_APP.into();
+            }
+            let (mut n, mut id) = (2, format!("{base}-2"));
+            while is_reserved_name(&id) || taken.contains(&id) {
+                n += 1;
+                id = format!("{base}-{n}");
+            }
+            taken.insert(id.clone());
+            browser.id = id;
         }
     }
 }
@@ -516,24 +556,27 @@ impl Relay {
         self.handoff_events_notify.notify_waiters();
         self.sessions_notify.notify_waiters();
         self.browsers_changed();
-        for revoked in changes.revoked {
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        for RevokedPane { pane, remains } in changes.revoked {
+            let driver = pane.driver.clone();
+            drop(pane);
+            let Remains::Closed(close) = remains else { continue };
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else { continue };
             runtime.spawn(async move {
-                let closes = revoked.close.iter().map(|(owner, target)| async {
+                let closes = close.iter().map(|(owner, target)| async {
                     let _ = match owner {
-                        Owner::Relay => revoked.driver.close(target).await,
-                        Owner::User => revoked.driver.release(target).await,
+                        Owner::Relay => driver.close(target).await,
+                        Owner::User => driver.release(target).await,
                     };
                 });
                 let _ = tokio::time::timeout(Duration::from_secs(10), futures_util::future::join_all(closes)).await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), revoked.driver.shutdown()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), driver.shutdown()).await;
             });
         }
     }
 
     /// Ends one pane for good. With `close_remote` its tabs close in the host too.
     pub fn revoke_pane(self: &Arc<Self>, pane: PaneId, close_remote: bool) {
-        let changes = self.st().take_pane(&self.instance_id, pane, close_remote);
+        let changes = self.st().retire_panes(&self.instance_id, &HashSet::from([pane]), close_remote);
         self.apply_pane_changes(changes);
     }
 
@@ -577,25 +620,26 @@ impl Relay {
         self.pane_is_default(&self.st(), known)
     }
 
-    /// `caller`'s pane entry, waiting briefly for a host that may be about to announce the session.
-    pub(crate) async fn await_pane(&self, caller: &Caller) -> Option<Arc<DriverEntry>> {
-        caller.session()?;
+    /// Whether `caller` is a session that a connected host hasn't announced.
+    pub(crate) fn may_be_late(&self, caller: &Caller) -> bool {
+        let st = self.st();
+        caller.session().is_some() && st.pane_registry.host.is_some() && st.pane_of(caller).is_none()
+    }
+
+    /// Waits until `deadline` for the host to announce `caller`, which may have called just before.
+    pub(crate) async fn await_pane(&self, caller: &Caller, deadline: tokio::time::Instant) {
         let wait = async {
             loop {
                 let changed = self.sessions_notify.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                {
-                    let st = self.st();
-                    if st.pane_registry.host.is_none() || st.pane_of(caller).is_some() {
-                        return;
-                    }
+                if !self.may_be_late(caller) {
+                    return;
                 }
                 changed.await;
             }
         };
-        let _ = tokio::time::timeout(LATE_SESSION_WAIT, wait).await;
-        self.st().pane_entry(caller)
+        let _ = tokio::time::timeout_at(deadline, wait).await;
     }
 
     /// Opens a blank tab in the pane `entry` drives, for exactly `session` while it still belongs there.
@@ -630,30 +674,30 @@ impl Relay {
     }
 }
 
-/// Marks the running call as opening a tab in a pane, so revoking the pane stops it.
+/// Marks the running call as opening a tab in a pane, so revoking the pane stops it. Each open of a call counts on
+/// its own: several can run at once inside one `execute`.
 pub(crate) struct OpeningInPane<'a> {
-    relay: &'a Relay,
-    call: Option<u64>,
+    marked: Option<(&'a Relay, u64, PaneId)>,
 }
 
 impl<'a> OpeningInPane<'a> {
     pub(crate) fn begin(relay: &'a Relay, owner: TabOwner) -> Self {
-        let call = crate::serve::CALL.try_with(|id| *id).ok().filter(|_| owner.is_pane());
-        if let (Some(call), TabOwner::Pane(pane)) = (call, owner)
-            && let Some(call) = relay.st().calls.running.get_mut(&call)
-        {
-            call.opening_pane = Some(pane);
-        }
-        Self { relay, call }
+        let (TabOwner::Pane(pane), Ok(id)) = (owner, crate::serve::CALL.try_with(|id| *id)) else { return Self { marked: None } };
+        let marked = relay.st().calls.running.get_mut(&id).map(|call| {
+            call.opening_panes.push(pane);
+            (relay, id, pane)
+        });
+        Self { marked }
     }
 }
 
 impl Drop for OpeningInPane<'_> {
     fn drop(&mut self) {
-        if let Some(call) = self.call
-            && let Some(call) = self.relay.st().calls.running.get_mut(&call)
+        if let Some((relay, id, pane)) = self.marked
+            && let Some(call) = relay.st().calls.running.get_mut(&id)
+            && let Some(at) = call.opening_panes.iter().position(|p| *p == pane)
         {
-            call.opening_pane = None;
+            call.opening_panes.swap_remove(at);
         }
     }
 }

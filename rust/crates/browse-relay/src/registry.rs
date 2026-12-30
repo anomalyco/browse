@@ -22,8 +22,8 @@ pub struct RunningCall {
     pub holds_chosen: bool,
     /// The OpenCode session that made the call.
     pub session: Option<browse_core::SessionId>,
-    /// The pane the call is opening a tab in, before that tab has an id.
-    pub(crate) opening_pane: Option<crate::relay::PaneId>,
+    /// One entry per tab the call is opening in a pane, until that tab is handed over.
+    pub(crate) opening_panes: Vec<crate::relay::PaneId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

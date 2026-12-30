@@ -436,6 +436,11 @@ pub trait Browser: Send + Sync {
     async fn open_tab(&self, url: Option<&str>, options: &TabOptions) -> anyhow::Result<TabInfo>;
     async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>>;
     async fn close_tab(&self, tab: TabId) -> anyhow::Result<()>;
+    /// Closes a tab [`Self::open_tab`] just returned, before anyone was told its id. Unlike `close_tab`, this may
+    /// still work after the caller lost access to where that tab opened.
+    async fn abandon_new_tab(&self, tab: TabId) -> anyhow::Result<()> {
+        self.close_tab(tab).await
+    }
     async fn tab_driver(&self, tab: TabId) -> anyhow::Result<Arc<dyn TabDriver>>;
     async fn state(&self, tab: TabId) -> anyhow::Result<Arc<TabState>>;
     async fn handoff(&self, tab: TabId, message: &str) -> anyhow::Result<HandoffResult>;
@@ -475,6 +480,9 @@ pub trait Browser: Send + Sync {
     fn accepts_scheme(&self, _scheme: &str) -> bool {
         false
     }
+    /// Called once before a tool opens a new tab, ahead of [`Self::accepts_scheme`] and [`Self::open_grace`], with the
+    /// `browser` asked for and the URL as given. It may wait briefly for that browser to become available.
+    async fn prepare_open(&self, _browser: Option<&str>, _url: Option<&str>) {}
     /// Extra time a call that opens a new tab gets for `open_tab`, given the `browser` asked for and the URL the tab
     /// will load.
     fn open_grace(&self, _browser: Option<&str>, _url: Option<&str>) -> Duration {

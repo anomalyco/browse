@@ -316,7 +316,7 @@ async fn revocation_and_open_cleanup() {
         let relay = relay.clone();
         async move { call(&relay, &child, "tabs", json!({ "action": "new" })).await }
     });
-    eventually("opening", || relay.st().calls.running.values().any(|c| c.opening_pane == Some(first))).await;
+    eventually("opening", || relay.st().calls.running.values().any(|c| c.opening_panes.contains(&first))).await;
     sync(&relay, &panes, true, &[("a", "a")]);
     assert!(hung.await.unwrap().1.contains("in-app browser session"));
     assert_eq!(pane_id(&relay, &a), first);

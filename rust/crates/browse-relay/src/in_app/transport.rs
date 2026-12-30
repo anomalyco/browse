@@ -276,7 +276,11 @@ impl Transport {
                 if inner.opens() == 0 {
                     inner.early_closed.clear();
                 }
-                tx.send(result).err().and_then(Result::ok).or(orphan)
+                let unclaimed = tx.send(result).err().and_then(Result::ok);
+                if let Some(target) = &unclaimed {
+                    inner.end(target, "target_closed");
+                }
+                unclaimed.or(orphan)
             }
             // A late answer, or one to a call nobody waits on.
             None => None,
@@ -310,7 +314,7 @@ impl Transport {
             }
             self.send(&mut inner, &Rpc::Open { session, options }, PendingRpc::Open { pane, tx, cancelled_at: None })?
         };
-        let mut guard = OpenGuard { transport: self, id, waiting: Some(rx) };
+        let mut guard = OpenGuard { transport: self, pane, id, waiting: Some(rx) };
         let answer = timeout(limit, guard.waiting.as_mut().expect("armed above")).await.map_err(|_| RpcError::timeout("tabs.open", limit))?;
         guard.waiting = None;
         answer.unwrap_or_else(|_| Err(RpcError::disconnected(false)))
@@ -333,9 +337,7 @@ impl Transport {
         answer.unwrap_or_else(|_| Err(RpcError::disconnected(true)))
     }
 
-    fn close_orphan(self: &Arc<Self>, target: TargetId) {
-        self.lock().end(&target, "target_closed");
-        self.fire_and_forget_or_close(&Rpc::Close(target));
+    fn close_orphan(self: &Arc<Self>, target: TargetId) {        self.fire_and_forget_or_close(&Rpc::Close(target));
     }
 
     /// Ends one of `pane`'s targets, or all of them, here at once and tells the host without waiting.
@@ -393,8 +395,22 @@ impl Transport {
         self.lock().owner(target) == Some(pane)
     }
 
-    pub(super) fn forget(&self, target: &TargetId) {
-        self.lock().end(target, "target_closed");
+    /// Ends `target` here alone, unless it is no longer `pane`'s.
+    pub(super) fn forget(&self, pane: PaneId, target: &TargetId) {
+        let mut inner = self.lock();
+        if inner.owner(target) == Some(pane) {
+            inner.end(target, "target_closed");
+        }
+    }
+
+    /// Ends `pane` and all its targets here alone, telling the host nothing.
+    pub(super) fn detach(&self, pane: PaneId) {
+        let mut inner = self.lock();
+        inner.panes.remove(&pane);
+        let gone: Vec<TargetId> = inner.targets.iter().filter(|(_, slot)| slot.get().0 == pane).map(|(target, _)| target.clone()).collect();
+        for target in gone {
+            inner.end(&target, "target_closed");
+        }
     }
 
     pub(super) fn attach(&self, pane: PaneId, target: &TargetId) -> Result<broadcast::WeakSender<CdpEvent>, RpcError> {
@@ -443,6 +459,7 @@ impl Drop for CallGuard<'_> {
 /// and cleans up; exactly one side closes the target.
 struct OpenGuard<'a> {
     transport: &'a Arc<Transport>,
+    pane: PaneId,
     id: u64,
     waiting: Option<oneshot::Receiver<Opened>>,
 }
@@ -456,6 +473,7 @@ impl Drop for OpenGuard<'_> {
         }
         rx.close();
         if let Ok(Ok(target)) = rx.try_recv() {
+            self.transport.forget(self.pane, &target);
             self.transport.close_orphan(target);
         }
     }

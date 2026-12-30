@@ -204,6 +204,13 @@ impl Drop for World {
     }
 }
 
+fn connect(runtime: &tokio::runtime::Runtime, relay: &browse_relay::RelayHandle) -> UnboundedSender<Value> {
+    let ((ready, mut up), (to_host, out)) = (unbounded_channel(), unbounded_channel());
+    runtime.spawn(host(relay.port(), relay.token().into(), ready, out));
+    runtime.block_on(up.recv()).unwrap();
+    to_host
+}
+
 impl World {
     fn new() -> Self {
         let home = std::env::temp_dir().join(format!("browse-in-app-mcp-{}", browse_core::rand::random_hex(6)));
@@ -212,10 +219,7 @@ impl World {
         let mut tools = browse_relay::tools();
         tools.extend(browse_capture::tools());
         let relay = runtime.block_on(browse_relay::start(options, tools)).unwrap();
-        let ((ready, mut up), (to_host, out)) = (unbounded_channel(), unbounded_channel());
-        runtime.spawn(host(relay.port(), relay.token().into(), ready, out));
-        runtime.block_on(up.recv()).unwrap();
-        Self { runtime, relay, home, host: to_host }
+        Self { host: connect(&runtime, &relay), runtime, relay, home }
     }
 
     fn finish(&self, tab: i64) {
@@ -326,10 +330,73 @@ fn streams_without_a_session_follow_one_handoff_by_its_id() {
     // Closing the session closes the handoff.
     let (third, _) = mcp.handoff(tab);
     let (id, _) = mcp.stream(json!({ "handoffId": third }), None, None);
-    world.host.send(event("sessions.sync", json!({ "sessions": {} }))).unwrap();
+    world.host.send(event("sessions.sync", json!({ "preferInApp": true, "sessions": {} }))).unwrap();
     mcp.finished(id, &third, "closed");
 
     std::thread::sleep(Duration::from_millis(1200));
     let rest: Vec<Value> = mcp.stdout.try_iter().chain(mcp.skipped.drain(..)).collect();
     assert!(rest.iter().all(|m| m["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] != blind), "the blind stream stayed quiet");
+}
+
+#[test]
+fn ending_a_session_with_a_running_capture_keeps_the_relay_up() {
+    let world = World::new();
+    let mut mcp = Mcp::start(&world, "opencode");
+    let captured = |mcp: &mut Mcp| {
+        let tab = mcp.open();
+        mcp.ok("ses_a", "network", json!({ "tab": tab, "action": "start" }));
+        tab
+    };
+    let live = |tab: i64| world.relay.relay.st().table_of(tab).contains_key(&tab);
+    let settle = |what: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !what() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let tab = captured(&mut mcp);
+    assert!(!world.relay.idle(Duration::ZERO));
+    world.host.send(event("sessions.sync", json!({ "preferInApp": true, "sessions": { "ses_b": "ses_b" } }))).unwrap();
+    settle(&|| !live(tab));
+    settle(&|| world.relay.idle(Duration::ZERO));
+
+    // And when another host takes over.
+    world.host.send(event("sessions.sync", json!({ "preferInApp": true, "sessions": { "ses_a": "ses_a" } }))).unwrap();
+    settle(&|| !world.relay.relay.st().panes.is_empty());
+    let tab = captured(&mut mcp);
+    let _next = connect(&world.runtime, &world.relay);
+    assert!(!live(tab));
+    settle(&|| world.relay.idle(Duration::ZERO));
+    captured(&mut mcp);
+}
+
+#[test]
+fn a_stream_skips_a_handoff_older_than_it_asked_for() {
+    let world = World::new();
+    let mut mcp = Mcp::start(&world, "opencode");
+    let tab = mcp.open();
+    let (old, _) = mcp.handoff(tab);
+    world.finish(tab);
+    let (probe, _) = mcp.stream(json!({ "handoffId": old }), None, None);
+    let end = mcp.finished(probe, &old, "continued");
+
+    let mut quiet = Vec::new();
+    for arguments in [json!({ "handoffId": old }), json!({ "handoffId": old, "tab": tab })] {
+        let id = mcp.send("events/stream", json!({ "name": "handoff.finished", "arguments": arguments, "cursor": null, "maxAgeMs": 0 }), None);
+        let active = mcp.about(id);
+        assert_eq!((&active["params"]["cursor"], &active["params"]["truncated"]), (&json!(end), &json!(false)), "{active}");
+        quiet.push(id);
+    }
+    // A later handoff wakes every waiting poll; the expired one stays unsent.
+    let (new, _) = mcp.handoff(tab);
+    let (id, _) = mcp.stream(json!({ "handoffId": new }), None, None);
+    world.finish(tab);
+    mcp.finished(id, &new, "continued");
+    std::thread::sleep(Duration::from_millis(1200));
+    let rest: Vec<Value> = mcp.stdout.try_iter().chain(mcp.skipped.drain(..)).collect();
+    for id in quiet {
+        assert!(rest.iter().all(|m| m["id"] != id && m["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] != id), "{rest:?}");
+    }
 }

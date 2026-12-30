@@ -75,7 +75,7 @@ impl InAppPane {
         let result = self.transport.call(self.pane, target, call, RPC_TIMEOUT).await;
         // In-app hosts needn't announce a close the relay asked for.
         if result.as_ref().err().is_none_or(|error| error.code == ErrorCode::MissingTab && !error.interrupted) {
-            self.transport.forget(target);
+            self.transport.forget(self.pane, target);
         }
         result.map(drop).map_err(|error| driver_error(error, method, RPC_TIMEOUT))
     }
@@ -135,6 +135,11 @@ impl PaneDriver for InAppPane {
 
     fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
+    }
+
+    fn detach(&self) {
+        self.revoke();
+        self.transport.detach(self.pane);
     }
 
     async fn focus(&self, target: &TargetId) -> DriverResult<()> {

@@ -81,13 +81,10 @@ fn capability_reply(event: HandoffEvent, pane: PaneId, cursor: Option<(CursorSco
     }
     let at = event.cursor.clone();
     let fresh = within_age(&event, max_age_ms, now_ms);
-    if cursor.is_some_and(|(scope, _)| scope == CursorScope::Stale) {
-        return Some(reply(at, true, if fresh { vec![event] } else { Vec::new() }));
-    }
-    if !fresh && cursor.is_some() {
-        return Some(reply(at, true, Vec::new()));
-    }
-    fresh.then(|| reply(at, false, vec![event]))
+    // Past an expired event as much as a fresh one, so the next poll, which may set no age limit, doesn't deliver it.
+    // Like the shared ring, expiring counts as truncation only for a reader that came with a cursor.
+    let truncated = matches!(cursor, Some((CursorScope::Stale, _))) || (!fresh && cursor.is_some());
+    Some(reply(at, truncated, if fresh { vec![event] } else { Vec::new() }))
 }
 
 impl Relay {
@@ -189,7 +186,8 @@ impl Relay {
 
         let mut after = if echo.is_some() { Some(0) } else { cursor.map(|(_, seq)| seq) };
         let mut apply_age = true;
-        let mut expired = false;
+        // Where a cursorless reader resumes after skipping the expired event it named.
+        let mut resume = None;
         loop {
             // Register wake interest before locking `st` so concurrent insertions always wake an ordered buffer read.
             let woken = self.handoff_events_notify.notified();
@@ -203,11 +201,14 @@ impl Relay {
                     // Membership ended: from here this reads like any other foreign tab's stream.
                     return reply(format_handoff_cursor(&self.instance_id, st.handoffs.seq), true, Vec::new());
                 }
-                if !expired && let Some((pane, event)) = pane_match(&st) {
-                    if let Some(found) = capability_reply(event.clone(), pane, scoped, max_age_ms.filter(|_| apply_age), now_ms) {
+                if resume.is_none()
+                    && let Some((pane, event)) = pane_match(&st)
+                    && let Some(found) = capability_reply(event, pane, scoped, max_age_ms.filter(|_| apply_age), now_ms)
+                {
+                    if cursor.is_some() || found["events"].as_array().is_some_and(|events| !events.is_empty()) {
                         return found;
                     }
-                    expired = !within(&event, now_ms);
+                    resume = found["cursor"].as_str().map(str::to_string);
                 }
                 let ring = st.ring_of(ring_tab);
                 let latest = ring.seq;
@@ -232,7 +233,7 @@ impl Relay {
             };
             after = Some(latest);
             apply_age = false;
-            let answer = |truncated: bool, events: Vec<HandoffEvent>| match &echo {
+            let answer = |truncated: bool, events: Vec<HandoffEvent>| match resume.as_ref().or(echo.as_ref()) {
                 Some(echo) if events.is_empty() => reply(echo.clone(), truncated, events),
                 _ => answer(latest, truncated, events),
             };

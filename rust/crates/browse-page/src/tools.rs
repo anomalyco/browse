@@ -52,7 +52,7 @@ impl Tool for PageTool {
         let args = if args.is_null() { json!({}) } else { args };
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
         // timeout (each tool's own waits finish well inside this; `type` and `press` also get time for every key).
-        let limit = overall_limit(self.name, &args).saturating_add(open_grace(&*ctx.browser, self.name, &args));
+        let limit = overall_limit(self.name, &args).saturating_add(open_grace(&*ctx.browser, self.name, &args).await);
         let (hint_ctx, tab, call_args) = (ctx.clone(), args.get("tab").cloned(), args.clone());
         match tokio::time::timeout(limit, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
@@ -125,12 +125,15 @@ fn overall_limit(name: &str, args: &Value) -> Duration {
     Duration::from_millis(ms.min(600_000) + 10_000)
 }
 
-/// The extra time the browser gets to open the new tab a `navigate` without `tab` asks for.
-fn open_grace(browser: &dyn Browser, name: &str, args: &Value) -> Duration {
+/// For a `navigate` without `tab`, which opens one: lets the browser get ready, then asks how much extra time
+/// opening that tab may take.
+async fn open_grace(browser: &dyn Browser, name: &str, args: &Value) -> Duration {
     if name != "navigate" || args.get("tab").is_some_and(|tab| !tab.is_null()) {
         return Duration::ZERO;
     }
     let wanted = str_arg(args, "browser").map(str::trim).filter(|wanted| !wanted.is_empty());
+    // As given: normalizing it can depend on what getting ready brings (see `Browser::accepts_scheme`).
+    browser.prepare_open(wanted, str_arg(args, "url")).await;
     let url = str_arg(args, "url").and_then(|url| navigation::normalize_url(url, browser).ok());
     browser.open_grace(wanted, url.as_deref())
 }
@@ -275,6 +278,12 @@ impl NewTabGuard {
     fn disarm(&mut self) {
         self.tab = None;
     }
+
+    async fn abandon(&mut self) {
+        if let Some(tab) = self.tab.take() {
+            let _ = self.browser.abandon_new_tab(tab).await;
+        }
+    }
 }
 
 impl Drop for NewTabGuard {
@@ -283,7 +292,7 @@ impl Drop for NewTabGuard {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let browser = self.browser.clone();
-            runtime.spawn(async move { browser.close_tab(tab).await });
+            runtime.spawn(async move { browser.abandon_new_tab(tab).await });
         }
     }
 }
@@ -330,18 +339,18 @@ async fn load_new_tab(ctx: &ToolContext, args: &Value, info: &TabInfo, read_only
         }
         json_output(Value::Object(out))
     };
-    if read_only {
+    // Every failure goes through the match below, which decides whether the tab stays.
+    let opened = async {
         let c = open_tab(ctx, info.tab).await?;
+        if !read_only {
+            return navigate_in(&c, args).await;
+        }
         let mut out = Map::new();
         out.insert("tab".into(), json!(info.tab));
         out.insert("url".into(), json!(c.page.main_url()));
         aftermath::read_title(&c.page, &mut out).await;
         c.page.release().await;
-        return Ok(output(out));
-    }
-    let opened = async {
-        let c = open_tab(ctx, info.tab).await?;
-        navigate_in(&c, args).await
+        Ok(out)
     }
     .await;
     match opened {
@@ -361,8 +370,7 @@ async fn load_new_tab(ctx: &ToolContext, args: &Value, info: &TabInfo, read_only
                 return Err(error);
             };
             if live.url.is_empty() || live.url == "about:blank" {
-                guard.disarm();
-                let _ = ctx.browser.close_tab(info.tab).await;
+                guard.abandon().await;
                 return Err(error);
             }
             let mut out = Map::new();
@@ -372,9 +380,8 @@ async fn load_new_tab(ctx: &ToolContext, args: &Value, info: &TabInfo, read_only
             Ok(output(out))
         }
         Err(error) => {
-            // Nothing to keep: the tab only ever showed about:blank.
-            guard.disarm();
-            let _ = ctx.browser.close_tab(info.tab).await;
+            // Nothing to keep: nobody learned the id of a tab that failed to open.
+            guard.abandon().await;
             Err(error)
         }
     }

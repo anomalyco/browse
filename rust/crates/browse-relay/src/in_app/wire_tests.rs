@@ -95,7 +95,7 @@ impl Wire {
     /// Returns once the transport has handled everything sent so far.
     async fn barrier(&mut self) {
         let target = self.open("barrier").await;
-        self.t.forget(&target);
+        self.t.forget(pane(), &target);
     }
 }
 
@@ -185,6 +185,9 @@ async fn a_missing_or_incompatible_hello_is_turned_away() {
         (hello_of(json!({ "driverVersion": "1" })), 4003),
         (hello_of(json!({ "driverVersion": 1, "sessions": many(MAX_SESSIONS + 1) })), 4003),
         (hello_of(json!({ "driverVersion": 1, "sessions": { "bad id": "r" } })), 4003),
+        (hello_of(json!({ "driverVersion": 1, "sessions": [] })), 4003),
+        (hello_of(json!({ "driverVersion": 1, "sessions": null })), 4003),
+        (hello_of(json!({ "driverVersion": 1, "version": 3 })), 4003),
     ] {
         let (mut ws, served) = rig.dial().await;
         send(&mut ws, first.clone()).await;
@@ -207,24 +210,47 @@ fn hello_defaults_limits_and_extras() {
 
     let version = |v: Value| decode(json!({ "driverVersion": 1, "version": v })).unwrap().version;
     assert_eq!(version(json!("x".repeat(128))), Some("x".repeat(128)));
-    for dropped in [json!("x".repeat(129)), json!("a\u{7}b"), json!("  "), json!(3)] {
+    for dropped in [json!("x".repeat(129)), json!("a\u{7}b"), json!("  "), json!(null)] {
         assert_eq!(version(dropped), None);
     }
     assert_eq!(decode(json!({ "driverVersion": 1, "sessions": many(MAX_SESSIONS) })).unwrap().sync.sessions.len(), MAX_SESSIONS);
-    for bad in [json!({ "": "r" }), json!({ "a": "" }), json!({ "a": "b/c" }), json!({ "x".repeat(129): "r" }), json!(["a", 1])] {
-        assert!(matches!(decode(json!({ "driverVersion": 1, "sessions": bad })), Err(HelloError::Incompatible(_))));
+    for bad in [json!({ "": "r" }), json!({ "a": "" }), json!({ "a": "b/c" }), json!({ "x".repeat(129): "r" }), json!({ "a": 1 }), json!([]), json!(["a"]), json!(null)] {
+        assert!(matches!(decode(json!({ "driverVersion": 1, "sessions": bad })), Err(HelloError::Incompatible(_))), "{bad}");
+    }
+    for bad in [json!(3), json!(true), json!(["1"]), json!({})] {
+        assert!(matches!(decode(json!({ "driverVersion": 1, "version": bad })), Err(HelloError::Incompatible(_))), "{bad}");
     }
     assert_eq!(Hello::decode("nonsense").unwrap_err(), HelloError::NotHello);
 
-    // The other spellings some hosts use.
-    let listed = decode(json!({ "driverVersion": 1, "capabilities": ["tabs.focus"], "sessions": ["a", "b"], "roots": { "b": "a" } })).unwrap();
-    assert!(listed.features.focus);
-    assert_eq!((listed.sync.sessions["a"].as_str(), listed.sync.sessions["b"].as_str()), ("a", "a"));
-    for bad in [json!({ "sessions": ["a"], "roots": ["a"] }), json!({ "sessions": ["a"], "roots": 1 })] {
-        let mut bad = bad;
-        bad["driverVersion"] = 1.into();
-        assert!(decode(bad).is_err());
+    // Only the one spelling of the capability counts; others are unknown like any other.
+    let other = decode(json!({ "driverVersion": 1, "capabilities": ["tabs.focus"], "sessions": {}, "roots": { "b": "a" } })).unwrap();
+    assert!(!other.features.focus && other.sync.sessions.is_empty());
+    assert!(decode(json!({ "driverVersion": 1, "sessions": ["a", "b"], "roots": { "b": "a" } })).is_err());
+}
+
+#[tokio::test]
+async fn a_rejected_update_leaves_the_panes_as_they_were() {
+    let rig = Rig::new().await;
+    let host = rig.host_with(hello_with(json!({ "a": "a" }), "capabilities", json!(["tabs.focus"]))).await;
+    let pane = rig.pane("a");
+    assert!(pane.is_some());
+    for bad in [
+        json!({ "preferInApp": false, "sessions": [] }),
+        json!({ "preferInApp": false, "sessions": ["b"], "roots": { "b": "b" } }),
+        json!({ "preferInApp": false, "sessions": null }),
+        json!({ "sessions": { "b": "b" } }),
+        json!({ "preferInApp": null, "sessions": {} }),
+    ] {
+        host.emit("sessions.sync", bad);
     }
+    host.settle().await;
+    assert_eq!((rig.pane("a"), rig.pane("b")), (pane, None));
+    assert!(rig.relay.st().pane_registry.host.as_ref().unwrap().prefer_in_app);
+
+    let tab = rig.client("a").open(json!({})).await;
+    let driver = rig.relay.st().panes[&pane.unwrap()].driver.clone();
+    assert!(matches!(driver.focus(&rig.target(tab).into()).await, Err(DriverError::Unsupported(_))));
+    assert!(host.calls("tabs.focus").is_empty());
 }
 
 /// Writes one masked client frame beneath tungstenite, which would otherwise answer a ping first.
@@ -256,7 +282,7 @@ async fn sessions_synced_during_the_probe_are_kept_in_order() {
     // And one sent right behind hello.
     let (mut ws, _) = rig.dial().await;
     send(&mut ws, hello(json!({ "x": "x" }))).await;
-    send(&mut ws, event("sessions.sync", json!({ "sessions": { "y": "y" } }))).await;
+    send(&mut ws, event("sessions.sync", json!({ "preferInApp": true, "sessions": { "y": "y" } }))).await;
     assert_eq!(next(&mut ws).await["event"], "relay.ready");
     eventually("y", || rig.pane("y").is_some()).await;
     assert!(rig.pane("x").is_none());
@@ -283,6 +309,7 @@ fn malformed() -> Vec<Value> {
         json!({ "error": ["timeout", "m"] }),
         json!({ "error": { "code": "timeout" } }),
         json!({ "error": { "code": "nope", "message": "m" } }),
+        json!({ "error": { "code": "closed", "message": "m" } }),
     ]
 }
 
@@ -317,6 +344,13 @@ async fn a_malformed_reply_fails_its_call_at_once() {
 }
 
 #[test]
+fn closed_is_not_an_error_code() {
+    let Ok(InboundFrame::Reply { id: 3, reply: Err(error) }) = parse(json!({ "id": 3, "error": { "code": "closed", "message": "m" } })) else { panic!() };
+    assert_eq!(error.code, ErrorCode::Protocol);
+    assert!(error.message.starts_with("Malformed reply") && error.message.contains("closed"), "{error:?}");
+}
+
+#[test]
 fn events_decode_strictly() {
     let decode = |name: &str, params: Value| match parse(event(name, params)) {
         Ok(InboundFrame::Event(e)) => Some(e),
@@ -333,7 +367,11 @@ fn events_decode_strictly() {
 
     for (name, params) in [
         ("sessions.sync", json!({ "preferInApp": true })),
-        ("sessions.sync", json!({ "sessions": many(MAX_SESSIONS + 1) })),
+        ("sessions.sync", json!({ "preferInApp": true, "sessions": many(MAX_SESSIONS + 1) })),
+        ("sessions.sync", json!({ "preferInApp": true, "sessions": [] })),
+        ("sessions.sync", json!({ "preferInApp": true, "sessions": null })),
+        ("sessions.sync", json!({ "sessions": {} })),
+        ("sessions.sync", json!({ "preferInApp": "yes", "sessions": {} })),
         ("tabs.opened", json!({ "targetId": "p" })),
         ("tabs.opened", json!({ "targetId": "p", "openerTargetId": "t", "lent": true })),
         ("tabs.closed", json!({ "targetId": "" })),
@@ -388,7 +426,6 @@ async fn every_error_code_maps_to_its_kind() {
     let ms = Duration::from_millis(70);
     let table = [
         ("missing_tab", CdpError::TargetClosed, DriverError::Closed(CloseReason::Closed)),
-        ("closed", CdpError::TargetClosed, DriverError::Closed(CloseReason::Closed)),
         ("unattachable", CdpError::Unattachable(m()), DriverError::Unattachable(m())),
         ("detached", CdpError::Detached(m()), DriverError::Closed(CloseReason::Detached(m()))),
         ("timeout", CdpError::Timeout(70), DriverError::Timeout(ms)),
@@ -553,6 +590,43 @@ async fn targets_closed_before_they_attach_stay_closed() {
     assert_eq!(events.recv().await.unwrap().method, "Inspector.detached");
     assert!(events.recv().await.is_err());
     assert_eq!(w.t.targets(), 0);
+}
+
+#[tokio::test]
+async fn a_stale_close_leaves_a_reused_target_alone() {
+    for (release, answer) in [(false, json!({ "result": {} })), (true, json!({ "result": {} })), (false, json!({ "error": { "code": "missing_tab", "message": "m" } }))] {
+        let mut w = Wire::new().await;
+        let a = InAppPane::new(pane(), w.t.clone(), Default::default(), Features::default());
+        let b_id = PaneId(std::num::NonZeroU32::new(2).unwrap());
+        let b = InAppPane::new(b_id, w.t.clone(), Default::default(), Features::default());
+        let target = w.open("t").await;
+        let mut b_events = b.events();
+        let closing = async { if release { a.release(&target).await } else { a.close(&target).await } };
+        let (closed, ()) = tokio::join!(closing, async {
+            let id = next(&mut w.peer).await["id"].clone();
+            // The target goes away and another pane gets its id before the close is answered.
+            w.emit("tabs.closed", json!({ "targetId": "t" })).await;
+            let (session, options) = ("s".parse::<SessionId>().unwrap(), TabOptions::default());
+            let (reopened, ()) = tokio::join!(b.open_for(&session, &options), async {
+                let id = next(&mut w.peer).await["id"].clone();
+                w.reply(&id, json!({ "targetId": "t" })).await;
+            });
+            assert_eq!(reopened.unwrap(), target);
+            send(&mut w.peer, reply_to(answer.clone(), &id)).await;
+        });
+        assert_eq!(closed.is_ok(), answer.get("result").is_some());
+        // Also once the close finds nothing of its own to close, and after its pane ended.
+        assert!(a.close(&target).await.is_err() && a.release(&target).await.is_err());
+        w.t.forget(pane(), &target);
+        a.revoke();
+        a.close(&target).await.unwrap();
+        a.release(&target).await.unwrap();
+        assert!(b.is_target_live(&target) && b_events.try_recv().is_err());
+
+        w.t.forget(b_id, &target);
+        assert!(matches!(b_events.try_recv(), Ok(browse_core::BrowserEvent::TabClosed { .. })));
+        assert_eq!(w.t.targets(), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]

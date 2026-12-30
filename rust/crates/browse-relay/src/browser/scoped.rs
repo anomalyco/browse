@@ -2,7 +2,8 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -12,7 +13,8 @@ use serde_json::{Value, json};
 
 use super::{RelayBrowser, RelayTabPolicy, check_tab_input, tab_read_only, unknown_tab_error};
 use crate::config::IN_APP_KEY;
-use crate::relay::{Caller, PaneId, Relay, State, TabOwner};
+use crate::relay::{Caller, LATE_SESSION_WAIT, PaneId, Relay, State, TabOwner};
+use crate::tabs::{navigation_target, waits_for_session};
 
 /// Extra time a call that opens an in-app tab gets: a cold embedded browser can take most of a minute.
 const PANE_OPEN_GRACE: Duration = Duration::from_secs(60);
@@ -32,14 +34,40 @@ impl Admitted {
 pub struct ScopedBrowser {
     relay: Arc<Relay>,
     caller: Caller,
-    /// The caller's pane when the call began, used only to release busy marks after the caller left it.
-    bound_pane: Option<PaneId>,
+    call: Arc<CallScope>,
+}
+
+/// What one call learned and opened, shared by every tool it runs.
+#[derive(Default)]
+struct CallScope {
+    /// The caller's pane as last seen, used only to release busy marks after the caller left it.
+    bound_pane: Mutex<Option<PaneId>>,
+    /// When the one wait this call gets for a late session ends: opens inside `execute` share it.
+    late_until: OnceLock<tokio::time::Instant>,
+    /// Tabs [`Browser::open_tab`] returned to this call, each of which it may abandon once.
+    opened_tabs: Mutex<HashSet<TabId>>,
+}
+
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl ScopedBrowser {
     pub fn new(relay: Arc<Relay>, caller: Caller) -> Self {
-        let bound_pane = if caller == Caller::Shared { None } else { relay.st().pane_of(&caller).map(|pane| pane.id) };
-        Self { relay, caller, bound_pane }
+        let scoped = Self { relay, caller, call: Arc::default() };
+        if scoped.caller != Caller::Shared {
+            scoped.has_pane();
+        }
+        scoped
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waited_late(&self) -> bool {
+        self.call.late_until.get().is_some()
+    }
+
+    fn bind(&self, pane: PaneId) {
+        *held(&self.call.bound_pane) = Some(pane);
     }
 
     /// The relay view behind a tool's browser.
@@ -67,7 +95,35 @@ impl ScopedBrowser {
     }
 
     pub(crate) fn admit_in(&self, st: &State, tab: TabId) -> Option<Admitted> {
-        st.may_name(&self.caller, tab).then_some(Admitted(tab))
+        if !st.may_name(&self.caller, tab) {
+            return None;
+        }
+        if let TabOwner::Pane(pane) = TabOwner::of(tab) {
+            self.bind(pane);
+        }
+        Some(Admitted(tab))
+    }
+
+    /// Admits a tab this call just opened. One in a pane the caller left meanwhile closes: nobody will learn its id.
+    pub(crate) async fn admit_opened(&self, tab: TabId) -> anyhow::Result<Admitted> {
+        match self.admitted(tab) {
+            Err(error) => {
+                let _ = self.discard(tab).await;
+                Err(error)
+            }
+            admitted => admitted,
+        }
+    }
+
+    /// Closes a pane tab this call opened, whether or not the caller still belongs there. Pane ids are never reused,
+    /// so the id names that one tab. The close finishes even if nobody waits for it.
+    async fn discard(&self, tab: TabId) -> anyhow::Result<()> {
+        let relay = self.relay.clone();
+        tokio::spawn(async move {
+            relay.usable_tab(tab)?;
+            relay.close_or_release(tab).await.map(drop)
+        })
+        .await?
     }
 
     /// [`Self::admit`], or the error an unknown tab gets.
@@ -84,7 +140,8 @@ impl ScopedBrowser {
     }
 
     pub(crate) fn has_pane(&self) -> bool {
-        self.relay.st().pane_of(&self.caller).is_some()
+        let pane = self.relay.st().pane_of(&self.caller).map(|pane| pane.id);
+        pane.inspect(|pane| self.bind(*pane)).is_some()
     }
 
     pub(crate) fn resolve_chosen(&self, chosen: &str, allow_away: bool) -> anyhow::Result<TabId> {
@@ -149,10 +206,32 @@ impl ScopedBrowser {
 #[async_trait]
 impl Browser for ScopedBrowser {
     async fn open_tab(&self, url: Option<&str>, options: &TabOptions) -> anyhow::Result<TabInfo> {
+        self.prepare_open(options.browser.as_deref(), Some(navigation_target(url.filter(|u| !u.is_empty()).unwrap_or("about:blank"), options))).await;
         let tab = self.relay.create_tab_for(&self.caller, url, options, None, None, None).await?;
-        self.relay.note_call_tab(self.admitted(tab)?);
+        self.relay.note_call_tab(self.admit_opened(tab).await?);
         let st = self.relay.st();
-        self.relay.tab_info(&st, tab).context("The tab went away")
+        let info = self.relay.tab_info(&st, tab).context("The tab went away")?;
+        if self.caller != Caller::Shared {
+            held(&self.call.opened_tabs).insert(tab);
+        }
+        Ok(info)
+    }
+
+    async fn abandon_new_tab(&self, tab: TabId) -> anyhow::Result<()> {
+        let own = held(&self.call.opened_tabs).remove(&tab);
+        // Shared tabs need no pass, and a shared id can come to mean another tab.
+        if own && TabOwner::of(tab).is_pane() { self.discard(tab).await } else { self.close_tab(tab).await }
+    }
+
+    async fn prepare_open(&self, browser: Option<&str>, url: Option<&str>) {
+        if self.caller == Caller::Shared {
+            return;
+        }
+        if waits_for_session(browser, url) && self.relay.may_be_late(&self.caller) {
+            let deadline = *self.call.late_until.get_or_init(|| tokio::time::Instant::now() + LATE_SESSION_WAIT);
+            self.relay.await_pane(&self.caller, deadline).await;
+        }
+        self.has_pane();
     }
 
     async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
@@ -227,7 +306,7 @@ impl Browser for ScopedBrowser {
     fn set_busy(&self, tab: TabId, key: &str, busy: bool) {
         let changed = {
             let mut st = self.relay.st();
-            let own_release = !busy && matches!(TabOwner::of(tab), TabOwner::Pane(p) if self.bound_pane == Some(p));
+            let own_release = !busy && matches!(TabOwner::of(tab), TabOwner::Pane(p) if *held(&self.call.bound_pane) == Some(p));
             if self.admit_in(&st, tab).is_none() && !own_release {
                 return;
             }

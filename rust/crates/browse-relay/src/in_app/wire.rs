@@ -8,7 +8,7 @@ use std::time::Duration;
 use browse_cdp::CdpEvent;
 use browse_core::wire_error::{NextStep, replace_retry_clauses};
 use browse_core::{ScopeId, SessionId, TabOptions, TargetId};
-use serde::de::{DeserializeOwned, Error as _, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
@@ -22,17 +22,9 @@ const MAX_VERSION: usize = 128;
 
 type Sessions = HashMap<SessionId, ScopeId>;
 
-fn capped<E: serde::de::Error>(seen: &mut usize) -> Result<(), E> {
-    *seen += 1;
-    if *seen > MAX_SESSIONS { Err(E::custom(format_args!("more than {MAX_SESSIONS} sessions"))) } else { Ok(()) }
-}
-
-/// The host's open sessions: a map from each to its scope, or a list whose scopes come separately in `roots`.
-/// Read entry by entry, stopping past the cap.
-enum SessionMap {
-    Scoped(Sessions),
-    Listed(Vec<SessionId>),
-}
+/// The host's open sessions: a map from each to its scope. Read entry by entry, stopping past the cap.
+#[derive(Default)]
+struct SessionMap(Sessions);
 
 impl<'de> Deserialize<'de> for SessionMap {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -45,47 +37,16 @@ impl<'de> Deserialize<'de> for SessionMap {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SessionMap, A::Error> {
                 let (mut sessions, mut seen) = (Sessions::new(), 0);
                 while let Some((session, scope)) = map.next_entry()? {
-                    capped(&mut seen)?;
+                    seen += 1;
+                    if seen > MAX_SESSIONS {
+                        return Err(A::Error::custom(format_args!("more than {MAX_SESSIONS} sessions")));
+                    }
                     sessions.insert(session, scope);
                 }
-                Ok(SessionMap::Scoped(sessions))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<SessionMap, A::Error> {
-                let (mut sessions, mut seen) = (Vec::new(), 0);
-                while let Some(session) = list.next_element()? {
-                    capped(&mut seen)?;
-                    sessions.push(session);
-                }
-                Ok(SessionMap::Listed(sessions))
+                Ok(SessionMap(sessions))
             }
         }
-        deserializer.deserialize_any(Capped)
-    }
-}
-
-/// Only consulted beside a list of sessions; otherwise it is an unknown field like any other.
-fn sessions(map: Option<SessionMap>, roots: Option<Value>) -> Result<Sessions, String> {
-    match map {
-        None => Ok(Sessions::new()),
-        Some(SessionMap::Scoped(sessions)) => Ok(sessions),
-        Some(SessionMap::Listed(list)) => {
-            let mut roots = match roots.filter(|roots| !roots.is_null()).map(serde_json::from_value) {
-                None => Sessions::new(),
-                Some(Ok(SessionMap::Scoped(roots))) => roots,
-                Some(Ok(SessionMap::Listed(_))) => return Err("roots must map session ids to scope ids".into()),
-                Some(Err(error)) => return Err(error.to_string()),
-            };
-            // A listed session without a root is a scope of its own.
-            list.into_iter()
-                .map(|session| {
-                    let scope = match roots.remove(&session) {
-                        Some(scope) => scope,
-                        None => ScopeId::parse(session.as_str()).map_err(|error| error.to_string())?,
-                    };
-                    Ok((session, scope))
-                })
-                .collect()
-        }
+        deserializer.deserialize_map(Capped)
     }
 }
 
@@ -96,23 +57,12 @@ pub(super) struct SessionSync {
     pub sessions: Sessions,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+/// Unlike hello, an update must say both: taking missing sessions for none would close every pane.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SyncParams {
     prefer_in_app: bool,
-    sessions: Option<SessionMap>,
-    roots: Option<Value>,
-}
-
-impl SyncParams {
-    fn parse(self) -> Result<SessionSync, String> {
-        Ok(SessionSync { prefer_in_app: self.prefer_in_app, sessions: sessions(self.sessions, self.roots)? })
-    }
-
-    /// Unlike in hello, an update must list its sessions: taking its absence for none would close every pane.
-    fn update(self) -> Result<SessionSync, String> {
-        if self.sessions.is_none() { Err("missing field `sessions`".into()) } else { self.parse() }
-    }
+    sessions: SessionMap,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -146,11 +96,12 @@ pub(super) enum HelloError {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct HelloParams {
-    version: Option<Value>,
+    version: Option<String>,
     capabilities: Vec<String>,
     url_source: UrlSource,
-    #[serde(flatten)]
-    sync: SyncParams,
+    prefer_in_app: bool,
+    // Not an Option: only leaving it out means none, and `null` is refused like any other non-map.
+    sessions: SessionMap,
 }
 
 fn sanitize_version(raw: &str) -> Option<String> {
@@ -173,13 +124,9 @@ impl Hello {
         }
         let params: HelloParams = parse(params).map_err(HelloError::Incompatible)?;
         Ok(Self {
-            version: params.version.as_ref().and_then(Value::as_str).and_then(sanitize_version),
-            features: Features {
-                // Some hosts spell the capability like the call it enables.
-                focus: params.capabilities.iter().any(|c| matches!(c.as_str(), "tabs-focus" | "tabs.focus")),
-                url_source: params.url_source,
-            },
-            sync: params.sync.parse().map_err(HelloError::Incompatible)?,
+            version: params.version.as_deref().and_then(sanitize_version),
+            features: Features { focus: params.capabilities.iter().any(|c| c == "tabs-focus"), url_source: params.url_source },
+            sync: SessionSync { prefer_in_app: params.prefer_in_app, sessions: params.sessions.0 },
         })
     }
 }
@@ -189,8 +136,6 @@ impl Hello {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ErrorCode {
-    /// Some hosts answer `closed` for a tab that went away mid-call.
-    #[serde(alias = "closed")]
     MissingTab,
     Unattachable,
     Detached,
@@ -339,7 +284,10 @@ impl InboundFrame {
         let params = frame.remove("params").unwrap_or(Value::Null);
         let one = |params| parse::<TargetParams>(params).map(|params| params.target_id);
         Ok(Self::Event(match name.as_str() {
-            "sessions.sync" => Event::Sessions(parse::<SyncParams>(params)?.update()?),
+            "sessions.sync" => {
+                let p: SyncParams = parse(params)?;
+                Event::Sessions(SessionSync { prefer_in_app: p.prefer_in_app, sessions: p.sessions.0 })
+            }
             "cdp.event" => {
                 let p: CdpParams = parse(params)?;
                 let event = CdpEvent { method: p.method, params: Value::Object(p.params.unwrap_or_default()), session_id: p.session_id.filter(|s| !s.is_empty()) };

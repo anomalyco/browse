@@ -388,7 +388,7 @@ impl Relay {
                 interactive_tabs: std::collections::HashSet::new(),
                 holds_chosen,
                 session: None,
-                opening_pane: None,
+                opening_panes: Vec::new(),
             },
         );
         if let Some(pid) = pid {

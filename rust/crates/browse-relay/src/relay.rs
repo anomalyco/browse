@@ -39,7 +39,7 @@ pub use calls::CallTracker;
 pub use driver_entry::DriverEntry;
 #[allow(unused_imports)]
 pub use panes::{Caller, HandoffRing, PANE_TAB_BASE, PANE_TAB_MAX, PANE_TAB_STRIDE, Pane, PaneChanges, PaneDriver, PaneHost, PaneId, PaneRegistry, TabOwner};
-pub(crate) use panes::{IN_APP_UNAVAILABLE, OpeningInPane};
+pub(crate) use panes::{IN_APP_UNAVAILABLE, LATE_SESSION_WAIT, OpeningInPane};
 pub use tab_ids::TabIdMap;
 pub use tab_table::{ChosenClaim, ChosenId, CloseToken, PublishError, ReserveChosen, StartHandoffError, TabInit, TabKey, TabTable};
 
@@ -568,7 +568,7 @@ impl State {
     /// Loads tabs saved by a previous relay, pre-seeding `(browser_key, local_tab) <-> relay_tab` mappings so
     /// multiple browsers with colliding Chrome tab ids keep their original relay ids regardless of reconnect order.
     pub fn load_restorable(&mut self, entries: Vec<PersistedTab>) {
-        for entry in entries.into_iter().filter(|entry| entry.tab < PANE_TAB_BASE) {
+        for entry in entries.into_iter().filter(|entry| entry.tab < DIRECT_TAB_BASE) {
             let local = Self::persisted_local_tab(&entry);
             self.ids.seed(entry.tab, &entry.browser_key, local);
             self.tabs.insert_restorable(entry);

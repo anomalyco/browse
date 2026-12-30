@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
-use browse_core::{TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{Browser as _, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::browser::{Admitted, ScopedBrowser};
@@ -117,13 +117,11 @@ impl Tool for TabsTool {
                 let chosen = chosen_id(&args)?;
                 let options = TabOptions::from_args(&args)?;
                 let url = string(&args, "url");
-                let (mut reservation, mut route) = (None, None);
+                scoped.prepare_open(options.browser.as_deref(), url.as_deref()).await;
+                let mut reservation = None;
                 if let Some(id) = &chosen {
                     match relay.claim_chosen(scoped.caller(), id, url.as_deref(), &options).await? {
-                        Ok((claim, routed)) => {
-                            reservation = Some(claim);
-                            route = routed;
-                        }
+                        Ok(claim) => reservation = Some(claim),
                         Err(ReserveChosen::Live(tab)) => {
                             let tab = scoped.admitted(tab)?;
                             let changed = args.get("keepOpen").is_some_and(|v| !v.is_null()) && relay.set_keep_open(tab.id(), options.keep_open);
@@ -153,9 +151,10 @@ impl Tool for TabsTool {
                     }
                 }
                 let claim = reservation.as_ref().and_then(|r| r.chosen());
+                let route = reservation.as_mut().and_then(|r| r.route());
                 let opened = relay.create_tab_for(scoped.caller(), url.as_deref(), &options, None, claim, route).await;
                 drop(reservation);
-                let admitted = scoped.admitted(opened?)?;
+                let admitted = scoped.admit_opened(opened?).await?;
                 let tab = admitted.id();
                 let info = {
                     let st = relay.st();

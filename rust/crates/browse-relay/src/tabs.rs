@@ -23,6 +23,7 @@ use crate::relay::{AttachEvent, BlockCause, ChosenId, CloseToken, DIRECT_TAB_BAS
 use crate::rlog;
 use crate::protocol::short_url;
 
+pub(crate) use create::{navigation_target, waits_for_session};
 pub(crate) use reconnect::detach_link_locked;
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);

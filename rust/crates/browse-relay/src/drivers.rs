@@ -287,7 +287,7 @@ impl Relay {
                 bail!("Couldn't attach to the new tab in {}: {error}", entry.name);
             }
         };
-        let (tab, mut frames) = match self.insert_tracked(&entry, &target, raw.clone(), Owner::Relay, options.clone(), opener, chosen, false).await {
+        let (tab, mut frames) = match self.insert_tracked(&entry, &target, raw.clone(), Owner::Relay, options.clone(), opener, chosen, false, session).await {
             Ok(inserted) => inserted,
             Err(error) => {
                 guard.abandon().await;
@@ -352,6 +352,13 @@ impl Relay {
             }
         }
         refresh_title(self, tab).await;
+        if let (TabOwner::Pane(pane), Some(session)) = (entry.owner, session) {
+            let member = self.st().panes.get(&pane).is_some_and(|pane| pane.members.contains(session));
+            if !member {
+                guard.abandon().await;
+                bail!(crate::relay::IN_APP_UNAVAILABLE);
+            }
+        }
         guard.keep();
         Ok(tab)
     }
@@ -539,7 +546,7 @@ impl Relay {
         self: &Arc<Self>, entry: &Arc<DriverEntry>, target: &TargetId, raw: Arc<dyn TabDriver>, owner: Owner,
         options: TabOptions, opener: Option<i64>, chosen: Option<ChosenId>, fresh_popup: bool,
     ) -> anyhow::Result<i64> {
-        Ok(self.insert_tracked(entry, target, raw, owner, options, opener, chosen, fresh_popup).await?.0)
+        Ok(self.insert_tracked(entry, target, raw, owner, options, opener, chosen, fresh_popup, None).await?.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -553,17 +560,15 @@ impl Relay {
         opener: Option<i64>,
         chosen: Option<ChosenId>,
         fresh_popup: bool,
+        session: Option<&browse_core::SessionId>,
     ) -> anyhow::Result<(i64, MainFrameTracker)> {
         let events = raw.events();
-        let frames = match tokio::time::timeout(Duration::from_secs(5), raw.frames()).await {
-            Ok(Err(error @ DriverError::Closed(_))) => bail!("Couldn't attach to the new tab in {}: {error}", entry.name),
-            read => read.ok().and_then(Result::ok).unwrap_or_default(),
-        };
+        let frames = frames::first_frames(entry, &*raw).await?;
         let main = frames.first().map(|f| f.id.to_string()).unwrap_or_else(|| target.to_string());
         let url = frames.first().map(|f| f.url.clone()).unwrap_or_default();
         let tab = {
             let mut st = self.st();
-            let tab = st.alloc_tab_for(entry, target)?;
+            let tab = st.alloc_tab_for(entry, target, session)?;
             let attachment_epoch = st.next_epoch();
             let policy = Arc::new(RelayTabPolicy { relay: self.clone(), tab });
             let guarded: Arc<dyn TabDriver> = GuardedTabDriver::new(raw.clone(), policy);

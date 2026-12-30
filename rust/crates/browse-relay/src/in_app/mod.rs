@@ -14,6 +14,8 @@ use tokio_tungstenite::WebSocketStream;
 mod cdp;
 mod driver;
 #[cfg(test)]
+mod edge_tests;
+#[cfg(test)]
 mod isolation_tests;
 #[cfg(test)]
 mod lifecycle_tests;

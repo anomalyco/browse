@@ -880,7 +880,6 @@ pub async fn call_tool_as(relay: &Arc<Relay>, caller: Caller, request: ToolCallR
         let Ok(()) = start_rx.await else {
             return CallOutcome::Ran(Err(anyhow::anyhow!("call cancelled before start")));
         };
-        task_relay.await_late_session(task_scope.caller(), &task_name, &arguments).await;
         // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
         let chosen = match resolve_tab_arguments(&task_scope, &mut arguments, cancels_handoff).await {
             Ok(chosen) => chosen,

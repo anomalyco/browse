@@ -51,15 +51,21 @@ enum AfterOpen {
     Covered(Option<&'static str>),
 }
 
+/// The `browser` and URL of each time something was asked.
+type Asked = Mutex<Vec<(Option<String>, Option<String>)>>;
+
 /// A browser that opens tab 7 and records what navigate asked of it.
 struct Opener {
     then: AfterOpen,
     open_takes: Duration,
     grace: Duration,
+    /// Accepts artifact: only once asked to prepare.
+    late: bool,
     driver: Arc<dyn TabDriver>,
     state: Arc<TabState>,
     opened: Mutex<Vec<Option<String>>>,
-    asked_grace: Mutex<Vec<(Option<String>, Option<String>)>>,
+    asked_grace: Asked,
+    prepared: Asked,
     closed: Mutex<Vec<TabId>>,
 }
 
@@ -70,6 +76,8 @@ impl Opener {
             then,
             open_takes: Duration::ZERO,
             grace: Duration::ZERO,
+            late: false,
+            prepared: Mutex::default(),
             driver: CdpTabDriver::new(cdp),
             state: Arc::default(),
             opened: Mutex::default(),
@@ -98,7 +106,10 @@ impl Browser for Opener {
             _ => Ok(vec![TabInfo::simple(7)]),
         }
     }
-    async fn close_tab(&self, tab: TabId) -> Result<()> {
+    async fn close_tab(&self, _tab: TabId) -> Result<()> {
+        unreachable!("new tabs are abandoned")
+    }
+    async fn abandon_new_tab(&self, tab: TabId) -> Result<()> {
         self.closed.lock().unwrap().push(tab);
         Ok(())
     }
@@ -119,7 +130,13 @@ impl Browser for Opener {
     async fn read_only(&self, _tab: TabId) -> bool {
         false
     }
+    async fn prepare_open(&self, browser: Option<&str>, url: Option<&str>) {
+        self.prepared.lock().unwrap().push((browser.map(Into::into), url.map(Into::into)));
+    }
     fn accepts_scheme(&self, scheme: &str) -> bool {
+        if self.late {
+            return !self.prepared.lock().unwrap().is_empty();
+        }
         // navigate asks only about artifact:.
         scheme == "artifact" || scheme == "mailto" || scheme == "javascript"
     }
@@ -157,7 +174,7 @@ async fn a_finished_navigate_call_keeps_or_closes_its_new_tab_once() {
 
         let browser = Arc::new(Opener::new(AfterOpen::Fails));
         assert!(call(&browser, json!({ "url": "example.com/", "readOnly": read_only })).await.is_error);
-        assert_eq!(browser.closed().await, if read_only { vec![] } else { vec![7] });
+        assert_eq!(browser.closed().await, [7]);
     }
 }
 
@@ -176,11 +193,13 @@ async fn open_grace_extends_only_a_navigate_that_opens_a_tab() {
 
 #[tokio::test(start_paused = true)]
 async fn a_covered_new_tab_stays_open_only_while_it_shows_a_page() {
-    for (url, closed) in [(Some("https://example.com/"), vec![]), (Some("about:blank"), vec![7]), (None, vec![])] {
-        let browser = Arc::new(Opener::new(AfterOpen::Covered(url)));
-        let out = call(&browser, json!({ "url": "https://example.com/" })).await;
-        assert_eq!(out.is_error, url != Some("https://example.com/"), "{out:?}");
-        assert_eq!(browser.closed().await, closed, "{url:?}");
+    for read_only in [false, true] {
+        for (url, closed) in [(Some("https://example.com/"), vec![]), (Some("about:blank"), vec![7]), (None, vec![])] {
+            let browser = Arc::new(Opener::new(AfterOpen::Covered(url)));
+            let out = call(&browser, json!({ "url": "https://example.com/", "readOnly": read_only })).await;
+            assert_eq!(out.is_error, url != Some("https://example.com/"), "{out:?}");
+            assert_eq!(browser.closed().await, closed, "{url:?}");
+        }
     }
 }
 
@@ -191,4 +210,26 @@ async fn only_artifact_urls_are_up_to_the_browser() {
         assert!(call(&browser, json!({ "url": url })).await.is_error, "{url}");
     }
     assert!(browser.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_only_tab_that_wont_attach_is_closed() {
+    let browser = Arc::new(Opener::new(AfterOpen::Fails));
+    let out = call(&browser, json!({ "url": "https://example.com/", "readOnly": true })).await;
+    assert!(out.is_error, "{out:?}");
+    assert_eq!(browser.opened.lock().unwrap().len(), 1);
+    // Closed before the call answered.
+    assert_eq!(*browser.closed.lock().unwrap(), [7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_browser_gets_ready_once_before_anything_else_is_asked() {
+    let browser = Arc::new(Opener { late: true, ..Opener::new(AfterOpen::Loads) });
+    let out = call(&browser, json!({ "url": " artifact://report", "readOnly": true })).await;
+    assert!(!out.is_error, "{out:?}");
+    let asked = (None, Some("artifact://report".to_string()));
+    assert_eq!(*browser.asked_grace.lock().unwrap(), [asked]);
+    assert_eq!(*browser.prepared.lock().unwrap(), [(None, Some(" artifact://report".to_string()))]);
+    call(&browser, json!({ "tab": 7, "url": "https://example.com/" })).await;
+    assert_eq!(browser.prepared.lock().unwrap().len(), 1, "an open tab needs no preparing");
 }

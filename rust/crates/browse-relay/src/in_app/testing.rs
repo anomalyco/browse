@@ -382,6 +382,10 @@ pub(super) struct Script {
     held: Vec<Value>,
     /// Methods answered with an error code.
     pub fail: HashMap<&'static str, &'static str>,
+    /// How often `Page.getFrameTree` fails before it answers.
+    pub tree_failures: usize,
+    /// `Page.getFrameTree` names no frame.
+    pub empty_tree: bool,
     /// Each new target closes before its `tabs.open` is answered.
     pub close_early: bool,
     /// Each navigation commits in a new main frame.
@@ -454,6 +458,12 @@ impl Script {
         }
         let load = self.loads;
         Some(match method {
+            "Page.getFrameTree" if self.tree_failures > 0 => {
+                self.tree_failures -= 1;
+                out.push(json!({ "id": id, "error": { "code": "protocol", "message": "not ready" } }));
+                return None;
+            }
+            "Page.getFrameTree" if self.empty_tree => json!({}),
             "Page.getFrameTree" => {
                 let page = self.page(target);
                 json!({ "frameTree": { "frame": top_frame(&page.frame, &page.url, load) } })
@@ -623,6 +633,15 @@ impl Host {
     pub(super) async fn held(&self) -> Value {
         eventually("a held call", || !self.script().held.is_empty()).await;
         self.script().held[0].clone()
+    }
+
+    /// How many calls are held.
+    pub(super) fn holding(&self) -> usize { self.script().held.len() }
+
+    /// Answers the first held call alone with an error.
+    pub(super) fn refuse_held(&self, code: &str) {
+        let call = self.script().held.remove(0);
+        self.send(json!({ "id": call["id"], "error": { "code": code, "message": "host says no" } }));
     }
 
     pub(super) fn release(&self) {
