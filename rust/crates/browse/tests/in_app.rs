@@ -364,7 +364,7 @@ fn ending_a_session_with_a_running_capture_keeps_the_relay_up() {
 
     // And when another host takes over.
     world.host.send(event("sessions.sync", json!({ "preferInApp": true, "sessions": { "ses_a": "ses_a" } }))).unwrap();
-    settle(&|| !world.relay.relay.st().panes.is_empty());
+    settle(&|| world.relay.relay.st().panes.values().any(|pane| pane.scope.as_str() == "ses_a"));
     let tab = captured(&mut mcp);
     let _next = connect(&world.runtime, &world.relay);
     assert!(!live(tab));

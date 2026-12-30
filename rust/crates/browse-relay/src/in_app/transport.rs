@@ -29,7 +29,8 @@ type Opened = Result<TargetId, RpcError>;
 
 enum PendingRpc {
     Normal(oneshot::Sender<Reply>),
-    /// Kept until its reply or the end of the connection, even once nobody waits, so a late target can be closed.
+    /// Kept until its reply, the end of the connection or its pane's detach, even once nobody waits, so a late
+    /// target can be closed.
     Open { pane: PaneId, tx: oneshot::Sender<Opened>, cancelled_at: Option<Instant> },
 }
 
@@ -337,7 +338,8 @@ impl Transport {
         answer.unwrap_or_else(|_| Err(RpcError::disconnected(true)))
     }
 
-    fn close_orphan(self: &Arc<Self>, target: TargetId) {        self.fire_and_forget_or_close(&Rpc::Close(target));
+    fn close_orphan(self: &Arc<Self>, target: TargetId) {
+        self.fire_and_forget_or_close(&Rpc::Close(target));
     }
 
     /// Ends one of `pane`'s targets, or all of them, here at once and tells the host without waiting.
@@ -403,10 +405,19 @@ impl Transport {
         }
     }
 
-    /// Ends `pane` and all its targets here alone, telling the host nothing.
+    /// Ends `pane`, its targets and its unfinished opens here alone, telling the host nothing.
     pub(super) fn detach(&self, pane: PaneId) {
         let mut inner = self.lock();
         inner.panes.remove(&pane);
+        let opens: Vec<u64> = inner.pending.iter().filter(|(_, rpc)| matches!(rpc, PendingRpc::Open { pane: owner, .. } if *owner == pane)).map(|(id, _)| *id).collect();
+        for id in opens {
+            if let Some(PendingRpc::Open { tx, .. }) = inner.pending.remove(&id) {
+                let _ = tx.send(Err(RpcError::closed()));
+            }
+        }
+        if inner.opens() == 0 {
+            inner.early_closed.clear();
+        }
         let gone: Vec<TargetId> = inner.targets.iter().filter(|(_, slot)| slot.get().0 == pane).map(|(target, _)| target.clone()).collect();
         for target in gone {
             inner.end(&target, "target_closed");
@@ -473,8 +484,8 @@ impl Drop for OpenGuard<'_> {
         }
         rx.close();
         if let Ok(Ok(target)) = rx.try_recv() {
-            self.transport.forget(self.pane, &target);
-            self.transport.close_orphan(target);
+            // Nothing to close once the target ended, was detached or went to another pane.
+            self.transport.discard(self.pane, Some(&target), Rpc::Close);
         }
     }
 }

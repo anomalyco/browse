@@ -113,11 +113,12 @@ impl Relay {
         let target = navigation_target(url, options);
         let browser = options.browser.as_deref();
         let entry = if caller.session().is_some() { self.st().pane_entry(caller) } else { None };
+        // Before `windowOf`: without a pane, nothing asked of the in-app browser reaches a shared tab.
+        if entry.is_none() && browser.is_some_and(is_reserved_name) {
+            bail!(IN_APP_UNAVAILABLE);
+        }
         if options.window_of.is_some() {
             return Ok(Route::Beside { scoped: entry.is_some(), pinned: None });
-        }
-        if browser.is_some_and(is_reserved_name) {
-            return entry.map(Route::Pane).ok_or_else(|| anyhow::anyhow!(IN_APP_UNAVAILABLE));
         }
         let Some(entry) = entry else { return Ok(Route::Shared) };
         if wants_pane(browser, Some(target)) || (browser.is_none() && self.pane_default_for(caller)) {
@@ -149,8 +150,7 @@ impl Relay {
         };
         let url = url.filter(|u| !u.is_empty()).unwrap_or("about:blank");
         let explicit = options.browser.as_deref();
-        let pane = self.st().pane_of(caller).map(|pane| pane.id);
-        let Some(pane) = pane else {
+        if self.st().pane_of(caller).is_none() {
             let route = self.route(&Caller::Shared, url, options)?;
             self.await_chosen_tab(id).await;
             let outcome = self.st().tabs.reserve_chosen(id);
@@ -159,18 +159,23 @@ impl Relay {
         let picks_freely = explicit.is_none() && options.window_of.is_none();
         let (owner, route) = if let Some(named) = options.window_of.as_deref() {
             let tab = self.named_window_tab(caller, named).await?;
-            let usable = {
+            let owner = TabOwner::of(tab);
+            {
                 let st = self.st();
-                st.may_name(caller, tab) && (!TabOwner::of(tab).is_pane() || st.table_of(tab).get_open(tab).is_some_and(Tab::is_direct))
-            };
-            if !usable {
-                bail!(WINDOW_TAB_GONE);
+                if !st.may_name(caller, tab) || (owner.is_pane() && !st.table_of(tab).get_open(tab).is_some_and(Tab::is_direct)) {
+                    bail!(WINDOW_TAB_GONE);
+                }
+                if let Some(wanted) = explicit
+                    && !beside_fits(&st, tab, wanted)
+                {
+                    bail!("windowOf: tab {named} is in another browser than {wanted}.");
+                }
             }
-            (TabOwner::of(tab), Route::Beside { scoped: true, pinned: Some(tab) })
+            (owner, Route::Beside { scoped: true, pinned: Some(tab) })
         } else {
             if picks_freely {
                 self.await_chosen_tab_for(caller, id).await;
-                if let Some(existing) = existing_chosen(&mut self.st(), pane, id)? {
+                if let Some(existing) = existing_chosen(&mut self.st(), caller, id)? {
                     return Ok(Err(existing));
                 }
             }
@@ -192,7 +197,7 @@ impl Relay {
         }
         let mut guard = self.st();
         let st = &mut *guard;
-        if picks_freely && let Some(existing) = existing_chosen(st, pane, id)? {
+        if picks_freely && let Some(existing) = existing_chosen(st, caller, id)? {
             return Ok(Err(existing));
         }
         if let TabOwner::Pane(pane) = owner
@@ -223,9 +228,22 @@ impl Relay {
     }
 }
 
-/// What `id` already is across a pane and the shared table.
-fn existing_chosen(st: &mut crate::relay::State, pane: crate::relay::PaneId, id: &str) -> anyhow::Result<Option<ReserveChosen>> {
-    let Some(live) = st.panes.get_mut(&pane) else { bail!(IN_APP_UNAVAILABLE) };
+/// Whether `tab` is in the browser `wanted` names, as `create_tab_for` decides. The in-app browser never meets a
+/// shared tab, known or not.
+fn beside_fits(st: &crate::relay::State, tab: i64, wanted: &str) -> bool {
+    let (hosted, to_pane) = (TabOwner::of(tab).is_pane(), is_reserved_name(wanted));
+    if hosted || to_pane {
+        return hosted && to_pane;
+    }
+    if let Some(direct) = st.tabs.get_open(tab).and_then(Tab::direct) {
+        return st.driver_by_name(wanted).is_some_and(|named| named.key == direct.entry.key);
+    }
+    st.browser_tab(tab).filter(|_| st.tabs.is_open(tab)).is_none_or(|(link, _)| st.link_by_name(wanted).is_some_and(|named| named.key == link.key))
+}
+/// What `id` already is across `caller`'s pane, as it is now, and the shared table.
+fn existing_chosen(st: &mut crate::relay::State, caller: &Caller, id: &str) -> anyhow::Result<Option<ReserveChosen>> {
+    let live = st.pane_of(caller).map(|pane| pane.id).and_then(|pane| st.panes.get_mut(&pane));
+    let Some(live) = live else { bail!(IN_APP_UNAVAILABLE) };
     let probe = |table: &mut crate::relay::TabTable| match table.reserve_chosen(id) {
         ReserveChosen::Reserved(token) => {
             table.release_chosen(id, token);
@@ -321,9 +339,11 @@ impl Relay {
         }
         let placed = new_window || window_of.is_some();
         // windowOf names a tab: the new one goes in its browser, beside it.
+        // Routed as shared, it stays shared even if the caller joined a pane since.
+        let scope = if scoped { caller } else { &Caller::Shared };
         let named_tab = match (&window_of, pinned) {
             (Some(named), Some(tab)) => Some((named.to_string(), tab)),
-            (Some(named), None) => Some((named.to_string(), self.named_window_tab(caller, named).await?)),
+            (Some(named), None) => Some((named.to_string(), self.named_window_tab(scope, named).await?)),
             (None, _) => None,
         };
         let opener = opener.filter(|o| !TabOwner::of(*o).is_pane());
@@ -348,7 +368,7 @@ impl Relay {
         }
         // windowOf naming a direct tab goes in that tab's browser, beside it.
         if let Some((named, tab)) = &named_tab {
-            let found = if self.st().may_name(caller, *tab) { self.direct_tab_of(*tab) } else { None };
+            let found = if self.st().may_name(scope, *tab) { self.direct_tab_of(*tab) } else { None };
             match found {
                 Some((entry, target)) => {
                     if let Some(wanted) = options.browser.as_deref()

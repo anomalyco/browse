@@ -7,6 +7,7 @@ use browse_core::{Tool, ToolOutput, ToolSpec};
 use tokio::sync::mpsc;
 
 use super::testing::*;
+use super::wire::ErrorCode;
 use crate::relay::{DIRECT_TAB_BASE, IN_APP_UNAVAILABLE};
 
 const PAGE: &str = "https://example.com/";
@@ -108,6 +109,19 @@ async fn a_local_revocation_tells_the_host_nothing() {
 }
 
 #[tokio::test]
+async fn revoking_a_pane_twice_leaves_the_last_one_mapped() {
+    let rig = Rig::new().await;
+    let _host = rig.host(json!({ "a": "a", "b": "b" })).await;
+    let (a, b) = (rig.pane("a").unwrap(), rig.pane("b").unwrap());
+    rig.relay.revoke_pane(a, false);
+    for close_remote in [false, true] {
+        rig.relay.revoke_pane(a, close_remote);
+        assert_eq!((rig.pane("a"), rig.pane("b")), (None, Some(b)));
+        let tab = rig.client("b").open(json!({})).await;
+        assert_eq!(TabOwner::of(tab), TabOwner::Pane(b));
+    }
+}
+#[tokio::test]
 async fn sessions_move_between_panes_in_one_update() {
     let rig = Rig::new().await;
     let ids = ["s1", "s2", "s3", "s4", "s5", "s6"];
@@ -205,8 +219,114 @@ async fn a_reserved_id_opens_where_it_was_reserved() {
     assert!(TabOwner::of(rig.client("late").open(json!({ "id": "page", "url": "file:///tmp/r.html" })).await).is_pane());
 }
 
+#[tokio::test]
+async fn a_named_browser_rules_a_chosen_id_beside_a_tab() {
+    let rig = Rig::new().await;
+    register(&rig.relay, &FakeBrowser::new()).await;
+    let host = rig.host(json!({ "a": "a" })).await;
+    let shared = rig.nobody().open(json!({ "id": "work" })).await;
+    let a = rig.client("a");
+    let hosted = a.open(json!({ "id": "mine" })).await;
+    let kept = |tab: i64| rig.relay.st().table_of(tab).get(&tab).unwrap().options.keep_open;
+    let ask = |browser: &str, named: &str| new_tab(json!({ "browser": browser, "id": named, "windowOf": named, "keepOpen": true }));
+
+    for outsider in [rig.nobody(), rig.client("tui")] {
+        assert_eq!(outsider.err("tabs", ask("in-app", "work")).await, IN_APP_UNAVAILABLE);
+        assert_eq!(outsider.err("tabs", new_tab(json!({ "browser": "in-app", "windowOf": "work" }))).await, IN_APP_UNAVAILABLE);
+    }
+    for (browser, named) in [("in-app", "work"), ("chrome", "work"), ("firefox", "mine")] {
+        let refused = format!("windowOf: tab {named} is in another browser than {browser}.");
+        assert_eq!(a.err("tabs", ask(browser, named)).await, refused);
+        assert_eq!(a.err("tabs", new_tab(json!({ "browser": browser, "windowOf": named }))).await, refused);
+    }
+    assert!(!kept(shared) && !kept(hosted));
+    assert_eq!(a.ok("tabs", ask("in-app", "mine")).await["tab"], hosted);
+    assert_eq!(a.ok("tabs", ask("firefox", "work")).await["tab"], shared);
+
+    // Reserved outside any pane beside a shared tab, whose name is also taken in the pane joined since.
+    a.open(json!({ "id": "work", "browser": "in-app" })).await;
+    let (late, options) = (who("late"), TabOptions { window_of: Some("work".into()), ..Default::default() });
+    let mut claim = rig.relay.claim_chosen(&late, "next", None, &options).await.unwrap().expect("reserved");
+    host.sync(true, json!({ "a": "a", "late": "a" })).await;
+    let tab = rig.relay.create_tab_for(&late, None, &options, None, claim.chosen(), claim.route()).await.unwrap();
+    assert!(!TabOwner::of(tab).is_pane());
+}
 // ---- Abandoned opens ----
 
+type Opening = std::pin::Pin<Box<dyn Future<Output = Result<TargetId, ErrorCode>> + Send>>;
+
+/// An open in `pane` the test polls, or drops, itself.
+fn opening(rig: &Rig, pane: PaneId) -> Opening {
+    let t = rig.transport();
+    Box::pin(async move { t.open(pane, &"s".parse().unwrap(), &TabOptions::default(), Duration::from_secs(60)).await.map_err(|error| error.code) })
+}
+
+/// Starts an open whose call the host holds.
+async fn held_open(rig: &Rig, host: &Host, pane: PaneId) -> Opening {
+    host.hold("tabs.open");
+    let mut open = opening(rig, pane);
+    assert!(open.as_mut().now_or_never().is_none());
+    host.held().await;
+    open
+}
+
+/// An open in `pane` answered with `target`, which hasn't taken that answer yet.
+async fn answered(rig: &Rig, host: &Host, pane: PaneId, target: &str) -> Opening {
+    let open = held_open(rig, host, pane).await;
+    let call = host.held().await;
+    host.send(json!({ "id": call["id"], "result": { "targetId": target } }));
+    host.refuse_held("refused"); // Only clears it: a second answer is ignored.
+    host.settle().await;
+    assert!(rig.transport().owns(pane, &target.into()));
+    open
+}
+
+/// Returns once the relay handled what the host sent, and the host got every call sent before or because of it.
+async fn delivered(rig: &Rig, host: &Host) {
+    host.settle().await;
+    assert!(rig.transport().probe(Duration::from_secs(20)).await);
+}
+
+#[tokio::test]
+async fn an_abandoned_open_leaves_another_panes_reused_target() {
+    let rig = Rig::new().await;
+    let host = rig.host(json!({ "a": "a", "b": "b" })).await;
+    let (a, b) = (rig.pane("a").unwrap(), rig.pane("b").unwrap());
+    for detach in [false, true] {
+        let open = answered(&rig, &host, a, "t").await;
+        if detach { rig.relay.revoke_pane(a, false) } else { host.close("t") }
+        assert_eq!(answered(&rig, &host, b, "t").await.await, Ok("t".into()));
+        drop(open);
+        delivered(&rig, &host).await;
+        assert!(host.closed().is_empty() && rig.transport().owns(b, &"t".into()), "detach: {detach}");
+        host.close("t");
+        host.settle().await;
+    }
+    // Its own target still closes.
+    drop(answered(&rig, &host, b, "t").await);
+    eventually("the close", || host.closed() == ["t"]).await;
+}
+
+#[tokio::test]
+async fn only_a_remote_revocation_closes_a_late_target() {
+    let rig = Rig::new().await;
+    let host = rig.host(json!({ "a": "a", "b": "b", "c": "c" })).await;
+    for session in ["a", "b", "c"] {
+        let pane = rig.pane(session).unwrap();
+        let mut open = held_open(&rig, &host, pane).await;
+        rig.relay.revoke_pane(pane, session == "c");
+        assert_eq!(opening(&rig, pane).now_or_never(), Some(Err(ErrorCode::Disconnected)), "refused at once");
+        match session {
+            "a" => assert_eq!(open.as_mut().now_or_never(), Some(Err(ErrorCode::MissingTab)), "woken before the host answers"),
+            "b" => drop(open),
+            _ => assert!(open.as_mut().now_or_never().is_none()),
+        }
+        host.release();
+        delivered(&rig, &host).await;
+        let closed: &[&str] = if session == "c" { &["t3"] } else { &[] };
+        assert_eq!(host.closed(), closed, "{session}");
+    }
+}
 #[tokio::test]
 async fn removing_a_subagent_mid_load_closes_its_new_tab() {
     let (rig, host, kid) = family().await;

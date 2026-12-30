@@ -448,19 +448,23 @@ impl State {
     }
 
     fn retire_panes(&mut self, instance: &str, ids: &HashSet<PaneId>, close_remote: bool) -> PaneChanges {
-        let all = ids.len() == self.panes.len();
-        if all {
-            self.pane_registry.session_to_pane.clear();
-        }
         let mut revoked = Vec::with_capacity(ids.len());
         for id in ids {
             let Some(pane) = self.panes.remove(id) else { continue };
-            if !all {
+            revoked.push(self.take_pane(instance, pane, close_remote));
+        }
+        // By what was removed: `ids` may name a pane revoked before.
+        let index = &mut self.pane_registry.session_to_pane;
+        if self.panes.is_empty() {
+            index.clear();
+        } else {
+            for RevokedPane { pane, .. } in &revoked {
                 for member in &pane.members {
-                    self.pane_registry.session_to_pane.remove(member);
+                    if index.get(member) == Some(&pane.id) {
+                        index.remove(member);
+                    }
                 }
             }
-            revoked.push(self.take_pane(instance, pane, close_remote));
         }
         stop_pane_calls(&mut self.calls, ids, None);
         PaneChanges { started: Vec::new(), revoked }
