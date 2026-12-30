@@ -68,7 +68,6 @@ const ALLOWED_HELPER_METHODS: ReadonlySet<string> = new Set([
   "queryAll",
   "quiet",
   "rect",
-  "redact",
   "refMatches",
   "refResolve",
   "refStale",
