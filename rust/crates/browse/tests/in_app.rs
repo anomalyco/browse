@@ -247,16 +247,26 @@ fn only_opencode_sessions_reach_their_pane() {
     }
 }
 
+/// A private directory inside the relay's first file root (needed when `TMPDIR` is a shared `/tmp`).
+fn private_pdf_dir(world: &World) -> PathBuf {
+    let dir = world.relay.relay.file_roots[0].join(format!("browse-test-pdf-{}", browse_core::rand::random_hex(6)));
+    browse_core::files::create_private_dir(&dir).unwrap();
+    dir
+}
+
 /// A foreign tab's pdf call answers like one for an unused tab.
 fn pdf_reveals_nothing(world: &World, mcp: &mut Mcp, tab: i64) -> String {
-    let path = world.relay.relay.file_roots[0].join(format!("browse-test-{}.pdf", browse_core::rand::random_hex(6)));
+    let dir = private_pdf_dir(world);
+    let path = dir.join("out.pdf");
     let mut ask = |tab: i64| {
         let (ok, text) = mcp.call(Some("ses_b"), "pdf", json!({ "tab": tab, "path": path }));
         assert!(!ok, "{text}");
         text.replace(&tab.to_string(), "N")
     };
     let foreign = ask(tab);
-    assert_eq!(foreign, ask(UNUSED));
+    let unused = ask(UNUSED);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(foreign, unused);
     foreign
 }
 
@@ -268,7 +278,8 @@ fn pdf_with_its_lab_off() {
     let world = World::new();
     let mut mcp = Mcp::start(&world, "opencode");
     let tab = mcp.open();
-    assert!(pdf_reveals_nothing(&world, &mut mcp, tab).contains("Labs feature"));
+    let got = pdf_reveals_nothing(&world, &mut mcp, tab);
+    assert!(got.contains("Labs feature"), "{got}");
 }
 
 #[test]
@@ -283,10 +294,12 @@ fn pdf_with_its_lab_on() {
     let world = World::new();
     let mut mcp = Mcp::start(&world, "opencode");
     let tab = mcp.open();
-    assert!(pdf_reveals_nothing(&world, &mut mcp, tab).contains("isn't a browse tab"));
-    let path = world.relay.relay.file_roots[0].join(format!("browse-test-{}.pdf", browse_core::rand::random_hex(6)));
+    let got = pdf_reveals_nothing(&world, &mut mcp, tab);
+    assert!(got.contains("isn't a browse tab"), "{got}");
+    let dir = private_pdf_dir(&world);
+    let path = dir.join("out.pdf");
     let saved = mcp.ok("ses_a", "pdf", json!({ "tab": tab, "path": path }));
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(saved["bytes"], 9);
 }
 
