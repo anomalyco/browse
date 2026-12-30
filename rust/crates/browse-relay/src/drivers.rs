@@ -265,6 +265,7 @@ impl Relay {
             bail!("Browser '{}' disconnected.", entry.id);
         }
         let opened = self.open_direct_placed(&entry, &options, placement, override_window).await?;
+        options.initial_url = None;
         let target = opened.target;
         let raw = match entry.driver.attach(&target).await {
             Ok(raw) => raw,

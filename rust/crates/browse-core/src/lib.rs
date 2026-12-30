@@ -34,6 +34,7 @@ pub use driver::{
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A tool's failure the agent can act on, returned as a tool error result instead of a transport error.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +54,93 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 pub type TabId = i64;
+
+/// Why a string is not a valid [`SessionId`] or [`ScopeId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{0} id must be 1 to 128 ASCII letters, digits or any of '_', '.', ':', '-'")]
+pub struct InvalidId(&'static str);
+
+fn id_str(kind: &'static str, raw: &str) -> Result<Arc<str>, InvalidId> {
+    let valid = (1..=128).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+    if valid { Ok(raw.into()) } else { Err(InvalidId(kind)) }
+}
+
+/// Validated string ids: 1 to 128 ASCII bytes in `[A-Za-z0-9_.:-]`, checked when parsed or deserialized.
+macro_rules! validated_id {
+    ($(#[$meta:meta])* $name:ident, $kind:literal) => {
+        $(#[$meta])*
+        #[derive(Deserialize)]
+        #[serde(try_from = "String")]
+        pub struct $name(Arc<str>);
+
+        impl $name {
+            pub fn parse(raw: &str) -> Result<Self, InvalidId> {
+                id_str($kind, raw).map(Self)
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = InvalidId;
+            fn from_str(raw: &str) -> Result<Self, InvalidId> {
+                Self::parse(raw)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = InvalidId;
+            fn try_from(raw: &str) -> Result<Self, InvalidId> {
+                Self::parse(raw)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = InvalidId;
+            fn try_from(raw: String) -> Result<Self, InvalidId> {
+                Self::parse(&raw)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+    };
+}
+
+validated_id!(
+    /// The id of the agent session a call comes from (see [`SESSION_HEADER`]).
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    SessionId, "session"
+);
+
+validated_id!(
+    /// The scope a host browser groups sessions under: sessions in one scope share its tabs.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    ScopeId, "scope"
+);
 
 /// How many times one [`EvictionBudget`] may evict foreign extension UI without substantive input reaching the page
 /// in between. A popup that reopens each time the page regains focus would otherwise loop.
@@ -144,6 +232,10 @@ pub struct TabOptions {
     /// Open this one tab in the window another tab is in (its numeric or chosen id, as given). Not kept with the tab.
     #[serde(skip)]
     pub window_of: Option<String>,
+    /// The URL this one new tab is about to load, for routing and checking it before the tab opens. Set only in code.
+    /// Not kept with the tab.
+    #[serde(skip)]
+    pub initial_url: Option<String>,
 }
 
 impl TabOptions {
@@ -191,6 +283,7 @@ impl TabOptions {
                 Some(Value::String(text)) => Some(text.trim().to_string()).filter(|t| !t.is_empty()),
                 Some(other) => anyhow::bail!("windowOf must be a tab id (a number or a chosen id like `work-mail`), not {other}"),
             },
+            initial_url: None,
         })
     }
 
@@ -374,6 +467,19 @@ pub trait Browser: Send + Sync {
     fn resolve_tab_for_cancel(&self, value: &Value) -> anyhow::Result<TabId> {
         self.resolve_tab(value)
     }
+    /// The harness host's own handle behind this browser, for tools that host registered to downcast.
+    fn host(&self) -> Option<&dyn Any> {
+        None
+    }
+    /// Whether navigate may open URLs of `scheme` (lowercase, without `:`) beyond the usual web schemes.
+    fn accepts_scheme(&self, _scheme: &str) -> bool {
+        false
+    }
+    /// Extra time a call that opens a new tab gets for `open_tab`, given the `browser` asked for and the URL the tab
+    /// will load.
+    fn open_grace(&self, _browser: Option<&str>, _url: Option<&str>) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Per-tab state tools keep between calls (snapshot refs, network capture, execute state, ...), keyed by type.
@@ -538,6 +644,8 @@ pub const CLIENT_HEADER: &str = "OpenCode-Browser-Client";
 /// The tools an MCP client asked for (`browse mcp --tools plain|execute|all`); OPENCODE_BROWSER_TOOLS on the relay wins.
 pub const TOOLS_HEADER: &str = "OpenCode-Browser-Tools";
 pub const CALL_HEADER: &str = "OpenCode-Browser-Call";
+/// The [`SessionId`] of the agent session a call comes from.
+pub const SESSION_HEADER: &str = "OpenCode-Browser-Session";
 
 #[cfg(test)]
 mod tests {
@@ -595,5 +703,35 @@ mod tests {
             assert!(tab_argument(&value).is_err(), "{value} must not be a tab id");
         }
         assert!(tab_argument(&json!("99999999999999999999")).unwrap_err().to_string().contains("too large"));
+    }
+
+    #[test]
+    fn session_and_scope_ids_are_validated_when_parsed_or_deserialized() {
+        let longest = "a".repeat(128);
+        for id in ["s", "ses_01J-x.y:z", longest.as_str()] {
+            assert_eq!(SessionId::parse(id).unwrap().as_str(), id);
+            let session: SessionId = serde_json::from_value(json!(id)).unwrap();
+            assert_eq!(serde_json::to_value(&session).unwrap(), json!(id));
+            assert_eq!(id.parse::<ScopeId>().unwrap().to_string(), id);
+        }
+        let sessions: HashMap<SessionId, ScopeId> = serde_json::from_value(json!({ "ses_child": "ses_root" })).unwrap();
+        assert_eq!(sessions.get("ses_child").map(ScopeId::as_str), Some("ses_root"));
+        let too_long = "a".repeat(129);
+        for id in ["", " a", "a b", "a/b", "a\n", "é", too_long.as_str()] {
+            assert!(SessionId::parse(id).is_err() && ScopeId::parse(id).is_err(), "{id:?} must be refused");
+            assert!(serde_json::from_value::<SessionId>(json!(id)).is_err());
+            assert!(serde_json::from_value::<HashMap<SessionId, ScopeId>>(json!({ id: "root" })).is_err());
+            assert!(serde_json::from_value::<HashMap<SessionId, ScopeId>>(json!({ "s": id })).is_err());
+        }
+        assert!(serde_json::from_value::<SessionId>(json!(7)).is_err());
+    }
+
+    #[test]
+    fn initial_url_is_never_serialized_or_read_from_arguments() {
+        let options = TabOptions { initial_url: Some("https://example.com/".into()), ..TabOptions::default() };
+        assert_eq!(serde_json::to_value(&options).unwrap(), json!({}));
+        let args = json!({ "initialUrl": "https://example.com/", "url": "https://example.com/" });
+        assert_eq!(serde_json::from_value::<TabOptions>(args.clone()).unwrap().initial_url, None);
+        assert_eq!(TabOptions::from_args(&args).unwrap().initial_url, None);
     }
 }

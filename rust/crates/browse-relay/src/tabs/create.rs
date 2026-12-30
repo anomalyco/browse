@@ -169,6 +169,7 @@ impl Relay {
         let created = self.ext_link(&link, "tabs.create", params).await?;
         let tab = created.get("tabId").and_then(Value::as_i64).context("tabs.create did not return a tabId")?;
         link.announced.lock().unwrap().insert(tab);
+        options.initial_url = None;
         let attach = Attach::fresh(tab, options.clone(), opener, chosen);
         if let Err(error) = self.setup_tab_on(&link, attach).await {
             rlog!("create.attach-failed", tabId = tab, error = error.to_string());
