@@ -14,9 +14,15 @@ use tokio_tungstenite::WebSocketStream;
 mod cdp;
 mod driver;
 #[cfg(test)]
+mod isolation_tests;
+#[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod testing;
 mod transport;
 mod wire;
+#[cfg(test)]
+mod wire_tests;
 
 use driver::InAppPane;
 use transport::Transport;

@@ -435,6 +435,16 @@ async fn route(relay: Arc<Relay>, peer: SocketAddr, mut request: Request<Incomin
     }
 }
 
+/// Serves one connection on an already running relay as if it came from `peer`.
+#[cfg(test)]
+pub(crate) async fn serve_as_peer(relay: Arc<Relay>, peer: SocketAddr, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static) {
+    let service = service_fn(move |request| {
+        let relay = relay.clone();
+        async move { Ok::<_, Infallible>(route(relay, peer, request).await) }
+    });
+    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
+}
+
 async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incoming>) -> Answer {
     let local = crate::origins::is_local_peer(&peer);
     let path = request.uri().path().trim_end_matches('/').to_string();

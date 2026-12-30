@@ -460,3 +460,35 @@ impl Drop for OpenGuard<'_> {
         }
     }
 }
+
+/// Lets tests reach interleavings of one open that its public calls can't arrange.
+#[cfg(test)]
+impl Transport {
+    pub(super) fn targets(&self) -> usize {
+        self.lock().targets.keys().filter(|t| t.as_str() != "probe").count()
+    }
+
+    /// Events sent to the target "probe", which no relay pane owns: one arriving means earlier frames were handled.
+    pub(super) fn probe_target(&self) -> broadcast::Receiver<CdpEvent> {
+        let (mut inner, pane, target) = (self.lock(), PaneId(std::num::NonZeroU32::MAX), TargetId::from("probe"));
+        inner.panes.entry(pane).or_insert_with(|| PaneLink { events: broadcast::channel(1).0, revoked: Default::default(), fallback: None });
+        if !inner.targets.contains_key(&target) {
+            inner.insert(pane, target.clone());
+        }
+        inner.targets[&target].get().1.subscribe()
+    }
+
+    /// Answers the waiting open with `target` after its receiver closed, the way `tx.send` loses to `rx.close`.
+    pub(super) fn answer_closed_receiver(self: &Arc<Self>, target: &str) {
+        let (tx, mut rx) = oneshot::channel();
+        let id = {
+            let mut inner = self.lock();
+            let (id, pane) = inner.pending.iter().find_map(|(id, rpc)| if let PendingRpc::Open { pane, .. } = rpc { Some((*id, *pane)) } else { None }).expect("an open waits");
+            inner.pending.insert(id, PendingRpc::Open { pane, tx, cancelled_at: None });
+            id
+        };
+        rx.close();
+        self.answer(id, Ok(serde_json::json!({ "targetId": target })));
+        assert!(rx.try_recv().is_err());
+    }
+}
