@@ -534,9 +534,11 @@ fn navigate_calls(inflight: &std::sync::Mutex<std::collections::HashMap<u64, cra
     inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().filter(|(_, call)| call.tool == "navigate").map(|(id, _)| *id).collect()
 }
 
-/// The tab's allowlist rules, when it has one.
+/// The tab's allowlist rules, when it has one. An empty or unparseable persisted list stays `Some(vec![])` so it
+/// refuses every http(s) origin instead of failing open to unrestricted.
 pub fn rules(options: &TabOptions) -> Option<Vec<domain::OriginRule>> {
-    domain::parse_origin_patterns(options.allowed_origins.as_ref()?).ok().filter(|r| !r.is_empty())
+    let origins = options.allowed_origins.as_ref()?;
+    Some(domain::parse_origin_patterns(origins).unwrap_or_default())
 }
 
 pub fn url_allowed(options: &TabOptions, url: &str) -> bool {

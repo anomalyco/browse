@@ -14,6 +14,9 @@ use crate::tools::open;
 /// The Labs feature this belongs to (`browse_relay::settings::LABS`).
 pub(crate) const LAB: &str = browse_core::features_gen::LAB_STALE_SNAPSHOT;
 
+/// What separates a stale-ref error's message from the fresh snapshot appended to it.
+pub const HEADING: &str = "\n\nFresh snapshot (only what changed when it can compare with the last one; use these refs, no need to call snapshot again):\n";
+
 /// How long the fresh snapshot may take; past that (or on any error) the stale message stands alone.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -42,7 +45,7 @@ pub(crate) async fn fresh_snapshot(ctx: &ToolContext, args: &Value, error: &anyh
 
 fn with_snapshot(text: &str) -> String {
     let text = if text.trim().is_empty() { "(the page has nothing to show)" } else { text };
-    format!("\n\nFresh snapshot (only what changed when it can compare with the last one; use these refs, no need to call snapshot again):\n{text}")
+    format!("{HEADING}{text}")
 }
 
 #[cfg(test)]

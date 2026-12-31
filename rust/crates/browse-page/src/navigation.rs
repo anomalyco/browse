@@ -502,11 +502,11 @@ pub async fn wait_lifecycle(
     navigation: Option<&NavigationId>,
     deadline: Instant,
 ) -> bool {
-    !matches!(wait_lifecycle_status(page, target, navigation, deadline).await, LifecycleWait::TimedOut)
+    matches!(wait_lifecycle_status(page, target, navigation, deadline).await, LifecycleWait::Ready)
 }
 
 /// After load: the network goes quiet and the DOM stops changing, within a cap.
-pub async fn settle(page: &Arc<TabPage>, deadline: Instant) {
+async fn settle(page: &Arc<TabPage>, deadline: Instant) -> LifecycleWait {
     let cap = deadline.min(Instant::now() + Duration::from_secs(5));
     let main = page.main_frame();
     if matches!(
@@ -519,14 +519,20 @@ pub async fn settle(page: &Arc<TabPage>, deadline: Instant) {
         .await,
         LifecycleWait::Blocked
     ) {
-        return;
+        return LifecycleWait::Blocked;
     }
     if page.dialog().is_none() {
         let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));
-        if left > Duration::from_millis(50) {
-            let _ = crate::settle::wait_dom_quiet(page, &main, Duration::from_millis(300), left).await;
+        if left > Duration::from_millis(50)
+            && matches!(
+                crate::settle::wait_dom_quiet(page, &main, Duration::from_millis(300), left).await,
+                crate::settle::DomQuiet::Blocked
+            )
+        {
+            return LifecycleWait::Blocked;
         }
     }
+    LifecycleWait::Ready
 }
 
 async fn wait_for_state_status(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option<&NavigationId>, deadline: Instant) -> LifecycleWait {
@@ -544,24 +550,29 @@ async fn wait_for_state_status(page: &Arc<TabPage>, wait: WaitUntil, navigation:
         WaitUntil::DomContentLoaded => wait_lifecycle_status(page, LoadState::DomContentLoaded, navigation, deadline).await,
         WaitUntil::Load => wait_lifecycle_status(page, LoadState::Load, navigation, deadline).await,
         WaitUntil::Settle => match wait_lifecycle_status(page, LoadState::Load, navigation, deadline).await {
-            LifecycleWait::Ready => {
-                settle(page, deadline).await;
-                LifecycleWait::Ready
-            }
+            LifecycleWait::Ready => settle(page, deadline).await,
             other => other,
         },
     }
 }
 
-async fn wait_for_state(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option<&NavigationId>, deadline: Instant) -> bool {
-    !matches!(wait_for_state_status(page, wait, navigation, deadline).await, LifecycleWait::TimedOut)
-}
-
 #[derive(Debug, Default)]
 pub struct NavResult {
     pub timed_out: bool,
+    /// Another extension's UI blocked verifying the requested load state.
+    pub blocked: bool,
     /// The URL still loading when the wait ended: the tab still shows the previous document.
     pub pending: Option<String>,
+}
+
+impl NavResult {
+    fn from_wait(status: LifecycleWait, pending: Option<String>) -> Self {
+        match status {
+            LifecycleWait::Ready => Self::default(),
+            LifecycleWait::TimedOut => Self { timed_out: true, blocked: false, pending },
+            LifecycleWait::Blocked => Self { timed_out: false, blocked: true, pending },
+        }
+    }
 }
 
 /// Resolves when a dialog opens that browse won't answer by itself (beforeunload dialogs and an auto policy are
@@ -580,7 +591,7 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
     let seq = page.event_seq();
     let result = tokio::select! {
         result = page.driver().navigate(url, referrer) => result,
-        _ = tokio::time::sleep_until(deadline.into()) => return Ok(NavResult { timed_out: true, pending: Some(url.to_string()) }),
+        _ = tokio::time::sleep_until(deadline.into()) => return Ok(NavResult { timed_out: true, pending: Some(url.to_string()), ..NavResult::default() }),
         _ = blocking_dialog(page) => return Ok(NavResult::default()),
     };
     let navigation = match result {
@@ -605,9 +616,9 @@ pub async fn goto(page: &Arc<TabPage>, url: &str, wait: WaitUntil, timeout: Dura
         .await;
         return Ok(NavResult::default());
     };
-    let ok = wait_for_state(page, wait, Some(&navigation), deadline).await;
+    let status = wait_for_state_status(page, wait, Some(&navigation), deadline).await;
     let committed = is_right_document(page, Some(&navigation));
-    Ok(NavResult { timed_out: !ok, pending: (!committed && !ok).then(|| url.to_string()) })
+    Ok(NavResult::from_wait(status, (!committed).then(|| url.to_string())))
 }
 
 /// The Chrome Web Store, which Chrome never lets extensions script or debug (the toolbar notice matches the same URLs).
@@ -643,11 +654,11 @@ pub async fn history(page: &Arc<TabPage>, delta: i64, wait: WaitUntil, timeout: 
         })
         .await;
     if !committed {
-        return Ok(Some(NavResult { timed_out: true, pending: page.pending_navigation() }));
+        return Ok(Some(NavResult { timed_out: true, pending: page.pending_navigation(), ..NavResult::default() }));
     }
     let same_document = page.events_since(seq).iter().all(|e| !matches!(e, TabEvent::Navigated { same_document: false, .. }));
-    let ok = if same_document { true } else { wait_for_state(page, wait, None, deadline).await };
-    Ok(Some(NavResult { timed_out: !ok, pending: None }))
+    let status = if same_document { LifecycleWait::Ready } else { wait_for_state_status(page, wait, None, deadline).await };
+    Ok(Some(NavResult::from_wait(status, None)))
 }
 
 pub async fn reload(page: &Arc<TabPage>, wait: WaitUntil, timeout: Duration, ignore_cache: bool) -> Result<NavResult> {
@@ -660,11 +671,11 @@ pub async fn reload(page: &Arc<TabPage>, wait: WaitUntil, timeout: Duration, ign
         })
         .await;
     if !committed {
-        return Ok(NavResult { timed_out: true, pending: page.pending_navigation() });
+        return Ok(NavResult { timed_out: true, pending: page.pending_navigation(), ..NavResult::default() });
     }
     let navigation = page.frame(&page.main_frame()).and_then(|f| f.navigation);
-    let ok = wait_for_state(page, wait, navigation.as_ref(), deadline).await;
-    Ok(NavResult { timed_out: !ok, pending: None })
+    let status = wait_for_state_status(page, wait, navigation.as_ref(), deadline).await;
+    Ok(NavResult::from_wait(status, None))
 }
 
 /// Whether a pattern written as `/body/flags` is meant as a regular expression: flags from [dgimsuy] and a body
@@ -804,8 +815,10 @@ pub async fn wait_for(
         }
         let navigation = page.frame(&page.main_frame()).and_then(|f| f.navigation);
         let load = if load == WaitUntil::None { WaitUntil::Commit } else { load };
-        if !wait_for_state(page, load, navigation.as_ref(), deadline).await {
-            bail!("Timed out after {} ms waiting for the page to reach {load} (it is at {})", timeout.as_millis(), page.main_url());
+        match wait_for_state_status(page, load, navigation.as_ref(), deadline).await {
+            LifecycleWait::Ready => {}
+            LifecycleWait::TimedOut => bail!("Timed out after {} ms waiting for the page to reach {load} (it is at {})", timeout.as_millis(), page.main_url()),
+            LifecycleWait::Blocked => bail!("Another extension's UI blocked waiting for the page to reach {load}"),
         }
     }
     if let Some(text) = &conditions.text {

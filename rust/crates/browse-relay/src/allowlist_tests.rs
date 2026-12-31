@@ -27,6 +27,46 @@ async fn navigation_respects_the_tab_allowlist() {
 }
 
 #[tokio::test]
+async fn empty_or_blank_allowed_origins_are_rejected_and_persisted_empty_fails_closed() {
+    for raw in [vec![], vec![", ".to_string()], vec!["  ".to_string(), " , ".to_string()]] {
+        let opts = TabOptions { allowed_origins: Some(raw.clone()), ..TabOptions::default() };
+        let err = crate::Relay::normalize_options(&opts).unwrap_err().to_string();
+        assert!(err.contains("allowedOrigins"), "{raw:?}: {err}");
+    }
+    let unset = crate::Relay::normalize_options(&TabOptions::default()).unwrap();
+    assert_eq!(unset.allowed_origins, None);
+
+    // A persisted empty or unparseable allowlist must refuse every http(s) origin instead of becoming unrestricted.
+    for raw in [vec![], vec!["example.com/not-an-origin".to_string()]] {
+        let opts = TabOptions { allowed_origins: Some(raw.clone()), ..TabOptions::default() };
+        let parsed = crate::observe::rules(&opts).expect("present allowlist must stay enforced");
+        assert!(parsed.is_empty(), "{raw:?}");
+        assert!(!crate::observe::url_allowed(&opts, "https://example.com/"), "{raw:?}");
+        assert!(crate::observe::url_allowed(&opts, "about:blank"), "{raw:?}");
+        let wider = crate::domain::parse_origin_patterns(&["example.com".to_string()]).unwrap();
+        let err = crate::domain::check_narrower(Some(&parsed), &wider).unwrap_err();
+        assert!(err.contains("(none)"), "{raw:?}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn tabs_new_existing_chosen_id_rejects_empty_allowed_origins_without_mutating_keep_open() {
+    let (h, _seen, _events) = connected("profile-chosen-empty-allowlist", 620).await;
+    let relay = h.handle.relay.clone();
+    let created = tool(&relay, "tabs", json!({ "action": "new", "id": "work" })).await;
+    assert!(!created.is_error, "{}", tool_text(&created));
+    let tab = text(&serde_json::to_value(&created).unwrap())["tab"].as_i64().unwrap();
+    assert!(!relay.st().tabs[&tab].options.keep_open);
+
+    for raw in [json!([]), json!([", "])] {
+        let refused = tool(&relay, "tabs", json!({ "action": "new", "id": "work", "allowedOrigins": raw, "keepOpen": true })).await;
+        assert!(refused.is_error, "{raw}: expected rejection, got {}", tool_text(&refused));
+        assert!(tool_text(&refused).contains("allowedOrigins"), "{raw}: {}", tool_text(&refused));
+        assert!(!relay.st().tabs[&tab].options.keep_open, "{raw}: keepOpen must not be mutated on invalid allowedOrigins");
+    }
+}
+
+#[tokio::test]
 async fn a_lent_tab_can_be_narrowed_never_widened_and_drops_the_list_when_released() {
     let urls = TargetUrls::default();
     urls.lock().unwrap().queued.insert(700, std::iter::repeat_n("https://example.com/form".to_string(), 50).collect());

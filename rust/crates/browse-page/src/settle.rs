@@ -155,7 +155,12 @@ impl Probe for PageProbe<'_> {
     fn dom_quiet(&self, quiet: Duration, max: Duration) -> impl Future<Output = Option<u64>> + Send {
         let frame = self.frame.map(str::to_string).unwrap_or_else(|| self.page.main_frame());
         let page = self.page.clone();
-        async move { wait_dom_quiet(&page, &frame, quiet, max).await }
+        async move {
+            match wait_dom_quiet(&page, &frame, quiet, max).await {
+                DomQuiet::Done(epoch) => epoch,
+                DomQuiet::Blocked => None,
+            }
+        }
     }
 
     fn legacy(&self, deadline: Instant) -> impl Future<Output = ()> + Send {
@@ -163,25 +168,34 @@ impl Probe for PageProbe<'_> {
     }
 }
 
+/// Outcome of [`wait_dom_quiet`]: either the wait finished (with the observed DOM epoch, if any) or another
+/// extension's UI blocked reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DomQuiet {
+    Done(Option<u64>),
+    Blocked,
+}
+
 /// Waits until `frame`'s DOM has been quiet for `quiet`, or `max` at most, returning the resulting DOM epoch.
 /// On hidden tabs (where Chrome throttles page-side `setTimeout` to ~1 Hz without focus emulation), `helpers.domQuiet`
 /// arms the tail `MutationObserver` and returns `{ epoch, hidden: true }` so Rust sleeps unthrottled and re-reads the
 /// epoch instead of stalling on clamped page timers.
-pub(crate) async fn wait_dom_quiet(page: &Arc<TabPage>, frame: &str, quiet: Duration, max: Duration) -> Option<u64> {
+pub(crate) async fn wait_dom_quiet(page: &Arc<TabPage>, frame: &str, quiet: Duration, max: Duration) -> DomQuiet {
     let deadline = Instant::now() + max;
     let call = page.call_value(frame, "domQuiet", vec![v(quiet.as_millis() as u64), v(max.as_millis() as u64)], false);
     let answer = match tokio::time::timeout(max + SLACK, call).await {
         Ok(Ok(answer)) => answer,
-        _ => return None,
+        Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => return DomQuiet::Blocked,
+        _ => return DomQuiet::Done(None),
     };
-    let mut epoch = answer["epoch"].as_u64()?;
+    let Some(mut epoch) = answer["epoch"].as_u64() else { return DomQuiet::Done(None) };
     if answer["hidden"].as_bool() != Some(true) {
-        return Some(epoch);
+        return DomQuiet::Done(Some(epoch));
     }
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Some(epoch);
+            return DomQuiet::Done(Some(epoch));
         }
         tokio::time::sleep(quiet.min(left)).await;
         let check_limit = deadline.saturating_duration_since(Instant::now()) + SLACK;
@@ -192,11 +206,12 @@ pub(crate) async fn wait_dom_quiet(page: &Arc<TabPage>, frame: &str, quiet: Dura
         .await
         {
             Ok(Ok(value)) => value,
-            _ => return Some(epoch),
+            Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => return DomQuiet::Blocked,
+            _ => return DomQuiet::Done(Some(epoch)),
         };
-        let Some(next_epoch) = next["epoch"].as_u64() else { return Some(epoch) };
+        let Some(next_epoch) = next["epoch"].as_u64() else { return DomQuiet::Done(Some(epoch)) };
         if next_epoch == epoch || next["hidden"].as_bool() != Some(true) {
-            return Some(next_epoch);
+            return DomQuiet::Done(Some(next_epoch));
         }
         epoch = next_epoch;
     }

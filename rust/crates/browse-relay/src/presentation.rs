@@ -22,6 +22,11 @@ pub const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Default timeout for non-blocking handoffs (`wait: false`).
 pub const DEFAULT_ASYNC_HANDOFF_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// Computes an epoch-millisecond handoff deadline without truncating `u128` or wrapping `u64`.
+pub(crate) fn handoff_deadline_ms(now_ms: u64, timeout: Duration) -> u64 {
+    now_ms.saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// What a call its client cancelled answers (the client doesn't wait for it).
 const CANCELLED: &str = "The call was cancelled by its client.";
 /// How long a cancel that arrived before its call is remembered.
@@ -886,7 +891,7 @@ impl Relay {
                 },
                 Some(raw) => {
                     let _card = CardGuard { driver: raw.clone(), id: task_id.clone() };
-                    let deadline = browse_core::time::now_ms() + timeout.as_millis() as u64;
+                    let deadline = handoff_deadline_ms(browse_core::time::now_ms(), timeout);
                     tokio::select! {
                         biased;
                         outcome = outcome_rx => Ok(outcome.unwrap_or("cancelled")),
