@@ -36,7 +36,7 @@ const META_SESSION: &str = "ai.opencode/sessionID";
 /// still read `skill://browse/SKILL.md` as a standard MCP resource.
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://browse/SKILL.md";
-const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse: tabs, snapshots, pacing, page confirmation screens, logins, profiles, and closing tabs. Read it before using browse's tools.";
+const SKILL_DESCRIPTION: &str = "How to drive the user's connected browsers with browse: tabs, snapshots, pacing, page confirmation screens, logins, profiles, and closing tabs. Read it before using browse's tools.";
 /// MCP Events (SEP-3415, 2026-07-28): push notifications when a non-blocking handoff finishes.
 const EVENTS: &str = "io.modelcontextprotocol/events";
 const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";

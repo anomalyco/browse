@@ -1,4 +1,4 @@
-`browse` drives the user's real browser (their logins, extensions, and windows). They can watch, take over, or lend you a tab—be careful and report plainly what you did.
+`browse` drives the user's connected browsers (their logins, extensions, and windows on a paired browser). They can watch, take over, or lend you a tab—be careful and report plainly what you did.
 
 ## Tabs
 
