@@ -1,4 +1,4 @@
-`browse` drives the user's real browser via `execute`: it gives you `page` (Playwright-style), `context`, `snapshot()`, `ref()`, `handoff()`, `state`, and `browse.<tool>()` for every browse tool. `return` a value to get it back; the user can watch, take over, or lend you a tab—be careful and report plainly what you did.
+`browse` drives the user's connected browsers via `execute`: it gives you `page` (Playwright-style), `context`, `snapshot()`, `ref()`, `handoff()`, `state`, and `browse.<tool>()` for every browse tool. `return` a value to get it back; the user can watch, take over, or lend you a tab—be careful and report plainly what you did.
 
 ## Tabs and runtime
 
