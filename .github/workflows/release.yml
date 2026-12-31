@@ -32,10 +32,8 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('Release {0} {
 # .github/ (CODEOWNERS) is the security boundary for releases.
 
 on:
-  push:
-    branches: [dev]
-    # Docs alone cut no dev build.
-    paths-ignore: ["**/*.md"]
+  schedule:
+    - cron: "3 */6 * * *"
   workflow_dispatch:
     inputs:
       bump:
@@ -73,7 +71,39 @@ env:
   CARGO_ZIGBUILD_VERSION: "0.24.1"
 
 jobs:
+  dedup:
+    name: Check if HEAD was already run
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "schedule" ]; then
+            seen=$(gh api "repos/$REPO/actions/workflows/release.yml/runs?branch=dev&per_page=50" \
+              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
+            if [ "$seen" = "$SHA" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "dev is still at ${SHA:0:9}, already handled by a prior run." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
   plan:
+    needs: dedup
+    if: needs.dedup.outputs.run == 'true'
     name: Plan
     runs-on: ubuntu-24.04
     timeout-minutes: 5
