@@ -18,7 +18,7 @@ if [ "${INPUT_BUMP:-}" = check ]; then INPUT_BUMP=""; fi
 versioned=false
 if [ -n "${INPUT_BUMP:-}" ] || [ -n "${INPUT_VERSION:-}" ]; then versioned=true; fi
 case "$GITHUB_EVENT_NAME:$GITHUB_REF:$versioned" in
-  push:refs/heads/dev:false) mode=dev ;;
+  push:refs/heads/dev:false|schedule:refs/heads/dev:false) mode=dev ;;
   workflow_dispatch:refs/heads/dev:true) mode=stable ;;
   workflow_dispatch:*:false) mode=check ;;
   *) die "$GITHUB_EVENT_NAME on $GITHUB_REF cannot release (bump or version given: $versioned); stable releases are dispatched on dev" ;;
