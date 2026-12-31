@@ -120,6 +120,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
   // ---------------------------------------------------------------- images and tool results
 
   const imageIds = new WeakMap()
+  const imageBase64 = (image) => hostSync("image", { id: imageIds.get(image) })
   class BrowseImage {
     constructor(info) {
       imageIds.set(this, info.id)
@@ -130,26 +131,58 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     get length() { return this.size }
     get byteLength() { return this.size }
     toString(encoding) {
-      if (encoding === "base64") return hostSync("image", { id: imageIds.get(this) })
+      if (encoding === "base64") return imageBase64(this)
       return `[image ${this.mimeType}, ${this.size} bytes]`
     }
     toJSON() { return { type: "image", mimeType: this.mimeType, size: this.size } }
   }
 
-  function toolValue(result) {
+  // Track genuine `screenshot` tool objects so `files.write` and `toString("base64")` extract the image
+  // bytes instead of serializing metadata JSON, without affecting plain user objects or `screenshot_diff`.
+  const screenshotResults = new WeakMap()
+  function screenshotImage(value, caller) {
+    const entry = value && typeof value === "object" ? screenshotResults.get(value) : undefined
+    if (!entry) throw new TypeError(`${caller} must be called on a screenshot result`)
+    const hint = caller === "files.write" ? "pass JSON.stringify(result) to save metadata" : ""
+    if (entry.image) {
+      const current = value.image
+      if (current === entry.image) return entry.image
+      if (current !== undefined && current !== null) throw new TypeError(`${caller}: screenshot result's image was replaced${hint ? `; ${hint}` : ""}`)
+      throw new TypeError(`${caller}: screenshot result has no image${hint ? `; ${hint}` : ""}`)
+    }
+    if (entry.path) throw new TypeError(`${caller}: screenshot was saved to ${entry.path} and has no image bytes; omit path to get the image${hint ? `, or ${hint}` : ""}`)
+    throw new TypeError(`${caller}: screenshot result has no image${hint ? `; ${hint}` : ""}`)
+  }
+  function screenshotToString(encoding) {
+    if (encoding === "base64") return imageBase64(screenshotImage(this, "screenshot.toString"))
+    const entry = this && typeof this === "object" ? screenshotResults.get(this) : undefined
+    if (entry && entry.image && this.image === entry.image) return entry.image.toString(encoding)
+    return Object.prototype.toString.call(this)
+  }
+  function tagScreenshot(value, images) {
+    if (!value || typeof value !== "object" || Array.isArray(value) || value instanceof BrowseImage) return value
+    const path = typeof value.path === "string" && value.path.length ? value.path : ""
+    screenshotResults.set(value, { image: images[0] || null, path })
+    Object.defineProperty(value, "toString", { enumerable: false, configurable: true, writable: true, value: screenshotToString })
+    return value
+  }
+
+  function toolValue(result, name) {
     let value = result.text
     if (typeof value === "string" && value.length) {
       try { value = JSON.parse(value) } catch {}
     } else value = undefined
     const images = (result.images || []).map((info) => new BrowseImage(info))
-    if (!images.length) return value
-    if (value === undefined || value === "") return images.length === 1 ? images[0] : images
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      value.image = images[0]
-      if (images.length > 1) value.images = images
-      return value
+    if (images.length) {
+      if (value === undefined || value === "") value = images.length === 1 ? images[0] : images
+      else if (value && typeof value === "object" && !Array.isArray(value)) {
+        value.image = images[0]
+        if (images.length > 1) value.images = images
+      } else {
+        value = images.length > 1 ? { result: value, image: images[0], images } : { result: value, image: images[0] }
+      }
     }
-    return images.length > 1 ? { result: value, image: images[0], images } : { result: value, image: images[0] }
+    return name === "screenshot" ? tagScreenshot(value, images) : value
   }
   function clean(args) {
     const out = {}
@@ -157,10 +190,10 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     return out
   }
   async function tool(name, args) {
-    return toolValue(await hostAsync("tool", { name, args: clean(args) }))
+    return toolValue(await hostAsync("tool", { name, args: clean(args) }), name)
   }
   function toolSync(name, args) {
-    return toolValue(hostSync("tool", { name, args: clean(args) }))
+    return toolValue(hostSync("tool", { name, args: clean(args) }), name)
   }
   const sleep = (ms) => hostAsync("sleep", { ms: Math.max(0, Number(ms) || 0) })
   // As in Playwright, a timeout of 0 means no limit (the script's own timeoutMs still applies).
@@ -943,7 +976,8 @@ return { __browsePrelude: function (host, configJson, stateJson) {
     async write(name, data) {
       const payload = { op: "write", target: String(name) }
       if (typeof data === "string") payload.text = data
-      else if (data instanceof BrowseImage) payload.base64 = data.toString("base64")
+      else if (data instanceof BrowseImage) payload.base64 = imageBase64(data)
+      else if (data && typeof data === "object" && screenshotResults.has(data)) payload.base64 = imageBase64(screenshotImage(data, "files.write"))
       else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) payload.base64 = bytesToBase64(new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength))
       else if (data !== undefined && data !== null) payload.text = JSON.stringify(data)
       else throw new TypeError("files.write needs a string, bytes or an image")

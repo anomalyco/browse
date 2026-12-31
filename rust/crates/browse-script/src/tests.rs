@@ -1,5 +1,8 @@
 //! The engine and the host against fake tools (no browser).
 
+#[path = "screenshot_tests.rs"]
+mod screenshot_tests;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
