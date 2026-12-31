@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks TypeScript and Rust file sizes across tracked sources and tests.
+# Checks TypeScript, JavaScript, and Rust file sizes across tracked sources and tests.
 #   warn  > 800 non-test lines
 #   error > 1500 non-test lines unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
 #   error > 1000 lines in a test file unless listed in scripts/file-size-exceptions.txt ("<path> <ceiling>")
@@ -16,10 +16,10 @@ const SOFT = 800
 const HARD = 1500
 const TESTCAP = 1000
 const EXC = "scripts/file-size-exceptions.txt"
-const SOURCE = /\.(tsx?|rs)$/
+const SOURCE = /\.([jt]sx?|rs)$/
 const SKIPPED =
-  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.(tsx?|rs)$/
-const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.tsx?$|_tests\.rs$|(^|\/)tests\.rs$|(^|\/)testing\.rs$/
+  /(^|\/)(node_modules|vendor|vendored|third_party|target|dist|build|\.build|out|generated|__generated__|gen|fixtures?)\/|\.d\.ts$|\.(generated|gen|g|pb)\.([jt]sx?|rs)$|^rust\/crates\/browse-page\/js\/(injected-script|capture|naming)\.js$/
+const TEST = /(^|\/)(tests?|benches|e2e|__tests__)\/|\.(test|spec)\.[jt]sx?$|_tests\.rs$|(^|\/)tests\.rs$|(^|\/)testing\.rs$/
 
 const args = process.argv.slice(2)
 const warnOnly = args.includes("--warn-only")
