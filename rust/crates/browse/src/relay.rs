@@ -1,5 +1,7 @@
 //! Talking to the local relay, and starting it when nothing is listening (cli/src/relay/lifecycle.ts).
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -190,16 +192,202 @@ pub fn start() -> anyhow::Result<()> {
     }
 }
 
-/// Starts `<executable> serve` detached, with only the environment it needs (never the agent's API keys).
-pub fn start_from(executable: &std::path::Path) -> anyhow::Result<()> {
+const XDG_DIRS: &[(&str, &str)] = &[
+    ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state"),
+    ("XDG_CACHE_HOME", ".cache"), ("XDG_BIN_HOME", ".local/bin"),
+];
+
+const ABS_ENV_PATHS: &[&str] = &[
+    "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "PNPM_HOME",
+    "OPENCODE_BROWSER_NPM_LAUNCHER", "OPENCODE_BROWSER_NPM_NODE", "OPENCODE_BROWSER_NPM_BUN", "OPENCODE_BROWSER_NPM_EXECPATH",
+];
+
+// npm (and pnpm) read `npm_config_*` case-insensitively on every platform.
+const NPM_ENV_PATHS: &[&str] = &[
+    "NPM_CONFIG_USERCONFIG", "NPM_CONFIG_GLOBALCONFIG", "NPM_CONFIG_CAFILE", "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX", "NPM_CONFIG_LOGS_DIR", "NPM_CONFIG_TMP", "NPM_CONFIG_STORE_DIR",
+    "NPM_CONFIG_GLOBAL_DIR", "NPM_CONFIG_GLOBAL_BIN_DIR", "NPM_CONFIG_CACHE_DIR", "NPM_CONFIG_STATE_DIR",
+];
+
+fn env_key_eq(name: &OsStr, expected: &str) -> bool {
+    if cfg!(windows) { name.to_string_lossy().eq_ignore_ascii_case(expected) } else { name == expected }
+}
+
+/// True when an `npm_config_*` path setting contains a `${...}` reference that npm expands before resolving.
+fn has_npm_env_ref(name: &OsStr, value: &OsStr) -> bool {
+    let key = name.to_string_lossy();
+    NPM_ENV_PATHS.iter().any(|&var| key.eq_ignore_ascii_case(var)) && value.to_string_lossy().contains("${")
+}
+
+/// True when `name` holds a non-empty cwd-relative path (leaving `~`-prefixed npm paths to npm's own home expansion).
+fn needs_abs_path(name: &OsStr, value: &OsStr) -> bool {
+    if value.is_empty() || Path::new(value).is_absolute() { return false; }
+    if ABS_ENV_PATHS.iter().any(|&var| env_key_eq(name, var)) { return true; }
+    let key = name.to_string_lossy();
+    let val = value.to_string_lossy();
+    NPM_ENV_PATHS.iter().any(|&var| key.eq_ignore_ascii_case(var))
+        && !(val == "~" || val.starts_with("~/") || (cfg!(windows) && val.starts_with("~\\")))
+}
+
+fn resolve_absolute(path: &Path, absolutize: &impl Fn(&Path) -> std::io::Result<PathBuf>) -> anyhow::Result<PathBuf> {
+    if path.is_absolute() { return Ok(path.to_path_buf()); }
+    let resolved = absolutize(path).with_context(|| format!("couldn't resolve {} against the current directory", path.display()))?;
+    if !resolved.is_absolute() { bail!("couldn't resolve {} to an absolute path", path.display()); }
+    Ok(resolved)
+}
+
+/// Resolves relative path-list entries against the caller's directory. When `empty_is_cwd` is true (POSIX `PATH`),
+/// empty segments and an empty list mean `.`; otherwise (e.g. `SSL_CERT_DIR`, Windows `PATH`) empty segments stay
+/// empty. Returns `Ok(None)` when a resolved entry cannot be joined (e.g. contains `:` on Unix).
+fn resolve_path_list(value: &OsStr, empty_is_cwd: bool, absolutize: &impl Fn(&Path) -> std::io::Result<PathBuf>) -> anyhow::Result<Option<OsString>> {
+    if !empty_is_cwd && value.is_empty() { return Ok(Some(OsString::new())); }
+    let (mut changed, mut entries) = (false, Vec::new());
+    for entry in std::env::split_paths(value) {
+        if entry.is_absolute() || (!empty_is_cwd && entry.as_os_str().is_empty()) {
+            entries.push(entry);
+        } else {
+            let target = if entry.as_os_str().is_empty() { Path::new(".") } else { entry.as_path() };
+            entries.push(resolve_absolute(target, absolutize)?);
+            changed = true;
+        }
+    }
+    Ok(if !changed { Some(value.to_os_string()) } else { std::env::join_paths(entries).ok() })
+}
+
+/// Resolves a program path with a directory component (e.g. `./browse`); leaves bare names for `PATH` lookup.
+fn resolve_program(program: &Path, absolutize: &impl Fn(&Path) -> std::io::Result<PathBuf>) -> anyhow::Result<PathBuf> {
+    if program.is_absolute() || !program.parent().is_some_and(|p| !p.as_os_str().is_empty()) { return Ok(program.to_path_buf()); }
+    resolve_absolute(program, absolutize)
+}
+
+/// True when `firefox.json` records a non-empty relative profile path, which the relay resolves against its cwd.
+fn has_relative_firefox_profile(paths: &browse_relay::paths::Paths) -> bool {
+    browse_relay::firefox::read_recorded(paths).iter().any(|entry| !entry.profile.as_os_str().is_empty() && !entry.profile.is_absolute())
+}
+
+fn path_list_is_absolute(value: &OsStr, empty_is_cwd: bool) -> bool {
+    std::env::split_paths(value).all(|entry| entry.is_absolute() || (!empty_is_cwd && entry.as_os_str().is_empty()))
+}
+
+type Env = Vec<(OsString, OsString)>;
+
+/// Filters the environment to the relay's allowlist and returns the target state directory, or `None` (leaving the
+/// filtered environment untouched so the caller's cwd stays valid) when `OPENCODE_BROWSER_HOME` is relative,
+/// `firefox.json` records a relative profile, or a resolved path list cannot be represented.
+fn prepare_env_and_state(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    home: Option<&Path>,
+    absolutize: &impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> anyhow::Result<(Env, Option<PathBuf>)> {
+    let mut filtered = Vec::new();
+    let (mut browser_home, mut xdg_data, mut xdg_state) = (None, None, None);
+    let mut has_xdg = [false; XDG_DIRS.len()];
+    for (name, value) in vars {
+        let upper = name.to_string_lossy().to_uppercase();
+        // The package managers' own settings, for a global install's updates.
+        let npm = ["NPM_CONFIG_", "BUN_", "PNPM_", "YARN_", "VOLTA_", "COREPACK_"].iter().any(|p| upper.starts_with(p)) || upper == "NODE_EXTRA_CA_CERTS";
+        if !(ENV_NAMES.contains(&upper.as_str()) || upper.starts_with("OPENCODE_BROWSER_") || upper.starts_with("LC_") || npm) { continue; }
+        if env_key_eq(&name, "OPENCODE_BROWSER_HOME") { browser_home = (!value.is_empty()).then(|| PathBuf::from(&value)); }
+        for (index, &(var, _)) in XDG_DIRS.iter().enumerate() {
+            if env_key_eq(&name, var) && Path::new(&value).is_absolute() {
+                has_xdg[index] = true;
+                if var == "XDG_DATA_HOME" { xdg_data = Some(PathBuf::from(&value)); }
+                if var == "XDG_STATE_HOME" { xdg_state = Some(PathBuf::from(&value)); }
+            }
+        }
+        filtered.push((name, value));
+    }
+    if browser_home.as_ref().is_some_and(|root| !root.is_absolute()) { return Ok((filtered, None)); }
+    let (data, state, pin_cwd) = if let Some(root) = browser_home {
+        (root.clone(), root, None)
+    } else {
+        let abs_home = home.filter(|dir| dir.is_absolute());
+        let cwd = (abs_home.is_none() && !has_xdg.iter().all(|&p| p)).then(|| resolve_absolute(Path::new("."), absolutize)).transpose()?;
+        let base = abs_home.or(cwd.as_deref()).unwrap_or_else(|| Path::new("."));
+        let dir = |configured: Option<PathBuf>, fallback: &str| configured.unwrap_or_else(|| base.join(fallback)).join("browse");
+        (dir(xdg_data, ".local/share"), dir(xdg_state, ".local/state"), cwd)
+    };
+    if filtered.iter().any(|(name, value)| has_npm_env_ref(name, value)) { return Ok((filtered, None)); }
+    if has_relative_firefox_profile(&browse_relay::paths::Paths::rooted(data)) { return Ok((filtered, None)); }
+    let mut kept = Vec::with_capacity(filtered.len());
+    for (name, value) in &filtered {
+        let resolved = if needs_abs_path(name, value) {
+            resolve_absolute(Path::new(value), absolutize)?.into_os_string()
+        } else if env_key_eq(name, "PATH") {
+            let Some(joined) = resolve_path_list(value, !cfg!(windows), absolutize)? else { return Ok((filtered, None)) };
+            joined
+        } else if env_key_eq(name, "SSL_CERT_DIR") {
+            let Some(joined) = resolve_path_list(value, false, absolutize)? else { return Ok((filtered, None)) };
+            joined
+        } else {
+            value.clone()
+        };
+        kept.push((name.clone(), resolved));
+    }
+    // `Paths::from_env` and `bin_root` fall back to `.` without an absolute home; pin missing XDG roots before chdir.
+    if let Some(cwd) = pin_cwd {
+        for (_, &(var, fallback)) in XDG_DIRS.iter().enumerate().filter(|&(i, _)| !has_xdg[i]) {
+            kept.retain(|(name, _)| !env_key_eq(name, var));
+            kept.push((OsString::from(var), cwd.join(fallback).into_os_string()));
+        }
+    }
+    Ok((kept, Some(state)))
+}
+
+/// Ensures the relay's state directory exists (0700 on Unix), falling back to an existing absolute home directory.
+fn prepare_working_dir(state: &Path, home: Option<&Path>) -> anyhow::Result<PathBuf> {
+    browse_relay::paths::ensure_private_dir(state).map(|()| state.to_path_buf()).or_else(|error| {
+        home.filter(|dir| dir.is_absolute() && dir.is_dir())
+            .map(Path::to_path_buf)
+            .ok_or(error)
+            .with_context(|| format!("couldn't prepare the browse relay working directory {}", state.display()))
+    })
+}
+
+fn can_enter_working_dir(paths: &browse_relay::paths::Paths, bin_root: &Path, vars: impl IntoIterator<Item = (OsString, OsString)>) -> bool {
+    [&paths.config, &paths.data, &paths.state, &paths.cache].iter().all(|path| path.is_absolute())
+        && bin_root.is_absolute()
+        && vars.into_iter().all(|(name, value)| {
+            !has_npm_env_ref(&name, &value)
+                && !needs_abs_path(&name, &value)
+                && (!env_key_eq(&name, "PATH") || path_list_is_absolute(&value, !cfg!(windows)))
+                && (!env_key_eq(&name, "SSL_CERT_DIR") || path_list_is_absolute(&value, false))
+        })
+        && !has_relative_firefox_profile(paths)
+}
+
+/// Moves a managed relay into its working directory when its roots, path env vars, and recorded Firefox profiles are
+/// already absolute, so an auto-update restart launched by an older relay binary also drops the caller's folder.
+pub(crate) fn enter_working_dir() {
+    let home = browse_core::files::home_dir();
+    let paths = relay_api::paths();
+    if can_enter_working_dir(&paths, &relay_api::bin_root(), std::env::vars_os())
+        && let Ok(dir) = prepare_working_dir(&paths.state, home.as_deref())
+        && std::env::current_dir().ok().as_deref() != Some(dir.as_path())
+    {
+        let _ = std::env::set_current_dir(dir);
+    }
+}
+
+/// Starts `<executable> serve` detached in the relay's state directory (unless relative state/profile paths require
+/// keeping the caller's directory), with only the environment it needs (never the agent's API keys).
+pub fn start_from(executable: &Path) -> anyhow::Result<()> {
+    let absolutize = |path: &Path| std::path::absolute(path);
+    let home = browse_core::files::home_dir();
+    let (env, state) = prepare_env_and_state(std::env::vars_os(), home.as_deref(), &absolutize)?;
+    let (executable, working_dir) = match state {
+        Some(state) => (resolve_program(executable, &absolutize)?, Some(prepare_working_dir(&state, home.as_deref())?)),
+        None => (executable.to_path_buf(), None),
+    };
     #[cfg(target_os = "linux")]
     if let Some(systemd_run) = systemd_run()
-        && let Some(child) = start_in_scope(&systemd_run, executable)
+        && let Ok(systemd_run) = if working_dir.is_some() { resolve_program(&systemd_run, &absolutize) } else { Ok(systemd_run) }
+        && let Some(child) = start_in_scope(&systemd_run, &executable, working_dir.as_deref(), &env)
     {
         reap(child);
         return Ok(());
     }
-    let mut command = relay_command(executable);
+    let mut command = build_relay_command(&executable, working_dir.as_deref(), &env);
     command.arg("serve");
     detach(&mut command);
     let child = spawn(&mut command).context("failed to start the browse relay")?;
@@ -215,29 +403,35 @@ fn reap(mut child: std::process::Child) {
     });
 }
 
-/// `program` with stdio closed and the relay's environment: the allowlist, `OPENCODE_BROWSER_*`, locale and the package
-/// managers' settings.
-fn relay_command(program: &std::path::Path) -> Command {
+/// `program` with stdio closed, optional `working_dir`, and the prepared relay environment.
+fn build_relay_command(program: &Path, working_dir: Option<&Path>, env: &[(OsString, OsString)]) -> Command {
     let mut command = Command::new(program);
     command.env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    for (name, value) in std::env::vars_os() {
-        let upper = name.to_string_lossy().to_uppercase();
-        // The package managers' own settings, for a global install's updates.
-        let npm = ["NPM_CONFIG_", "BUN_", "PNPM_", "YARN_", "VOLTA_", "COREPACK_"].iter().any(|p| upper.starts_with(p)) || upper == "NODE_EXTRA_CA_CERTS";
-        if ENV_NAMES.contains(&upper.as_str()) || upper.starts_with("OPENCODE_BROWSER_") || upper.starts_with("LC_") || npm {
-            command.env(name, value);
-        }
+    if let Some(dir) = working_dir {
+        command.current_dir(dir);
+    }
+    for (name, value) in env {
+        command.env(name, value);
     }
     // Started by browse, not a person in a terminal: it may restart itself onto an update (serve.rs).
     command.env("OPENCODE_BROWSER_MANAGED_RELAY", "1");
     command
 }
 
+/// `systemd-run --user --scope` wrapping `executable serve`. `--scope` keeps `systemd-run`'s own cwd and execs
+/// `executable` in place across all systemd versions (`--working-directory=` was only honored in `--scope` in 252).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn build_scope_command(systemd_run: &Path, executable: &Path, working_dir: Option<&Path>, env: &[(OsString, OsString)]) -> Command {
+    let mut command = build_relay_command(systemd_run, working_dir, env);
+    command.args(["--user", "--scope", "--collect", "--quiet", "--description=browse relay", "--"]).arg(executable).arg("serve");
+    command
+}
+
 /// `systemd-run` when this is a systemd machine. A process group doesn't leave the caller's cgroup, so when systemd
 /// stops the scope an agent runs in (desktop apps start each agent session in its own), the relay would go with it.
 #[cfg(target_os = "linux")]
-fn systemd_run() -> Option<std::path::PathBuf> {
-    if !std::path::Path::new("/run/systemd/system").is_dir() {
+fn systemd_run() -> Option<PathBuf> {
+    if !Path::new("/run/systemd/system").is_dir() {
         return None;
     }
     browse_core::sys::on_path("systemd-run")
@@ -247,9 +441,8 @@ fn systemd_run() -> Option<std::path::PathBuf> {
 /// `systemd-run --scope` creates the scope and then execs the relay in place; None when it exited (or hung) before
 /// that, e.g. with no user systemd or session bus, and the caller then starts the relay directly.
 #[cfg(target_os = "linux")]
-fn start_in_scope(systemd_run: &std::path::Path, executable: &std::path::Path) -> Option<std::process::Child> {
-    let mut command = relay_command(systemd_run);
-    command.args(["--user", "--scope", "--collect", "--quiet", "--description=browse relay", "--"]).arg(executable).arg("serve");
+fn start_in_scope(systemd_run: &Path, executable: &Path, working_dir: Option<&Path>, env: &[(OsString, OsString)]) -> Option<std::process::Child> {
+    let mut command = build_scope_command(systemd_run, executable, working_dir, env);
     detach(&mut command);
     scoped(command, executable, Duration::from_secs(3))
 }
@@ -629,8 +822,9 @@ mod tests {
     fn a_scope_that_cant_be_created_falls_back_to_a_direct_start() {
         let false_bin = browse_core::sys::on_path("false").expect("false on PATH");
         let true_bin = browse_core::sys::on_path("true").expect("true on PATH");
+        let working_dir = std::path::absolute(std::env::temp_dir()).expect("absolute temp dir");
         // systemd-run exits with an error before it execs the relay: no user systemd or session bus.
-        assert!(start_in_scope(&false_bin, &true_bin).is_none());
+        assert!(start_in_scope(&false_bin, &true_bin, Some(&working_dir), &[]).is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -724,6 +918,367 @@ mod tests {
             assert_eq!(flags & CREATE_NEW_CONSOLE, 0, "CREATE_NEW_CONSOLE causes Windows to ignore CREATE_NO_WINDOW");
             assert_eq!(flags & CREATE_BREAKAWAY_FROM_JOB != 0, breakaway);
         }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let base = std::path::absolute(std::env::temp_dir()).expect("absolute temp dir");
+            let dir = base.join(format!("browse-relay-test-{name}-{}-{}", std::process::id(), crate::session::random_u64()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn absolutize_in(base: &Path) -> impl Fn(&Path) -> std::io::Result<PathBuf> + '_ {
+        move |path: &Path| {
+            let mut out = base.to_path_buf();
+            for component in path.components() {
+                if component != std::path::Component::CurDir {
+                    out.push(component);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn env_of(command: &Command, key: &str) -> Option<OsString> {
+        command.get_envs().find_map(|(name, value)| env_key_eq(name, key).then(|| value.map(OsStr::to_os_string)).flatten())
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        items.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+    }
+
+    #[test]
+    fn relay_command_creates_private_state_dir_and_sets_absolute_current_dir() {
+        let tmp = TempDir::new("state-dir");
+        let home = tmp.0.join("home");
+        let cwd = tmp.0.join("project");
+        let abs = absolutize_in(&cwd);
+        let vars = pairs(&[
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_STATE_HOME", "relative/state"),
+            ("XDG_DATA_HOME", "relative/data"),
+            ("XDG_BIN_HOME", "relative/bin"),
+            ("OPENAI_API_KEY", "secret"),
+        ]);
+
+        let (env, state) = prepare_env_and_state(vars, Some(&home), &abs).unwrap();
+        let expected = home.join(".local/state").join("browse");
+        assert_eq!(state.as_deref(), Some(expected.as_path()));
+        let working_dir = prepare_working_dir(&state.unwrap(), Some(&home)).unwrap();
+        assert_eq!(working_dir, expected);
+        assert!(working_dir.is_absolute() && working_dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&working_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+
+        let command = build_relay_command(Path::new("browse"), Some(&working_dir), &env);
+        assert_eq!(command.get_current_dir(), Some(expected.as_path()));
+        // Relative XDG_* entries are ignored by Paths::from_env and must stay untouched.
+        assert_eq!(env_of(&command, "XDG_STATE_HOME"), Some(OsString::from("relative/state")));
+        assert_eq!(env_of(&command, "XDG_DATA_HOME"), Some(OsString::from("relative/data")));
+        assert_eq!(env_of(&command, "XDG_BIN_HOME"), Some(OsString::from("relative/bin")));
+        assert_eq!(env_of(&command, "OPENAI_API_KEY"), None);
+        assert_eq!(env_of(&command, "OPENCODE_BROWSER_MANAGED_RELAY"), Some(OsString::from("1")));
+
+        let custom = tmp.0.join("custom-state");
+        let (_, custom_state) = prepare_env_and_state(pairs(&[("XDG_STATE_HOME", custom.to_str().unwrap())]), Some(&home), &abs).unwrap();
+        assert_eq!(custom_state, Some(custom.join("browse")));
+    }
+
+    #[test]
+    fn relay_command_keeps_cwd_for_relative_browser_home_and_resolves_program() {
+        let tmp = TempDir::new("rel-home");
+        let home = tmp.0.join("home");
+        let cwd = tmp.0.join("project");
+        let abs = absolutize_in(&cwd);
+        let fail = |_: &Path| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing cwd"));
+
+        // Relative OPENCODE_BROWSER_HOME keeps caller cwd and leaves env untouched (even without a resolvable cwd).
+        let (env, state) = prepare_env_and_state(pairs(&[("OPENCODE_BROWSER_HOME", ".browse"), ("TMPDIR", "rel-tmp")]), Some(&home), &fail).unwrap();
+        assert_eq!(state, None);
+        let command = build_relay_command(Path::new("./bin/browse"), None, &env);
+        assert_eq!(command.get_current_dir(), None);
+        assert_eq!(env_of(&command, "OPENCODE_BROWSER_HOME"), Some(OsString::from(".browse")));
+        assert_eq!(env_of(&command, "TMPDIR"), Some(OsString::from("rel-tmp")));
+
+        // Empty OPENCODE_BROWSER_HOME is ignored, matching Paths::from_env.
+        let (empty_env, empty_state) = prepare_env_and_state(pairs(&[("OPENCODE_BROWSER_HOME", "")]), Some(&home), &abs).unwrap();
+        assert_eq!(empty_state, Some(home.join(".local/state").join("browse")));
+        let empty_cmd = build_relay_command(Path::new("browse"), empty_state.as_deref(), &empty_env);
+        assert_eq!(env_of(&empty_cmd, "OPENCODE_BROWSER_HOME"), Some(OsString::new()));
+
+        // Absolute OPENCODE_BROWSER_HOME becomes the relay's state dir.
+        let abs_root = tmp.0.join("abs-browse");
+        let (_, abs_state) = prepare_env_and_state(pairs(&[("OPENCODE_BROWSER_HOME", abs_root.to_str().unwrap())]), Some(&home), &fail).unwrap();
+        assert_eq!(abs_state, Some(abs_root));
+
+        assert_eq!(resolve_program(Path::new("./bin/browse"), &abs).unwrap(), cwd.join("bin").join("browse"));
+        assert_eq!(resolve_program(Path::new("browse"), &fail).unwrap(), PathBuf::from("browse"));
+        assert!(resolve_program(Path::new("./bin/browse"), &fail).is_err());
+    }
+
+    #[test]
+    fn relay_command_keeps_cwd_for_relative_firefox_profile_without_mutating_it() {
+        let tmp = TempDir::new("ff-guard");
+        let root = tmp.0.join("browse");
+        let paths = browse_relay::paths::Paths::rooted(root.clone());
+        let fail = |_: &Path| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing cwd"));
+        let record = |app: &str, profile: &str, endpoint: Option<&str>| browse_relay::firefox::RecordedFirefox {
+            app: app.into(),
+            exe: PathBuf::from("/usr/bin/firefox"),
+            profile: PathBuf::from(profile),
+            endpoint: endpoint.map(str::to_owned),
+            dedicated: false,
+            headless: false,
+            name: None,
+            prefs_added: false,
+        };
+
+        // Endpoint-only (empty profile) and absolute profile entries still allow changing cwd.
+        let abs_profile = tmp.0.join("ff-profile");
+        browse_relay::firefox::record(&paths, record("zen", "", Some("ws://127.0.0.1:9222/session"))).unwrap();
+        browse_relay::firefox::record(&paths, record("firefox", abs_profile.to_str().unwrap(), None)).unwrap();
+        let vars = pairs(&[("OPENCODE_BROWSER_HOME", root.to_str().unwrap())]);
+        assert_eq!(prepare_env_and_state(vars.clone(), Some(&tmp.0), &fail).unwrap().1, Some(root.clone()));
+        assert!(can_enter_working_dir(&paths, &root.join("bin"), []));
+
+        // Adding a non-empty relative profile keeps cwd and leaves firefox.json and env untouched.
+        browse_relay::firefox::record(&paths, record("firefox", ".browse/profiles/firefox", None)).unwrap();
+        let before = std::fs::read(browse_relay::firefox::recorded_path(&paths)).unwrap();
+        let (env, state) = prepare_env_and_state(
+            pairs(&[("OPENCODE_BROWSER_HOME", root.to_str().unwrap()), ("SSL_CERT_FILE", "ca.pem")]),
+            Some(&tmp.0),
+            &fail,
+        )
+        .unwrap();
+        assert_eq!(state, None);
+        assert_eq!(std::fs::read(browse_relay::firefox::recorded_path(&paths)).unwrap(), before);
+        assert_eq!(env_of(&build_relay_command(Path::new("browse"), None, &env), "SSL_CERT_FILE"), Some(OsString::from("ca.pem")));
+        assert!(!can_enter_working_dir(&paths, &root.join("bin"), []));
+    }
+
+    #[test]
+    fn relay_command_resolves_relative_path_env_vars_and_guards_managed_restart() {
+        let tmp = TempDir::new("temp-path");
+        let home = tmp.0.join("home");
+        let cwd = tmp.0.join("project");
+        let abs_bin = tmp.0.join("abs-bin");
+        let abs_certs = tmp.0.join("abs-certs");
+        let abs = absolutize_in(&cwd);
+        let fail = |_: &Path| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing cwd"));
+
+        let raw_path = std::env::join_paths([abs_bin.as_path(), Path::new("./tools"), Path::new("bin")]).unwrap();
+        let raw_ssl_dir = std::env::join_paths([Path::new("certs"), abs_certs.as_path()]).unwrap();
+        let vars = vec![
+            (OsString::from("TMPDIR"), OsString::from(".")),
+            (OsString::from("TEMP"), OsString::from("rel-tmp")),
+            (OsString::from("TMP"), OsString::new()),
+            (OsString::from("SSL_CERT_FILE"), OsString::from("ca.pem")),
+            (OsString::from("SSL_CERT_DIR"), raw_ssl_dir),
+            (OsString::from("NODE_EXTRA_CA_CERTS"), OsString::from("./extra.pem")),
+            (OsString::from("npm_config_userconfig"), OsString::from("./company.npmrc")),
+            (OsString::from("NPM_CONFIG_CAFILE"), OsString::from("./certs/company.pem")),
+            (OsString::from("Npm_Config_Cache"), OsString::from("~/.npm")),
+            (OsString::from("npm_config_registry"), OsString::from("https://registry.example.test")),
+            (OsString::from("OPENCODE_BROWSER_NPM_EXECPATH"), OsString::from("./tools/yarn.cjs")),
+            (OsString::from("OPENCODE_BROWSER_NPM_LAUNCHER"), OsString::from("cli.mjs")),
+            (OsString::from("OPENCODE_BROWSER_NPM_NODE"), OsString::from("./bin/node")),
+            (OsString::from("OPENCODE_BROWSER_NPM_BUN"), OsString::new()),
+            (OsString::from("PNPM_HOME"), OsString::from("pnpm")),
+            (OsString::from("PATH"), raw_path),
+        ];
+        let (env, state) = prepare_env_and_state(vars, Some(&home), &abs).unwrap();
+        let command = build_relay_command(Path::new("browse"), state.as_deref(), &env);
+        for (key, expected) in [
+            ("TMPDIR", cwd.clone()),
+            ("TEMP", cwd.join("rel-tmp")),
+            ("SSL_CERT_FILE", cwd.join("ca.pem")),
+            ("NODE_EXTRA_CA_CERTS", cwd.join("extra.pem")),
+            ("npm_config_userconfig", cwd.join("company.npmrc")),
+            ("NPM_CONFIG_CAFILE", cwd.join("certs").join("company.pem")),
+            ("OPENCODE_BROWSER_NPM_EXECPATH", cwd.join("tools").join("yarn.cjs")),
+            ("OPENCODE_BROWSER_NPM_LAUNCHER", cwd.join("cli.mjs")),
+            ("OPENCODE_BROWSER_NPM_NODE", cwd.join("bin").join("node")),
+            ("PNPM_HOME", cwd.join("pnpm")),
+        ] {
+            assert_eq!(env_of(&command, key).map(PathBuf::from), Some(expected), "{key}");
+        }
+        assert_eq!(env_of(&command, "Npm_Config_Cache"), Some(OsString::from("~/.npm")));
+        assert_eq!(env_of(&command, "npm_config_registry"), Some(OsString::from("https://registry.example.test")));
+        assert_eq!(env_of(&command, "TMP"), Some(OsString::new()));
+        assert_eq!(env_of(&command, "OPENCODE_BROWSER_NPM_BUN"), Some(OsString::new()));
+        assert_eq!(std::env::split_paths(&env_of(&command, "PATH").unwrap()).collect::<Vec<_>>(), vec![abs_bin.clone(), cwd.join("tools"), cwd.join("bin")]);
+        assert_eq!(std::env::split_paths(&env_of(&command, "SSL_CERT_DIR").unwrap()).collect::<Vec<_>>(), vec![cwd.join("certs"), abs_certs.clone()]);
+
+        // Empty SSL_CERT_DIR and already-absolute values stay untouched without needing cwd.
+        let (env2, state2) = prepare_env_and_state(
+            vec![
+                (OsString::from("TMPDIR"), abs_certs.clone().into_os_string()),
+                (OsString::from("SSL_CERT_DIR"), OsString::new()),
+                (OsString::from("PATH"), abs_bin.clone().into_os_string()),
+            ],
+            Some(&home),
+            &fail,
+        )
+        .unwrap();
+        let cmd2 = build_relay_command(Path::new("browse"), state2.as_deref(), &env2);
+        assert_eq!(env_of(&cmd2, "SSL_CERT_DIR"), Some(OsString::new()));
+        assert_eq!(env_of(&cmd2, "PATH").map(PathBuf::from), Some(abs_bin));
+
+        for (key, val) in [
+            ("TMPDIR", "."), ("SSL_CERT_FILE", "ca.pem"), ("SSL_CERT_DIR", "certs"),
+            ("NODE_EXTRA_CA_CERTS", "ca.pem"), ("npm_config_userconfig", "./.npmrc"), ("PATH", "./tools"),
+        ] {
+            assert!(prepare_env_and_state(pairs(&[(key, val)]), Some(&home), &fail).is_err(), "{key}");
+        }
+
+        // Managed-restart guard mirrors the same path checks, including case-insensitive npm_config_* names.
+        let paths = browse_relay::paths::Paths::rooted(home.clone());
+        let bin = home.join("bin");
+        assert!(!can_enter_working_dir(&browse_relay::paths::Paths::rooted(PathBuf::from(".browse")), Path::new(".browse/bin"), []));
+        assert!(can_enter_working_dir(&paths, &bin, pairs(&[("SSL_CERT_DIR", ""), ("npm_config_userconfig", "~/.npmrc")])));
+        for key in ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "TMPDIR", "PATH", "npm_config_userconfig", "NPM_CONFIG_CAFILE"] {
+            assert!(!can_enter_working_dir(&paths, &bin, pairs(&[(key, "rel")])), "{key}");
+        }
+        // npm expands ${VAR} before resolving paths: keep caller cwd and leave the value untouched.
+        let (npm_env, npm_state) = prepare_env_and_state(
+            pairs(&[("npm_config_userconfig", "${HOME}/.npmrc"), ("TMPDIR", "rel-tmp")]),
+            Some(&home),
+            &fail,
+        )
+        .unwrap();
+        assert_eq!(npm_state, None);
+        assert_eq!(env_of(&build_relay_command(Path::new("browse"), None, &npm_env), "npm_config_userconfig"), Some(OsString::from("${HOME}/.npmrc")));
+        assert!(!can_enter_working_dir(&paths, &bin, pairs(&[("npm_config_userconfig", "${HOME}/.npmrc")])));
+        #[cfg(unix)]
+        {
+            assert!(!can_enter_working_dir(&paths, &bin, pairs(&[("PATH", "")])));
+            assert_eq!(PathBuf::from(resolve_path_list(OsStr::new(""), true, &abs).unwrap().unwrap()), cwd);
+            let entries: Vec<PathBuf> = std::env::split_paths(&resolve_path_list(OsStr::new(":/usr/bin"), true, &abs).unwrap().unwrap()).collect();
+            assert_eq!(entries, vec![cwd.clone(), PathBuf::from("/usr/bin")]);
+
+            // Empty SSL_CERT_DIR segments do NOT mean cwd (never add the caller's project as a CA dir).
+            let (ssl_env, ssl_state) = prepare_env_and_state(pairs(&[("SSL_CERT_DIR", "/etc/ssl/certs:")]), Some(&home), &fail).unwrap();
+            assert!(ssl_state.is_some());
+            assert_eq!(env_of(&build_relay_command(Path::new("browse"), ssl_state.as_deref(), &ssl_env), "SSL_CERT_DIR"), Some(OsString::from("/etc/ssl/certs:")));
+            assert!(can_enter_working_dir(&paths, &bin, pairs(&[("SSL_CERT_DIR", "/etc/ssl/certs:")])));
+            assert_eq!(
+                resolve_path_list(OsStr::new("/etc/ssl/certs::./ca"), false, &abs).unwrap(),
+                Some(OsString::from(format!("/etc/ssl/certs::{}", cwd.join("ca").display()))),
+            );
+
+            // A cwd containing `:` cannot be joined into a Unix path list: keep caller cwd and original env.
+            let colon_cwd = tmp.0.join("project:feature");
+            let (kept, state) = prepare_env_and_state(
+                pairs(&[("TMPDIR", "rel-tmp"), ("PATH", "./bin:/usr/bin")]),
+                Some(&home),
+                &absolutize_in(&colon_cwd),
+            )
+            .unwrap();
+            assert_eq!(state, None);
+            let cmd = build_relay_command(Path::new("browse"), None, &kept);
+            assert_eq!(env_of(&cmd, "PATH"), Some(OsString::from("./bin:/usr/bin")));
+            assert_eq!(env_of(&cmd, "TMPDIR"), Some(OsString::from("rel-tmp")));
+        }
+        #[cfg(windows)]
+        {
+            assert!(can_enter_working_dir(&paths, &bin, pairs(&[("PATH", "")])));
+            assert_eq!(resolve_path_list(OsStr::new(""), false, &fail).unwrap(), Some(OsString::new()));
+        }
+    }
+
+    #[test]
+    fn relay_command_pins_xdg_roots_when_home_is_absent() {
+        let tmp = TempDir::new("no-home");
+        let cwd = tmp.0.join("caller");
+        let abs_data = tmp.0.join("abs-data");
+        let abs_bin = tmp.0.join("abs-bin");
+        let abs = absolutize_in(&cwd);
+
+        let (env, state) = prepare_env_and_state(
+            pairs(&[("XDG_DATA_HOME", abs_data.to_str().unwrap()), ("XDG_STATE_HOME", "rel/state"), ("XDG_BIN_HOME", "rel/bin")]),
+            None,
+            &abs,
+        )
+        .unwrap();
+        assert_eq!(state, Some(cwd.join(".local/state").join("browse")));
+        let command = build_relay_command(Path::new("browse"), state.as_deref(), &env);
+        assert_eq!(env_of(&command, "XDG_CONFIG_HOME").map(PathBuf::from), Some(cwd.join(".config")));
+        assert_eq!(env_of(&command, "XDG_DATA_HOME").map(PathBuf::from), Some(abs_data));
+        assert_eq!(env_of(&command, "XDG_STATE_HOME").map(PathBuf::from), Some(cwd.join(".local/state")));
+        assert_eq!(env_of(&command, "XDG_CACHE_HOME").map(PathBuf::from), Some(cwd.join(".cache")));
+        assert_eq!(env_of(&command, "XDG_BIN_HOME").map(PathBuf::from), Some(cwd.join(".local/bin")));
+
+        let abs_state = tmp.0.join("abs-state");
+        let (env2, state2) = prepare_env_and_state(
+            pairs(&[("XDG_STATE_HOME", abs_state.to_str().unwrap()), ("XDG_BIN_HOME", abs_bin.to_str().unwrap())]),
+            None,
+            &abs,
+        )
+        .unwrap();
+        assert_eq!(state2, Some(abs_state.join("browse")));
+        let command2 = build_relay_command(Path::new("browse"), state2.as_deref(), &env2);
+        assert_eq!(env_of(&command2, "XDG_DATA_HOME").map(PathBuf::from), Some(cwd.join(".local/share")));
+        assert_eq!(env_of(&command2, "XDG_STATE_HOME").map(PathBuf::from), Some(abs_state));
+        assert_eq!(env_of(&command2, "XDG_BIN_HOME").map(PathBuf::from), Some(abs_bin));
+    }
+
+    #[test]
+    fn prepare_working_dir_falls_back_to_home_or_errors_when_state_fails() {
+        let tmp = TempDir::new("fallback");
+        let blocked = tmp.0.join("blocked");
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let home = tmp.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(prepare_working_dir(&blocked, Some(&home)).unwrap(), home);
+        assert!(prepare_working_dir(&blocked, Some(&tmp.0.join("missing"))).is_err());
+        assert!(prepare_working_dir(&blocked, None).is_err());
+    }
+
+    #[test]
+    fn scope_command_sets_working_dir_and_uses_resolved_executable() {
+        let tmp = TempDir::new("scope");
+        let working_dir = tmp.0.join("state");
+        let executable = tmp.0.join("bin").join("browse");
+        let command = build_scope_command(Path::new("/usr/bin/systemd-run"), &executable, Some(&working_dir), &[]);
+        assert_eq!(command.get_program(), OsStr::new("/usr/bin/systemd-run"));
+        assert_eq!(command.get_current_dir(), Some(working_dir.as_path()));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("--user"), OsStr::new("--scope"), OsStr::new("--collect"), OsStr::new("--quiet"),
+                OsStr::new("--description=browse relay"), OsStr::new("--"), executable.as_os_str(), OsStr::new("serve"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_relay_command_runs_in_state_dir_with_absolute_browser_home() {
+        let tmp = TempDir::new("spawn");
+        let root = tmp.0.join("abs-home");
+        let (env, state) = prepare_env_and_state(pairs(&[("OPENCODE_BROWSER_HOME", root.to_str().unwrap())]), Some(&tmp.0), &absolutize_in(&tmp.0)).unwrap();
+        let working_dir = prepare_working_dir(&state.unwrap(), Some(&tmp.0)).unwrap();
+        let mut command = build_relay_command(Path::new("/bin/sh"), Some(&working_dir), &env);
+        let output = command.args(["-c", "pwd && printf '%s\\n' \"$OPENCODE_BROWSER_HOME\""]).stdout(Stdio::piped()).output().unwrap();
+        assert!(output.status.success());
+        let lines: Vec<String> = String::from_utf8(output.stdout).unwrap().lines().map(str::to_owned).collect();
+        let expected = std::fs::canonicalize(&working_dir).unwrap();
+        assert_eq!(std::fs::canonicalize(&lines[0]).unwrap(), expected);
+        assert_eq!(std::fs::canonicalize(&lines[1]).unwrap(), expected);
     }
 }
 
