@@ -109,8 +109,8 @@ rulesets below require their review. The jobs that need a secret run in the envi
 
 ## How a dev install gets its extension
 
-For Firefox 140+, use the [signed add-on](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse) once
-published, or unpack the [dev zip](https://anoma.ly/release/browse/extension/dev/firefox) and load `manifest.json`
+For Firefox 140+, use the [signed add-on](https://addons.mozilla.org/en-US/firefox/addon/opencode-browse/), or
+unpack the [dev zip](https://anoma.ly/release/browse/extension/dev/firefox) and load `manifest.json`
 temporarily via `about:debugging`. Run `browse firefox --webext` and confirm the code. Firefox stays open and
 `navigator.webdriver` stays `false` in a normal session. Background screenshots use `captureTab`; input is
 synthetic (`isTrusted: false`). Use `browse firefox` (WebDriver BiDi) for trusted input and Chromium for CDP PDF

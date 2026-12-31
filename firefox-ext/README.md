@@ -4,7 +4,7 @@ Drives your real Firefox browser over `browse`'s authenticated local relay **wit
 
 ## Pair with Firefox 140+
 
-1. Once published, install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse). Pair without relaunching Firefox.
+1. Install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/en-US/firefox/addon/opencode-browse/). Pair without relaunching Firefox.
 
    For a temporary install, unzip the [dev build](https://anoma.ly/release/browse/extension/dev/firefox) and select its `manifest.json` under `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…**. Repeat after restarting Firefox.
 
