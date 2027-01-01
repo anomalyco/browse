@@ -45,4 +45,6 @@ Use `browse firefox --webext` for everyday signed-in Firefox tabs without remote
 
 The `settings` tool reads and changes the browse Chrome extension's settings, so it doesn't apply to Firefox. For Firefox, set the relay's environment variables (such as `OPENCODE_BROWSER_HUMAN_INPUT` or `OPENCODE_BROWSER_IDLE_TAB_TTL_MS`) instead.
 
+Firefox for Android has no browser windows for add-ons to open, so a tab requested in a new window opens as a normal tab there.
+
 For CDP features such as PDF export or recording, use Chromium.
