@@ -271,7 +271,8 @@ extension from your browser to finish.
   "separate" windows, their window stays the agents'). browse can't tell after a restart which of them were opened
   with `keepOpen`, so it keeps them all open until an agent or you close them.
 - **Hand an agent one of your tabs** by clicking the toolbar button on it. The badge shows **ON**; click again to take
-  it back. While an agent works the badge reads **RUN**, and **WAIT** when it needs you. The button always works: a
+  it back. Turning it on leaves the tab in the tab group it's in, or in none.
+  While an agent works the badge reads **RUN**, and **WAIT** when it needs you. The button always works: a
   click while an agent runs stops it and takes the tab back, and a tab an agent opened stays open as your own. The browser's debugging bar (**Cancel**, or **OK** in some browsers)
   disconnects browse from every tab; browse shows a notification when that happens, and clicking the browse button on a
   tab lends it again. Chrome's own pages, the Web Store included, can't be lent.

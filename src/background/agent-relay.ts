@@ -213,8 +213,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
 
   /**
    * The user is lending this tab with the toolbar button. Stop treating it as a tab an agent opened, so idle cleanup
-   * never closes it, and drop a cancel mark so the relay's follow-up `tabs.ungroup` only takes it out of the agent
-   * group. Restore the stored tracking first: forgetting before a restore would let the stored entry come back.
+   * never closes it, and drop a cancel mark so it can't swallow a later ungroup. The tab keeps its group.
+   * Restore the stored tracking first: forgetting before a restore would let the stored entry come back.
    */
   const lendTab = async (tabId: number) => {
     await TabCleanup.isTracked(tabId).catch(() => undefined)
