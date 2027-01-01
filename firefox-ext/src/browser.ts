@@ -121,7 +121,8 @@ export interface FirefoxBrowserApi {
     >
     onActivated?: BrowserEventTarget<(activeInfo: { tabId: number; windowId: number }) => void>
   }
-  windows: {
+  /** Absent in Firefox for Android. */
+  windows?: {
     getAll?(getInfo?: { windowTypes?: string[] }): Promise<BrowserWindow[]>
     create(createData: { focused?: boolean; url?: string }): Promise<BrowserWindow>
     update(windowId: number, updateInfo: { focused?: boolean }): Promise<BrowserWindow>

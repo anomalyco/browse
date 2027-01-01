@@ -9,6 +9,7 @@ import {
   type BrowserEventTarget,
   type BrowserFrameInfo,
   type BrowserNavDetails,
+  type FirefoxBrowserApi,
 } from "./browser"
 import {
   createAutoPairInterceptor,
@@ -180,8 +181,16 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
     params: Record<string, unknown>,
     isCurrent: () => boolean = () => true,
   ): Promise<unknown> {
-    async function openTabInNewWindow(url: string, active: boolean, isCurrent: () => boolean) {
-      const win = await ffBrowser().windows.create({ focused: active, url })
+    // Firefox for Android has no `windows` API.
+    const windows = ffBrowser().windows
+
+    async function openTabInNewWindow(
+      windows: NonNullable<FirefoxBrowserApi["windows"]>,
+      url: string,
+      active: boolean,
+      isCurrent: () => boolean,
+    ) {
+      const win = await windows.create({ focused: active, url })
       const tab = win.tabs?.[0]
       if (!tab || typeof tab.id !== "number") {
         throw { code: "protocol", message: "windows.create returned no tab" }
@@ -202,8 +211,9 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
         // Preserve explicit `about:blank` so Firefox does not substitute a customized new-tab page.
         const url = typeof params.url === "string" && params.url.length > 0 ? params.url : "about:blank"
         const active = Boolean(params.active)
-        if (params.newWindow) {
-          return openTabInNewWindow(url, active, isCurrent)
+        // Without windows, a new-window request opens a normal tab.
+        if (params.newWindow && windows) {
+          return openTabInNewWindow(windows, url, active, isCurrent)
         }
         let windowId: number | undefined
         if (params.besideTabId !== undefined) {
@@ -227,12 +237,12 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
             windowId === undefined &&
             params.besideTabId === undefined &&
             isCurrent() &&
-            typeof ffBrowser().windows.getAll === "function"
+            typeof windows?.getAll === "function"
           ) {
-            const normalWindows = await ffBrowser().windows.getAll!({ windowTypes: ["normal"] }).catch(() => null)
+            const normalWindows = await windows.getAll({ windowTypes: ["normal"] }).catch(() => null)
             if (Array.isArray(normalWindows) && normalWindows.length === 0) {
               if (!isCurrent()) throw { code: "disconnected", message: "connection closed before tabs.create" }
-              return openTabInNewWindow(url, active, isCurrent)
+              return openTabInNewWindow(windows, url, active, isCurrent)
             }
           }
           throw err
@@ -247,7 +257,7 @@ export function createBackgroundController(net: NetworkManager, onBadgeUpdate: (
           if (typeof tab.windowId === "number") {
             assertGrantStillValid(tab.id, createdGrant, isCurrent, "tabs.create focus window")
             try {
-              await ffBrowser().windows.update(tab.windowId, { focused: true })
+              await windows?.update(tab.windowId, { focused: true })
             } catch {}
           }
           assertGrantStillValid(tab.id, createdGrant, isCurrent, "tabs.create activate tab")
@@ -832,7 +842,7 @@ if (hasFfBrowser() && ffBrowser().tabs) {
         return ffBrowser().tabs
           .update(payload.tabId, { active: true })
           .then((tab) =>
-            tab && typeof tab.windowId === "number" ? ffBrowser().windows.update(tab.windowId, { focused: true }) : undefined,
+            tab && typeof tab.windowId === "number" ? ffBrowser().windows?.update(tab.windowId, { focused: true }) : undefined,
           )
           .then(() => ({ ok: true }))
           .catch(() => ({ ok: false }))
@@ -842,7 +852,7 @@ if (hasFfBrowser() && ffBrowser().tabs) {
   })
 
   ffBrowser().tabs.onActivated?.addListener(() => relay.updateBadge())
-  ffBrowser().windows.onFocusChanged?.addListener(() => relay.updateBadge())
+  ffBrowser().windows?.onFocusChanged?.addListener(() => relay.updateBadge())
   autoPair.attach()
   net.attachListeners(relay.emit)
   relay.start(controller.handleRpc)
