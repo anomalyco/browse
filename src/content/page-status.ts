@@ -10,10 +10,11 @@
 // the extension's isolated world, adds nothing to the page's DOM until a handoff waits for the user, and then
 // shows the card in a closed shadow root on a host element without an id, in the top layer, restoring it when
 // the page removes, hides or restyles it, and back on top when the page opens a modal dialog, a fullscreen element,
-// or a popover or dialog over the card after it. Only a real click (event.isTrusted) on Continue completes the
-// handoff. The top-layer host is only as big as the card and its pill, and the blue edge around the page is drawn
-// outside the top layer: a password manager's menu elsewhere in the page (its own popover) stays on top and
-// uncovered, so the user can sign in with it during the handoff.
+// or a popover or dialog over the card after it. Only the user's own click on Continue completes the handoff, and it
+// does so even when the page stops clicks before they reach the card (onPress). The top-layer host is only as big as
+// the card and its pill, and the blue edge around the page is drawn outside the top layer: a password manager's menu
+// elsewhere in the page (its own popover) stays on top and uncovered, so the user can sign in with it during the
+// handoff.
 // The toolbar badge shows the other states (ON, RUN).
 import { pageStatusFromJson, type PageStatus } from "../agent-relay/protocol"
 
@@ -480,6 +481,55 @@ function evictForeignFrames(root: Node): number {
   return sweep(isPasswordManagerHost, false)
 }
 
+/** Tells the background the user pressed Continue, once per handoff. */
+function complete(handoffId: string | undefined) {
+  if (!alive() || !handoffId || handoffId !== current?.handoffId || completing === handoffId) return
+  completing = handoffId
+  render()
+  void chrome.runtime.sendMessage({ action: "handoff.complete", handoffId }).catch(() => {
+    completing = undefined
+    render()
+  })
+}
+
+/** How long a press waits for its click, which a touch screen sends a moment after the finger lifts. */
+const CLICK_WAIT_MS = 300
+
+/**
+ * Completes the handoff when the user presses `button`. Page scripts can't reach the closed root, but a capturing
+ * listener on window runs before the button's own and can keep the click from it, so two more signs of it count:
+ * - the button's built-in action, asking to open `activated` (never shown): it happens even when no listener here
+ *   got the click, and the page doesn't see it. Only canceling the click (preventDefault) stops it.
+ * - a pointer pressed and released on the button with no click after it.
+ */
+function onPress(button: HTMLElement, activated: HTMLElement) {
+  let pressed = false
+  let fallback: ReturnType<typeof setTimeout> | undefined
+  button.addEventListener("click", (event) => {
+    clearTimeout(fallback)
+    // A script's click must not run the built-in action either.
+    if (!event.isTrusted) return event.preventDefault()
+    complete(current?.handoffId)
+  })
+  activated.addEventListener("beforetoggle", (event) => {
+    event.preventDefault()
+    clearTimeout(fallback)
+    // This event is trusted even after a script's click, so ask for a recent user gesture too.
+    if (event.isTrusted && navigator.userActivation.isActive) complete(current?.handoffId)
+  })
+  button.addEventListener("pointerdown", (event) => {
+    pressed = event.isTrusted && event.button === 0
+  })
+  for (const type of ["pointerleave", "pointercancel"]) button.addEventListener(type, () => (pressed = false))
+  button.addEventListener("pointerup", (event) => {
+    if (!pressed || !event.isTrusted) return
+    pressed = false
+    const handoffId = current?.handoffId
+    clearTimeout(fallback)
+    fallback = setTimeout(() => complete(handoffId), CLICK_WAIT_MS)
+  })
+}
+
 function create() {
   edge = document.createElement("div")
   edge.attachShadow({ mode: "closed" }).innerHTML = `<style>${EDGE_STYLE}</style><div id="vignette"></div>`
@@ -491,21 +541,11 @@ function create() {
       <div id="head"><span id="dot"></span><span id="title">Your turn</span><span id="source">${MARK}browse</span></div>
       <p id="origin"></p>
       <p id="message"></p>
-      <div id="actions"><button id="continue" type="button">Continue</button></div>
+      <div id="actions"><button id="continue" type="button" popovertarget="activated">Continue</button></div>
     </div>
+    <div id="activated" popover="manual"></div>
     <div id="pill" role="status" aria-live="polite">${MARK}<span id="label"></span><span id="light"></span></div>`
-  root.getElementById("continue")!.addEventListener("click", (event) => {
-    // Page scripts can't reach the closed root, and only the user's own click counts.
-    if (!event.isTrusted || !alive()) return
-    const handoffId = current?.handoffId
-    if (!handoffId || completing === handoffId) return
-    completing = handoffId
-    render()
-    void chrome.runtime.sendMessage({ action: "handoff.complete", handoffId }).catch(() => {
-      completing = undefined
-      render()
-    })
-  })
+  onPress(root.getElementById("continue")!, root.getElementById("activated")!)
   // The page can close the popover (hidePopover); open it again while the handoff waits, rate-limited with retop().
   const element = host
   element.addEventListener("toggle", (event) => {

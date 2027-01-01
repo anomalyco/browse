@@ -6,7 +6,7 @@ import { installChrome, type StubEvent } from "../chrome-stub"
 // own, because it installs DOM globals the other files must not see.
 
 type Listener = (event: FakeEvent) => void
-type FakeEvent = { type: string; target?: unknown; isTrusted?: boolean; newState?: string }
+type FakeEvent = { type: string; target?: unknown; isTrusted?: boolean; newState?: string; button?: number; preventDefault?: () => void }
 
 class FakeEventTarget {
   private readonly listeners = new Map<string, Listener[]>()
@@ -17,7 +17,7 @@ class FakeEventTarget {
     this.listeners.set(type, (this.listeners.get(type) ?? []).filter((other) => other !== listener))
   }
   dispatchEvent(event: FakeEvent) {
-    for (const listener of this.listeners.get(event.type) ?? []) listener({ target: this, ...event })
+    for (const listener of this.listeners.get(event.type) ?? []) listener({ target: this, preventDefault() {}, ...event })
   }
 }
 
@@ -324,6 +324,46 @@ describe("handoff card", () => {
     expect(sent.filter((message) => message.action === "handoff.complete")).toEqual([{ action: "handoff.complete", handoffId }])
     expect(button().disabled).toBe(true)
     expect(button().textContent).toBe("Continuing…")
+  })
+
+  test("completes when the page stops the click before it reaches the button", () => {
+    const userActivation = { isActive: false }
+    Object.defineProperty(navigator, "userActivation", { value: userActivation, configurable: true })
+    const handoffId = waitFor()
+    const activate = () => card().getElementById("activated")!.dispatchEvent({ type: "beforetoggle", isTrusted: true, newState: "open" })
+    // A script's click also runs the button's built-in action, but without a user gesture.
+    activate()
+    expect(sent).toEqual([])
+    userActivation.isActive = true
+    activate()
+    activate()
+    expect(sent).toEqual([{ action: "handoff.complete", handoffId }])
+  })
+
+  test("completes when the page cancels the click, only for a press released on the button", async () => {
+    await withFakeTimeouts(async (timers) => {
+      const handoffId = waitFor()
+      const pointer = (type: string, isTrusted = true) => button().dispatchEvent({ type, isTrusted, button: 0 })
+      pointer("pointerup")
+      pointer("pointerdown", false)
+      pointer("pointerup", false)
+      pointer("pointerdown")
+      pointer("pointerleave")
+      pointer("pointerup")
+      expect(timers.size).toBe(0)
+      pointer("pointerdown")
+      pointer("pointerup")
+      expect(sent).toEqual([])
+      fireNextTimer(timers)
+      expect(sent).toEqual([{ action: "handoff.complete", handoffId }])
+      // A press for one handoff never completes the next.
+      waitFor()
+      pointer("pointerdown")
+      pointer("pointerup")
+      waitFor()
+      fireNextTimer(timers)
+      expect(sent).toHaveLength(1)
+    })
   })
 
   test("Continue works again when the background can't be reached", async () => {

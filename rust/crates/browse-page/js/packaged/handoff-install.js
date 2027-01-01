@@ -83,6 +83,7 @@
   s.remove = (result) => {
     observer.disconnect();
     removeEventListener('pagehide', onHide, true);
+    clearTimeout(fallback);
     clearTimeout(timer);
     host.remove();
     if (all[id] === s) delete all[id];
@@ -105,23 +106,59 @@
     }
     return false;
   };
-  const valid = (event) => {
+  const valid = (event, x, y) => {
     const el = document.documentElement;
     return event.isTrusted === true
       && performance.now() - s.armedAt >= 500
       && host.isConnected && host.parentNode === el && host.nextSibling === null
-      && document.elementFromPoint(event.clientX, event.clientY) === host
+      && document.elementFromPoint(x, y) === host
       && shown(host) && shown(el)
       && !covered();
   };
-  const choose = (outcome) => (event) => {
-    event.stopPropagation();
-    if (!valid(event)) { s.ensure(true); return; }
+  const finish = (outcome) => {
+    if (all[id] !== s) return;
     results[id] = outcome;
     s.remove(outcome);
   };
-  proceed.addEventListener('click', choose('continue'));
-  cancel.addEventListener('click', choose('cancel'));
+  // A capturing listener on the page's window runs before the button's own and can keep the click from it, so two more
+  // signs of the user's click count: the button's built-in action (asking to open a popover that is never shown), which
+  // only canceling the click stops, and a pointer pressed and released on the button with no click after it.
+  let fallback;
+  const onPress = (b, outcome) => {
+    b.addEventListener('click', (event) => {
+      event.stopPropagation();
+      clearTimeout(fallback);
+      if (valid(event, event.clientX, event.clientY)) { finish(outcome); return; }
+      event.preventDefault();
+      s.ensure(true);
+    });
+    const activated = document.createElement('div');
+    activated.popover = 'manual';
+    root.append(activated);
+    b.popoverTargetElement = activated;
+    activated.addEventListener('beforetoggle', (event) => {
+      event.preventDefault();
+      clearTimeout(fallback);
+      const r = b.getBoundingClientRect();
+      // This event is trusted even after a script's click, so ask for a recent user gesture too.
+      const user = navigator.userActivation && navigator.userActivation.isActive;
+      if (user && valid(event, (r.left + r.right) / 2, (r.top + r.bottom) / 2)) finish(outcome);
+      else s.ensure(true);
+    });
+    let pressed = false;
+    b.addEventListener('pointerdown', (event) => { pressed = event.isTrusted === true && event.button === 0; });
+    for (const type of ['pointerleave', 'pointercancel']) b.addEventListener(type, () => { pressed = false; });
+    b.addEventListener('pointerup', (event) => {
+      if (!pressed) return;
+      pressed = false;
+      clearTimeout(fallback);
+      if (!valid(event, event.clientX, event.clientY)) { s.ensure(true); return; }
+      // A touch screen sends the click a moment after the finger lifts.
+      fallback = setTimeout(() => finish(outcome), 300);
+    });
+  };
+  onPress(proceed, 'continue');
+  onPress(cancel, 'cancel');
   const onHide = () => s.remove(null);
   addEventListener('pagehide', onHide, true);
   const timer = setTimeout(() => s.remove(null), Math.max(0, deadline - Date.now()));
