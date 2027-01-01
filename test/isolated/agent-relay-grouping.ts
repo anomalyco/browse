@@ -394,6 +394,7 @@ describe("grouping: one shared group for all agents (default)", () => {
     await userWindow()
     const stillMarked = await agentTab("github")
     const markerGone = await agentTab("linear")
+    const groupId = stillMarked.groupId
     for (const tabId of [stillMarked.tabId, markerGone.tabId]) event("debugger.onDetach").emit({ tabId }, "canceled_by_user")
     await canceledAtOnce([stillMarked.tabId, markerGone.tabId])
     // An old relay follows the cancel with an ungroup, which consumes the mark; a new relay does not, so the mark is
@@ -403,9 +404,9 @@ describe("grouping: one shared group for all agents (default)", () => {
       await relay.attachTab(tabId)
       await toolbarClicked(tabId)
       await relayLendFollowUp(tabId)
-      // Lending hands the tab to the user: open, out of the agent group, and no longer closed by idle cleanup.
+      // Lending hands the tab to the user: open, still in its group, and no longer closed by idle cleanup.
       expect(stub.state.tabs.has(tabId)).toBe(true)
-      expect(tab(tabId).groupId).toBe(-1)
+      expect(tab(tabId).groupId).toBe(groupId)
       expect(await TabCleanup.isTracked(tabId)).toBe(false)
       // Taking it back with the toolbar leaves it open too.
       await relay.attachTab(tabId)
@@ -414,6 +415,22 @@ describe("grouping: one shared group for all agents (default)", () => {
       await command("pageStatus.clear", { tabId })
       await command("action.setAttached", { tabId, attached: false })
       expect(stub.state.tabs.has(tabId)).toBe(true)
+      expect(tab(tabId).groupId).toBe(-1)
+      expect(await TabCleanup.isTracked(tabId)).toBe(false)
+    }
+  })
+
+  test("lending a tab leaves it in the agent group, or out of it, as the user has it", async () => {
+    await stub.chrome.storage.local.set({ agentTabsGrouping: "shared" })
+    const { user, userTab: inside } = await userWindow()
+    const outside = (await stub.chrome.tabs.create({ windowId: user.id, url: "https://example.com/" })).id!
+    const agent = await agentTab("github")
+    await stub.chrome.tabs.group({ tabIds: [inside], groupId: agent.groupId })
+    for (const [tabId, groupId] of [[inside, agent.groupId], [outside, -1]] as const) {
+      await relay.attachTab(tabId)
+      await toolbarClicked(tabId)
+      await relayLendFollowUp(tabId)
+      expect(tab(tabId).groupId).toBe(groupId)
       expect(await TabCleanup.isTracked(tabId)).toBe(false)
     }
   })
