@@ -416,6 +416,15 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
         other => bail!("action must be goto, back, forward or reload; got {other:?}"),
     };
     match &nav {
+        Some(NavResult { blocked: true, pending, .. }) => {
+            if let Some(pending) = pending {
+                out.insert("pending".into(), json!(pending));
+            }
+            out.insert(
+                "warning".into(),
+                json!(format!("Another extension's UI blocked verifying {wait}; inspect the page before repeating it.")),
+            );
+        }
         Some(NavResult { pending: Some(pending), .. }) => {
             navigation::record_nav_timeout(&mut out, Some(pending), Some(c.page.main_url().as_str()), wait, timeout);
         }
@@ -706,7 +715,7 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
                 _ => {}
             }
-            let secret = page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+            let secret = page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(true);
             if secret {
                 return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
             }
@@ -3272,5 +3281,153 @@ mod tests {
         assert!(err.contains("enter blocked"), "{err}");
         assert_eq!(failed_keys, vec!["Alt", "ArrowDown", "u", "k", "Enter", "Escape"]);
         assert!(!still_open);
+    }
+
+    fn base_protected_driver(events: tokio::sync::broadcast::Sender<browse_core::PageEvent>, protected_nav: bool) -> ProtectedFlowDriver {
+        ProtectedFlowDriver {
+            events,
+            log: Arc::new(std::sync::Mutex::new(Vec::new())),
+            interrupt_first_fill: Default::default(),
+            interrupt_first_focus: Default::default(),
+            interrupt_first_insert: Default::default(),
+            protected_nav,
+            redirect_mismatch: false,
+            popup: Default::default(),
+            popup_on_pointer: None,
+            cut_off: Default::default(),
+            fail_locate: false,
+            key_mode: None,
+            drag_mode: None,
+            second_kind: None,
+            fill_needsvalue: false,
+        }
+    }
+
+    type CallHook = Box<dyn Fn(&str) -> Option<browse_core::Eval> + Send + Sync>;
+
+    struct CallOverrideDriver {
+        inner: ProtectedFlowDriver,
+        url: Option<&'static str>,
+        on_call: CallHook,
+    }
+
+    #[async_trait]
+    impl browse_core::CaptureDriver for CallOverrideDriver {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> { self.inner.console().await }
+        async fn network(&self, o: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> { self.inner.network(o).await }
+        async fn body(&self, r: &browse_core::RequestId, k: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> { self.inner.body(r, k).await }
+    }
+
+    #[async_trait]
+    impl TabDriver for CallOverrideDriver {
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> { self.inner.events() }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            match self.url {
+                Some(url) => Ok(vec![browse_core::Frame { id: "main".into(), parent: None, url: url.into(), name: String::new(), document: browse_core::DocumentId(1) }]),
+                None => self.inner.frames().await,
+            }
+        }
+        async fn navigate(&self, u: &str, r: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> { self.inner.navigate(u, r).await }
+        async fn reload(&self, i: bool) -> browse_core::DriverResult<()> { self.inner.reload(i).await }
+        async fn traverse_history(&self, d: i32) -> browse_core::DriverResult<bool> { self.inner.traverse_history(d).await }
+        async fn evaluate(&self, r: &browse_core::Realm, e: &str, o: browse_core::CallOptions) -> browse_core::Eval { self.inner.evaluate(r, e, o).await }
+        async fn call(&self, r: &browse_core::Receiver, decl: &str, a: &[browse_core::Arg], o: browse_core::CallOptions) -> browse_core::Eval {
+            if let Some(reply) = (self.on_call)(decl) { return reply; }
+            self.inner.call(r, decl, a, o).await
+        }
+        async fn release(&self, r: Vec<browse_core::RemoteRef>) { self.inner.release(r).await }
+        async fn adopt(&self, r: &browse_core::RemoteRef, w: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.adopt(r, w).await }
+        async fn frame_element(&self, f: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> { self.inner.frame_element(f).await }
+        async fn content_frame(&self, r: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> { self.inner.content_frame(r).await }
+        async fn set_files(&self, r: &browse_core::RemoteRef, p: &[std::path::PathBuf]) -> browse_core::DriverResult<()> { self.inner.set_files(r, p).await }
+        async fn pointer(&self, e: browse_core::PointerEvent) -> browse_core::DriverResult<()> { self.inner.pointer(e).await }
+        async fn key(&self, e: browse_core::KeyEvent) -> browse_core::DriverResult<()> { self.inner.key(e).await }
+        async fn insert_text(&self, t: &str) -> browse_core::DriverResult<()> { self.inner.insert_text(t).await }
+        async fn drag(&self, a: (f64, f64), b: (f64, f64), s: &[browse_core::PointerStep], m: browse_core::Modifiers) -> browse_core::DragDelivery { self.inner.drag(a, b, s, m).await }
+        async fn answer_dialog(&self, a: bool, t: Option<&str>) -> browse_core::DriverResult<()> { self.inner.answer_dialog(a, t).await }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> { self.inner.viewport().await }
+        async fn screenshot(&self, s: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> { self.inner.screenshot(s).await }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+    }
+
+    #[tokio::test]
+    async fn fill_hides_value_when_is_secret_fails_or_returns_non_bool() {
+        let fill_tool = tools().into_iter().find(|t| t.spec().name == "fill").unwrap();
+        let secret = "s3cr3t-p@ss";
+        for case in 0..3 {
+            let driver = Arc::new(CallOverrideDriver {
+                inner: base_protected_driver(tokio::sync::broadcast::channel(16).0, false),
+                url: None,
+                on_call: Box::new(move |decl| {
+                    decl.contains("this.isSecret(").then(|| match case {
+                        0 => Err(browse_core::DriverError::Protocol("boom".into())),
+                        1 => Ok(Ok(browse_core::Evaluated::Json(Value::Null))),
+                        _ => Ok(Ok(browse_core::Evaluated::Json(json!("false")))),
+                    })
+                }),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let out = fill_tool.call(ctx, json!({ "tab": 1, "selector": "#pw", "value": secret })).await.unwrap();
+            assert!(!out.is_error, "{}", text_of(&out));
+            let body = text_of(&out);
+            assert!(!body.contains(secret), "leaked plaintext: {body}");
+            assert!(body.contains("[hidden: 11 characters]"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_ui_block_is_not_reported_as_lifecycle_ready() {
+        let make_ctx = || {
+            let driver = Arc::new(base_protected_driver(tokio::sync::broadcast::channel(16).0, true));
+            ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() }
+        };
+
+        let ctx = make_ctx();
+        let c = open_tab(&ctx, 1).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert!(!navigation::wait_lifecycle(&c.page, browse_core::LoadState::Load, None, deadline).await);
+
+        let nav = navigation::goto(&c.page, "https://login.example/passkey", WaitUntil::Load, Duration::from_secs(5), None).await.unwrap();
+        assert!(nav.blocked && !nav.timed_out, "{nav:?}");
+        c.page.release().await;
+
+        let wait_tool = tools().into_iter().find(|t| t.spec().name == "wait_for").unwrap();
+        let out = wait_tool.call(make_ctx(), json!({ "tab": 1, "load": "load", "timeout": 5000 })).await.unwrap();
+        assert!(out.is_error, "{}", text_of(&out));
+        let body = text_of(&out);
+        assert!(body.contains("blocked") && !body.contains("Timed out") && !body.contains("login.example"), "{body}");
+
+        // Protected UI appearing after load + network idle, during DOM settling (initial call or hidden-tab poll),
+        // must also fail as blocked without embedding the current URL.
+        for block_on_poll in [false, true] {
+            let (events, _) = tokio::sync::broadcast::channel(16);
+            let tx = events.clone();
+            let dom_calls = std::sync::atomic::AtomicUsize::new(0);
+            let driver = Arc::new(CallOverrideDriver {
+                inner: base_protected_driver(events, false),
+                url: Some("https://login.example/callback?code=secret-oauth-code"),
+                on_call: Box::new(move |decl| {
+                    decl.contains("this.domQuiet(").then(|| {
+                        if block_on_poll && dom_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Ok(Ok(browse_core::Evaluated::Json(json!({ "epoch": 1, "hidden": true }))))
+                        } else {
+                            Err(browse_core::DriverError::ProtectedUi { message: "Another extension's popup is covering the page.".into(), interrupted: false })
+                        }
+                    })
+                }),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                for state in [browse_core::LoadState::Load, browse_core::LoadState::NetworkIdle] {
+                    let _ = tx.send(browse_core::PageEvent::Loaded { frame: "main".into(), document: browse_core::DocumentId(1), state });
+                }
+            });
+            let out = wait_tool.call(ctx, json!({ "tab": 1, "load": "settle", "timeout": 5000 })).await.unwrap();
+            assert!(out.is_error, "block_on_poll={block_on_poll}: {}", text_of(&out));
+            let body = text_of(&out);
+            assert!(body.contains("blocked") && !body.contains("Timed out"), "block_on_poll={block_on_poll}: {body}");
+            assert!(!body.contains("secret-oauth-code") && !body.contains("login.example"), "block_on_poll={block_on_poll}: leaked URL: {body}");
+        }
     }
 }

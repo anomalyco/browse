@@ -1000,7 +1000,8 @@ pub async fn call_tool_as(relay: &Arc<Relay>, caller: Caller, request: ToolCallR
         match outcome {
             Some(outcome) => rlog!("tool.outcome", tool = name.clone(), tabId = tab, ms = ms, outcome = outcome),
             None => {
-                rlog!("tool.error", tool = name.clone(), tabId = tab, ms = ms, error = text.chars().take(500).collect::<String>());
+                let logged = logged_tool_error(&name, &text);
+                rlog!("tool.error", tool = name.clone(), tabId = tab, ms = ms, error = logged);
                 // The call failed: an argument it ignored is often the one it needed under another name.
                 if let Some(note) = ignored.filter(|_| !cancelled) {
                     match output.content.iter_mut().rev().find_map(|c| if let Content::Text { text } = c { Some(text) } else { None }) {
@@ -1059,6 +1060,21 @@ fn structure(output: &mut ToolOutput) {
     }
 }
 
+/// A failed tool call's message trimmed for `relay.log`: strips appended recovery snapshots and, for `execute`,
+/// trailing `Warnings:` and `Page: ...` sections (which can carry raw redirect URLs with query or fragment tokens).
+fn logged_tool_error(tool: &str, text: &str) -> String {
+    let mut stripped = browse_page::strip_error_snapshot(text);
+    if tool == "execute" {
+        let end = ["\n\nWarnings:\n", "\n\nPage: "]
+            .into_iter()
+            .filter_map(|marker| stripped.find(marker))
+            .min()
+            .unwrap_or(stripped.len());
+        stripped = &stripped[..end];
+    }
+    stripped.chars().take(500).collect()
+}
+
 /// Warnings go after the output as text, and into its structured content when it has some: clients that read that
 /// would never see the text.
 fn add_warnings(output: &mut ToolOutput, warnings: Vec<String>) {
@@ -1066,7 +1082,21 @@ fn add_warnings(output: &mut ToolOutput, warnings: Vec<String>) {
         return;
     }
     if let Some(Value::Object(structured)) = output.structured_content.as_mut() {
-        structured.insert("warnings".into(), json!(warnings));
+        let extra = warnings.iter().cloned().map(Value::String);
+        match structured.get_mut("warnings") {
+            Some(Value::Array(existing)) => existing.extend(extra),
+            Some(existing @ Value::Null) => *existing = Value::Array(extra.collect()),
+            Some(existing) => {
+                let prev = std::mem::replace(existing, Value::Null);
+                let mut merged = Vec::with_capacity(1 + warnings.len());
+                merged.push(prev);
+                merged.extend(extra);
+                *existing = Value::Array(merged);
+            }
+            None => {
+                structured.insert("warnings".into(), Value::Array(extra.collect()));
+            }
+        }
     }
     output.content.extend(warnings.into_iter().map(|warning| Content::Text { text: format!("Warning: {warning}") }));
 }
@@ -1247,5 +1277,32 @@ mod warning_tests {
         let mut quiet = ToolOutput { structured_content: Some(json!({ "value": 1 })), ..ToolOutput::text("1") };
         add_warnings(&mut quiet, Vec::new());
         assert_eq!(quiet.structured_content, Some(json!({ "value": 1 })));
+
+        let mut existing = ToolOutput { structured_content: Some(json!({ "value": 1, "warnings": ["from tool"] })), ..ToolOutput::text("1") };
+        add_warnings(&mut existing, vec!["from relay".into()]);
+        assert_eq!(existing.structured_content, Some(json!({ "value": 1, "warnings": ["from tool", "from relay"] })));
+
+        let mut scalar = ToolOutput { structured_content: Some(json!({ "warnings": "from tool" })), ..ToolOutput::text("{}") };
+        add_warnings(&mut scalar, vec!["from relay".into()]);
+        assert_eq!(scalar.structured_content, Some(json!({ "warnings": ["from tool", "from relay"] })));
+
+        let mut nulled = ToolOutput { structured_content: Some(json!({ "warnings": null })), ..ToolOutput::text("{}") };
+        add_warnings(&mut nulled, vec!["from relay".into()]);
+        assert_eq!(nulled.structured_content, Some(json!({ "warnings": ["from relay"] })));
+    }
+
+    #[test]
+    fn logged_tool_error_strips_execute_page_aftermath_and_snapshots() {
+        let exec_err = "tab: 1\n\nError: Another extension's UI blocked waiting for the page to reach load\n    at execute.js:1:1\n\nPage: moved from https://a.example/ to https://login.example/callback?code=secret-token";
+        let logged = super::logged_tool_error("execute", exec_err);
+        assert!(logged.contains("blocked waiting for the page to reach load"), "{logged}");
+        assert!(!logged.contains("secret-token") && !logged.contains("login.example") && !logged.contains("Page: "), "{logged}");
+
+        let exec_warn = "tab: 1\n\nError: boom\n\nWarnings:\n- blocked https://login.example/?token=secret\n\nPage: moved from https://a.example/ to https://b.example/";
+        assert_eq!(super::logged_tool_error("execute", exec_warn), "tab: 1\n\nError: boom");
+
+        let with_outline = format!("No match{}- button \"Secret\" [ref=e1]", browse_page::MISS_HEADING);
+        assert_eq!(super::logged_tool_error("click", &with_outline), "No match");
+        assert_eq!(super::logged_tool_error("click", "plain\n\nPage: kept"), "plain\n\nPage: kept");
     }
 }

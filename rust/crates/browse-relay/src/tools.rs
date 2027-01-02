@@ -115,7 +115,7 @@ impl Tool for TabsTool {
             }
             "new" => {
                 let chosen = chosen_id(&args)?;
-                let options = TabOptions::from_args(&args)?;
+                let options = Relay::normalize_options(&TabOptions::from_args(&args)?)?;
                 let url = string(&args, "url");
                 scoped.prepare_open(options.browser.as_deref(), url.as_deref()).await;
                 let mut reservation = None;
@@ -321,7 +321,14 @@ async fn close_tabs(scoped: &ScopedBrowser, args: &Value) -> anyhow::Result<Tool
     let group = group_arg(args);
     let idle = match args.get("idleMinutes") {
         None | Some(Value::Null) => None,
-        Some(value) => Some(value.as_f64().filter(|m| m.is_finite() && *m >= 0.0).with_context(|| format!("idleMinutes must be a number of minutes, 0 or more; got {value}"))?),
+        Some(value) => {
+            let minutes = value
+                .as_f64()
+                .filter(|m| m.is_finite() && *m >= 0.0)
+                .with_context(|| format!("idleMinutes must be a number of minutes, 0 or more; got {value}"))?;
+            let limit = Duration::try_from_secs_f64(minutes * 60.0).map_err(|_| anyhow!("idleMinutes is too large; got {value}"))?;
+            Some(limit)
+        }
     };
     if picked.is_empty() && group.is_none() {
         bail!("Say which tabs to close: tab, tabs or group (idleMinutes only narrows the set).");
@@ -339,8 +346,7 @@ async fn close_tabs(scoped: &ScopedBrowser, args: &Value) -> anyhow::Result<Tool
                 forgotten.extend(st.tabs.tombstone_away_group(group));
             }
         }
-        if let Some(minutes) = idle {
-            let limit = Duration::from_secs_f64(minutes * 60.0);
+        if let Some(limit) = idle {
             picked.retain(|tab| {
                 scoped.admit_in(&st, *tab).is_some()
                     && st.table_of(*tab).get(tab).is_some_and(|t| !t.options.keep_open && t.last_used.elapsed() >= limit)
@@ -379,11 +385,16 @@ async fn close_tabs(scoped: &ScopedBrowser, args: &Value) -> anyhow::Result<Tool
     Ok(ToolOutput { is_error: error, ..json_output(output) })
 }
 
+/// Maximum `timeoutSeconds` (~24.8 days): keeps the timeout in milliseconds within `i32::MAX` so neither the
+/// epoch-ms deadline nor the in-page handoff card's `setTimeout` delay overflows.
+const MAX_HANDOFF_TIMEOUT_SECS: u64 = i32::MAX as u64 / 1_000;
+
 fn handoff_timeout_with_default(args: &Value, default: Duration) -> anyhow::Result<Duration> {
     match args.get("timeoutSeconds") {
         None | Some(Value::Null) => Ok(default),
         Some(value) => match value.as_u64().filter(|s| *s > 0) {
-            Some(seconds) => Ok(Duration::from_secs(seconds)),
+            Some(seconds) if seconds <= MAX_HANDOFF_TIMEOUT_SECS => Ok(Duration::from_secs(seconds)),
+            Some(_) => bail!("timeoutSeconds must be at most {MAX_HANDOFF_TIMEOUT_SECS} (it defaults to {}); got {value}", default.as_secs()),
             None => bail!("timeoutSeconds must be a whole number of seconds, at least 1 (it defaults to {}); got {value}", default.as_secs()),
         },
     }
@@ -807,5 +818,54 @@ mod tests {
             assert!(st.tabs.is_away(4) && !st.tabs.is_tombstoned("b1", "T4"), "lent restorable tab must be spared");
         }
         let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[tokio::test]
+    async fn close_tabs_rejects_overflowing_idle_minutes_without_mutating_tabs() {
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-close-overflow-{}", browse_core::rand::random_hex(6))));
+        let relay = Relay::new(RelayConfig {
+            paths: paths.clone(),
+            configured_port: 0,
+            port: 0,
+            host: "127.0.0.1".into(),
+            version: "0".into(),
+            build_id: String::new(),
+            auto_update: None,
+            firefox: None,
+            installed: None,
+            profile_names: None,
+        })
+        .unwrap();
+        assert!(relay.st().tabs.insert_restorable(PersistedTab {
+            tab: 1,
+            local_tab: Some(1),
+            target_id: "T1".into(),
+            browser_key: "b1".into(),
+            opener: None,
+            options: TabOptions { group: Some("g".into()), ..TabOptions::default() },
+            created_at: String::new(),
+            chosen: None,
+            lent: false,
+        }));
+        let scoped = ScopedBrowser::new(relay.clone(), crate::relay::Caller::Shared);
+        for huge in [json!(1e308), json!(1e20)] {
+            let err = close_tabs(&scoped, &json!({ "group": "g", "idleMinutes": huge })).await.unwrap_err().to_string();
+            assert!(err.contains("idleMinutes"), "{huge}: {err}");
+            let st = relay.st();
+            assert!(st.tabs.is_away(1) && !st.tabs.is_tombstoned("b1", "T1"));
+        }
+        let _ = std::fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn handoff_timeout_and_deadline_do_not_overflow() {
+        assert_eq!(handoff_timeout(&json!({ "timeoutSeconds": MAX_HANDOFF_TIMEOUT_SECS })).unwrap(), Duration::from_secs(MAX_HANDOFF_TIMEOUT_SECS));
+        for huge in [MAX_HANDOFF_TIMEOUT_SECS + 1, u64::MAX / 1_000 + 1, u64::MAX] {
+            let err = handoff_timeout(&json!({ "timeoutSeconds": huge })).unwrap_err().to_string();
+            assert!(err.contains("timeoutSeconds"), "{huge}: {err}");
+        }
+        assert_eq!(crate::presentation::handoff_deadline_ms(1_000, Duration::from_secs(5)), 6_000);
+        assert_eq!(crate::presentation::handoff_deadline_ms(u64::MAX - 10, Duration::from_secs(1)), u64::MAX);
+        assert_eq!(crate::presentation::handoff_deadline_ms(1_000, Duration::MAX), u64::MAX);
     }
 }

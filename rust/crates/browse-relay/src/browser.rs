@@ -376,7 +376,13 @@ impl Relay {
     /// Normalizes the options an agent opens a tab with: the allowlist parsed, the group label cleaned.
     pub fn normalize_options(options: &TabOptions) -> anyhow::Result<TabOptions> {
         let allowed_origins = match &options.allowed_origins {
-            Some(origins) => Some(crate::domain::normalize_origin_patterns(origins).map_err(|e| anyhow!(e))?).filter(|o| !o.is_empty()),
+            Some(origins) => {
+                let patterns = crate::domain::normalize_origin_patterns(origins).map_err(|e| anyhow!(e))?;
+                if patterns.is_empty() {
+                    bail!("allowedOrigins must not be empty: pass the hosts or origins the tab may load, like [\"example.com\"], or omit it to allow every site");
+                }
+                Some(patterns)
+            }
             None => None,
         };
         let group = options.group.as_deref().and_then(crate::registry::clean_group);

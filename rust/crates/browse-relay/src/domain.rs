@@ -249,6 +249,7 @@ pub fn check_narrower(old: Option<&[OriginRule]>, new: &[OriginRule]) -> Result<
         return Ok(());
     }
     let names = old.iter().map(|r| r.pattern.as_str()).collect::<Vec<_>>().join(", ");
+    let names = if names.is_empty() { "none" } else { &names };
     Err(format!(
         "{} would allow more than the tab's current allowed origins ({names}). A narrower list may only keep entries already allowed: an exact host needs that exact host in the list, and a host a wildcard covers stays a wildcard (*.app.example.com, which includes app.example.com).",
         wider.join(", ")

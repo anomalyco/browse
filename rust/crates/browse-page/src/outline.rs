@@ -54,6 +54,16 @@ pub fn split(message: &str) -> Option<(&str, &str)> {
     message.find(MISS_HEADING).map(|at| (&message[..at], &message[at..]))
 }
 
+/// A failed call's message without any appended recovery snapshot (page outline or stale-ref snapshot), for logging.
+pub fn strip_error_snapshot(message: &str) -> &str {
+    let end = [MISS_HEADING, crate::stale::HEADING]
+        .into_iter()
+        .filter_map(|heading| message.find(heading))
+        .min()
+        .unwrap_or(message.len());
+    &message[..end]
+}
+
 /// Adds `page` to a successful result of `navigate` or an input tool, when the lab is on for its tab.
 pub(crate) async fn with_page(ctx: &ToolContext, name: &str, args: &Value, mut output: ToolOutput) -> ToolOutput {
     if !TOOLS.contains(&name) || output.is_error || running_in_script() {
@@ -266,5 +276,16 @@ mod tests {
         assert_eq!(head, "No element matches selector \"#go\"");
         assert!(page.ends_with("[ref=e1]"));
         assert!(split("plain error").is_none());
+    }
+
+    #[test]
+    fn strip_error_snapshot_removes_outline_and_stale_snapshots() {
+        assert_eq!(strip_error_snapshot("plain error"), "plain error");
+        let with_outline = format!("No match{MISS_HEADING}- textbox \"Secret\" [ref=e1]");
+        assert_eq!(strip_error_snapshot(&with_outline), "No match");
+        let with_stale = format!("Ref e1 is stale{}- button \"Pay\" [ref=e2]", crate::stale::HEADING);
+        assert_eq!(strip_error_snapshot(&with_stale), "Ref e1 is stale");
+        let both = format!("Err{}- a{MISS_HEADING}- b", crate::stale::HEADING);
+        assert_eq!(strip_error_snapshot(&both), "Err");
     }
 }
