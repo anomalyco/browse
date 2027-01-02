@@ -1,6 +1,10 @@
 //! The eval tool's page side: wrapping the user's code so declarations stay local and results serialize like the
 //! TypeScript implementation, plus the error, timeout and navigation handling around it.
 
+mod last_expression;
+
+use last_expression::last_expression_body_with;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -144,38 +148,6 @@ async fn compiles(page: &Arc<TabPage>, frame: &Option<String>, expected_generati
     }
 }
 
-const STATEMENT_KEYWORDS: &[&str] = &["return", "throw", "if", "else", "for", "while", "do", "switch", "try", "catch", "finally", "const", "let", "var", "function", "class", "async function", "import", "export", "break", "continue", "debugger", "case", "default", "}", "{"];
-
-/// REPL-like statements: when the last statement is an expression, the body that returns its value. Split points
-/// are the `;` and line breaks near the end; Chrome's parser confirms that the tail is a whole expression and the
-/// head plus `return (tail)` is valid, so a split inside a string, comment or expression is never taken.
-async fn last_expression_body(page: &Arc<TabPage>, context: &Option<String>, expected_generation: Option<u64>, code: &str) -> Result<Option<String>> {
-    let mut candidates: Vec<usize> = code.char_indices().filter(|(_, c)| *c == ';' || *c == '\n').map(|(i, _)| i + 1).collect();
-    candidates.reverse();
-    for split in candidates.into_iter().take(30) {
-        let (head, tail) = code.split_at(split);
-        let trimmed = tail.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let starts_with_keyword = STATEMENT_KEYWORDS.iter().any(|k| {
-            trimmed.starts_with(k) && trimmed[k.len()..].chars().next().map(|c| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(true)
-        });
-        let head_word = head.trim_end().trim_end_matches(';').rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).next().unwrap_or("");
-        if starts_with_keyword || matches!(head_word, "return" | "throw" | "else" | "do") {
-            continue;
-        }
-        if compiles(page, context, expected_generation, &expression_body(tail)).await? != Some(true) {
-            continue;
-        }
-        let body = format!("\n{head}return ({tail}\n)");
-        if compiles(page, context, expected_generation, &body).await? == Some(true) {
-            return Ok(Some(body));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether the code has a `return` outside strings and comments (roughly: nested functions count too).
 pub fn has_return(code: &str) -> bool {
     static STRIP: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
@@ -246,11 +218,20 @@ pub async fn prepare(
     expected_generation: Option<u64>,
     expression: &str,
 ) -> Result<Prepared> {
+    let compile = &compile;
+    prepare_with(expression, |body| async move { compiles(page, compile, expected_generation, &body).await }).await
+}
+
+async fn prepare_with<F, Fut>(expression: &str, mut compiles: F) -> Result<Prepared>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<bool>>>,
+{
     let expression = expression.trim().trim_end_matches(';').trim_end().to_string();
-    let known = compiles(page, &compile, expected_generation, &expression_body(&expression)).await?;
+    let known = compiles(expression_body(&expression)).await?;
     let block = known == Some(false);
     let body = if block {
-        match last_expression_body(page, &compile, expected_generation, &expression).await? {
+        match last_expression_body_with(&expression, &mut compiles).await? {
             Some(body) => body,
             None => statements_body(&expression),
         }
@@ -953,5 +934,49 @@ mod tests {
         assert!(syntax.is_error);
         assert_eq!(text_of(&syntax), "eval timed out after 120 ms waiting for its result (the code may still finish in the page)");
         assert_eq!(cdp.syntax_evals.load(Ordering::SeqCst), 1, "grace polling must not dispatch a syntax-fallback retry");
+    }
+
+    #[tokio::test]
+    async fn prepare_keeps_expression_mode_and_rewrites_statement_tail() {
+        let run = |code: &'static str, table: Vec<(String, Option<bool>)>| async move {
+            let map: std::collections::HashMap<String, Option<bool>> = table.into_iter().collect();
+            prepare_with(code, |body| {
+                let answer = *map.get(&body).unwrap_or_else(|| panic!("unexpected probe for {code:?}: {body:?}"));
+                std::future::ready(Ok(answer))
+            })
+            .await
+            .unwrap()
+        };
+
+        // Single-line expression forms (including named function/class expressions and sloppy-mode `let[0]`) stay in
+        // expression mode without extra probes, whether compilation succeeds or is unavailable.
+        for expr in ["function double(n) { return n * 2 }(21)", "class C { static x = 42 }[\"x\"]", "let[0]"] {
+            for known in [Some(true), None] {
+                let prep = run(expr, vec![(expression_body(expr), known)]).await;
+                assert!(!prep.block, "{expr:?} (known={known:?})");
+                assert_eq!(prep.known, known, "{expr:?}");
+                assert_eq!(prep.body, expression_body(expr), "{expr:?}");
+            }
+        }
+
+        // A declaration preceded by another statement fails as an expression and still rewrites its trailing
+        // expression statement.
+        let code = "let x = 0; function f() {}\n(1)";
+        let head = "let x = 0; function f() {}\n";
+        let expected = format!("\n{head}return ((1)\n)");
+        let prep = run(
+            code,
+            vec![
+                (expression_body(code), Some(false)),
+                (statements_body(code), Some(true)),
+                (expression_body("(1)"), Some(true)),
+                (statements_body(head), Some(true)),
+                (format!("\n{head}\n.x\n"), Some(false)),
+                (expected.clone(), Some(true)),
+            ],
+        )
+        .await;
+        assert!(prep.block);
+        assert_eq!(prep.body, expected);
     }
 }
