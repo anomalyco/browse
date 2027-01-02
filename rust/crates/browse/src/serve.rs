@@ -47,6 +47,9 @@ fn worker_threads() -> usize {
 
 pub fn run() -> anyhow::Result<i32> {
     let spawned = std::env::var("OPENCODE_BROWSER_MANAGED_RELAY").as_deref() == Ok("1");
+    if spawned {
+        relay::enter_working_dir();
+    }
     let quiet = quiet();
     let options = ServeOptions {
         version: VERSION.into(),
